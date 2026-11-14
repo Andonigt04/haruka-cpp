@@ -46,6 +46,9 @@ using Vortex = WeatherSystem::Vortex;
 namespace {
 
 constexpr double kEarthR = 6371000.0;
+/// Paso de muestreo "disperso" para medir frecuencias sobre muchos frentes (~60 días en 2000 tomas). Primo con
+/// el ciclo del hueco del embudo (`kVortexCycleS` 10 800 s) y con la vida (420 s): no cae siempre en la misma fase.
+constexpr double kSparseS = 2591.0;
 
 /// Direcciones repartidas por la esfera (espiral áurea: uniforme de verdad, no amontona en polos).
 std::vector<glm::dvec3> sphereDirs(int n) {
@@ -251,13 +254,16 @@ void test_weather_severe() {
     // tu tejado.
     {
         Vortex buf[WeatherSystem::kMaxVortices];
-        const int ticks = 2000;                 // 2000 · 37 s ≈ 20 horas de clima
+        // ⚠️ La VENTANA es de clima, no de reloj: con los frentes a su velocidad real (04-11, días en pasar) 20 h
+        // seguidas desde un punto ven como mucho UN frente, y la frecuencia sale 0 o mucho según cuál. 2000 tomas
+        // a saltos de kSparseS (≈ 60 días, que no casa con el ciclo del hueco) = la fracción de tiempo de verdad.
+        const int ticks = 2000;
         const glm::dvec3 obs = glm::normalize(glm::dvec3(0.4, 0.35, 0.85));
 
         auto desdeAqui = [&](float tC, float hu, double radioM) {
             int conEmbudo = 0;
             for (int ti = 0; ti < ticks; ++ti) {
-                W.setTime(ti * 37.0);
+                W.setTime(ti * kSparseS);
                 if (W.activeVortices(obs, radioM, kEarthR, buf,
                                      WeatherSystem::kMaxVortices, tC, hu, false) > 0) ++conEmbudo;
             }
@@ -269,7 +275,7 @@ void test_weather_severe() {
         const double lejosTrop = desdeAqui(26.0f, 0.70f, 300000.0);
         const double medioMedia = desdeAqui(18.0f, 0.286f, 30000.0);
 
-        std::printf("    DESDE UN PUNTO FIJO (20 h de clima) · cinturon humedo: embudo a < 2 km el "
+        std::printf("    DESDE UN PUNTO FIJO (2000 tomas en ~60 dias de clima) · cinturon humedo: embudo a < 2 km el "
                     "%.2f%% del tiempo · a < 30 km el %.2f%% · a < 300 km el %.2f%%\n",
                     cercaTrop, medioTrop, lejosTrop);
         std::printf("    el mismo punto con la humedad MEDIA del mundo (0.286): a < 30 km el %.2f%%\n",
@@ -317,7 +323,7 @@ void test_weather_severe() {
         int comparados = 0, iguales = 0, distintosPorSeed = 0, vistosPorLosDos = 0;
         const std::vector<glm::dvec3> obs = sphereDirs(40);
         for (int ti = 0; ti < 200; ++ti) {
-            const double t = ti * 37.0;
+            const double t = ti * kSparseS;   // muchos frentes distintos (ver la ventana de arriba)
             W.setTime(t); W2.setTime(t); W3.setTime(t);
             for (const glm::dvec3& o : obs) {
                 const int na = W.activeVortices(o, 400000.0, kEarthR, a, WeatherSystem::kMaxVortices, 28.0f, 0.90f, false);

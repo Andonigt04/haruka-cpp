@@ -197,6 +197,12 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
     // el pase de escena); dos piezas con la misma malla y el mismo material comparten el draw.
     std::unordered_map<std::string, ConstInstGroup> constGroups;
 
+    // El planeta que tapa: su esfera MENOS lo más hondo que puede haber (11 km): un valle o una fosa
+    // por debajo del radio no se rellena (conservador: nunca quita algo que se ve por un cañón).
+    glm::dvec3 planetC(0.0); double planetR = 0.0;
+    const bool hasPlanet = f.planets && f.planets->getActivePlanet(planetC, planetR) && planetR > 20000.0;
+    const double occluderR = planetR - 11000.0;
+
     { HARUKA_PROFILE("scene.objects.draw"); HARUKA_GPU_SCOPE("scene.objects.draw");
     size_t objSlot = 0;   // UBO por objeto: ver `objectUBO`
     for (const auto& command : queue) {
@@ -208,15 +214,21 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
         // ven sus cráteres y fases, en vez de salir a pleno brillo.
         const bool isStar = obj->flags.castLight;
 
-        // Distance LOD/cull for scene objects (they have no chunk LOD like terrain):
-        // skip far props/models so they don't cost draw calls at any range. Scale-aware
-        // (bigger objects stay visible farther). Stars/celestial bodies are never culled
-        // (they must show from orbit/space).
+        // EL RECORTE ÚNICO (`World/ViewCull.h`): fuera de la vista, tras el planeta o subpíxel. Antes
+        // era por DISTANCIA (500 m + 300·escala): un anillo fijo, ni por píxeles ni por lo que se ve.
+        // La esfera del objeto: la esquina de su caja más lejana a su origen, por su escala (una
+        // primitiva, de lado 1: media diagonal). Las estrellas no se recortan (se ven desde la órbita).
         if (!isStar) {
-            double objDist  = glm::length(obj->position - f.camera->position);
-            double maxScale = std::max({obj->scale.x, obj->scale.y, obj->scale.z});
-            double maxDist  = 500.0 + maxScale * 300.0;   // 1 m → ~800 m, 50 m → ~15 km
-            if (objDist > maxDist) continue;
+            const double maxScale = std::max({ (double)obj->scale.x, (double)obj->scale.y, (double)obj->scale.z });
+            double extent = 0.87;
+            if (command.kind == Core::Scene::RenderKind::Model && !obj->modelPath.empty())
+                if (const Model* m = Haruka::Core::AppInternal::getOrLoadModelCached(obj->modelPath); m && m->hasBounds())
+                    extent = std::max(glm::length(m->boundsMin()), glm::length(m->boundsMax()));
+            const double r = maxScale * extent;
+            const glm::dvec3 pos(obj->position);
+            if (f.view.sphereOutsideFrustum(pos, r)) continue;
+            if (hasPlanet && f.view.sphereBelowHorizon(pos, r, planetC, occluderR)) continue;
+            if (f.view.px(2.0 * r, glm::length(pos - f.view.camPos)) < kMinPx) continue;
         }
 
         glm::vec3 baseColor = glm::vec3(obj->color);

@@ -34,6 +34,7 @@
 #include "Haruka/World/Planet/GroundView.h"
 #include "Haruka/World/Props/LoadController.h"
 #include "Haruka/World/Props/PxLod.h"
+#include "Haruka/World/ViewCull.h"
 
 namespace Haruka { namespace RHI { class Context; class Device; } }
 
@@ -110,10 +111,7 @@ public:
         uint32_t seed       = 0x6A55u;
     };
     struct Frame {
-        glm::dvec3 camPos{0.0};
-        glm::vec3  viewDir{0, 0, -1}, viewUp{0, 1, 0};
-        float      tanHalfV = 0.577f, aspect = 1.0f;
-        int        heightPx = 1080;
+        World::ViewCull view;                      ///< LA vista del frame (ver `World/ViewCull.h`): ojo, planos, focal
         double     groundM  = 0.0;                 ///< cota del suelo bajo la cámara
         const Planet::GroundView* ground = nullptr;
         RHI::TextureHandle        fieldTex{};      ///< campo de suelo (empuje en rg); {} = sin campo

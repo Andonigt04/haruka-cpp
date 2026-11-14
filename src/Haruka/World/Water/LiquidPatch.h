@@ -6,23 +6,36 @@
  *
  * Andoni, 2026-10-19: el parche "debería ser por ms, no por distancia". Nada aquí es un radio:
  *   · el LADO DE CELDA sale de los PÍXELES (una celda ≈ `kCellPx` px a la altura del ojo sobre el agua);
- *   · la EXTENSIÓN sale del PRESUPUESTO: se miden los ms de GPU del líquido (paso + superficie +
- *     dibujo) y el número de celdas se escala hasta gastar `kBudgetMs` (3 ms).
+ *   · el LARGO sale de la ola (media ola de pico, para que quepa el frente que rompe) y va a lo largo de la pendiente
+ *     del fondo, hacia donde se acorta el agua (o con el viento, si no hay pendiente);
+ *   · el ANCHO sale del PRESUPUESTO: se miden los ms de GPU del líquido (paso + superficie + dibujo) y el número de
+ *     celdas se escala hasta gastar `kBudgetMs`. Es una FRANJA periódica de través.
  *
  * Qué lo mueve, y solo lo que se queda en el diseño final ("quitar lo que no se vaya a utilizar"):
  *   · la gravedad sobre el lecho DE VERDAD (el suelo que se pisa, `TerrainSampler::heightAt`);
  *   · el VIENTO del clima tirando de la superficie;
  *   · los CUERPOS de la física como esferas sólidas que lo empujan;
- *   · bordes que ABSORBEN (esponja): fuera del parche el mar está en reposo, aún no hay mar lejano
- *     en el mismo solver que le mande su oleaje.
+ *   · EL MAR POR EL BORDE (`ApicFluid::setInflowColumns`): la misma cota que se dibuja y se nada
+ *     (`sampleWaterLevel`) y su velocidad entran por una franja abierta. Nada aquí sabe qué es una ola:
+ *     si el mar trae una y este fluido la resuelve, lo que haga al romper es suyo.
  *
- * Convive con el agua de siempre (Andoni: "conviven para comparar"): no la recorta. Se apaga con el
- * ajuste `GraphicsSettings::liquid` (`Liquid=`, consola `liquido 0|1`).
+ * UN SOLO AGUA EN CADA SITIO (Andoni, 05-11: "no quiero dos capas"): donde está la franja, solo se dibuja y se nada ella
+ * (`PlanetarySystem::setWaterOwner`). Su borde lee el agua de fuera, nunca la suya.
+ *
+ * ⚠️ APAGADO POR DEFECTO (`GraphicsSettings::liquid`, `Liquid=`, consola `liquido 0|1`). Andoni:
+ * "no debería de haber dos renders" — y tampoco recortes. Este líquido será EL agua (mar, lagos, ríos)
+ * cuando cubra todo; hasta entonces no se dibuja junto al agua de siempre.
+ *
+ * ⚠️ El fondo del parche es SÓLIDO aunque el mar sea hondo (`kMaxDepthM`): una ola mucho más larga que esa
+ * profundidad la nota como si fuera un bajío. Donde el fondo real entra en el parche (la costa) no hay ese problema.
  *
  * ⚠️ Al RECOLOCARSE (la cámara se fue lejos del centro, o el controlador pidió otro tamaño) el parche
  * se re-siembra en reposo: el agua de dentro se pierde. Con histéresis y como mucho cada 2 s.
  */
+#include <cmath>
+#include <limits>
 #include <memory>
+#include <vector>
 #include <glm/glm.hpp>
 
 #include "Haruka/Physics/Fluid/ApicFluid.h"
@@ -47,11 +60,13 @@ public:
         float aspect = 16.0f / 9.0f;
     };
 
-    static constexpr double kBudgetMs = 3.0;
+    static constexpr double kBudgetMs = 24.0;         ///< `HARUKA_LIQUID_BUDGET_MS` para medir otro
+    static constexpr int    kMinWidthCells = 8;       ///< la franja no baja de aquí aunque no quepa en el presupuesto
+    static constexpr double kMinLengthM = 12.0, kMaxLengthM = 60.0;
     static constexpr float  kCellPx = 6.0f;           ///< una celda ≈ 6 px a la altura del ojo
     static constexpr int    kMaxCells = 1500000;      ///< tope de memoria
     static constexpr int    kMinCells = 16 * 16 * 12;
-    static constexpr int    kStartCells = 120000;     ///< se arranca pequeño; el lazo lo lleva al presupuesto
+    static constexpr int    kStartCells = 60000;      ///< de ahí, el lazo lo lleva al presupuesto
     static constexpr double kSettleS = 1.0;           ///< tras re-sembrar, s sin creerse el tiempo medido
 
     ~LiquidPatch() { shutdown(); }
@@ -61,14 +76,22 @@ public:
     /// En el pase de escena (al final, transparente).
     void draw(RHI::Context* ctx, const Frame& f);
     void shutdown();
-    /// Apagado por el ajuste: suelta el recorte del agua de siempre (si no, quedaría un agujero).
-    void disable(Planet::PlanetarySystem* planets);
+    /// Apagado por el ajuste: suelta la simulación (su memoria de GPU).
+    void disable();
 
     bool active() const { return m_active; }
 
 private:
     bool ensureGpu();
     bool rebuild(const Frame& f, float dx, int nCells);
+    /// Lee el mar en las columnas del parche (`all`) o solo en la franja del borde, de una muestra cada
+    /// `m_inStride` columnas e interpolando en medio.
+    void sampleSea(const Frame& f, bool all);
+    /// `HARUKA_LIQUID_PROBE=<carpeta>`: mide, sin parar el frame, si hay agua sobre un bolsillo de aire en el campo del
+    /// propio líquido (registro y perfil PGM). Solo para ver el rizo: apagado no cuesta nada.
+    void probeCurl(RHI::Context* ctx);
+    /// Pasa a la física la cota de la franja (lectura de la GPU sin parar el frame) y declara su zona como suya.
+    void publishOwner(RHI::Context* ctx, const Frame& f);
 
     std::unique_ptr<Physics::Fluid::ApicFluid> m_sim;
     Renderer::IsoSurface m_iso;
@@ -83,6 +106,33 @@ private:
     int    m_cells = 0;
     double m_depthM = 0.0;        ///< agua simulada bajo el nivel de reposo (m)
     double m_lastBuild = -1e9, m_acc = 0.0, m_lastLog = -1e9, m_clock = 0.0;
+
+    // EL MAR POR EL BORDE (columnas del parche, k·nx + i).
+    int    m_nx = 0, m_ny = 0, m_nz = 0, m_inStride = 1, m_inBand = 0;
+    double m_baseM = 0.0, m_inPrevClock = -1.0;   ///< cota del fondo del parche sobre el radio del planeta (m)
+    std::vector<float> m_inEta, m_inEtaPrev, m_inRate;
+    std::vector<glm::vec3> m_inVel;
+    std::vector<glm::vec3> m_inNode;              ///< (cota, u, w) en los nodos de muestreo
+
+    /// Lo que lee la física: sin puntero a este objeto, puede sobrevivirle dentro de `PlanetarySystem`.
+    struct OwnerState {
+        std::vector<float> eta;
+        int nx = 0, nz = 0;
+        double dx = 0.0, baseM = 0.0;
+        glm::dvec3 origin{ 0.0 }, axisX{ 0.0 }, axisZ{ 0.0 };
+    };
+    std::shared_ptr<OwnerState> m_owner;
+    Planet::PlanetarySystem* m_ownerPlanets = nullptr;
+    RHI::BufferHandle m_surfBuf{};
+    RHI::FenceHandle  m_surfFence{};
+    size_t m_surfBytes = 0;
+
+    RHI::BufferHandle m_probeBuf{};
+    RHI::FenceHandle  m_probeFence{};
+    size_t m_probeBytes = 0;
+    glm::ivec3 m_probeDims{ 0 };
+    double m_probeLast = -1e9, m_probeBest = 0.0;
+    int    m_probeShot = 0;
 };
 
 } // namespace Haruka::World::Water

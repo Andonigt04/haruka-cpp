@@ -183,12 +183,7 @@ void CloudPass::prepareClumps(RHI::Context* ctx, const ClumpFrame& f) {
     m_cloudSpin.advance(windW, up, R + (double)m_cloudBaseMin, simT);
 
     World::Props::ShellScatter::Frame sf;
-    sf.camPos = cam; sf.planetC = pc; sf.planetR = R; sf.rot = m_cloudSpin.rot;
-    sf.viewDir = glm::normalize(f.camera->getFront());
-    sf.viewUp  = glm::normalize(f.camera->getUp());
-    sf.heightPx = std::max(f.viewH, 1);
-    sf.tanHalfV = (float)std::tan(glm::radians((double)f.camera->zoom) * 0.5);
-    sf.aspect = (f.viewW > 0 && f.viewH > 0) ? (float)f.viewW / (float)f.viewH : f.camera->aspectRatio;
+    sf.view = f.view; sf.planetC = pc; sf.planetR = R; sf.rot = m_cloudSpin.rot;
     sf.blend = RHI::valid(m_cloudCoverTexPrev) ? (float)m_cloudBlend.factor(simT) : 1.0f;
     sf.now = simT;
     sf.windDir = (glm::dot(windW, windW) > 1e-6) ? glm::vec3(glm::normalize(windW)) : glm::vec3(0.0f);
@@ -493,7 +488,7 @@ void CloudPass::draw(const Frame& f) {
                     // ⚠️ ESTA CADENCIA SE MEDIA EN UN RELOJ QUE EL MUNDO YA NO SIGUE, y con el reloj
                     // del cluster acelerado eso se ve. El campo se horneaba cada 2 segundos REALES;
                     // con `WORLD_TIME_SCALE=120` el mundo avanza 240 s entre horneados, o sea el 13 %
-                    // de una vuelta completa de frente (`kFrontRevolutionS` = 1800 s). El cielo se
+                    // de una vuelta completa de frente (`kFrontRevolutionS`, entonces 1800 s). El cielo se
                     // queda congelado dos segundos y luego SALTA — y como un tercio de los frentes
                     // giran al reves por diseno (`sign = hashf < 0.35`), dos saltos seguidos pueden
                     // ir en sentidos opuestos. Se ve exactamente como lo que es: rapido, se para, y

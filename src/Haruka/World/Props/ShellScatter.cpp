@@ -281,30 +281,20 @@ bool ShellScatter::dispatch(RHI::Context* ctx, const Frame& f) {
     const double R = f.planetR;
     const uint32_t N = shellScatterCells(R + 0.5 * (f.shellLoM + f.shellHiM), m_cfg.cellM);
     const double cellM = (R + 0.5 * (f.shellLoM + f.shellHiM)) * 1.5707963267948966 / (double)N;
-    const float focalPx = (float)(0.5 * (double)f.heightPx / std::max((double)f.tanHalfV, 1e-3));
+    const float focalPx = (float)f.view.focalPx();
     m_pixAngle = 1.0f / std::max(focalPx, 1.0f);
     const float cull = cullPx();
     ShellScatterPlanInput pin;
-    pin.camPos = f.camPos; pin.planetC = f.planetC; pin.planetR = R; pin.rot = f.rot;
+    pin.camPos = f.view.camPos; pin.planetC = f.planetC; pin.planetR = R; pin.rot = f.rot;
     pin.cells = N; pin.shellLoM = f.shellLoM; pin.shellHiM = f.shellHiM;
     // Alcance: el horizonte de la cáscara, y no más allá de donde el racimo más ancho (~3 celdas)
     // mide `cull` píxeles.
     const double pxReach = 3.0 * cellM * (double)focalPx / std::max((double)cull, 1e-3);
-    pin.reachM = std::min({ shellHorizonM(R, glm::length(f.camPos - f.planetC), f.shellHiM), pxReach, m_cfg.maxReachM });
+    pin.reachM = std::min({ shellHorizonM(R, glm::length(f.view.camPos - f.planetC), f.shellHiM), pxReach, m_cfg.maxReachM });
     pin.spillM = 3.0 * cellM;
     glm::vec4 planes[4];
-    {
-        const glm::vec3 fwd = glm::normalize(f.viewDir);
-        glm::vec3 upv = f.viewUp - fwd * glm::dot(f.viewUp, fwd);
-        upv = (glm::dot(upv, upv) > 1e-6f) ? glm::normalize(upv) : glm::vec3(0, 1, 0);
-        const glm::vec3 right = glm::normalize(glm::cross(fwd, upv));
-        const float tv = std::max(f.tanHalfV, 0.01f), th = tv * std::max(f.aspect, 0.01f);
-        planes[0] = glm::vec4(glm::normalize(fwd * th + right), 0.0f);
-        planes[1] = glm::vec4(glm::normalize(fwd * th - right), 0.0f);
-        planes[2] = glm::vec4(glm::normalize(fwd * tv + upv), 0.0f);
-        planes[3] = glm::vec4(glm::normalize(fwd * tv - upv), 0.0f);
-        for (int i = 0; i < 4; ++i) pin.planes[i] = glm::vec3(planes[i]);
-    }
+    f.view.sidePlanes(planes);   // los de la vista del frame: los mismos para todos
+    for (int i = 0; i < 4; ++i) pin.planes[i] = glm::vec3(planes[i]);
     ShellScatterPlan plan;
     { HARUKA_PROFILE("shell.scatter.plan"); plan = planShellScatter(pin); }
     m_lastReach = pin.reachM;
@@ -324,7 +314,7 @@ bool ShellScatter::dispatch(RHI::Context* ctx, const Frame& f) {
 
     ScatterUBO u{};
     u.rot = glm::mat4(glm::mat3(glm::mat3_cast(f.rot)));
-    const glm::dvec3 relC = f.planetC - f.camPos;
+    const glm::dvec3 relC = f.planetC - f.view.camPos;
     u.center = glm::vec4(glm::vec3(relC), (float)R);
     float seedF; std::memcpy(&seedF, &m_cfg.seed, sizeof(seedF));
     u.grid = glm::vec4((float)N, (float)cellM, seedF, std::clamp(f.blend, 0.0f, 1.0f));

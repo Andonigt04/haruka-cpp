@@ -27,6 +27,7 @@
  */
 #include "lib/shell_clumps.glsl"
 #include "lib/instance_pack.glsl"
+#include "lib/view_cull.glsl"   // vcOutsidePlanes (el recorte único, World/ViewCull.h)
 
 layout(local_size_x = 64) in;
 
@@ -87,7 +88,7 @@ void main() {
     // Fuera de la imagen (esfera que envuelve el racimo).
     const vec3  mid = C + dir * (0.5 * H);
     const float bound = max(rw, 0.5 * H) * 1.2;
-    for (int p = 0; p < 4; ++p) if (dot(mid, uPlane[p].xyz) < -bound) return;
+    if (vcOutsidePlanes(uPlane, mid, bound)) return;
     // Tras el planeta: el rayo del ojo a la CIMA corta la esfera del suelo antes de llegar.
     {
         const vec3  T = C + dir * H;

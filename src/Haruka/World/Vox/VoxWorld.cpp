@@ -1390,6 +1390,30 @@ void VoxWorld::buildFineMesh(const VoxKey& key, const glm::ivec3& cell, int S, C
     }
 }
 
+void VoxWorld::noteGroundEditNoLock(const glm::dvec3& worldPos, const Brush& b) {
+    // El alcance: lo que la forma puede mover el suelo, con margen (lo mismo que decide qué chunks
+    // toca `stroke`). La cápsula, desde su punto medio hasta los dos extremos.
+    double reach = (double)std::max(b.radiusM, b.halfM) * (b.shape == Brush::Shape::Box ? 1.42 : 1.0)
+                 + std::fabs((double)b.amountM) + 2.0;
+    glm::dvec3 c = worldPos;
+    if (b.shape == Brush::Shape::Capsule) {
+        c = 0.5 * (worldPos + b.capsuleEnd);
+        reach += 0.5 * glm::length(b.capsuleEnd - worldPos);
+    }
+    GroundEdit e; e.pos = c; e.reachM = reach; e.seq = ++m_groundEditSeq;
+    if (m_groundEdits.size() < kGroundEditKeep) m_groundEdits.push_back(e);
+    else m_groundEdits[(size_t)((e.seq - 1) % kGroundEditKeep)] = e;   // el más viejo (push_back dejó seq-1 en seq-1)
+}
+
+void VoxWorld::groundEditsSince(uint64_t since, std::vector<GroundEdit>& out, uint64_t* latest, bool* lost) const {
+    std::shared_lock<std::shared_mutex> lk(m_mx);
+    out.clear();
+    for (const GroundEdit& e : m_groundEdits) if (e.seq > since) out.push_back(e);
+    std::sort(out.begin(), out.end(), [](const GroundEdit& a, const GroundEdit& b) { return a.seq < b.seq; });
+    if (latest) *latest = m_groundEditSeq;
+    if (lost) *lost = m_groundEditSeq > since + kGroundEditKeep;
+}
+
 int VoxWorld::stroke(const glm::dvec3& worldPos, const Brush& brush) {
     if (!configured() || brush.radiusM <= 0.0f) return 0;
     if (brush.op == Brush::Op::Crater) {
@@ -1404,6 +1428,7 @@ int VoxWorld::stroke(const glm::dvec3& worldPos, const Brush& brush) {
         reindexCratersNoLock(k);
         m_history.push_back({ worldPos, brush, false, m_designerMode, seq, { k } });
         m_redo.clear();
+        noteGroundEditNoLock(worldPos, brush);
         return 0;
     }
     // Todos los chunks que la forma puede tocar, por POSICIÓN (funciona a través de las caras del
@@ -1450,6 +1475,7 @@ int VoxWorld::stroke(const glm::dvec3& worldPos, const Brush& brush) {
     }
     m_history.push_back({ worldPos, brush, brush.op == Brush::Op::Remove, m_designerMode, seq, keys });
     m_redo.clear();
+    noteGroundEditNoLock(worldPos, brush);
     return total;
 }
 
@@ -1478,6 +1504,7 @@ bool VoxWorld::undo() {
         else saveChunkStrokes(k);   // descargado: su fichero aún tenía el trazo
         reindexCratersNoLock(k);
     }
+    noteGroundEditNoLock(h.worldPos, h.brush);   // el suelo vuelve a como estaba: también es un cambio
     m_redo.push_back(h);
     return true;
 }

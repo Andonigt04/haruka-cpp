@@ -107,8 +107,9 @@ struct GraphicsSettings {
     /// sobresale del terreno. Con ella apagada no se siembra, ni se prepara, ni se dibuja.
     bool            grass           = false;
     /// El LÍQUIDO 3D (`World/Water/LiquidPatch`): un parche de agua simulada bajo la cámara, 3 ms de
-    /// GPU. Encendido: convive con el agua de siempre para compararlos (19-10).
-    bool            liquid          = true;
+    /// GPU. APAGADO: será el ÚNICO agua cuando cubra mar, lagos y ríos; hasta entonces no se dibujan
+    /// dos (Andoni, 19-10: "no debería de haber dos renders").
+    bool            liquid          = false;
     float           fov             = 90.0f;
     float           renderScale     = 1.0f;
     bool            vsync           = false;

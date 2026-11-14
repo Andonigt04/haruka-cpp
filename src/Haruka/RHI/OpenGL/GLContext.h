@@ -36,6 +36,8 @@ namespace Haruka::RHI::OpenGL
                                      uint32_t stride, size_t offset) override;
             void dispatch(uint32_t x, uint32_t y, uint32_t z) override;
 
+            void copyBuffer(BufferHandle src, BufferHandle dst, size_t srcOffset, size_t dstOffset, size_t bytes) override;
+            void copyBufferRegions(BufferHandle src, BufferHandle dst, const BufferCopyRegion* regions, uint32_t count) override;
             FenceHandle signalFence() override;
             bool waitFence(FenceHandle, uint64_t timeoutNs) override;
             void deleteFence(FenceHandle) override;

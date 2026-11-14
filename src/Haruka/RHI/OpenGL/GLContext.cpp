@@ -307,6 +307,24 @@ namespace Haruka::RHI::OpenGL
         glMemoryBarrier(GL_ALL_BARRIER_BITS);
     }
 
+    void GLContext::copyBuffer(BufferHandle src, BufferHandle dst, size_t srcOff, size_t dstOff, size_t bytes)
+    {
+        const BufferCopyRegion r{ srcOff, dstOff, bytes };
+        copyBufferRegions(src, dst, &r, 1);
+    }
+
+    void GLContext::copyBufferRegions(BufferHandle src, BufferHandle dst, const BufferCopyRegion* regions, uint32_t count)
+    {
+        const GLBuffer* s = m_device->buffer(src);
+        const GLBuffer* d = m_device->buffer(dst);
+        if (!s || !d || !regions || count == 0) return;
+        glMemoryBarrier(GL_ALL_BARRIER_BITS);   // lo que escribieron los compute, visible para la copia
+        for (uint32_t i = 0; i < count; ++i)
+            if (regions[i].bytes)
+                glCopyNamedBufferSubData(s->id, d->id, (GLintptr)regions[i].srcOffset, (GLintptr)regions[i].dstOffset,
+                                         (GLsizeiptr)regions[i].bytes);
+    }
+
     // ------------------------------------------------------------------ fences
     FenceHandle GLContext::signalFence()
     {

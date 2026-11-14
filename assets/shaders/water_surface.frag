@@ -36,7 +36,7 @@ void main() {
     const vec3 ambE = harukaSkyAmbient(n, up) + uSkyMoonGround.rgb * max(dot(n, uSkyMoonDir.xyz), 0.0);
     const vec3 Rv = reflect(normalize(vFragPos), n);
     vec4 c = harukaOceanShade(wp, vFragPos, n, n, L, uSkySunGround.rgb, ambE, harukaSkyRadiance(Rv, up),
-                              uMisc.x, 0.0, 0.0);
+                              uMisc.x, 0.0, 0.0, dot(normalize(-vFragPos), normalize(wp)) < 0.0);
     c.rgb = harukaAerialSkyLinear(c.rgb, vFragPos);
     fragColor = vec4(harukaDisplay(c.rgb), c.a);
 }

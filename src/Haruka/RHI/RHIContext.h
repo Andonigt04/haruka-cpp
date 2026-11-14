@@ -56,6 +56,18 @@ namespace Haruka::RHI
             virtual void drawIndexedIndirect(BufferHandle cmds, uint32_t drawCount,
                                              uint32_t stride, size_t offset = 0) = 0;
             virtual void dispatch(uint32_t x, uint32_t y, uint32_t z) = 0;          // glDispatchCompute
+            /** @brief Copia GPU→GPU entre buffers GRABADA EN EL FRAME, en orden con los dispatch de
+             *  alrededor y con sus barreras: ve lo que escribieron los anteriores y los siguientes ven
+             *  la copia. Para leer de la GPU SIN PARAR el frame: copia a un buffer Readback +
+             *  `signalFence`, y se lee cuando salte (frames después). Fuera de un render pass (en
+             *  Vulkan es ilegal dentro: se omite y avisa, como `dispatch`).
+             *  ⚠️ `Device::copyBuffer` NO es esto: en Vulkan se envía al momento por su cuenta, antes
+             *  que lo grabado en el frame en curso. GL: glCopyNamedBufferSubData. */
+            virtual void copyBuffer(BufferHandle src, BufferHandle dst, size_t srcOffset,
+                                    size_t dstOffset, size_t bytes) = 0;
+            /** @brief Lo mismo con VARIOS tramos y un solo par de barreras (subir solo lo que cambió). */
+            virtual void copyBufferRegions(BufferHandle src, BufferHandle dst,
+                                           const BufferCopyRegion* regions, uint32_t count) = 0;
 
             // --- Fence / sync (GPU→CPU readback). ---
             /** @brief Inserta una fence en la cola de la GPU. Útil tras un dispatch para

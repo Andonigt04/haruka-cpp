@@ -13,6 +13,7 @@
 #include "lib/ocean_wave.glsl"       // harukaWindRipple: el rizo de viento, solo luz
 #include "lib/aerial.glsl"           // el aire de en medio, por fisica
 #include "lib/ocean_shade.glsl"      // harukaOceanShade: absorcion, Fresnel, espuma
+#include "lib/open_sea.glsl"         // harukaOpenSeaAt: el mar abierto, su pendiente POR PÍXEL
 #include "lib/paint.glsl"            // harukaPaintValue: el ruido que rompe la espuma por pixel
 
 layout(std140, binding = 0) uniform NodeDraw {
@@ -30,11 +31,15 @@ layout(location = 5) flat in int vWLevel;
 layout(location = 6) in float vSheet;
 layout(location = 7) flat in float vQuadM;   // el quad del nodo (m): lo que la malla puede llevar
 layout(location = 8) in float vFetch;
+layout(location = 11) in vec3  vSeaG;
+layout(location = 12) flat in float vColCell;
+layout(location = 10) flat in float vFromState;   // 1 = superficie del estado (columnas): ni Gerstner ni rizo por píxel
 
 // Lo que solo lee el pase de AGUA (el UBO 0 lo comparte con el terreno): x = 1 si las olas que la malla
 // no lleva se ven por píxel (`TerrainNodeRenderer::Water::pixelWaves`).
-// y = 1: el LÍQUIDO 3D manda en su parche (origen relativo al ojo, ejes, lados zw) y aquí no se dibuja.
-layout(std140, binding = 30) uniform WaterDraw { vec4 uWaterDraw; vec4 uLiquidOrigin; vec4 uLiquidAxisX; vec4 uLiquidAxisZ; };
+// `uOwner*`: la zona que ya tiene otro dueño (relativa al ojo): dentro, este pase no dibuja. Un solo agua en cada sitio.
+// origen (w > 0,5: hay zona) · eje x (w = largo, m) · eje z (w = ancho, m).
+layout(std140, binding = 30) uniform WaterDraw { vec4 uWaterDraw; vec4 uOwnerOrigin; vec4 uOwnerX; vec4 uOwnerZ; };
 
 layout(location = 0) out vec4 fragColor;
 
@@ -48,11 +53,10 @@ void main() {
     // keeps it: that vertex lies on its own ground, maybe metres below the lake, and with `vSheet <
     // 0.5` half of such a triangle was drawn as a sloping wall from the lake down to it (12-10).
     if (vDepth <= 0.0 && vSheet < 0.999) discard;
-    // UN AGUA EN CADA SITIO: dentro del parche del líquido 3D la dibuja él (su física, su superficie).
-    if (uWaterDraw.y > 0.5) {
-        const vec3 lp = vFragPos - uLiquidOrigin.xyz;
-        const float lu = dot(lp, uLiquidAxisX.xyz), lv = dot(lp, uLiquidAxisZ.xyz);
-        if (lu > 0.0 && lv > 0.0 && lu < uWaterDraw.z && lv < uWaterDraw.w) discard;
+    if (uOwnerOrigin.w > 0.5) {
+        const vec3 fromOwner = vFragPos - uOwnerOrigin.xyz;
+        const float ox = dot(fromOwner, uOwnerX.xyz), oz = dot(fromOwner, uOwnerZ.xyz);
+        if (ox >= 0.0 && ox <= uOwnerX.w && oz >= 0.0 && oz <= uOwnerZ.w) discard;
     }
     const float depthShade = (vSheet > 0.5) ? max(vDepth, 0.3) : vDepth;
     // Vistas de depuracion (`HARUKA_TERRAIN_V5_DEBUG`, uMisc.z), las mismas que el terreno: 4 = color
@@ -79,13 +83,16 @@ void main() {
     // ── LA NORMAL SUAVE: el oleaje de la malla + el rizo de viento por pixel ────────────────────
     // Ver `harukaWindRipple`: el rizo existe en calma tambien, y es lo que hace que el agua se mueva
     // a la vista aunque el clima de 35 cm de ola.
-    const vec2 gPix  = harukaWindRipple(uv, windDir, t, footM);
+    // Con la superficie del ESTADO (columnas) no hay olas escritas: ni el rizo ni Gerstner por píxel.
+    // La normal es la de la superficie simulada; el mar de viento lo pondrá la física (HOS).
+    const bool fromState = vFromState > 0.5;
+    const vec2 gPix  = fromState ? vec2(0.0) : harukaWindRipple(uv, windDir, t, footM);
     // Las olas que la malla ya no lleva (más cortas que dos quads), por píxel: solo luz. Sin esto,
     // lejos el mar era un espejo (ver `harukaWaveSlopeResidual`).
     vec3 nGeo = normalize(vNormal);
     // ⚠️ Con el interruptor (`uWaterDraw.x`, `Water::pixelWaves`): sin él la rama de abajo quedaba
     // muerta y apagar las olas por píxel no hacía nada (`NodeWaterFarWaves`).
-    if (uWaterDraw.x > 0.5 && vDepth > 0.0) {
+    if (!fromState && uWaterDraw.x > 0.5 && vDepth > 0.0) {
         // ANIME, LISO: la normal del oleaje entero POR PÍXEL (ver `harukaWaveSlopePixel`), no la del
         // vértice: con ella el reflejo y la espuma dibujaban los triángulos de la malla. La de la malla
         // solo queda donde la lámina se PLIEGA (el labio: su vientre mira abajo y eso no lo sabe la
@@ -95,7 +102,21 @@ void main() {
         const vec3 nPix = normalize(up - t1 * gAll.x - t2 * gAll.y);
         nGeo = (dot(nGeo, up) > 0.2) ? nPix : nGeo;
     }
+    // EL MAR ABIERTO POR PÍXEL: su pendiente del MISMO campo que levanta el vértice (`lib/open_sea.glsl`), en
+    // vez de la del vértice (la malla, de metros, no lleva olas de pocos metros). Donde el píxel cubre más de un
+    // téxel del trozo (lejos chispearía) vuelve a la del VÉRTICE, no a ninguna: con `− gSea·keep` el mar a media
+    // distancia se quedaba sin la pendiente de sus olas y salía liso (medido: 1 nivel de luz de variación).
+    if (fromState && vDepth > 0.0 && harukaOpenSeaOn()) {
+        vec3 gSea;
+        harukaOpenSeaAt(vFragPos - uSeaAnchor.xyz, up, vColCell, footM, gSea);
+        const float texM = uSeaBand[0].x / uSeaBandK[0].y;   // téxel del mar vivo
+        const float keepPix = 1.0 - smoothstep(0.5, 2.0, footM / max(texM, 1e-4));
+        nGeo = normalize(nGeo + vSeaG - mix(vSeaG, gSea, keepPix));
+    }
     const vec3 nBase = nGeo;
+    // 7 = la normal del agua (¿se mueve?) · 8 = verde la superficie del estado (columnas + mar abierto), rojo la de antes.
+    if (dbg == 7) { fragColor = vec4(nBase * 0.5 + 0.5, 1.0); return; }
+    if (dbg == 8) { fragColor = vec4(fromState ? vec3(0.1, 0.8, 0.2) : vec3(0.9, 0.1, 0.1), 1.0); return; }
     const vec3 nSmooth = normalize(nBase - t1 * gPix.x - t2 * gPix.y);
 
     // ── LA FACETA, en una rejilla FIJA DEL MUNDO ────────────────────────────────────────────────
@@ -140,7 +161,10 @@ void main() {
         foamPix = clamp(vFoam * mix(1.0, 0.25 + 1.5 * n, fine) - 0.12 * fine, 0.0, 1.0);
     }
     vec4 c = harukaOceanShade(wp, vFragPos, nSmooth, nLight, normalize(uLightDir.xyz),
-                              uSkySunGround.rgb, ambE, harukaSkyRadiance(Rv, up), depthShade, foamPix, facet);
+                              uSkySunGround.rgb, ambE, harukaSkyRadiance(Rv, up), depthShade, foamPix, facet,
+                              // ¿El ojo bajo el agua? `uWaterDraw.y`: 1 sí, 0 no (lo sabe la CPU), −1 no se sabe:
+                              // la regla de antes, por fragmento.
+                              uWaterDraw.y < -0.5 ? dot(normalize(-vFragPos), up) < 0.0 : uWaterDraw.y > 0.5);
     // El aire de en medio y a pantalla.
     c.rgb = harukaAerialSkyLinear(c.rgb, vFragPos);
     fragColor = vec4(harukaDisplay(c.rgb), c.a);

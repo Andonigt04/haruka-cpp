@@ -77,6 +77,7 @@ namespace Haruka::RHI::Vulkan
     VKContext::~VKContext()
     {
         if (!m_dev.m_device) return;
+        if (m_cachePool) vkDestroyDescriptorPool(m_dev.m_device, m_cachePool, nullptr);
         for (auto& [k, fb] : m_cubeFbs) if (fb) vkDestroyFramebuffer(m_dev.m_device, fb, nullptr);
         for (VkImageView v : m_cubeViews) if (v) vkDestroyImageView(m_dev.m_device, v, nullptr);
     }
@@ -398,11 +399,108 @@ namespace Haruka::RHI::Vulkan
             vkUpdateDescriptorSets(m_dev.m_device, (uint32_t)writes.size(), writes.data(), 0, nullptr);
     }
 
+    // ── CACHÉ DE SETS POR CONTENIDO (ver la cabecera) ───────────────────────────────────────────────────
+    VkDescriptorSet VKContext::cachedSet()
+    {
+        if (!m_dev.m_device || !m_dev.m_setLayout) return VK_NULL_HANDLE;
+        const uint64_t frame = m_dev.m_frameIndex;
+        // El estado entero como claves: (tipo|binding, recurso, desplazamiento/sampler, tamaño/layout).
+        m_stateKey.clear();
+        for (const auto& kv : m_shadowUbo)
+            m_stateKey.insert(m_stateKey.end(), { (1ull << 32) | kv.first, (uint64_t)kv.second.buffer, kv.second.offset, kv.second.range });
+        for (const auto& kv : m_shadowSsbo)
+            m_stateKey.insert(m_stateKey.end(), { (2ull << 32) | kv.first, (uint64_t)kv.second.buffer, kv.second.offset, kv.second.range });
+        for (const auto& kv : m_shadowTex)
+            m_stateKey.insert(m_stateKey.end(), { (3ull << 32) | kv.first, (uint64_t)kv.second.imageView,
+                                                  (uint64_t)kv.second.sampler, (uint64_t)kv.second.imageLayout });
+        uint64_t h = 1469598103934665603ull;
+        for (uint64_t v : m_stateKey) { h ^= v; h *= 1099511628211ull; h ^= h >> 29; }
+        auto& bucket = m_setCache[h];
+        for (CachedSet& e : bucket)
+            if (e.key == m_stateKey) { e.lastUse = frame; return e.set; }
+        // Uno nuevo: del pool propio (lo crea la primera vez; mismo layout que el anillo).
+        if (!m_cachePool) {
+            VkDescriptorPoolSize sizes[3] = {
+                { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,  kCacheSets * kUboBindingCount },
+                { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,  kCacheSets * kSsboBindingCount },
+                { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kCacheSets * kTextureBindingCount },
+            };
+            VkDescriptorPoolCreateInfo dpi{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+            dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+            dpi.maxSets = kCacheSets;
+            dpi.poolSizeCount = 3;
+            dpi.pPoolSizes = sizes;
+            if (vkCreateDescriptorPool(m_dev.m_device, &dpi, nullptr, &m_cachePool) != VK_SUCCESS) { m_cachePool = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
+        }
+        reclaimCache(m_cacheCount >= kCacheSets);
+        if (m_cacheCount >= kCacheSets) return VK_NULL_HANDLE;   // ni echando lo ocioso: el anillo
+        VkDescriptorSetAllocateInfo sai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+        sai.descriptorPool = m_cachePool;
+        sai.descriptorSetCount = 1;
+        sai.pSetLayouts = &m_dev.m_setLayout;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        if (vkAllocateDescriptorSets(m_dev.m_device, &sai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
+        flushShadowInto(set);
+        ++m_cacheCount;
+        bucket.push_back({ set, m_stateKey, frame });
+        // El índice inverso: cada recurso de este estado apunta a este hash (para olvidarlo al destruirlo).
+        for (size_t i = 0; i + 3 < m_stateKey.size(); i += 4) m_cacheByRes[m_stateKey[i + 1]].push_back(h);
+        return set;
+    }
+
+    void VKContext::dropFromCache(uint64_t res)
+    {
+        auto it = m_cacheByRes.find(res);
+        if (it == m_cacheByRes.end()) return;
+        const uint64_t frame = m_dev.m_frameIndex;
+        for (uint64_t h : it->second) {
+            auto bit = m_setCache.find(h);
+            if (bit == m_setCache.end()) continue;
+            auto& bucket = bit->second;
+            for (size_t k = 0; k < bucket.size(); ) {
+                bool uses = false;
+                for (size_t i = 0; i + 3 < bucket[k].key.size() && !uses; i += 4) uses = bucket[k].key[i + 1] == res;
+                if (uses) { m_cacheGrave.push_back({ bucket[k].set, frame }); bucket[k] = std::move(bucket.back()); bucket.pop_back(); }
+                else ++k;
+            }
+            if (bucket.empty()) m_setCache.erase(bit);
+        }
+        m_cacheByRes.erase(it);
+    }
+
+    void VKContext::reclaimCache(bool evictIdle)
+    {
+        const uint64_t frame = m_dev.m_frameIndex;
+        // Lo que salió de la caché se libera cuando ya no lo usa ningún frame en vuelo.
+        for (size_t k = 0; k < m_cacheGrave.size(); ) {
+            if (m_cacheGrave[k].second + VKDevice::kMaxFrames < frame) {
+                vkFreeDescriptorSets(m_dev.m_device, m_cachePool, 1, &m_cacheGrave[k].first);
+                --m_cacheCount;
+                m_cacheGrave[k] = m_cacheGrave.back(); m_cacheGrave.pop_back();
+            } else ++k;
+        }
+        if (!evictIdle) return;
+        // Pool lleno: fuera los que ningún frame en vuelo ha usado (se liberan ya: nadie los tiene).
+        for (auto bit = m_setCache.begin(); bit != m_setCache.end(); ) {
+            auto& bucket = bit->second;
+            for (size_t k = 0; k < bucket.size(); ) {
+                if (bucket[k].lastUse + VKDevice::kMaxFrames < frame) {
+                    vkFreeDescriptorSets(m_dev.m_device, m_cachePool, 1, &bucket[k].set);
+                    --m_cacheCount;
+                    bucket[k] = std::move(bucket.back()); bucket.pop_back();
+                } else ++k;
+            }
+            bit = bucket.empty() ? m_setCache.erase(bit) : std::next(bit);
+        }
+        // (El índice inverso puede quedar apuntando a hashes que ya no están: `dropFromCache` lo tolera.)
+    }
+
     // Ver la nota de `forgetBuffer` en la cabecera: un recurso destruido tiene que salir del estado
     // pegajoso, o el siguiente descriptor set lo reescribe muerto.
     void VKContext::forgetBuffer(VkBuffer b)
     {
         if (!b) return;
+        dropFromCache((uint64_t)b);
         for (auto it = m_shadowUbo.begin(); it != m_shadowUbo.end(); )
             it = (it->second.buffer == b) ? m_shadowUbo.erase(it) : std::next(it);
         for (auto it = m_shadowSsbo.begin(); it != m_shadowSsbo.end(); )
@@ -438,6 +536,7 @@ namespace Haruka::RHI::Vulkan
     void VKContext::forgetImageView(VkImageView v)
     {
         if (!v) return;
+        dropFromCache((uint64_t)v);
         for (auto it = m_shadowTex.begin(); it != m_shadowTex.end(); )
             it = (it->second.imageView == v) ? m_shadowTex.erase(it) : std::next(it);
     }
@@ -447,18 +546,9 @@ namespace Haruka::RHI::Vulkan
         const VKBuffer* b = m_dev.buffer(h);
         if (!b || !b->buffer) return;
         b->lastUse = m_dev.m_frameIndex;
-        if (!m_descDirty) { m_curSet = nextDescSet(); m_descDirty = true; flushShadowInto(m_curSet); }
-        if (!m_curSet) return;
-        VkDescriptorBufferInfo info{ b->buffer, 0, (VkDeviceSize)b->size };
-        m_shadowUbo[uboSlotToBinding(slot)] = info;   // estado pegajoso: se replica en cada set nuevo
-        VkWriteDescriptorSet w{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-        w.dstSet = m_curSet;
-        w.dstBinding = uboSlotToBinding(slot);
-        w.dstArrayElement = 0;
-        w.descriptorCount = 1;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        w.pBufferInfo = &info;
-        vkUpdateDescriptorSets(m_dev.m_device, 1, &w, 0, nullptr);
+        // Solo la sombra: el set lo elige `ensurePipeline` (caché por contenido) antes del draw/dispatch.
+        m_shadowUbo[uboSlotToBinding(slot)] = VkDescriptorBufferInfo{ b->buffer, 0, (VkDeviceSize)b->size };
+        m_descDirty = true; m_curSet = VK_NULL_HANDLE;
     }
 
     void VKContext::bindStorageBuffer(uint32_t slot, BufferHandle h)
@@ -466,26 +556,14 @@ namespace Haruka::RHI::Vulkan
         const VKBuffer* b = m_dev.buffer(h);
         if (!b || !b->buffer) return;
         b->lastUse = m_dev.m_frameIndex;
-        if (!m_descDirty) { m_curSet = nextDescSet(); m_descDirty = true; flushShadowInto(m_curSet); }
-        if (!m_curSet) return;
-        VkDescriptorBufferInfo info{ b->buffer, 0, (VkDeviceSize)b->size };
-        m_shadowSsbo[ssboSlotToBinding(slot)] = info;
-        VkWriteDescriptorSet w{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-        w.dstSet = m_curSet;
-        w.dstBinding = ssboSlotToBinding(slot);
-        w.dstArrayElement = 0;
-        w.descriptorCount = 1;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        w.pBufferInfo = &info;
-        vkUpdateDescriptorSets(m_dev.m_device, 1, &w, 0, nullptr);
+        m_shadowSsbo[ssboSlotToBinding(slot)] = VkDescriptorBufferInfo{ b->buffer, 0, (VkDeviceSize)b->size };
+        m_descDirty = true; m_curSet = VK_NULL_HANDLE;
     }
 
     void VKContext::bindTexture(uint32_t slot, TextureHandle th, SamplerHandle sh)
     {
         VKTexture* t = m_dev.texture(th);
         if (!t || !t->view || !t->image) return;
-        if (!m_descDirty) { m_curSet = nextDescSet(); m_descDirty = true; flushShadowInto(m_curSet); }
-        if (!m_curSet) return;
 
         // Textura nunca usada todavía (ni upload ni render): la pasamos a SHADER_READ. Un
         // beginRenderPass la volverá a UNDEFINED (loadOp CLEAR la descarta) → no hay conflicto.
@@ -512,16 +590,8 @@ namespace Haruka::RHI::Vulkan
         if (const VKSampler* s = m_dev.sampler(sh)) sampler = s->id;
         if (!sampler) sampler = t->sampler;
 
-        VkDescriptorImageInfo info{ sampler, t->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-        m_shadowTex[textureSlotToBinding(slot)] = info;
-        VkWriteDescriptorSet w{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-        w.dstSet = m_curSet;
-        w.dstBinding = textureSlotToBinding(slot);
-        w.dstArrayElement = 0;
-        w.descriptorCount = 1;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        w.pImageInfo = &info;
-        vkUpdateDescriptorSets(m_dev.m_device, 1, &w, 0, nullptr);
+        m_shadowTex[textureSlotToBinding(slot)] = VkDescriptorImageInfo{ sampler, t->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        m_descDirty = true; m_curSet = VK_NULL_HANDLE;
     }
 
     // ------------------------------------------------------------------ pipeline + draws
@@ -549,9 +619,12 @@ namespace Haruka::RHI::Vulkan
         vkCmdBindPipeline(m_dev.m_frameCmd, m_compute ? VK_PIPELINE_BIND_POINT_COMPUTE
                                                       : VK_PIPELINE_BIND_POINT_GRAPHICS, vk);
 
-        // Descriptor set: si no hay ninguno en curso, se pide uno; se bindea y se marca como usado
-        // (la próxima escritura de binds pedirá otro set del ring).
-        if (!m_curSet) { m_curSet = nextDescSet(); flushShadowInto(m_curSet); }
+        // Descriptor set: el de la caché con EXACTAMENTE este estado (o uno nuevo que se guarda); si la caché
+        // no puede, uno del anillo con la sombra entera.
+        if (!m_curSet || m_descDirty) {
+            m_curSet = cachedSet();
+            if (!m_curSet) { m_curSet = nextDescSet(); flushShadowInto(m_curSet); }
+        }
         if (m_curSet)
             vkCmdBindDescriptorSets(m_dev.m_frameCmd, m_compute ? VK_PIPELINE_BIND_POINT_COMPUTE
                                                                 : VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -637,12 +710,58 @@ namespace Haruka::RHI::Vulkan
         vkCmdDispatch(m_dev.m_frameCmd, x, y, z);
     }
 
+    void VKContext::copyBuffer(BufferHandle src, BufferHandle dst, size_t srcOff, size_t dstOff, size_t bytes)
+    {
+        const BufferCopyRegion r{ srcOff, dstOff, bytes };
+        copyBufferRegions(src, dst, &r, 1);
+    }
+
+    void VKContext::copyBufferRegions(BufferHandle src, BufferHandle dst, const BufferCopyRegion* regions, uint32_t count)
+    {
+        const VKBuffer* s = m_dev.buffer(src);
+        const VKBuffer* d = m_dev.buffer(dst);
+        if (!s || !d || !s->buffer || !d->buffer || !regions || count == 0 || !m_dev.m_frameCmd) return;
+        if (m_inPass)
+        {
+            static bool warned = false;
+            if (!warned) { warned = true; HARUKA_LOGE("RHI/VK", "copyBuffer DENTRO de un render pass: ilegal en Vulkan. Se OMITE."); }
+            return;
+        }
+        s->lastUse = m_dev.m_frameIndex;
+        d->lastUse = m_dev.m_frameIndex;
+        VkCommandBuffer c = m_dev.m_frameCmd;
+        VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        m_copyRegions.clear();
+        for (uint32_t i = 0; i < count; ++i)
+            if (regions[i].bytes)
+                m_copyRegions.push_back({ (VkDeviceSize)regions[i].srcOffset, (VkDeviceSize)regions[i].dstOffset, (VkDeviceSize)regions[i].bytes });
+        if (!m_copyRegions.empty())
+            vkCmdCopyBuffer(c, s->buffer, d->buffer, (uint32_t)m_copyRegions.size(), m_copyRegions.data());
+        // Lo copiado, visible para lo que venga en el frame y para la CPU (Readback) tras la fence.
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+
     // ------------------------------------------------------------------ fences (sync GPU→CPU)
     FenceHandle VKContext::signalFence()
     {
         VkFence f = VK_NULL_HANDLE;
         VkFenceCreateInfo fi{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
         if (!vkOk(vkCreateFence(m_dev.m_device, &fi, nullptr, &f))) return {};
+
+        // ⚠️ A MITAD DE FRAME lo grabado aún no está en la cola (sale en `endFrame`): un envío ahora
+        // saltaría antes que ello, y quien lea "lo que escribió el frame" leería lo de antes. Se envía
+        // detrás del frame (`VKDevice::flushFrameFences`). Esperarla dentro del MISMO frame no acaba nunca.
+        if (m_dev.m_frameActive && m_dev.m_frameCmd)
+        {
+            m_dev.m_frameFencesPending.push_back(f);
+            return FenceHandle{ VKDevice::alloc(m_dev.m_fences, m_dev.m_freeFences, f) };
+        }
 
         // Submit VACÍO con la fence: se señaliza cuando la cola alcanza este punto del stream. Un
         // command buffer auxiliar del pool del frame (se libera al resetear el pool en el dtor).
@@ -669,6 +788,17 @@ namespace Haruka::RHI::Vulkan
     {
         const VkFence* f = m_dev.fence(h);
         if (!f || !*f) return true;
+        // Pedida en el frame que AÚN se graba: no saltará hasta su `endFrame`. Esperarla aquí es esperar
+        // a algo que este mismo hilo tiene que enviar → false al momento (no 10 s colgado).
+        if (std::find(m_dev.m_frameFencesPending.begin(), m_dev.m_frameFencesPending.end(), *f) != m_dev.m_frameFencesPending.end())
+        {
+            if (timeoutNs != 0)
+            {
+                static bool warned = false;
+                if (!warned) { warned = true; HARUKA_LOGE("RHI/VK", "waitFence de una fence del frame que se graba: no puede saltar antes de endFrame"); }
+            }
+            return false;
+        }
         if (timeoutNs == 0)
             return vkGetFenceStatus(m_dev.m_device, *f) == VK_SUCCESS;
         return vkWaitForFences(m_dev.m_device, 1, f, VK_TRUE, timeoutNs) == VK_SUCCESS;
@@ -677,7 +807,17 @@ namespace Haruka::RHI::Vulkan
     void VKContext::deleteFence(FenceHandle h)
     {
         const VkFence* f = m_dev.fence(h);
-        if (f && *f) vkDestroyFence(m_dev.m_device, *f, nullptr);
+        if (f && *f)
+        {
+            // Aún sin enviar (frame en curso): se quita de la lista y ya. Enviada y sin saltar: destruirla
+            // en uso es ilegal → se espera (acabará: va detrás de un frame ya enviado).
+            auto& pend = m_dev.m_frameFencesPending;
+            auto it = std::find(pend.begin(), pend.end(), *f);
+            if (it != pend.end()) pend.erase(it);
+            else if (vkGetFenceStatus(m_dev.m_device, *f) == VK_NOT_READY)
+                vkWaitForFences(m_dev.m_device, 1, f, VK_TRUE, UINT64_MAX);
+            vkDestroyFence(m_dev.m_device, *f, nullptr);
+        }
         VKDevice::release(m_dev.m_fences, m_dev.m_freeFences, h.id);
     }
 

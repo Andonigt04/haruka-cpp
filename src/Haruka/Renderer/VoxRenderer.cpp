@@ -552,28 +552,17 @@ void VoxRenderer::forEachCpuMesh(
 }
 
 void VoxRenderer::draw(const World::Vox::VoxWorld& world, const glm::mat4& rotVP, const glm::dvec3& camRelPlanet,
-                       const glm::vec3& sunDir, const glm::vec3& viewDir) {
+                       const glm::vec3& sunDir, const World::ViewCull::Pyramid* view) {
     m_drawn = 0; m_tris = 0; m_culled = 0;
     static const bool s_off = [] { const char* e = std::getenv("HARUKA_VOX_DRAW"); return e && e[0] == '0'; }();
     if (s_off || !RHI::valid(m_pipe) || (m_ids.empty() && m_gpuBricks.empty())) return;
     RHI::Device* dev = RHI::device();
     RHI::Context* ctx = dev->beginFrame();
     if (!ctx) return;
-    // FRUSTUM: los seis planos salen de `rotVP` (Gribb-Hartmann) en el espacio relativo al ojo, que
-    // es el de las posiciones. Reversed-Z con lejano infinito: el plano "lejano" es degenerado y no
-    // se usa. Cada chunk se prueba como ESFERA (centro + radio de su diagonal/2): conservador, nunca
-    // descarta algo visible.
-    glm::vec4 planes[5];
-    {
-        const glm::mat4 m = glm::transpose(rotVP);   // filas de rotVP
-        planes[0] = m[3] + m[0];   // izquierda
-        planes[1] = m[3] - m[0];   // derecha
-        planes[2] = m[3] + m[1];   // abajo
-        planes[3] = m[3] - m[1];   // arriba
-        planes[4] = m[2];          // cercano (reversed-Z: z_clip >= 0)
-        for (auto& p : planes) { const float l = glm::length(glm::vec3(p)); if (l > 1e-9f) p /= l; }
-    }
-    (void)viewDir;
+    // FRUSTUM: la pirámide de la vista del frame (`ViewCull`, el recorte único), en ejes del mundo y
+    // relativa al ojo, que es el espacio de las posiciones (rotVP = proj·rot(view), sin giro del
+    // planeta). Antes salían seis planos de `rotVP` (Gribb-Hartmann) aquí mismo. Cada chunk se prueba
+    // como ESFERA (centro + radio de su diagonal/2): conservador, nunca descarta algo visible.
     ctx->bindPipeline(m_pipe);
     for (const auto& [key, id] : m_ids) {
         if (!m_drawCoarse) break;
@@ -595,10 +584,7 @@ void VoxRenderer::draw(const World::Vox::VoxWorld& world, const glm::mat4& rotVP
             // el radio justo la contraprueba de abajo cazó descartes con una esquina en pantalla.
             const float radius = 1.3f * 0.5f * std::sqrt(c->sideU * c->sideU + c->sideV * c->sideV + (float)(World::Vox::kVoxChunkM * World::Vox::kVoxChunkM)) + 4.0f;
             static const bool s_noCull = [] { const char* e = std::getenv("HARUKA_VOX_NOCULL"); return e && e[0] == '1'; }();
-            bool out = false;
-            for (const auto& p : planes)
-                if (s_noCull) break; else
-                if (glm::dot(glm::vec3(p), centerRel) + p.w < -radius) { out = true; break; }
+            const bool out = !s_noCull && view && view->outside(centerRel, radius);
             if (out) {
                 // CONTRAPRUEBA del cull: si alguna de las 8 esquinas del chunk cae DENTRO del clip
                 // (todas las coordenadas |x|,|y| <= w con w > 0), el descarte es falso y se dice.

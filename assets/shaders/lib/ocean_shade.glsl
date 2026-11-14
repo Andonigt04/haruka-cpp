@@ -42,11 +42,35 @@
  * @param depthM   profundidad del agua bajo este punto (m). Gobierna color y opacidad.
  * @param foam     0..1 de `harukaGerstner`: cuánto rompe la ola aquí.
  * @param facet    cuánto pesa la faceta (0..1): abre la banda difusa y el lóbulo especular.
+ * @param eyeInWater ¿el OJO está bajo el agua? Lo decide quien llama (una cresta lejana que asoma tras el
+ *                 horizonte se ve desde debajo de su plano tangente y NO por eso es agua vista desde dentro:
+ *                 decidirlo por fragmento la pintaba oscura, una franja en el horizonte con mar de viento).
  * @return rgb = radiancia lineal · a = opacidad sobre el fondo marino que hay detrás.
  */
 vec4 harukaOceanShade(vec3 wp, vec3 fragPos, vec3 n, vec3 nF, vec3 L, vec3 sunE, vec3 ambE, vec3 skyRad,
-                      float depthM, float foam, float facet) {
+                      float depthM, float foam, float facet, bool eyeInWater) {
     vec3 V = normalize(-fragPos);
+    const vec3 upS = normalize(wp);
+    // ── DESDE DEBAJO (el ojo en el agua) ────────────────────────────────────────────────────────
+    // La superficie vista desde dentro es otra interfaz: agua → aire. Dentro de la VENTANA DE SNELL
+    // (sen θ < 1/1,33, ~48,6° de la vertical) la luz de arriba pasa —el terreno y el cielo de encima
+    // se ven—, con el Fresnel de agua a aire; fuera, reflexión TOTAL: se ve el agua misma. Y entre el
+    // ojo y la superficie hay agua que absorbe (el mismo coeficiente que desde arriba). Antes se
+    // sombreaba como desde arriba: Fresnel 1 (el cielo reflejado) y camino enorme → una lámina opaca
+    // que tapaba el terreno de encima.
+    if (eyeInWater) {
+        const float cI = clamp(-dot(n, V), 0.0, 1.0);          // coseno con la normal hacia el ojo
+        const float sI = sqrt(max(1.0 - cI * cI, 0.0));
+        const float sT = 1.33 * sI;                             // Snell, agua → aire
+        float R = 1.0;                                          // reflexión total fuera de la ventana
+        if (sT < 1.0) {
+            const float cT = sqrt(1.0 - sT * sT);
+            R = 0.02 + 0.98 * pow(1.0 - cT, 5.0);               // Schlick con el ángulo en el aire
+        }
+        const float Tpath = exp(-min(length(fragPos), 600.0) * 0.055);   // el agua del ojo a la superficie
+        const vec3  body  = harukaLinear(vec3(0.02, 0.11, 0.26)) * 1.15 * (ambE + sunE * max(dot(upS, L), 0.0));
+        return vec4(body, 1.0 - (1.0 - R) * Tpath);
+    }
     vec3 H = normalize(L + V);
     // Low-poly: sol y brillo con la normal de FACETA; el Fresnel —que es un rim— con la suave, o cada
     // faceta al ras se encendería entera (ver lib/lowpoly.glsl).
@@ -88,10 +112,13 @@ vec4 harukaOceanShade(vec3 wp, vec3 fragPos, vec3 n, vec3 nF, vec3 L, vec3 sunE,
     // OPACIDAD por camino óptico, no por profundidad vertical: al ras del agua la luz atraviesa
     // mucho más agua y el mar se cierra, mientras que mirando a plomo se ve el fondo. Es lo que hace
     // que la orilla sea transparente y el horizonte marino opaco.
-    float pathM  = min(depthM / max(dot(V, normalize(wp)), 0.05), 600.0);
+    float pathM  = min(depthM / max(dot(V, upS), 0.05), 600.0);
     float absorb = 1.0 - exp(-pathM * 0.055);
     // La espuma es opaca de por sí: una cresta rompiendo no deja ver el fondo aunque haya medio metro.
-    return vec4(col, max(mix(0.06, 0.95, absorb), foam));
+    // ⚠️ HASTA 1, no 0,95: con un camino largo el agua no deja pasar NADA. Con el tope en 0,95 el mar
+    // del horizonte dejaba ver un 5 % de lo de detrás, y lejos lo de detrás no es el fondo (bajo el
+    // horizonte no se dibuja) sino los cúmulos de la cáscara: "se ven las nubes a través del agua".
+    return vec4(col, max(mix(0.06, 1.0, absorb), foam));
 }
 
 #endif // HARUKA_OCEAN_SHADE_GLSL

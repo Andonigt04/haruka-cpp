@@ -30,6 +30,7 @@
 
 #include "Haruka/RHI/RHIResources.h"
 #include "Haruka/World/Props/LoadController.h"
+#include "Haruka/World/ViewCull.h"
 
 namespace Haruka { namespace RHI { class Context; class Device; } }
 
@@ -107,12 +108,10 @@ public:
         uint32_t seed       = 0xC10Du;
     };
     struct Frame {
-        glm::dvec3 camPos{0.0}, planetC{0.0};
+        World::ViewCull view;                      ///< LA vista del frame (ver `World/ViewCull.h`): ojo, planos, focal
+        glm::dvec3 planetC{0.0};
         double     planetR = 6371000.0;
         glm::dquat rot{1.0, 0.0, 0.0, 0.0};
-        glm::vec3  viewDir{0, 0, -1}, viewUp{0, 1, 0};
-        float      tanHalfV = 0.577f, aspect = 1.0f;
-        int        heightPx = 1080;
         RHI::TextureHandle field{}, fieldPrev{};   ///< (cobertura, base, techo, oscurecer) por dirección
         float      blend   = 1.0f;                 ///< peso de `field` frente a `fieldPrev`
         double     shellLoM = 600.0, shellHiM = 3000.0;

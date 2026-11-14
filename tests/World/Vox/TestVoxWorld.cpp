@@ -604,6 +604,24 @@ void test_vox_brush() {
     auto campo = [&](const glm::dvec3& p) { w.ensure(w.keyAt(p)); return w.density(p); };
     // Radios grandes frente al vóxel de 4 m: un margen de 1 m no lo resuelve la trilineal (medido:
     // la esquina de una caja de 6 a 0,5 m del borde salía +0,39). Aquí los márgenes son de 2,5-3 m.
+    // ── (0) EL REGISTRO DE CAMBIOS DE SUELO (`groundEditsSince`): lo que lee el agua de columnas
+    //    para rehacer su lecho. Cada trazo, deshacer incluido, deja dónde y cuánto alcanza.
+    {
+        std::vector<World::Vox::VoxWorld::GroundEdit> ed; uint64_t last = 0;
+        w.groundEditsSince(0, ed, &last);
+        const uint64_t base = last;
+        World::Vox::VoxWorld::Brush sph{ World::Vox::VoxWorld::Brush::Shape::Sphere, 5.0f, 0.0f };
+        w.stroke(c, sph, true);
+        CHECK(w.undo(), "deshacer el trazo de prueba");
+        bool lost = true;
+        w.groundEditsSince(base, ed, &last, &lost);
+        std::printf("    registro de suelo: %zu cambios (trazo + deshacer) · alcance %.1f m · a %.2f m del centro\n",
+                    ed.size(), ed.empty() ? 0.0 : ed[0].reachM, ed.empty() ? -1.0 : glm::length(ed[0].pos - c));
+        CHECK(ed.size() == 2 && last == base + 2 && !lost, "el trazo y el deshacer quedan apuntados, en orden");
+        CHECK(!ed.empty() && glm::length(ed[0].pos - c) < 1e-9 && ed[0].reachM >= 5.0, "con su centro y su alcance");
+        w.groundEditsSince(last, ed, &last);
+        CHECK(ed.empty(), "y lo ya leido no vuelve");
+    }
     World::Vox::VoxWorld::Brush cyl{ World::Vox::VoxWorld::Brush::Shape::Cylinder, 14.0f, 20.0f };
     w.stroke(c, cyl, true);
     const float cAxis = campo(c + up * 17.0), cLat = campo(c + e1 * 16.5), cCorner = campo(c + e1 * 11.0 + e2 * 11.0);

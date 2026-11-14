@@ -315,15 +315,11 @@ float PropSystemBase::frameTime() {
 
 PropSystemBase::Cull PropSystemBase::makeCull(const DrawFrame& f, float lodPx0, float lodPx1) {
     Cull c;
-    c.camF = f.camera->getFront();
-    c.camU = f.camera->getUp();
-    c.camR = glm::normalize(glm::cross(c.camF, c.camU));
-    c.tanV = std::tan(glm::radians(f.camera->zoom * 0.5f));
-    c.tanH = c.tanV * std::max(f.aspect, 0.01f);
-    const float vpPx = std::max((float)f.heightPx, 1.0f);
+    c.pyr = f.view.pyramid();
+    const float vpPx = (float)f.view.viewportH;
     // (sub-pixel (1 px) y LOD) se comparan como dist^2 contra (radio * k)^2: el `sqrt` y la division
     // por instancia eran el grueso del barrido.
-    const float pixPerM = vpPx / c.tanV;                   // px = radio * pixPerM / dist
+    const float pixPerM = vpPx / c.pyr.tanV;               // px = radio * pixPerM / dist
     c.pixPerM2 = pixPerM * pixPerM;                        // sub-pixel: dist^2 > radio^2 * pixPerM2
     c.near2    = kNearM * kNearM;                          // prioridad cercana (LOD0 garantizado)
     // /!\ con umbral 0 px, pixPerM/0 = +inf y todo lo que pasa el sub-pixel es nivel 0.
@@ -340,10 +336,7 @@ uint8_t PropSystemBase::Cull::operator()(const glm::vec3& posF, float radius, in
     outLod = 0;
     const float d2 = glm::dot(posF, posF);
     if (d2 <= 1e-6f) return 0;
-    const float fwd = glm::dot(posF, camF);
-    if (fwd < -radius) return 1;                      // detras de la camara
-    if (std::abs(glm::dot(posF, camR)) > fwd * tanH + radius) return 1;
-    if (std::abs(glm::dot(posF, camU)) > fwd * tanV + radius) return 1;
+    if (pyr.outside(posF, radius)) return 1;          // fuera de la vista (detrás o por los lados)
     const float r2 = radius * radius;
     if (d2 > r2 * pixPerM2) return 2;                 // sub-pixel
     // PRIORIDAD CERCANA: dentro de `kNearM` se dibuja SIEMPRE a nivel 0, haga lo que haga el

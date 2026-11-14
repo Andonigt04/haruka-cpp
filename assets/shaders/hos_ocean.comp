@@ -1,0 +1,504 @@
+#version 460 core
+/**
+ * @file hos_ocean.comp
+ * @brief EL MAR ABIERTO (HOS) EN LA GPU: los pases punto a punto de `Physics::Fluid::HosOcean` (rellenar,
+ *        derivadas en Fourier, productos en la malla, lado derecho de Zakharov, factor integrante,
+ *        sumidero). Las FFT las hace `fft2d.comp` sobre las MISMAS rejillas. Lado CPU: `Renderer/GpuHosOcean`,
+ *        que arma el paso entero como una lista de pases (uno por UBO estático: nunca se reescribe un UBO
+ *        entre dispatches del mismo frame).
+ *
+ * Mismas cuentas que la CPU (la referencia), en FLOAT: el cliente no tiene que salir idéntico (ver la nota
+ * de red de TODO.md), y la RX 6600 va a 1/16 en double.
+ *
+ * PAREJAS: todos los campos en puntos son REALES, así que van de dos en dos en una FFT compleja: con Â y
+ * B̂ hermíticos, la inversa de Â + i·B̂ es a + i·b; y la directa de a + i·b se separa con
+ * Â(k) = (Z(k) + Z̄(−k))/2, B̂(k) = (Z(k) − Z̄(−k))/(2i). 9 FFT por lado derecho a orden 3 (eran 18), y
+ * cada pase punto a punto hace todo lo de su etapa de una vez (7 por lado derecho; eran ~60, y van al
+ * ancho de banda).
+ *
+ * DOS BUFFERS DE REJILLAS complejas (vec2):
+ *   · gP (binding 2, el de `fft2d.comp`): la malla RELLENADA np×np, rejillas fijas R_* (ver abajo).
+ *   · gS (binding 4): el ESTADO n×n en Fourier (η̂, φ̂s) y los temporales del RK4.
+ * Índices de modo como la FFT: i ↔ número de onda 2π·(i < m/2 ? i : i − m)/L.
+ */
+layout(local_size_x = 256) in;
+
+layout(std140, binding = 0) uniform HosParams {
+    ivec4 uDim;    // x = n · y = np · z = orden M · w = bit 0: fondo finito
+    vec4  uPhys;   // x = L · y = g · z = fondo h (m) · w = h del subpaso (s)
+    vec4  uMisc;   // x = exponente del sumidero (mul·ω_máx·h) · y = 1 si M ≥ 2 (términos no lineales) · z = 1 con aire
+    // EL AIRE (H2, como `HosOcean::setWind`):
+    vec4  uWind;   // xy = viento U (m/s) · z = abrigo s·ρa/ρw · w = k más alto que empuja (`windKMax`)
+    vec4  uGust;   // x = amplitud de las ráfagas (p/ρw) ÷ suma de pesos · y = 1 con ráfagas · z = paso de la rellenada · w = octavas
+    vec4  uBrk;    // LA ROTURA (H3): x = 1 encendida · y = umbral de Barthelemy B · z = pendiente de Tian · w = paso del estado L/n
+    vec4  uDisp;   // LA VISTA del juego: x = τ del estado de antes · y = τ del de después · z = peso del de después
+    ivec4 uOctP[4];    // por octava: celdas de red a lo largo del trozo
+    vec4  uOctCell[4]; // por octava: lado de la celda (m)
+    vec4  uOctW[4];    // por octava: peso 1/2^o
+    // Por EVALUACIÓN del lado derecho (subpaso·4 + etapa): las ráfagas de la hora en que la CPU las
+    // rehízo (`airPressure`): k0 = la renovación, desplazamientos de las dos que se mezclan y sus pesos.
+    ivec4 uEvalK[16];
+    vec4  uEvalShift[16];   // xy = la k0 · zw = la k0+1
+    vec4  uEvalWt[16];      // x = peso de la k0 · y = de la k0+1 (con la norma) · z = hora de la evaluación (s)
+    // F4b, LA BANDA QUE MANDA OTRO (`HosOcean::setForeignBand`/`setBandRates`): x = kLo · y = kHi (kHi ≤ kLo = sin
+    // banda) · z = 1 con tasas (`gRate`). En la banda este mar no pone sus fuentes (ni ráfagas ni abrigo) y recibe las
+    // de la escalera de lupas, ola a ola. (La viscosidad de rotura en la banda sí va: medido ~0 ahí, F3.)
+    vec4  uForeign;
+};
+layout(std140, binding = 1) uniform HosPass {
+    ivec4 uOp;     // x = pase · y, z, w = rejillas del estado (según el pase)
+    ivec4 uArg;    // según el pase
+    vec4  uCoef;   // según el pase
+};
+layout(std430, binding = 2) buffer PGrids { vec2 gP[]; };
+layout(std430, binding = 4) buffer SGrids { vec2 gS[]; };
+// LAS ROTURAS EN CURSO (residentes): cabecera (cuántas, eventos, por Barthelemy, por Tian) y 2 vec4 por rotura:
+// (x, y, dirección) · (largo, medio ancho, ν, hora de fin). Como `HosOcean::Breaker`.
+layout(std430, binding = 5) buffer Breakers { ivec4 bHead; vec4 bData[]; };
+const int kMaxBreakers = 2048;
+// Las tasas de la banda ajena (1/s) por modo del estado: x = la de la ola hacia +k (A), y = hacia −k (B).
+layout(std430, binding = 6) readonly buffer BandRates { vec2 gRate[]; };
+
+// Los pases (mismo orden que `GpuHosOcean.cpp`).
+const int O_PAD = 0, O_SPEC_A = 1, O_PHYS_A = 2, O_SPEC_B = 3, O_PHYS_B = 4, O_SPEC_C = 5, O_RHS = 6,
+          O_UNPAD_RHS = 7, O_LIN = 8, O_PROP = 9, O_SINK = 10, O_GUST = 11, O_GUST_LAT = 12,
+          O_BRK_SPEC = 13, O_BRK_SCAN = 14, O_NU = 15, O_QSPEC = 16;
+// Las rejillas de gP (mismo orden que `GpuHosOcean.h`). En puntos, cada una lleva dos campos (.x, .y):
+//   A0 (η, ∂xη) · A1 (∂yη, ∂xφ) · A2 (∂yφ, ∂zφ¹) · A3 (∂²zφ¹, ∂³zφ¹)   — φ¹ = φs
+//   PHI2 (φ², ráfagas p/ρw): en puntos y luego en Fourier · B0 (∂zφ², ∂²zφ²) · PHI3 φ³ · C0 (∂zφ³, —)
+//   ACC (∂η/∂t, ∂φs/∂t) · ETA la cota para quien la lea · LAT la tabla de nodos del ruido de las ráfagas (.x)
+//   A4 (∇²η, ∇²φs) para la viscosidad de rotura · NU la ν de rotura en cada punto (.x)
+//   Q (Qx, Qy) el CAUDAL de la columna para quien lo lea (las columnas en su frontera, H5).
+// La DETECCIÓN de roturas usa de borrador, antes del lado derecho: A0..A3 = la señal analítica Z, ∂xZ, ∂yZ, ω·Z;
+// B0 = (∂xφs, ∂yφs); PHI3 = (∂xη, ∂yη); C0 = (η, —).
+const int R_A0 = 0, R_A1 = 1, R_A2 = 2, R_A3 = 3, R_PHI2 = 4, R_B0 = 5, R_PHI3 = 6, R_C0 = 7, R_ACC = 8, R_ETA = 9,
+          R_LAT = 10, R_A4 = 11, R_NU = 12, R_Q = 13;
+
+const float PI = 3.14159265358979;
+
+int n()  { return uDim.x; }
+int np() { return uDim.y; }
+int order() { return uDim.z; }
+int sgn(int i, int m) { return i < m / 2 ? i : i - m; }
+/// El número de onda (kx, ky) del modo c de una malla m×m.
+vec2 kOf(int c, int m) {
+    const float dk = 2.0 * PI / uPhys.x;
+    return dk * vec2(float(sgn(c % m, m)), float(sgn(c / m, m)));
+}
+/// ∂ⁿ/∂zⁿ en z = 0 de un modo de número |k| (como `HosOcean::dzMult`).
+float dzMult(float k, int nz) {
+    if (nz == 0) return 1.0;
+    float kn = 1.0;
+    for (int i = 0; i < nz; ++i) kn *= k;
+    if ((uDim.w & 1) != 0 && (nz & 1) != 0) kn *= tanh(k * uPhys.z);
+    return kn;
+}
+/// ¿Es el modo c de la rellenada uno de los del estado? (|índice| < n/2 en los dos ejes, sin Nyquist)
+bool keep(int c) {
+    const int m = np(), h = n() / 2;
+    return abs(sgn(c % m, m)) < h && abs(sgn(c / m, m)) < h;
+}
+/// Modo del estado (índice en n) → índice en la rellenada (como `HosOcean::idxP`).
+int idxP(int i) { const int s = sgn(i, n()); return s >= 0 ? s : s + np(); }
+/// El modo de la rellenada que corresponde al c del estado.
+int stateToP(int c) { return idxP(c / n()) * np() + idxP(c % n()); }
+/// Y el del estado que corresponde al c de la rellenada (solo si `keep(c)`).
+int pToState(int c) {
+    const int m = np(), ii = sgn(c % m, m), jj = sgn(c / m, m);
+    return (jj < 0 ? jj + n() : jj) * n() + (ii < 0 ? ii + n() : ii);
+}
+
+// ── EL RUIDO DE LAS RÁFAGAS, el MISMO que `HosOcean` (hash de 64 bits hecho con 32: sin int64) ──────────
+uvec2 mul64(uvec2 a, uvec2 b) {   // (lo, hi) · (lo, hi) mod 2^64
+    uint hi, lo;
+    umulExtended(a.x, b.x, hi, lo);
+    return uvec2(lo, hi + a.x * b.y + a.y * b.x);
+}
+uvec2 xorShr(uvec2 h, int s) {   // h ^ (h >> s), 0 < s < 32
+    return h ^ uvec2((h.x >> uint(s)) | (h.y << uint(32 - s)), h.y >> uint(s));
+}
+uvec2 u64(int v) { return uvec2(uint(v), v < 0 ? 0xFFFFFFFFu : 0u); }
+float hashUnit(int x, int y, int seed) {
+    uvec2 h = mul64(u64(x), uvec2(0x7F4A7C15u, 0x9E3779B9u)) ^ mul64(u64(y), uvec2(0x27D4EB4Fu, 0xC2B2AE3Du))
+            ^ mul64(u64(seed), uvec2(0x6659FD93u, 0xD6E8FEB8u));
+    h = xorShr(h, 30); h = mul64(h, uvec2(0x1CE4E5B9u, 0xBF58476Du));
+    h = xorShr(h, 27); h = mul64(h, uvec2(0x133111EBu, 0x94D049BBu));
+    h = xorShr(h, 31);
+    // (h >> 11)·2/2^53 − 1 = h·2^−63 − 1 (en float basta).
+    return (float(h.y) * 4294967296.0 + float(h.x)) * 1.0842021724855044e-19 - 1.0;
+}
+// EL RUIDO POR NODOS: solo hay P² valores distintos por octava (y renovación). `O_GUST_LAT` los calcula una vez
+// en la tabla R_LAT (renovación s, octava o, nodo y·P + x) y `O_GUST` solo interpola: el hash de 64 bits en cada
+// punto de la rellenada eran ~3 ms por paso a N 256 (medido, `HosGpuStep`).
+int octaves() { return int(uGust.w); }
+int octP(int o) { return uOctP[o >> 2][o & 3]; }
+/// Entradas de una renovación (Σ P² de las octavas).
+int latTotal() { int t = 0; for (int o = 0; o < octaves(); ++o) t += octP(o) * octP(o); return t; }
+float lat(int base, int Pp, int x, int y) { return gP[R_LAT * np() * np() + base + y * Pp + x].x; }
+float periodicNoiseLat(float x, float y, int Pp, int base) {
+    const float fx = floor(x), fy = floor(y);
+    const int x0 = ((int(fx) % Pp) + Pp) % Pp, y0 = ((int(fy) % Pp) + Pp) % Pp;
+    const int x1 = (x0 + 1) % Pp, y1 = (y0 + 1) % Pp;
+    const float tu = x - fx, tv = y - fy;
+    const float u = tu * tu * (3.0 - 2.0 * tu), v = tv * tv * (3.0 - 2.0 * tv);
+    const float h00 = lat(base, Pp, x0, y0), h10 = lat(base, Pp, x1, y0);
+    const float h01 = lat(base, Pp, x0, y1), h11 = lat(base, Pp, x1, y1);
+    const float a = h00 + (h10 - h00) * u, b = h01 + (h11 - h01) * u;
+    return a + (b - a) * v;
+}
+
+vec2 P(int g, int c) { return gP[g * np() * np() + c]; }
+void setP(int g, int c, vec2 v) { gP[g * np() * np() + c] = v; }
+vec2 S(int g, int c) { return gS[g * n() * n() + c]; }
+void setS(int g, int c, vec2 v) { gS[g * n() * n() + c] = v; }
+vec2 mulI(vec2 a, float k) { return vec2(-a.y * k, a.x * k); }   // a·(i·k)
+/// La pareja de dos espectros hermíticos en una rejilla: Â + i·B̂.
+vec2 pair(vec2 a, vec2 b) { return a + mulI(b, 1.0); }
+
+// ── LA DETECCIÓN DE ROTURAS (`HosOcean::detectBreaking`), en UN grupo ───────────────────────────────────────
+// Mismo orden que la CPU: primero el respaldo de Tian (pendiente) en orden de malla, luego Barthelemy; cada
+// rotura nueva cuenta para las siguientes ("dentro de otra" no rompe otra vez). Los 256 hilos miran 256 puntos
+// a la vez y el hilo 0 acepta en orden las que lo cumplen (son pocas).
+shared int  sFlag[256];
+shared vec4 sCa[256], sCb[256];   // (x, y, dirección) · (k, ω, pendiente, cuánto se retrasa la cresta)
+shared int  sAny;
+int  nStep() { return np() / n(); }   // el punto i del estado es el i·nStep de la rellenada
+vec2 Pn(int g, int i, int j) { return P(g, (j * nStep()) * np() + i * nStep()); }
+float etaN(int i, int j) { return Pn(R_C0, i, j).x; }
+float surfaceAtN(float x, float y) {   // `HosOcean::surfaceAt`: bilineal en la malla del estado
+    const float dx = uBrk.w, fx = x / dx, fy = y / dx, ix = floor(fx), iy = floor(fy);
+    const int N = n();
+    const int x0 = ((int(ix) % N) + N) % N, y0 = ((int(iy) % N) + N) % N, x1 = (x0 + 1) % N, y1 = (y0 + 1) % N;
+    const float u = fx - ix, v = fy - iy;
+    return (etaN(x0, y0) * (1.0 - u) + etaN(x1, y0) * u) * (1.0 - v) + (etaN(x0, y1) * (1.0 - u) + etaN(x1, y1) * u) * v;
+}
+float omegaOf(float kl) { return sqrt(uPhys.y * dzMult(kl, 1)); }
+bool insideBreaker(vec2 p) {
+    const float L = uPhys.x;
+    for (int b = 0; b < bHead.x; ++b) {
+        const vec4 b0 = bData[2 * b], b1 = bData[2 * b + 1];
+        vec2 r = p - b0.xy;
+        r -= L * round(r / L);
+        const float along = dot(r, b0.zw), across = -r.x * b0.w + r.y * b0.z;
+        if (along > -b1.y && along < b1.x && abs(across) < b1.y) return true;
+    }
+    return false;
+}
+void addBreaker(vec4 ca, vec4 cb, float t) {
+    // Tian, Perlin y Choi (2012): largo, duración y ν de la rotura desde su pendiente, k y ω.
+    if (bHead.x >= kMaxBreakers) return;
+    const float kl = cb.x, w0 = omegaOf(kl), wl = clamp(cb.y, 0.5 * w0, 2.0 * w0), Sb = cb.z;
+    const float len = max(24.3 * Sb - 1.5, 1.0) / kl;
+    const float T = (18.4 * Sb + 1.4) / wl, H = (0.87 * 0.5 - 0.3) / kl;
+    const int b = bHead.x;
+    bData[2 * b] = vec4(ca.xy - cb.w * ca.zw, ca.zw);
+    bData[2 * b + 1] = vec4(len, PI / kl, 0.02 * H * len / T, t + T);
+    bHead.x = b + 1;
+    bHead.y += 1;
+}
+void brkScan(int ev) {
+    const int t = int(gl_LocalInvocationID.x), N = n(), NN = N * N;
+    const float tNow = uEvalWt[ev].z, dx = uBrk.w, g = uPhys.y;
+    if (t == 0) {   // fuera las que acabaron
+        int j = 0;
+        for (int b = 0; b < bHead.x; ++b)
+            if (tNow < bData[2 * b + 1].w) { bData[2 * j] = bData[2 * b]; bData[2 * j + 1] = bData[2 * b + 1]; ++j; }
+        bHead.x = j;
+    }
+    barrier(); memoryBarrierBuffer();
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int base = 0; base < NN; base += 256) {
+            if (t == 0) sAny = 0;
+            barrier();
+            const int idx = base + t;
+            int flag = 0;
+            if (idx < NN) {
+                const int i = idx % N, j = idx / N;
+                const vec2 Z = Pn(R_A0, i, j), Zx = Pn(R_A1, i, j), Zy = Pn(R_A2, i, j), Zw = Pn(R_A3, i, j);
+                const float z2 = dot(Z, Z);
+                const vec2 cZ = vec2(Z.x, -Z.y);   // conj(Z)
+                // Im(conj Z · W) y Re(conj Z · W)
+                const float imx = cZ.x * Zx.y + cZ.y * Zx.x, imy = cZ.x * Zy.y + cZ.y * Zy.x;
+                const float rew = cZ.x * Zw.x - cZ.y * Zw.y;
+                const float x = float(i) * dx, y = float(j) * dx;
+                if (pass == 0) {
+                    // EL RESPALDO DE TIAN: pendiente ≥ 0,95.
+                    const vec2 eg = Pn(R_PHI3, i, j);
+                    const float sl = length(eg);
+                    if (sl >= uBrk.z) {
+                        float kl = 0.0, wl = 0.0;
+                        if (z2 > 0.0) { kl = length(vec2(imx, imy)) / z2; wl = rew / z2; }
+                        if (!(kl > 0.0) || !(wl > 0.0) || kl > 2.0 * PI / (2.0 * dx)) { kl = uWind.w; wl = omegaOf(kl); }
+                        const vec2 d = -eg / sl;
+                        sCa[t] = vec4(x, y, d); sCb[t] = vec4(kl, wl, sl, 0.25 * PI / kl);
+                        flag = 1;
+                    }
+                } else if (z2 > 0.0 && etaN(i, j) > 0.0 && Z.x / sqrt(z2) >= 0.92) {
+                    // BARTHELEMY: el agua de la cresta adelanta a 0,85 de su cresta.
+                    const vec2 kv = vec2(imx, imy) / z2;
+                    const float kl = length(kv), wl = rew / z2;
+                    if (kl > 0.0 && wl > 0.0) {
+                        const float w0 = omegaOf(kl);
+                        if (wl >= 0.5 * w0 && wl <= 2.0 * w0) {
+                            const vec2 d = kv / kl;
+                            const float u = dot(Pn(R_B0, i, j), d);
+                            if (u > uBrk.y * (wl / kl)) {
+                                // La pendiente de la cara de delante, la mayor en un cuarto de onda.
+                                float Sb = 0.0;
+                                const float quarter = 0.5 * PI / kl;
+                                for (float a = 0.0; a <= quarter; a += 0.5 * dx) {
+                                    const float s0 = surfaceAtN(x + (a - 0.5 * dx) * d.x, y + (a - 0.5 * dx) * d.y);
+                                    const float s1 = surfaceAtN(x + (a + 0.5 * dx) * d.x, y + (a + 0.5 * dx) * d.y);
+                                    Sb = max(Sb, -(s1 - s0) / dx);
+                                }
+                                sCa[t] = vec4(x, y, d); sCb[t] = vec4(kl, wl, Sb, 0.0);
+                                flag = 1;
+                            }
+                        }
+                    }
+                }
+            }
+            sFlag[t] = flag;
+            if (flag != 0) atomicOr(sAny, 1);
+            barrier();
+            if (t == 0 && sAny != 0) {
+                for (int q = 0; q < 256; ++q) {
+                    if (sFlag[q] == 0 || insideBreaker(sCa[q].xy)) continue;
+                    addBreaker(sCa[q], sCb[q], tNow);
+                    if (pass == 0) bHead.w += 1; else bHead.z += 1;
+                }
+            }
+            barrier(); memoryBarrierBuffer();
+        }
+    }
+}
+
+void main() {
+    const int c = int(gl_GlobalInvocationID.x);
+    const int op = uOp.x;
+    const int NP = np() * np(), NN = n() * n();
+
+    if (op == O_PAD) {
+        // gS[y] → gP[z] rellenado (lo que no es del estado, 0): la cota en puntos tras la inversa.
+        if (c >= NP) return;
+        setP(uOp.z, c, keep(c) ? S(uOp.y, pToState(c)) : vec2(0.0));
+    } else if (op == O_SPEC_A) {
+        // Desde el estado (y = η̂, z = φ̂s): η, ∇η, ∇φs y ∂ⁿφs/∂zⁿ (n = 1..3), por parejas.
+        if (c >= NP) return;
+        vec2 E = vec2(0.0), F = vec2(0.0);
+        if (keep(c)) { const int s = pToState(c); E = S(uOp.y, s); F = S(uOp.z, s); }
+        const vec2 k = kOf(c, np());
+        const float K = length(k);
+        setP(R_A0, c, pair(E, mulI(E, k.x)));
+        setP(R_A1, c, pair(mulI(E, k.y), mulI(F, k.x)));
+        setP(R_A2, c, pair(mulI(F, k.y), dzMult(K, 1) * F));
+        setP(R_A3, c, pair(dzMult(K, 2) * F, dzMult(K, 3) * F));
+        if (uBrk.x != 0.0) setP(R_A4, c, pair(-K * K * E, -K * K * F));
+    } else if (op == O_PHYS_A) {
+        // φ² = −η·∂zφ¹ (en puntos).
+        if (c >= NP) return;
+        setP(R_PHI2, c, vec2(-P(R_A0, c).x * P(R_A2, c).y, 0.0));
+    } else if (op == O_SPEC_B) {
+        // φ̂² truncado a los modos del estado → (∂zφ², ∂²zφ²).
+        if (c >= NP) return;
+        // La rejilla lleva la pareja (φ², ráfagas): φ̂² = (Z(k) + Z̄(−k))/2.
+        vec2 F = vec2(0.0);
+        if (keep(c)) {
+            const int m = np(), mc = ((m - c / m) % m) * m + (m - c % m) % m;
+            F = 0.5 * (P(R_PHI2, c) + P(R_PHI2, mc) * vec2(1.0, -1.0));
+        }
+        const float K = length(kOf(c, np()));
+        setP(R_B0, c, pair(dzMult(K, 1) * F, dzMult(K, 2) * F));
+    } else if (op == O_PHYS_B) {
+        // φ³ = −(η·∂zφ² + η²/2·∂²zφ¹).
+        if (c >= NP) return;
+        const float e = P(R_A0, c).x;
+        setP(R_PHI3, c, vec2(-(e * P(R_B0, c).x + 0.5 * e * e * P(R_A3, c).x), 0.0));
+    } else if (op == O_SPEC_C) {
+        // φ̂³ truncado → ∂zφ³ (sola: no hay con quién emparejarla).
+        if (c >= NP) return;
+        const vec2 F = keep(c) ? P(R_PHI3, c) : vec2(0.0);
+        setP(R_C0, c, dzMult(length(kOf(c, np())), 1) * F);
+    } else if (op == O_RHS) {
+        // W POR ÓRDENES (West et al. 1987, como `HosOcean::rhs`): W^(n) = Σ_{m+k=n} ηᵏ/k!·∂^{k+1}φ^(m)/∂z^{k+1},
+        // y el lado derecho de Zakharov con cada producto hasta el orden M.
+        if (c >= NP) return;
+        const int M = order();
+        const vec2 a0 = P(R_A0, c), a1 = P(R_A1, c), a2 = P(R_A2, c), a3 = P(R_A3, c);
+        const float e = a0.x, ex = a0.y, ey = a1.x, fx = a1.y, fy = a2.x;
+        const float W1 = a2.y;
+        float W2 = 0.0, W3 = 0.0;
+        if (M >= 2) { const vec2 b0 = P(R_B0, c); W2 = b0.x + e * a3.x;
+                      if (M >= 3) W3 = P(R_C0, c).x + e * b0.y + 0.5 * e * e * a3.y; }
+        const float W = W1 + W2 + W3;
+        const float Wlo = M >= 3 ? W1 : 0.0;                                       // Σ_{n ≤ M−2}
+        const float W2s = M >= 3 ? W1 * W1 + 2.0 * W1 * W2 : (M == 2 ? W1 * W1 : 0.0);   // Σ_{a+b ≤ M}
+        // (Σ_{a+b ≤ M−2} de W² es vacío hasta M = 3.)
+        const float s = ex * ex + ey * ey, nl = uMisc.y;
+        float dEta = -nl * (ex * fx + ey * fy) + W + s * Wlo;
+        float dPhi = -uPhys.y * e - 0.5 * nl * (fx * fx + fy * fy) + 0.5 * W2s;
+        if (uBrk.x != 0.0) {   // LA ROTURA: 2·ν·∇² en las dos ecuaciones donde una cresta rompe
+            const float nu2 = 2.0 * P(R_NU, c).x;
+            const vec2 lap = P(R_A4, c);
+            dEta += nu2 * lap.x; dPhi += nu2 * lap.y;
+        }
+        setP(R_ACC, c, vec2(dEta, dPhi));
+    } else if (op == O_UNPAD_RHS) {
+        // La pareja (∂η/∂t, ∂φs/∂t) en Fourier → a los modos del estado, menos la parte LINEAL (la lleva el
+        // factor integrante): dη −= Kt·φ̂, dφ += g·η̂. y = dη · z = dφ · w = η̂ · uArg.x = φ̂.
+        if (c >= NN) return;
+        const int i = c % n(), j = c / n();
+        vec2 de = vec2(0.0), dp = vec2(0.0);
+        if (i != n() / 2 && j != n() / 2) {
+            const int m = np(), pc = stateToP(c);
+            const int mc = ((m - pc / m) % m) * m + (m - pc % m) % m;   // −k
+            const vec2 Z = P(R_ACC, pc), Zm = P(R_ACC, mc) * vec2(1.0, -1.0);
+            de = 0.5 * (Z + Zm);
+            dp = mulI(Z - Zm, -0.5);
+            const vec2 k = kOf(c, n());
+            const float K = length(k), kt = dzMult(K, 1);
+            const vec2 eh = S(uOp.w, c), ph = S(uArg.x, c);
+            de -= kt * ph;
+            dp += uPhys.y * eh;
+            const bool foreignK = uForeign.y > uForeign.x && K >= uForeign.x && K <= uForeign.y;
+            if (uMisc.z != 0.0 && K <= uWind.w && !foreignK) {
+                // LAS RÁFAGAS: −p/ρw, solo lo que el aire empuja (k ≤ windKMax). Van en la parte B de PHI2.
+                // Con el modo k = 0 (la presión media), como el filtro de la CPU: solo sube φs entero (un gauge,
+                // no mueve el agua), pero así el estado es el mismo.
+                if (uGust.y != 0.0) {
+                    const vec2 G = P(R_PHI2, pc), Gm = P(R_PHI2, mc) * vec2(1.0, -1.0);
+                    dp -= mulI(G - Gm, -0.5);
+                }
+                // EL AIRE, LA LEY MEDIDA modo a modo (`HosOcean::shelter`, Plant 1982): uWind.z = β·u*²;
+                // X = β·u*²·cos θ·g·k/ω² (= K/kt); A va hacia +k, B hacia −k; con el viento, hasta que la ola lo alcanza.
+                const float Us = length(uWind.xy);
+                if (uWind.z > 0.0 && K > 0.0 && Us > 0.0) {
+                    const float g = uPhys.y, w = sqrt(g * kt), cp = w / K;
+                    const float Ua = dot(uWind.xy, k / K), cosA = Ua / Us, fk = K / kt;
+                    const vec2 A = 0.5 * (eh + mulI(ph, w / g)), B = 0.5 * (eh - mulI(ph, w / g));
+                    const float xa = (cosA > 0.0 && cp >= Ua) ? 0.0 : uWind.z * cosA * fk;
+                    const float xb = (cosA < 0.0 && cp >= -Ua) ? 0.0 : -uWind.z * cosA * fk;
+                    dp -= xa * mulI(A, K) + xb * mulI(B, -K);
+                }
+            }
+            if (uForeign.z != 0.0) {   // las fuentes de fuera, ola a ola: dA/dt += ½·γA·A (como `HosOcean::rhsFull`)
+                const vec2 r = gRate[c];
+                const float g = uPhys.y, w = sqrt(g * kt);
+                if ((r.x != 0.0 || r.y != 0.0) && w > 0.0) {
+                    const vec2 dA = 0.25 * r.x * (eh + mulI(ph, w / g)), dB = 0.25 * r.y * (eh - mulI(ph, w / g));
+                    de += dA + dB;
+                    dp += mulI(dA - dB, -g / w);
+                }
+            }
+        }
+        setS(uOp.y, c, de);
+        setS(uOp.z, c, dp);
+    } else if (op == O_LIN) {
+        // gS[y] = a·gS[z] + s·(b·gS[w] + c·gS[uArg.x] + d·gS[uArg.y]), s = h si uArg.z, si no 1.
+        // Rejillas < 0 no entran. uArg.w = 1: a, b = (1 − peso, peso) de la vista (`uDisp.z`).
+        if (c >= NN) return;
+        const float s = uArg.z != 0 ? uPhys.w : 1.0;
+        const float ca = uArg.w != 0 ? 1.0 - uDisp.z : uCoef.x, cb = uArg.w != 0 ? uDisp.z : uCoef.y;
+        vec2 acc = vec2(0.0);
+        if (uOp.w >= 0) acc += cb * S(uOp.w, c);
+        if (uArg.x >= 0) acc += uCoef.z * S(uArg.x, c);
+        if (uArg.y >= 0) acc += uCoef.w * S(uArg.y, c);
+        vec2 v = s * acc;
+        if (uOp.z >= 0) v += ca * S(uOp.z, c);
+        setS(uOp.y, c, v);
+    } else if (op == O_PROP) {
+        // La parte LINEAL, exacta (`HosOcean::propagate`): cada modo gira en su (η, φ) a su ω durante
+        // τ = uCoef.x·h (uArg.x = 1: τ = uDisp.x, 2: uDisp.y, los de la vista). y = η̂ · z = φ̂.
+        if (c >= NN) return;
+        const float g = uPhys.y, tau = uArg.x == 1 ? uDisp.x : uArg.x == 2 ? uDisp.y : uCoef.x * uPhys.w;
+        const float kt = dzMult(length(kOf(c, n())), 1), w = sqrt(g * kt);
+        const float cs = cos(w * tau), sn = sin(w * tau);
+        const float a = w > 0.0 ? kt / w * sn : 0.0, b = w > 0.0 ? g / w * sn : g * tau;
+        const vec2 e = S(uOp.y, c), p = S(uOp.z, c);
+        setS(uOp.y, c, cs * e + a * p);
+        setS(uOp.z, c, -b * e + cs * p);
+    } else if (op == O_GUST) {
+        // LAS RÁFAGAS DE PHILLIPS en puntos (`HosOcean::refreshGusts`, sin el filtro: lo pone el pase final),
+        // de la evaluación uOp.y, en la parte B de PHI2 (la A es φ², o 0 con orden 1).
+        if (c >= NP) return;
+        const int ev = uOp.y, m = np(), total = latTotal();
+        const float x0 = float(c % m) * uGust.z, y0 = float(c / m) * uGust.z;
+        float acc = 0.0;
+        int off = 0;
+        for (int o = 0; o < octaves(); off += octP(o) * octP(o), ++o) {
+            const int Pp = octP(o);
+            const float cell = uOctCell[o >> 2][o & 3], wo = uOctW[o >> 2][o & 3];
+            for (int s = 0; s < 2; ++s) {
+                const vec2 sh = s == 0 ? uEvalShift[ev].xy : uEvalShift[ev].zw;
+                const float ws = (s == 0 ? uEvalWt[ev].x : uEvalWt[ev].y) * wo;
+                acc += ws * periodicNoiseLat((x0 - sh.x) / cell, (y0 - sh.y) / cell, Pp, s * total + off);
+            }
+        }
+        setP(R_PHI2, c, vec2(order() >= 2 ? P(R_PHI2, c).x : 0.0, acc * uGust.x));
+    } else if (op == O_GUST_LAT) {
+        // La tabla de nodos de las dos renovaciones de la evaluación uOp.y (semilla (k0 + s)·4 + o, como la CPU).
+        const int ev = uOp.y, total = latTotal();
+        if (c >= 2 * total) return;
+        const int s = c / total;
+        int r = c - s * total, o = 0;
+        while (r >= octP(o) * octP(o)) { r -= octP(o) * octP(o); ++o; }
+        const int Pp = octP(o);
+        gP[R_LAT * np() * np() + c] = vec2(hashUnit(r % Pp, r / Pp, (uEvalK[ev].x + s) * 4 + o), 0.0);
+    } else if (op == O_BRK_SPEC) {
+        // LA SEÑAL ANALÍTICA (`HosOcean::detectBreaking`): cada ola una vez, la que va hacia +k̂,
+        // A = ½(η̂ + i·(ω/g)·φ̂s); y las pendientes de η y φs. y = η̂ · z = φ̂s.
+        if (c >= NP) return;
+        vec2 E = vec2(0.0), F = vec2(0.0);
+        if (keep(c)) { const int st = pToState(c); E = S(uOp.y, st); F = S(uOp.z, st); }
+        const vec2 k = kOf(c, np());
+        const float g = uPhys.y, w = sqrt(g * dzMult(length(k), 1));
+        const vec2 A = w > 0.0 ? 0.5 * (E + mulI(F, w / g)) : vec2(0.0);
+        setP(R_A0, c, A);
+        setP(R_A1, c, mulI(A, k.x));
+        setP(R_A2, c, mulI(A, k.y));
+        setP(R_A3, c, w * A);
+        setP(R_B0, c, pair(mulI(F, k.x), mulI(F, k.y)));
+        setP(R_PHI3, c, pair(mulI(E, k.x), mulI(E, k.y)));
+        setP(R_C0, c, E);
+    } else if (op == O_BRK_SCAN) {
+        brkScan(uOp.y);
+    } else if (op == O_NU) {
+        // ν en la malla rellenada: la mayor de las roturas cuya caja (periódica) toca el punto.
+        if (c >= NP) return;
+        const float L = uPhys.x, dxP = L / float(np());
+        const vec2 p = vec2(float(c % np()), float(c / np())) * dxP;
+        float nu = 0.0;
+        for (int b = 0; b < bHead.x; ++b) {
+            const vec4 b0 = bData[2 * b], b1 = bData[2 * b + 1];
+            vec2 r = p - b0.xy;
+            r -= L * round(r / L);
+            const float along = dot(r, b0.zw), across = -r.x * b0.w + r.y * b0.z;
+            if (along > -b1.y && along < b1.x && abs(across) < b1.y) nu = max(nu, b1.z);
+        }
+        setP(R_NU, c, vec2(nu, 0.0));
+    } else if (op == O_QSPEC) {
+        // EL CAUDAL de la columna de agua (m²/s): Q = ∫ u dz = ∇φs·tanh(|k|h)/|k| por modo (i·k̂·φ̂s en agua
+        // honda) — lo que pasa por cada metro de ancho, del mismo potencial que mueve el agua. y = φ̂s.
+        if (c >= NP) return;
+        vec2 F = vec2(0.0);
+        if (keep(c)) F = S(uOp.y, pToState(c));
+        const vec2 k = kOf(c, np());
+        const float K = length(k);
+        vec2 qx = vec2(0.0), qy = vec2(0.0);
+        if (K > 0.0) {
+            const float th = (uDim.w & 1) != 0 ? tanh(K * uPhys.z) : 1.0;
+            qx = mulI(F, k.x / K * th); qy = mulI(F, k.y / K * th);
+        }
+        setP(R_Q, c, pair(qx, qy));
+    } else if (op == O_SINK) {
+        // EL SUMIDERO DE LA COLA (`HosOcean::tailSink`): Hou y Li, σ = exp(−36·(κx³⁶ + κy³⁶)) como tasa.
+        if (c >= NN) return;
+        const float ki = abs(float(sgn(c % n(), n()))) / (0.5 * float(n()));
+        const float kj = abs(float(sgn(c / n(), n()))) / (0.5 * float(n()));
+        const float ls = -36.0 * (pow(ki, 36.0) + pow(kj, 36.0));
+        if (ls > -1e-12) return;
+        const float f = exp(ls * uMisc.x);
+        setS(uOp.y, c, S(uOp.y, c) * f);
+        setS(uOp.z, c, S(uOp.z, c) * f);
+    }
+}

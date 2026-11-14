@@ -851,7 +851,8 @@ void main()
     const vec3 up0 = normalize(ro);
 
     // ── EL PLANETA TAPA, AUNQUE LA COPIA DE DEPTH ESTÉ VACÍA ─────────────────────────────────────
-    // El mar no escribe profundidad (es translúcido) y en mar abierto el fondo queda a kilómetros o
+    // (Hasta el 25-10 el mar no escribía profundidad; ahora sí, pero esto sigue valiendo donde el agua
+    // no llega a dibujarse.) En mar abierto el fondo queda a kilómetros o
     // sin dibujar: bajo el horizonte la copia dice "vacío" y `sceneT` no recortaba nada. Con el ojo
     // bajo la base, la entrada a la cáscara es la SALIDA de la esfera interior, que para un rayo que
     // baja está AL OTRO LADO DEL PLANETA: se pintaban las nubes de las antípodas encima del agua

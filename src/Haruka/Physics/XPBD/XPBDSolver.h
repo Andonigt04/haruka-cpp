@@ -14,14 +14,16 @@
  * behaviour without large iteration counts. Reference: Müller, "Detailed Rigid
  * Body Simulation with XPBD" (2020).
  *
- * Runs in the particle's local frame; collision queries convert to world via
- * ParticleSystem::worldPos and the supplied terrain-height callback, so it works
+ * Runs in the particle's local frame; the world (gravity, ground, wind) comes from
+ * the shared `IEnvironment` (Physics/Environment.h), the same one the rigid bodies
+ * use, and collision is done in double via ParticleSystem::worldPos, so it works
  * unchanged at planetary scale.
  */
 #pragma once
 
 #include "ParticleSystem.h"
 #include "Constraints.h"
+#include "Haruka/Physics/Environment.h"
 #include <glm/glm.hpp>
 #include <functional>
 #include <vector>
@@ -30,26 +32,22 @@ namespace Haruka::Physics::XPBD {
 
 class XPBDSolver {
 public:
-    /** @brief Local-frame gravity (m/s²). For a planet, point it toward the core
-     *  via setGravityProvider; the constant is a fallback. */
+    /** @brief Gravedad (m/s², marco local) SOLO sin `environment` (tests, demos sin mundo). */
     glm::vec3 gravity{0.0f, -9.81f, 0.0f};
     int       substeps = 8;
 
     /**
-     * @brief Per-particle gravity direction provider (planet-aware).
-     * Given a world position, returns the gravity acceleration vector (m/s²).
-     * If unset, the constant `gravity` is used.
+     * @brief EL MUNDO de la tela: gravedad, suelo y viento, los MISMOS que ven los rígidos
+     * (`PhysicsEngine` lo implementa). Nulo = `gravity` constante, sin suelo y sin viento.
+     *
+     * Se evalúa UNA VEZ POR PASO en el centro de la tela, no por partícula y subpaso: en los metros
+     * que ocupa una tela la gravedad no cambia (0,02 mm/s² en 100 m) y el suelo cuenta como la esfera
+     * de debajo. Medido (900 partículas, 16 subpasos): 1,72 ms/paso con las lambdas por partícula →
+     * 1,42 ms con esto (`xpbd_environment`).
      */
-    std::function<glm::vec3(const glm::dvec3& worldPos)> gravityProvider;
-
-    /**
-     * @brief Terrain collision callback: returns the world-space surface height
-     * offset (metres above the reference sphere) and outward normal at a world
-     * position. Return false if no planet/terrain applies there.
-     */
-    std::function<bool(const glm::dvec3& worldPos,
-                       glm::dvec3& outSurfaceWorld,
-                       glm::dvec3& outNormal)> surfaceQuery;
+    const IEnvironment* environment = nullptr;
+    /** @brief Chocar con el suelo del entorno (apagarlo es una prueba, no un modo de juego). */
+    bool collideGround = true;
 
     ParticleSystem particles;
     std::vector<DistanceConstraint> distanceConstraints;
@@ -73,13 +71,6 @@ public:
     /** @brief Velocity damping per second [0..1]; bleeds energy so cloth/jelly settle. */
     float damping = 0.01f;
 
-    /**
-     * @brief Localized wind provider (world pos → acceleration m/s²). Unset or
-     * returning zero means no wind at that point — so a flag only billows when it
-     * is INSIDE a wind zone. Drive this from a WindField (Physics/WindField.h).
-     */
-    std::function<glm::vec3(const glm::dvec3& worldPos)> windQuery;
-
     /** @brief Advances the simulation by dt seconds. */
     void step(float dt);
     /** @brief Mueve el origen del marco local sin mover nada en el mundo: partículas Y objetivos de
@@ -91,6 +82,16 @@ public:
     }
 
 private:
+    /// El entorno de ESTE paso (ver `environment`), evaluado una vez en `step`.
+    struct StepEnv {
+        glm::vec3  gravity{0.0f};
+        bool       wind = false;     ///< alguna zona de viento toca la tela
+        bool       ground = false;
+        glm::dvec3 groundCenter{0.0};
+        double     groundRadius = 0.0;
+    };
+    StepEnv m_env;
+    void sampleEnvironment();
     void predict(float h);
     void solveConstraints(float h);
     void collide();

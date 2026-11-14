@@ -169,6 +169,14 @@ public:
      *  shader, así que la cota que devuelve es la de la superficie que se está viendo, no la del mar
      *  en reposo. */
     double sampleWaterLevel(const glm::dvec3& worldPos) const;
+    /// La misma cota sin mirar la zona con dueño (`setWaterOwner`): lo que ese dueño lee por su borde.
+    double sampleWaterLevelOutsideOwner(const glm::dvec3& worldPos) const;
+
+    /** @brief UN SOLO AGUA EN CADA SITIO: dentro de este rectángulo manda otro fluido (el líquido 3D). No se dibuja el
+     *  agua de siempre y la cota que se nada es `level(posición)`; si `level` da NaN (aún sin dato), la de siempre.
+     *  `lengthX` = 0 lo quita. */
+    struct WaterOwner : TerrestrialPlanet::WaterOwnerRect { std::function<double(const glm::dvec3&)> level; };
+    void setWaterOwner(const WaterOwner& o);
 
     /** @brief EL AGUA DINÁMICA (lluvia, cauces, charcos: la simulación de aguas someras) para la
      *  física: `fn(posición)` = metros de LÁMINA ahí (≤ 0 = seco o fuera del parche). La enchufa el
@@ -459,6 +467,8 @@ public:
                               double fovYRad = 0.7854, double aspect = 1.777,
                               double viewportH = 1080.0,
                               const glm::dvec3& viewUp = glm::dvec3(0.0));
+    /// Con la vista del frame (`ViewCull`): la hace `ApplicationRender` una vez y la usan todos.
+    void prepareSimplePlanets(const ViewCull& view);
 
     void renderSimplePlanet(const std::string& name, const glm::dvec3& cameraPos,
                             const glm::mat4& proj, const glm::mat4& view);
@@ -490,6 +500,7 @@ public:
 
 private:
     std::function<float(const glm::dvec3&)> m_dynamicWaterFn;   ///< ver `setDynamicWaterFn`
+    WaterOwner m_waterOwner;                                    ///< ver `setWaterOwner`
     std::vector<Planet> m_planets;
     std::vector<std::unique_ptr<TerrestrialPlanet>> m_simplePlanets;
     double m_simulationTime = 0.0;

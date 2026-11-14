@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "Haruka/World/Vox/VoxWorld.h"
+#include "Haruka/World/ViewCull.h"
 #include "Haruka/World/Vox/VoxFineBricks.h"
 #include "Haruka/RHI/RHIResources.h"
 #include "Haruka/Renderer/ResourceStore.h"
@@ -44,9 +45,11 @@ public:
     void update(World::Vox::VoxWorld& world, const glm::dvec3& camRelPlanet, double surfaceElevM);
 
     /** @brief Dibuja los chunks cargados. Dentro del render pass de la escena.
-     *  @param rotVP proj·rot(view) · @param camRelPlanet ídem que en `update` */
+     *  @param rotVP proj·rot(view) · @param camRelPlanet ídem que en `update`
+     *  @param view la pirámide de la vista del frame (`ViewCull`, el recorte único; ejes del mundo,
+     *         relativa al ojo); nullptr = sin recorte */
     void draw(const World::Vox::VoxWorld& world, const glm::mat4& rotVP, const glm::dvec3& camRelPlanet,
-              const glm::vec3& sunDir, const glm::vec3& viewDir = glm::vec3(0.0f));
+              const glm::vec3& sunDir, const World::ViewCull::Pyramid* view = nullptr);
 
     /** @brief La textura de roca: el array de albedo del terreno y su capa; tiling en metros por tile. */
     void setRock(RHI::TextureHandle albedoArray, int layer, float tilingM) { m_albedo = albedoArray; m_rockLayer = layer; m_tiling = tilingM; }

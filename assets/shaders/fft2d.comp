@@ -1,0 +1,98 @@
+#version 460 core
+/**
+ * @file fft2d.comp
+ * @brief FFT 2D COMPLEJA, cuadrada, radix 2, en el sitio — GENÉRICA: cualquier campo n×n de un buffer de
+ *        rejillas (vec2 = complejo). Un pase hace UN eje (filas o columnas) de hasta 8 rejillas a la vez:
+ *        cada grupo lleva C = min(2048/n, n) líneas enteras en memoria compartida.
+ *
+ * Mismo convenio que la FFT de la CPU (`HosOcean::Fft2`): directa NORMALIZADA (÷n por eje, ÷n² en
+ * total), inversa sin normalizar; e^{−2πi·k/n} en la directa. Los twiddles vienen de la CPU (calculados
+ * en double: el sin/cos de la GPU en float pierde dígitos en las vueltas largas).
+ *
+ * VARIAS LÍNEAS POR GRUPO por las COLUMNAS: con una por grupo cada hilo leía a saltos de n elementos y la
+ * FFT de 512² iba a ~¼ del ancho de banda (medido, `HosGpuStep`). Con C columnas seguidas, los hilos que
+ * leen la misma fila leen C·8 bytes contiguos.
+ *
+ * Lado CPU: quien la use ata el buffer de rejillas en 2 y los twiddles de su n en 3 (ver
+ * `Renderer/GpuHosOcean`), y despacha n/C grupos en x. n potencia de 2, 8 ≤ n ≤ 1024.
+ */
+layout(local_size_x = 256) in;
+
+layout(std140, binding = 1) uniform FftPass {
+    ivec4 uFft;       // x = n · y = log2 n · z = eje (0 filas, 1 columnas) · w = 1 inversa, 0 directa
+    ivec4 uSlots[2];  // rejillas (índice de rejilla en el buffer; la i-ésima con gl_WorkGroupID.z = i)
+};
+layout(std430, binding = 2) buffer Grids    { vec2 gGrid[]; };
+layout(std430, binding = 3) readonly buffer Twiddle { vec2 gTw[]; };   // e^{−2πi·k/n}, k < n/2
+
+const int kShared = 2048;   // C·n (barrido a 512², radix 4, ms/paso del HOS: 1024 8,4 · 2048 7,2 · 4096 7,3)
+shared vec2 sBuf[kShared];
+
+vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+
+void main() {
+    const int n = uFft.x, logn = uFft.y, t = int(gl_LocalInvocationID.x);
+    // Con n² < kShared el grupo tendría más líneas que la malla: se queda con las n que hay.
+    const int C = min(kShared >> logn, n), line0 = int(gl_WorkGroupID.x) * C;
+    const int z = int(gl_WorkGroupID.z);
+    const int base = uSlots[z >> 2][z & 3] * n * n;
+    const bool rows = uFft.z == 0, inv = uFft.w != 0;
+    const int total = C * n;
+
+    // Elemento e del grupo → (línea l, posición i en la línea) y su sitio en la rejilla. Filas: e recorre
+    // cada línea seguida. Columnas: e recorre una FILA de las C columnas seguidas (lo contiguo en memoria).
+    // Cargar en orden de bits invertido: la línea l ocupa sBuf[l·n ..].
+    // Todo es potencia de 2: desplazamientos y máscaras, no divisiones (en la GPU la división entera son
+    // decenas de instrucciones, y va en cada butterfly).
+    const int logC = findMSB(C), nm = n - 1, cm = C - 1;
+    for (int e = t; e < total; e += 256) {
+        int l, i, g;
+        if (rows) { l = e >> logn; i = e & nm; g = base + ((line0 + l) << logn) + i; }
+        else      { i = e >> logC; l = e & cm; g = base + (i << logn) + line0 + l; }
+        const int r = int(bitfieldReverse(uint(i)) >> uint(32 - logn));
+        sBuf[(l << logn) + r] = gGrid[g];
+    }
+    barrier();
+    // RADIX 4: las etapas s y s+1 de la radix 2 de una vez, en registros (cada hilo lee y escribe sus 4
+    // elementos una sola vez y hay la mitad de barreras). Mismas cuentas que dos etapas de radix 2. Con
+    // log2 n impar, la primera etapa (len 2, twiddle 1) va sola.
+    int s0 = 1;
+    if ((logn & 1) != 0) {
+        const int logHalf = logn - 1, halfM = (n >> 1) - 1;
+        for (int b = t; b < (C << logHalf); b += 256) {
+            const int i = ((b >> logHalf) << logn) + ((b & halfM) << 1), j = i + 1;
+            const vec2 u = sBuf[i], v = sBuf[j];
+            sBuf[i] = u + v;
+            sBuf[j] = u - v;
+        }
+        barrier();
+        s0 = 2;
+    }
+    const int logQ = logn - 2, qM = (n >> 2) - 1;
+    for (int s = s0; s < logn; s += 2) {
+        const int ls = s - 1, hl = 1 << ls, hm = hl - 1;   // etapa s: len 2^s, medio hl; la s+1: len 4·hl
+        for (int b = t; b < (C << logQ); b += 256) {
+            const int l = b >> logQ, u = b & qM;
+            const int grp = u >> ls, k = u & hm;
+            const int i0 = (l << logn) + (grp << (s + 1)) + k, i1 = i0 + hl, i2 = i1 + hl, i3 = i2 + hl;
+            vec2 w1 = gTw[k << (logn - s)];               // W_{2hl}^k
+            vec2 w2 = gTw[k << (logn - s - 1)];           // W_{4hl}^k
+            vec2 w3 = gTw[(k + hl) << (logn - s - 1)];    // W_{4hl}^{k+hl}
+            if (inv) { w1.y = -w1.y; w2.y = -w2.y; w3.y = -w3.y; }
+            const vec2 x0 = sBuf[i0], x2 = sBuf[i2];
+            const vec2 t1 = cmul(w1, sBuf[i1]), t3 = cmul(w1, sBuf[i3]);
+            const vec2 a0 = x0 + t1, a1 = x0 - t1, a2 = x2 + t3, a3 = x2 - t3;
+            const vec2 u2 = cmul(w2, a2), u3 = cmul(w3, a3);
+            sBuf[i0] = a0 + u2; sBuf[i2] = a0 - u2;
+            sBuf[i1] = a1 + u3; sBuf[i3] = a1 - u3;
+        }
+        barrier();
+    }
+    const float sc = inv ? 1.0 : 1.0 / float(n);
+    for (int e = t; e < total; e += 256) {
+        int l, i, g;
+        if (rows) { l = e >> logn; i = e & nm; g = base + ((line0 + l) << logn) + i; }
+        else      { i = e >> logC; l = e & cm; g = base + (i << logn) + line0 + l; }
+        gGrid[g] = sBuf[(l << logn) + i] * sc;
+    }
+}

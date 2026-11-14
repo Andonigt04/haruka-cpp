@@ -196,6 +196,9 @@ public:
     /// La hierba (y flores, líquenes): SISTEMA PROPIO, hermano de los props (ver GrassSystem.h).
     /// El juego la pisa (`flattenNear`) y la destruye por zona o por mata desde aquí.
     World::Props::GrassSystem& grass() { return m_grass; }
+    /// La vista de ESTE frame: cámara, cono, rad/px y recortes. La hace el render una vez; quien
+    /// recorte algo la lee de aquí en vez de montarse la suya (ver `World/ViewCull.h`).
+    const World::ViewCull& frameView() const { return m_frameView; }
     using GrassStateDelta = World::Props::GrassSystem::Delta;
     std::vector<GrassStateDelta> serializeGrassState() const { return m_grass.serialize(); }
     void restoreGrassState(const std::vector<GrassStateDelta>& deltas) { m_grass.restore(deltas); }
@@ -794,6 +797,7 @@ private:
     /// LOS PROPS DEL MUNDO (scatter, registro, pase instanciado, sombras, colliders, rotura).
     World::Props::PropSystem  m_props;
     World::Props::GrassSystem m_grass;   ///< hermano de m_props (los dos heredan de PropSystemBase)
+    World::ViewCull m_frameView;         ///< ver frameView()
 #ifdef HARUKA_MOD_FLUIDS
     World::Water::LiquidPatch m_liquid;  ///< el líquido 3D bajo la cámara (física + superficie)
     World::Water::LiquidPatch::Frame liquidFrame(int viewW, int viewH);

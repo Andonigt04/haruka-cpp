@@ -32,6 +32,7 @@
 #include "Haruka/World/Terrain/TerrainGrid.h"
 #include "Haruka/World/Terrain/TerrainLOD.h"   // terrainTriM: el piso del campo cercano, no un literal
 #include "Haruka/World/Water/WaterFill.h"   // WATER_FILL_DRY: el centinela del mapa de lagos
+#include "Haruka/World/Water/PlanetWater.h"
 #include "Haruka/World/Planet/Geology.h"       // GeologyConfig (addSimplePlanet/rebuildSimplePlanet)
 #include "Haruka/World/Water/OceanWave.h"   // gemelo CPU del oleaje: la física ve la MISMA ola
 #include "Haruka/Renderer/PrimitiveShapes.h"
@@ -1074,7 +1075,24 @@ Terrain::TerrainSample PlanetarySystem::sampleSurface(const glm::dvec3& worldPos
     // El nivel NO es 0 fijo: la marea sube y baja la lámina, y con ella la línea de costa. Es el
     // mismo `seaLevelM` que se subió a la GPU, así que la orilla que se nada y la que se ve son una.
     const float seaKm = m_oceanState.seaLevelM / 1000.0f;
-    if (s.elevKm < seaKm) {
+    // ── EL AGUA DE LAS COLUMNAS, si es ella la que manda ────────────────────────────────────────
+    // La misma cota que dibuja el pase de agua (`PlanetWater::surfaceAt`): lo que se ve es lo que se
+    // nada. Lo que el mundo trajo al crearse (mar + lagos) es solo su estado inicial; un hoyo que se
+    // llena, un lago que se vacía, la marea que entra por un canal, salen de aquí.
+    bool fromColumns = false;
+    if (Water::PlanetWater::enabled()) {
+        if (const auto* tpc = activeTerrestrial(); tpc && tpc->planetWater().ready()) {
+            const double lv = tpc->planetWater().surfaceAt(worldPos);
+            if (std::isfinite(lv) && (double)s.elevKm * 1000.0 < lv) {
+                s.waterType    = s.elevKm < seaKm ? Terrain::WaterType::Ocean : Terrain::WaterType::Lake;
+                s.waterLevelKm = (float)(lv / 1000.0);
+            }
+            fromColumns = true;
+        }
+    }
+    if (fromColumns) {
+        // (ya está: las columnas son la respuesta entera, también donde dicen "seco")
+    } else if (s.elevKm < seaKm) {
         s.waterType    = Terrain::WaterType::Ocean;
         s.waterLevelKm = seaKm;
     } else if (const auto* tpw = activeTerrestrial()) {
@@ -1110,19 +1128,46 @@ Terrain::TerrainSample PlanetarySystem::sampleSurface(const glm::dvec3& worldPos
     return s;
 }
 
+void PlanetarySystem::setWaterOwner(const WaterOwner& o) {
+    m_waterOwner = o;
+    if (TerrestrialPlanet* tp = activeTerrestrialMut()) tp->setWaterOwnerRect(o);
+}
+
 double PlanetarySystem::sampleWaterLevel(const glm::dvec3& worldPos) const {
+    if (m_waterOwner.lengthX > 0.0 && m_waterOwner.level) {
+        const glm::dvec3 d = worldPos - m_waterOwner.origin;
+        const double x = glm::dot(d, m_waterOwner.axisX), z = glm::dot(d, m_waterOwner.axisZ);
+        if (x >= 0.0 && x <= m_waterOwner.lengthX && z >= 0.0 && z <= m_waterOwner.lengthZ) {
+            const double level = m_waterOwner.level(worldPos);
+            if (std::isfinite(level)) return level;
+        }
+    }
+    return sampleWaterLevelOutsideOwner(worldPos);
+}
+
+double PlanetarySystem::sampleWaterLevelOutsideOwner(const glm::dvec3& worldPos) const {
     const Terrain::TerrainSample s = sampleSurface(worldPos);
     if (s.waterType == Terrain::WaterType::None) {
         // EL AGUA DINÁMICA: suelo + lámina, PLANA. La dibuja el pase de agua como `suelo + lámina`
         // (`harukaInlandWaterDepthAt`), y aquí con el mismo suelo que pisa el cuerpo. Sin oleaje: un
         // charco no tiene la mar de fondo del océano (y su fetch no está en el mapa de lagos).
-        if (m_dynamicWaterFn) {
+        // Con el agua de columnas mandando, "seco" es seco: el parche de aguas someras sería una
+        // segunda respuesta (y no se dibuja).
+        const auto* tpc = activeTerrestrial();
+        const bool columns = Water::PlanetWater::enabled() && tpc && tpc->planetWater().ready();
+        if (m_dynamicWaterFn && !columns) {
             const float d = m_dynamicWaterFn(worldPos);
             if (d > kDynamicWaterMinM) return double(s.elevKm) * 1000.0 + (double)d;
         }
         return kNoWater;
     }
     const double levelM = double(s.waterLevelKm) * 1000.0;
+    // CON EL AGUA DE COLUMNAS MANDANDO, su cota ES la superficie: sin trepada ni Gerstner, igual que la
+    // dibuja `terrain_node_water.vert` (un render y una colisión del mismo estado).
+    // Y encima el MAR ABIERTO (HOS): la parte que las columnas de aquí no pueden contener, lo mismo que suma el pase
+    // de agua (`lib/open_sea.glsl`).
+    if (const auto* tps = activeTerrestrial(); Water::PlanetWater::enabled() && tps && tps->planetWater().ready())
+        return levelM + tps->openSea().elevationAt(worldPos, tps->planetWater().cellSizeAt(worldPos));
 
     // ── Y LA OLA, QUE HASTA AHORA NO EXISTÍA PARA LA FÍSICA ─────────────────────────────────────
     //
@@ -1204,6 +1249,10 @@ glm::dvec3 PlanetarySystem::sampleWaterVelocity(const glm::dvec3& worldPos) cons
     const double levelM = double(s.waterLevelKm) * 1000.0;
     const double depth  = levelM - double(s.elevKm) * 1000.0;
     if (depth <= 0.0) return glm::dvec3(0.0);
+    // CON EL AGUA DE COLUMNAS MANDANDO, su corriente es TODA la velocidad: la marea que entra por un
+    // canal, el agua que corre a llenar un hoyo, un río, sus olas — del MISMO estado que se dibuja.
+    if (const auto* tpc = activeTerrestrial(); Water::PlanetWater::enabled() && tpc && tpc->planetWater().ready())
+        return tpc->planetWater().velocityAt(worldPos);
 
     const float     t  = Water::oceanClockSeconds();
     const glm::vec3 wp = glm::vec3(pc + up * (pr + levelM) - m_sea.anchor);   // relativa al ancla
@@ -1213,8 +1262,9 @@ glm::dvec3 PlanetarySystem::sampleWaterVelocity(const glm::dvec3& worldPos) cons
     const float quadV = tpv ? tpv->waterQuadAt(up) : Water::OCEAN_MIN_QUAD_M;
     const float bedV = tpv ? (float)(levelM - tpv->sampleHeight(up, Water::OCEAN_PHASE_BED_M))
                            : Water::OCEAN_NO_BED;
-    return glm::dvec3(Water::oceanWaveVelocity(wp, glm::vec3(up), t, (float)depth,
-                                                    1.0f, m_oceanState, fetchV, slopeV, quadV, bedV));
+    glm::dvec3 v(Water::oceanWaveVelocity(wp, glm::vec3(up), t, (float)depth,
+                                          1.0f, m_oceanState, fetchV, slopeV, quadV, bedV));
+    return v;
 }
 
 float PlanetarySystem::sampleWaterFoam(const glm::dvec3& worldPos) const {
@@ -1233,6 +1283,10 @@ float PlanetarySystem::sampleWaterFoam(const glm::dvec3& worldPos) const {
     const double levelM = double(s.waterLevelKm) * 1000.0;
     const double depth  = levelM - double(s.elevKm) * 1000.0;
     if (depth <= 0.0) return 0.0f;
+    // Con el agua de columnas mandando no hay espuma escrita (el render tampoco la pinta): la de la
+    // física (resaltos, roturas) está por exponer.
+    if (const auto* tpc = activeTerrestrial(); Water::PlanetWater::enabled() && tpc && tpc->planetWater().ready())
+        return 0.0f;
 
     const float     t  = Water::oceanClockSeconds();
     const glm::vec3 wp = glm::vec3(pc + up * (pr + levelM) - m_sea.anchor);   // relativa al ancla
@@ -1437,7 +1491,11 @@ void PlanetarySystem::generateSimpleLOD(const std::string&, int) {
 void PlanetarySystem::prepareSimplePlanets(const glm::dvec3& cameraPos, const glm::dvec3& viewDir,
                                            double fovYRad, double aspect, double viewportH,
                                            const glm::dvec3& viewUp) {
-    for (auto& p : m_simplePlanets) p->prepare(cameraPos, viewDir, fovYRad, aspect, viewportH, viewUp);
+    prepareSimplePlanets(ViewCull::make(cameraPos, viewDir, fovYRad, aspect, viewportH, viewUp));
+}
+
+void PlanetarySystem::prepareSimplePlanets(const ViewCull& view) {
+    for (auto& p : m_simplePlanets) { p->setWeatherSource(&m_weather); p->prepare(view); }
 }
 
 void PlanetarySystem::renderSimplePlanet(const std::string& name,

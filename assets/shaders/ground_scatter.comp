@@ -41,6 +41,7 @@
 #include "lib/terrain_material.glsl"  // harukaMaterialGrass (UBO de materiales, binding 12)
 #include "lib/px_lod.glsl"
 #include "lib/instance_pack.glsl"
+#include "lib/view_cull.glsl"        // vcOutsidePlanes (el recorte único, World/ViewCull.h)
 
 layout(local_size_x = 64) in;
 
@@ -118,7 +119,7 @@ void main() {
     // ── EL PREFIJO POR PÍXELES ──────────────────────────────────────────────────────────────────
     if (!pxKeeps(uPx, K, k, dist)) return;
     // Lo que no cae en la IMAGEN no se escribe (margen: el elemento mide ~1 m y se ensancha).
-    if (dist > 3.0) for (int i = 0; i < 4; ++i) if (dot(pos, uPlane[i].xyz) < -1.0) return;
+    if (dist > 3.0 && vcOutsidePlanes(uPlane, pos, 1.0)) return;
 
     // ── EL MATERIAL: ¿aquí crece? ───────────────────────────────────────────────────────────────
     vec3 t1 = normalize(abs(dir.y) < 0.99 ? cross(dir, vec3(0, 1, 0)) : cross(dir, vec3(1, 0, 0)));

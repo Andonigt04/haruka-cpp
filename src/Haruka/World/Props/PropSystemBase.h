@@ -45,6 +45,7 @@
 #include "Haruka/World/Props/PropGpu.h"
 #include "Haruka/World/Props/PropScatter.h"
 #include "Haruka/World/Vox/VoxWorld.h"
+#include "Haruka/World/ViewCull.h"
 
 namespace Haruka { namespace RHI { class Context; class Device; } }
 namespace Haruka::Core { class Camera; }
@@ -64,8 +65,7 @@ public:
         const WorldSystem*       world     = nullptr;   ///< viento (nullptr = calma)
         RHI::BufferHandle        perFrameUBO{};         ///< view/proj + luces (binding 0)
         RHI::PipelineHandle      scenePSO{};            ///< se restaura al acabar (el cierre lo asume)
-        float                    aspect    = 1.0f;
-        int                      heightPx  = 1;
+        World::ViewCull          view;                  ///< LA vista del frame (`Application::frameView()`)
         glm::vec4                aerial{0.0f};          ///< perspectiva aerea (lib/aerial.glsl)
         /// CLIMA que pesa sobre la vegetación (SkyPass::weather): x = nieve acumulada · y = suelo
         /// mojado · z = lluvia · w = nevada.
@@ -162,8 +162,7 @@ protected:
      *  `lodPx0/lodPx1`: por encima de cuántos px se dibuja a nivel 0 / 1. Dentro de `kNearM`
      *  siempre nivel 0. Devuelve 0 = visible (y `lod`), 1 = fuera del frustum, 2 = sub-píxel. */
     struct Cull {
-        glm::vec3 camF{0.0f}, camU{0.0f}, camR{0.0f};
-        float tanV = 0.5f, tanH = 0.5f;
+        World::ViewCull::Pyramid pyr;   ///< la pirámide de la vista del frame (el recorte único)
         float pixPerM2 = 1.0f, near2 = 0.0f, lod02 = 1.0f, lod12 = 1.0f;
         int   forceLod = -1;
         uint8_t operator()(const glm::vec3& posF, float radius, int& outLod) const;

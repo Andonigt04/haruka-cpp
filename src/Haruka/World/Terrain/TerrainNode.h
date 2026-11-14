@@ -1142,19 +1142,26 @@ inline double nodeFrustumConeHalfAngle(double fovYRad, double aspect) {
     return std::atan(t * std::sqrt(1.0 + aspect * aspect));
 }
 
+/// Esfera contra cono, exacto: fuera si el ángulo al centro MENOS su radio angular pasa del
+/// semiángulo. La cuenta única de "fuera del frustum" (ver `World/ViewCull.h`).
+inline bool sphereOutsideCone(const glm::dvec3& camPos, const glm::dvec3& viewDir, double coneHalfAngle,
+                              const glm::dvec3& center, double radius) {
+    const glm::dvec3 to = center - camPos;
+    const double d = glm::length(to);
+    if (d <= radius) return false;                   // la cámara está DENTRO de la envolvente: se ve
+    const double cosA = glm::clamp(glm::dot(to / d, viewDir), -1.0, 1.0);
+    const double angle = std::acos(cosA);
+    const double angRadius = std::asin(glm::clamp(radius / d, 0.0, 1.0));
+    return (angle - angRadius) > coneHalfAngle;
+}
+
 inline bool nodeOutsideFrustum(const NodeId& n, double planetRadiusM,
                                const glm::dvec3& camPos, const glm::dvec3& planetCenter,
                                const glm::dvec3& viewDir, double coneHalfAngle,
                                double terrainBoundM) {
     glm::dvec3 sc; double sr;
     nodeBoundingSphere(n, planetRadiusM, planetCenter, terrainBoundM, sc, sr);
-    const glm::dvec3 to = sc - camPos;
-    const double d = glm::length(to);
-    if (d <= sr) return false;                       // la cámara está DENTRO de la envolvente: se ve
-    const double cosA = glm::clamp(glm::dot(to / d, viewDir), -1.0, 1.0);
-    const double angle = std::acos(cosA);
-    const double angRadius = std::asin(glm::clamp(sr / d, 0.0, 1.0));
-    return (angle - angRadius) > coneHalfAngle;
+    return sphereOutsideCone(camPos, viewDir, coneHalfAngle, sc, sr);
 }
 
 /**

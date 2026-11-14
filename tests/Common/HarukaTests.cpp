@@ -65,6 +65,8 @@ static const std::vector<GroupInfo>& groupInfo() {
         { "World/Props",       "LOD y colliders de props",                             { "prop" } },
         { "Physics",           "Jolt: caida, personaje, raiz",                         { "physics", "fisica", "multi", "rail" } },
         { "Physics/XPBD",      "tela enganchada a un hueso",                           { "physics", "fisica", "xpbd" } },
+        { "Physics/Fluid",     "agua: columnas del planeta y mar abierto (HOS)",       { "physics", "fisica", "agua", "water", "columns", "columnas", "hos" } },
+        { "Physics/Machine",   "maquinas: motor de pistones desde sus piezas",         { "physics", "fisica", "machine", "maquina", "motor", "engine", "barco", "boat" } },
         { "Game/Construction", "colocacion y vehiculos",                               { "construction", "build", "vehicle" } },
         { "Game/Prefab",       "prefabricados: cambios por conjunto, escena, .glb",    { "construction", "prefab" } },
         { "Game/Ports",        "puertos autorizados y railes",                         { "construction", "port", "puerto", "rail" } },

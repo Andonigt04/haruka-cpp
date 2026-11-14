@@ -284,25 +284,15 @@ bool GroundScatter::dispatch(RHI::Context* ctx, const Frame& f, uint32_t indexCo
     const uint32_t perGroup = (uint32_t)std::clamp(std::lround(m_cfg.elemPerM2 * cellM * cellM), 1L, 4096L);
 
     GroundScatterPlanInput pin;
-    pin.camPos = f.camPos; pin.planetC = g.planetCenter; pin.planetR = R; pin.groundM = f.groundM;
-    pin.px.focalPx  = (float)(0.5 * (double)f.heightPx / std::max((double)f.tanHalfV, 1e-3));
+    pin.camPos = f.view.camPos; pin.planetC = g.planetCenter; pin.planetR = R; pin.groundM = f.groundM;
+    pin.px.focalPx  = (float)f.view.focalPx();
     pin.px.widthM   = m_cfg.widthM;
     pin.px.thrPx    = thrPx();
     pin.px.widenMax = m_cfg.widenMax;
     pin.perGroup = perGroup; pin.level = level;
     glm::vec4 planes[4];
-    {
-        const glm::vec3 fwd = glm::normalize(f.viewDir);
-        glm::vec3 upv = f.viewUp - fwd * glm::dot(f.viewUp, fwd);
-        upv = (glm::dot(upv, upv) > 1e-6f) ? glm::normalize(upv) : glm::vec3(0, 1, 0);
-        const glm::vec3 right = glm::normalize(glm::cross(fwd, upv));
-        const float tv = std::max(f.tanHalfV, 0.01f), th = tv * std::max(f.aspect, 0.01f);
-        planes[0] = glm::vec4(glm::normalize(fwd * th + right), 0.0f);
-        planes[1] = glm::vec4(glm::normalize(fwd * th - right), 0.0f);
-        planes[2] = glm::vec4(glm::normalize(fwd * tv + upv), 0.0f);
-        planes[3] = glm::vec4(glm::normalize(fwd * tv - upv), 0.0f);
-        for (int i = 0; i < 4; ++i) pin.planes[i] = glm::vec3(planes[i]);
-    }
+    f.view.sidePlanes(planes);   // los de la vista del frame: los mismos para todos
+    for (int i = 0; i < 4; ++i) pin.planes[i] = glm::vec3(planes[i]);
     GroundScatterPlan plan;
     { HARUKA_PROFILE("ground.scatter.plan"); plan = planGroundScatter(pin); }
     m_lastReach = plan.reachM; m_lastGroups = plan.groups; m_lastThreads = plan.threads;
@@ -323,7 +313,7 @@ bool GroundScatter::dispatch(RHI::Context* ctx, const Frame& f, uint32_t indexCo
     put(m_nodes, m_nodesCap, g.nodes.data(), g.nodes.size() * sizeof(g.nodes[0]));
 
     // Índice espacial de la tabla de nodos sobre la cara de la cámara (ver lib/ground_view.glsl).
-    const GroundViewIndex gi = buildGroundViewIndex(g, f.camPos, plan.reachM + 2.0 * cellM + 4.0, kIdxDim);
+    const GroundViewIndex gi = buildGroundViewIndex(g, f.view.camPos, plan.reachM + 2.0 * cellM + 4.0, kIdxDim);
     const std::vector<uint32_t>& idxOff = gi.off;
     const std::vector<uint32_t>& idxList = gi.list;
     const double gridX0 = gi.x0, gridY0 = gi.y0, cellL = gi.cell, spanL = gi.span;
@@ -337,7 +327,7 @@ bool GroundScatter::dispatch(RHI::Context* ctx, const Frame& f, uint32_t indexCo
     ScatterUBO u{};
     // Centro del planeta relativo a la cámara, en grueso (múltiplo de 64 m, exacto en float) + fino:
     // la convención de terrain_node.vert.
-    const glm::dvec3 relC = g.planetCenter - f.camPos;
+    const glm::dvec3 relC = g.planetCenter - f.view.camPos;
     const double kQ = 64.0;
     const glm::dvec3 hi(std::round(relC.x / kQ) * kQ, std::round(relC.y / kQ) * kQ, std::round(relC.z / kQ) * kQ);
     u.center   = glm::vec4(glm::vec3(hi), (float)R);
@@ -359,7 +349,7 @@ bool GroundScatter::dispatch(RHI::Context* ctx, const Frame& f, uint32_t indexCo
     u.cutFineSpace = g.cutFineSpace;
     u.cutAtlas     = hasCut ? g.cutAtlas : glm::vec4(0.0f);
     if (valid(f.fieldTex) && f.field.res > 0) {
-        u.fieldO = glm::vec4(glm::vec3(f.field.anchor - f.camPos), f.field.texelM);
+        u.fieldO = glm::vec4(glm::vec3(f.field.anchor - f.view.camPos), f.field.texelM);
         u.fieldE = glm::vec4(glm::vec3(f.field.east), (float)f.field.res);
         u.fieldN = glm::vec4(glm::vec3(f.field.north), 0.0f);
     }

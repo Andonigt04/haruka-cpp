@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace Haruka::RHI
@@ -79,7 +80,12 @@ namespace Haruka::RHI
     // Readback: la GPU escribe, la CPU LEE. Se mapea PERSISTENTE al crearlo, así leerlo es un
     // memcpy y no una llamada al driver (glGetBufferSubData sincroniza y cuesta ~100 µs cada una).
     // En Vulkan es literalmente lo mismo: memoria HOST_VISIBLE|HOST_CACHED mapeada una vez.
-    enum class BufferMemory { Static, Dynamic, Stream, Readback };
+    /// Upload: la CPU escribe en su mapeo (`Device::mappedWrite`) y la GPU solo lo COPIA a otro buffer
+    /// (`Context::copyBuffer`). Sin copias por frame ni esperas: quien escribe se asegura de que la copia
+    /// anterior ya acabó (una fence). Para subir mucho a buffers Static sin parar el frame.
+    enum class BufferMemory { Static, Dynamic, Stream, Readback, Upload };
+    /// Un tramo de una copia entre buffers (bytes).
+    struct BufferCopyRegion { std::size_t srcOffset = 0, dstOffset = 0, bytes = 0; };
     enum class ShaderStage { Vertex, Fragment, Geometry, Compute };
     enum class CompareOp { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always };
     enum class Filter { Nearest, Linear };

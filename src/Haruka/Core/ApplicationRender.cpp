@@ -404,18 +404,20 @@ void Application::passCompute(RenderFrame& f) {
         // el de la ventana (el compositor escala; ver [[vulkan-is-opengl-assumed]]).
         const double vpAspect = (vpW > 0 && vpH > 0) ? (double)vpW / (double)vpH
                                                      : (double)_camera->aspectRatio;
-        _planetarySystem->prepareSimplePlanets(
+        // LA VISTA DEL FRAME: UNA, y de aquí la leen todos los recortes (ver `World/ViewCull.h`).
+        m_frameView = World::ViewCull::make(
             glm::dvec3(_camera->position), glm::dvec3(glm::normalize(_camera->getFront())),
             glm::radians((double)_camera->zoom), vpAspect,
             (vpH > 0) ? (double)vpH : 1080.0,
             glm::dvec3(glm::normalize(_camera->getUp())));
+        _planetarySystem->prepareSimplePlanets(m_frameView);
 
         // LA CUBIERTA DENSA DE HIERBA: campo de suelo + siembra en la GPU. Aquí y no en el pase de
         // escena por lo mismo que lo de arriba (un dispatch dentro de un render pass es ilegal en
         // Vulkan), y DESPUÉS de `prepare`: siembra sobre los nodos que este frame se dibujan.
         World::Props::GrassSystem::GpuFrame gf;
         gf.camera = _camera.get(); gf.planets = _planetarySystem.get();
-        gf.viewW = vpW; gf.viewH = vpH;
+        gf.view = m_frameView;
         gf.snow = m_sky.weather().snowAccum;
         gf.dt = deltaTime > 0.0f ? (float)deltaTime : 0.016f;
         if (Settings::SettingsManager::get().graphics().grass)
@@ -427,7 +429,7 @@ void Application::passCompute(RenderFrame& f) {
         if (Settings::SettingsManager::get().graphics().liquid) {
             if (RHI::Device* d = RHI::device()) m_liquid.prepare(d->beginFrame(), liquidFrame(vpW, vpH));
         } else {
-            m_liquid.disable(_planetarySystem.get());   // y el agua de siempre vuelve a estar entera
+            m_liquid.disable();   // suelta la memoria de GPU
         }
 #endif
 
@@ -437,7 +439,7 @@ void Application::passCompute(RenderFrame& f) {
             Haruka::Renderer::CloudPass::ClumpFrame cf;
             cf.camera = _camera.get(); cf.planets = _planetarySystem.get();
             cf.windVec = m_sky.weather().windVec;
-            cf.viewW = (int)vpW; cf.viewH = (int)vpH;
+            cf.view = m_frameView;
             if (RHI::Device* d = RHI::device()) m_clouds.prepareClumps(d->beginFrame(), cf);
         }
     }
@@ -589,6 +591,7 @@ void Application::passSceneObjects(RenderFrame& f) {
     Haruka::Renderer::ScenePass::Frame sf;
     sf.camera = _camera.get(); sf.planets = _planetarySystem.get(); sf.perFrameUBO = m_uboPerFrameH;
     sf.sceneTargetPass = f.sceneTargetPass; sf.width = f.width; sf.height = f.height;
+    sf.view = m_frameView;
     Haruka::Renderer::ScenePass::DrawStats st;
     m_scene.drawObjects(f.sceneCtx, sf, g_sceneRenderQueue, st);
     f.renderedDrawCalls += st.renderedDrawCalls; f.renderedVertices += st.renderedVertices; f.renderedTriangles += st.renderedTriangles;
@@ -605,7 +608,7 @@ void Application::passProps(RenderFrame& f) {
         World::Props::PropSystem::DrawFrame pf;
         pf.camera = _camera.get(); pf.planets = _planetarySystem.get(); pf.world = _worldSystem.get();
         pf.perFrameUBO = m_uboPerFrameH; pf.scenePSO = m_scene.pso();
-        pf.aspect = f.aspect; pf.heightPx = (int)f.height; pf.aerial = m_sky.weather().aerial; pf.diagClock = m_diagClock;
+        pf.view = m_frameView; pf.aerial = m_sky.weather().aerial; pf.diagClock = m_diagClock;
         { const auto& wx = m_sky.weather();   // el clima que aplasta y blanquea la capa masiva
           pf.weather = glm::vec4(wx.snowAccum, wx.groundWetness, wx.rainAmount, wx.snowAmount); }
         World::Props::PropSystem::DrawStats ps;

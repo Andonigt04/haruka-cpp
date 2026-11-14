@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace Haruka::RHI::Vulkan
@@ -57,6 +58,8 @@ namespace Haruka::RHI::Vulkan
                                      uint32_t stride, size_t offset = 0) override;
             void dispatch(uint32_t x, uint32_t y, uint32_t z) override;
 
+            void copyBuffer(BufferHandle src, BufferHandle dst, size_t srcOffset, size_t dstOffset, size_t bytes) override;
+            void copyBufferRegions(BufferHandle src, BufferHandle dst, const BufferCopyRegion* regions, uint32_t count) override;
             FenceHandle signalFence() override;
             bool waitFence(FenceHandle, uint64_t timeoutNs = 0) override;
             void deleteFence(FenceHandle) override;
@@ -72,6 +75,7 @@ namespace Haruka::RHI::Vulkan
             void setUiDrawData(void* drawData) override { m_uiDrawData = drawData; }
 
         private:
+            std::vector<VkBufferCopy> m_copyRegions;   ///< reutilizado por `copyBufferRegions`
             friend class VKDevice;
 
             VKDevice& m_dev;
@@ -150,6 +154,30 @@ namespace Haruka::RHI::Vulkan
 
             /// Vuelca la sombra entera en `set`. Se llama justo al estrenar un set del ring.
             void flushShadowInto(VkDescriptorSet set);
+
+            // ── CACHÉ DE SETS POR CONTENIDO ─────────────────────────────────────────────────────────
+            //
+            // ⚠️ UN SET NUEVO POR DISPATCH AGOTABA EL ANILLO. Cada `bind*` tras un draw estrenaba un set del
+            // anillo (`kDescRing` por frame en vuelo); el mar abierto (~100 dispatches por subpaso, un UBO por
+            // pase) y el solve de las columnas en la GPU (~11 pases por vuelta, hasta 200 vueltas) pasaban de
+            // 2048 en un frame: "anillo agotado" y un frame de 2 s en la GPU (27-10). Pero esos programas
+            // REPITEN los mismos estados de enlaces frame tras frame. Ahora los `bind*` solo apuntan la sombra,
+            // y antes de cada draw/dispatch se busca un set ya escrito con EXACTAMENTE ese estado (los
+            // VkBuffer/VkImageView/sampler reales, que en un Dynamic cambian por frame en vuelo). Un set de la
+            // caché no se reescribe NUNCA (sin update-after-bind). Si un recurso se destruye, sus sets salen de
+            // la caché y se liberan pasados los frames en vuelo. Pool lleno: fuera los que no se han usado en
+            // esos frames; si ni así, el anillo de siempre.
+            struct CachedSet { VkDescriptorSet set = VK_NULL_HANDLE; std::vector<uint64_t> key; uint64_t lastUse = 0; };
+            static constexpr uint32_t kCacheSets = 4096;
+            VkDescriptorPool m_cachePool = VK_NULL_HANDLE;
+            uint32_t m_cacheCount = 0;
+            std::unordered_map<uint64_t, std::vector<CachedSet>> m_setCache;   ///< hash del estado → sets
+            std::unordered_map<uint64_t, std::vector<uint64_t>> m_cacheByRes;  ///< recurso → hashes que lo usan
+            std::vector<std::pair<VkDescriptorSet, uint64_t>> m_cacheGrave;    ///< (set, frame en que salió)
+            std::vector<uint64_t> m_stateKey;                                   ///< el estado de ahora (reusado)
+            VkDescriptorSet cachedSet();                ///< el set de la caché del estado de ahora (o nulo)
+            void dropFromCache(uint64_t res);           ///< fuera los sets que usan `res`
+            void reclaimCache(bool evictIdle);          ///< libera lo caducado (y, si hace falta, lo ocioso)
 
                         // Cache del render a la cara/mip de un cubemap (IBL). Vivo mientras exista el context.
             // Cada framebuffer usa una image view de una cara a un mip (owned aquí: se destruyen

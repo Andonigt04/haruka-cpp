@@ -15,6 +15,7 @@
 #include "Haruka/Renderer/GPUInstancing.h"
 #include "Haruka/RHI/RHITypes.h"
 #include "Haruka/RHI/RHIResources.h"
+#include "Haruka/World/ViewCull.h"
 
 namespace Haruka { namespace Core { class Camera; } namespace RHI { class Context; } }
 namespace Haruka::World::Planet { class PlanetarySystem; }
@@ -29,7 +30,10 @@ public:
         RHI::BufferHandle     perFrameUBO{};        ///< binding 0 (view/proj + luces)
         RHI::RenderPassHandle sceneTargetPass{};    ///< invalido = backbuffer
         uint32_t width = 1, height = 1;
+        World::ViewCull view;                       ///< LA vista del frame (`Application::frameView()`)
     };
+    /// Lo que mide menos que esto en pantalla no se dibuja (subpíxel).
+    static constexpr double kMinPx = 1.0;
     /// TOTAL = lo que el frame podia dibujar antes de culling; RENDERED = lo que entro.
     struct DrawStats {
         int renderedDrawCalls = 0, renderedVertices = 0, renderedTriangles = 0;

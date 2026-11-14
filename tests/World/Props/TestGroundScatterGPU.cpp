@@ -112,8 +112,7 @@ void testGroundScatterGpu()
     const glm::dvec3 east = glm::normalize(glm::cross(up, glm::dvec3(0, 1, 0)));
     auto run = [&](const glm::dvec3& cam, std::vector<glm::vec4> zones, std::vector<uint32_t>& cmd) {
         Props::GroundScatter::Frame f;
-        f.camPos = cam; f.viewDir = glm::vec3(east); f.viewUp = glm::vec3(up);
-        f.tanHalfV = 0.577f; f.aspect = 1.0f; f.heightPx = 1080;
+        f.view = ViewCull::make(cam, east, 2.0 * std::atan(0.577), 1.0, 1080.0, up);
         f.groundM = drawnAt(up); f.ground = &gv; f.zones = std::move(zones);
         bool ok = false;
         if (Context* c = g_dev->beginFrame()) { ok = gs.dispatch(c, f, 3u); g_dev->endFrame(); }

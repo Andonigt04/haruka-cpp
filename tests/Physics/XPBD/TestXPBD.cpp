@@ -12,6 +12,9 @@
 
 #ifdef HARUKA_MOD_SOFTBODY
 #include "Haruka/Physics/XPBD/XPBDSolver.h"
+#include "Haruka/Physics/XPBD/Softbody.h"
+#include "Haruka/Physics/PhysicsEngine.h"
+#include <chrono>
 
 namespace {
 using Haruka::Physics::XPBD::XPBDSolver;
@@ -149,10 +152,100 @@ void test_xpbd_attachment() {
         CHECK(gentle > 1.0 + 1e-4 && gentle < 1.1, "por debajo del tope sigue siendo ELÁSTICA (cede algo, no es rígida)");
     }
 }
+
+// ---------------------------------------------- TEST: la tela ve EL MISMO mundo que los rígidos
+// Andoni, 2026-10-23: una sola física; rígidos, telas y líquidos sólo difieren en cómo resuelven. La
+// tela toma gravedad, suelo y viento de `PhysicsEngine` (`IEnvironment`), y lo evalúa UNA vez por paso.
+// Mide además el coste: el camino viejo (lambdas por partícula y subpaso) costaba 1,72 ms/paso con esta
+// misma tela (900 partículas, 16 subpasos, -O2), y no puede costar más.
+namespace {
+struct EnvWorld : Haruka::Physics::IWorldProvider {
+    glm::dvec3 center{0.0, -6371000.0, 0.0};
+    double     radius = 6371000.0, terrain = 2.0;
+    std::vector<Haruka::Physics::GravBody> grav;
+    EnvWorld() { grav.push_back({ center, 9.81 * radius * radius / 6.67430e-11 }); }
+    bool       hasActivePlanet()    const override { return true; }
+    glm::dvec3 activePlanetCenter() const override { return center; }
+    double     activePlanetRadius() const override { return radius; }
+    const std::vector<Haruka::Physics::GravBody>& gravBodies() const override { return grav; }
+    double     terrainHeightAt(const glm::dvec3&) const override { return terrain; }
+};
+} // namespace
+
+void test_xpbd_environment() {
+    beginTest("xpbd_environment");
+    using namespace Haruka::Physics;
+    EnvWorld world;
+    PhysicsEngine eng;
+    eng.setWorldProvider(&world);
+    const float dt = 1.0f / 60.0f;
+
+    auto cloth = [&](XPBD::XPBDSolver& S) {
+        S.substeps = 16; S.damping = 0.0f;
+        S.particles.origin = glm::dvec3(0.0);
+        XPBD::makeCloth(S, glm::vec3(-15, 6, -15), glm::vec3(30, 0, 0), glm::vec3(0, 0, 30), 30, 30, 50.0f, false);
+        S.environment = &eng;
+    };
+
+    // (1) LA GRAVEDAD ES LA DE LOS RÍGIDOS: la tela cae lo que dice `gravityAt`, no un 9,81 propio.
+    {
+        world.terrain = -1000.0;   // sin suelo cerca: caída libre
+        XPBD::XPBDSolver S; cloth(S);
+        const glm::dvec3 g = eng.gravityAt(glm::dvec3(0.0, 6.0, 0.0));
+        const float y0 = S.particles.position[0].y;
+        for (int i = 0; i < 30; ++i) S.step(dt);
+        const double fall = y0 - S.particles.position[0].y, expect = 0.5 * glm::length(g) * 0.25;
+        std::printf("    caida en 0,5 s: %.4f m (gravedad de la fisica %.4f m/s2 -> %.4f m)\n",
+                    fall, glm::length(g), expect);
+        CHECK(std::abs(fall - expect) < 0.02 * expect, "la tela cae con la gravedad de la fisica");
+        world.terrain = 2.0;
+    }
+    // (2) EL SUELO ES EL DE LOS RÍGIDOS: se posa a la cota de `terrainHeightAt`.
+    {
+        XPBD::XPBDSolver S; cloth(S);
+        for (int i = 0; i < 120; ++i) S.step(dt);
+        double worst = 0.0;
+        for (const auto& p : S.particles.position) worst = std::max(worst, std::abs((double)p.y - world.terrain));
+        std::printf("    posada: peor separacion del suelo %.4f m\n", worst);
+        CHECK(worst < 0.01, "la tela se posa en el suelo de la fisica");
+        XPBD::XPBDSolver T; cloth(T); T.collideGround = false;
+        for (int i = 0; i < 120; ++i) T.step(dt);
+        CHECK(T.particles.position[0].y < world.terrain - 1.0, "CONTRAPRUEBA: sin choque lo atraviesa");
+    }
+    // (3) EL VIENTO LOCAL ES DE LA FÍSICA: una zona lejos no empuja; la misma encima, sí.
+    {
+        WindZone z; z.center = glm::dvec3(500.0, 6.0, 0.0); z.radius = 20.0; z.direction = glm::vec3(1, 0, 0); z.strength = 6.0f;
+        const int id = eng.windZones().add(z); (void)id;
+        XPBD::XPBDSolver far; cloth(far);
+        const double x0 = far.particles.position[465].x;
+        for (int i = 0; i < 30; ++i) far.step(dt);
+        eng.windZones().zones.back().center = glm::dvec3(0.0, 6.0, 0.0);
+        XPBD::XPBDSolver near; cloth(near);
+        for (int i = 0; i < 30; ++i) near.step(dt);
+        const double xf = far.particles.position[465].x, xn = near.particles.position[465].x;
+        std::printf("    viento: centro de la tela x %.4f (zona a 500 m) · %.4f (zona encima)\n", xf, xn);
+        CHECK(std::abs(xf - x0) < 1e-3, "una zona que no toca la tela no la empuja");
+        CHECK(xn > xf + 0.1, "la zona que la toca, si");
+        eng.windZones().clear();
+    }
+    // (4) COSTE: no más que el camino viejo (1,72 ms/paso medido antes del cambio).
+    {
+        XPBD::XPBDSolver S; cloth(S);
+        for (int i = 0; i < 30; ++i) S.step(dt);
+        const int N = 300;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < N; ++i) S.step(dt);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / N;
+        std::printf("    coste: %.3f ms/paso (900 particulas, 16 subpasos; antes 1,72)\n", ms);
+        CHECK(ms < 1.72 * 1.1, "no cuesta mas que las lambdas por particula");
+    }
+}
 #else
 void test_xpbd_attachment() { beginTest("xpbd_attachment"); std::printf("    (sin modulo SOFTBODY)\n"); }
+void test_xpbd_environment() { beginTest("xpbd_environment"); std::printf("    (sin modulo SOFTBODY)\n"); }
 #endif
 
 // Registro: el grupo sale de la carpeta de este archivo (ver Common/TestCommon.h).
 HARUKA_REGISTER_TESTS(
-    { "xpbd_attachment", test_xpbd_attachment });
+    { "xpbd_attachment", test_xpbd_attachment },
+    { "xpbd_environment", test_xpbd_environment });

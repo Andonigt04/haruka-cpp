@@ -79,7 +79,7 @@ public:
     struct GpuFrame {
         Core::Camera*            camera  = nullptr;
         Planet::PlanetarySystem* planets = nullptr;
-        uint32_t                 viewW = 0, viewH = 0;   ///< el framebuffer que se dibuja
+        World::ViewCull          view;                   ///< LA vista del frame (`Application::frameView()`)
         float                    snow  = 0.0f;           ///< nieve acumulada 0..1
         float                    dt    = 0.016f;
     };

@@ -168,12 +168,9 @@ void GrassSystem::prepareGpu(RHI::Context* ctx, const GpuFrame& f) {
     m_coverClock += std::max(f.dt, 0.0f);
     if (coverOn && m_field.ready()) m_field.update(ctx, cam, up, f.dt);
 
-    const uint32_t vpH = f.viewH ? f.viewH : 1080u;
-    const float tanHalfV = (float)std::tan(glm::radians((double)f.camera->zoom) * 0.5);
-    const float aspect = (f.viewW && f.viewH) ? (float)f.viewW / (float)f.viewH : f.camera->aspectRatio;
     // El suelo dibujado hasta un poco más allá del alcance que da el detalle de ahora (la cubierta) o
     // del de los brotes que se ajustan, lo que llegue más lejos.
-    PxLod px; px.focalPx = 0.5f * (float)vpH / std::max(tanHalfV, 1e-3f);
+    PxLod px; px.focalPx = (float)f.view.focalPx();
     px.widthM = m_cover.config().widthM; px.thrPx = m_cover.thrPx(); px.widenMax = m_cover.config().widenMax;
     const double coverReach = coverOn ? (double)pxReachM(px) + 8.0 : 0.0;
     Planet::GroundView gv;
@@ -203,10 +200,7 @@ void GrassSystem::prepareGpu(RHI::Context* ctx, const GpuFrame& f) {
     if (!coverOn) return;
 
     GroundScatter::Frame sf;
-    sf.camPos = cam;
-    sf.viewDir = glm::normalize(f.camera->getFront());
-    sf.viewUp  = glm::normalize(f.camera->getUp());
-    sf.tanHalfV = tanHalfV; sf.aspect = aspect; sf.heightPx = (int)vpH;
+    sf.view = f.view;
     sf.groundM = planet->sampleHeight(up);
     sf.ground = &gv;
     if (m_field.ready()) { sf.fieldTex = m_field.texture(); sf.field = m_field.view(); }

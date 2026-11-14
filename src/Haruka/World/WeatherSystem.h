@@ -90,10 +90,19 @@ public:
      *  nube, y a la vez SIEMPRE zonas despejadas, que el test asevera. */
     static constexpr int kFronts = 14;
 
-    /** @brief Segundos de simulación que tarda un frente en dar la vuelta al planeta (por defecto).
-     *  Es EL knob del ritmo: subirlo = clima más lento y de mayor escala. 1800 s ≈ media hora de
-     *  juego para cruzar el mundo → una tormenta tarda unos minutos en llegar y en pasar. */
-    static constexpr double kFrontRevolutionS = 1800.0;
+    /** @brief Velocidad MEDIA de avance de un frente sobre el suelo (m/s): la de las borrascas de verdad
+     *  (10-15 m/s, ~1 000 km al día). Cada frente va a 0,55-1,45 veces esta (6,6-17,4 m/s).
+     *
+     *  ⚠️ ANTES (hasta 04-11) ERA UN RITMO DE JUEGO: una vuelta al planeta en 1 800 s = 22 km/s de avance.
+     *  Medido (seed 0, 4 h, 2 000 puntos): el viento de > 10 m/s duraba en un punto 60 s de mediana y 4 min
+     *  como mucho. El mar necesita HORAS de viento para crecer (g·t/U ~ 2·10⁴ a 10 m/s son 5,7 h) y el mar de
+     *  fondo sale de borrascas que duran días: con aquel ritmo ningún mar con memoria física podía crecer en
+     *  ninguna parte. Andoni (04-11): "clima a ritmo físico". Una tormenta tarda ahora DÍAS en pasar. */
+    static constexpr double kFrontAdvanceMS = 12.0;
+
+    /** @brief Segundos que tarda un frente (a la velocidad media) en dar la vuelta al planeta: 2πR / avance,
+     *  con R el del planeta del juego (6 371 km) → ~38,6 días. Para depurar, `setTimeScale` lo acelera. */
+    static constexpr double kFrontRevolutionS = 2.0 * 3.14159265358979323846 * 6371000.0 / kFrontAdvanceMS;
 
     /** @brief Por debajo de esta temperatura lo que cae es NIEVE. */
     static constexpr float kSnowTempC = 1.0f;
@@ -102,7 +111,7 @@ public:
      *
      *  ⚠️ AQUÍ ESTABA EL BUG DE LOS 969 m/s. El término de arrastre era `ω·R·0.35`, o sea la
      *  velocidad de AVANCE del frente sobre el suelo — y esa velocidad no es física, es de juego: un
-     *  frente da la vuelta al planeta en `kFrontRevolutionS` = 1800 s, que sobre 6371 km son
+     *  frente daba la vuelta al planeta en `kFrontRevolutionS` = 1800 s (hasta 04-11), que sobre 6371 km son
      *  **22 km/s** de avance. Con el factor 0.35 quedaban 7,8 km/s por frente y el bucle SUMA los
      *  14 sin techo alguno. Medido en el juego: `[Mar] viento 968.9 m/s`.
      *
@@ -122,6 +131,9 @@ public:
      *  viento de fondo sino un VÓRTICE — vive en `Vortex` y se suma aparte, justo para que el campo
      *  de fondo no tenga que estirarse hasta los 100 m/s y arrastre con él a todo el planeta. */
     static constexpr float kMaxWindMS = 45.0f;
+    /// Viento de GIRO de una borrasca a media distancia de su centro (m/s, a fuerza 1): las
+    /// extratropicales de la Tierra soplan 10-20 m/s en superficie. Ver `windAtWith`.
+    static constexpr float kCycloneWindMS = 15.0f;
 
     /** @brief Cobertura a partir de la cual el frente descarga. Debajo hay nube pero no llueve —
      *  que es justo la mitad de "la lluvia cae de las nubes": nube sin lluvia SÍ existe.
@@ -162,12 +174,12 @@ public:
 
     /** @brief Reloj del mundo (segundos de simulación; `PlanetarySystem::simulationTime()`).
      *  NO es un `steady_clock`: tiene que ser el mismo número en el cliente y en el servidor. */
-    void setTime(double seconds) { m_time = seconds; }
+    void setTime(double seconds) { m_time = seconds; refreshLive(); }
     double time() const { return m_time; }
     uint32_t seed() const { return m_seed; }
 
     /** @brief Escala del ritmo del clima (1 = `kFrontRevolutionS`). >1 acelera (para depurar). */
-    void setTimeScale(double s) { m_timeScale = (s > 0.0) ? s : 1.0; }
+    void setTimeScale(double s) { m_timeScale = (s > 0.0) ? s : 1.0; refreshLive(); }
     double timeScale() const { return m_timeScale; }
 
     /**
@@ -183,6 +195,12 @@ public:
     /// `groundM`: cota del suelo (m sobre el nivel del mar). La base de la nube es un nivel de
     /// condensacion SOBRE EL SUELO; sin esto, sobre una meseta la nube nacia bajo tierra.
     WeatherSample sampleAt(const glm::dvec3& dir, float tempC, float humidity, float groundM = 0.0f) const;
+    /// Solo el VIENTO en `dir` (tangente, m/s, ejes del mundo): el de `sampleAt`, sin la columna de aire.
+    glm::dvec3 windAt(const glm::dvec3& dir) const;
+    /// `windAt` de `n` direcciones de una vez: lo que solo depende del reloj (centro de cada frente, racha) se calcula
+    /// UNA vez por llamada. Mismo resultado, bit a bit. Lo usan las columnas del agua, tesela a tesela (con `windAt`
+    /// eran ~0,45 ms por tesela, medido en el juego 30-10).
+    void windAtMany(const glm::dvec3* dirs, int n, glm::dvec3* out) const;
 
     /** @brief Solo la cobertura de nube (más barato: sin viento ni base de nube). */
     float cloudCoverAt(const glm::dvec3& dir, float humidity) const;
@@ -284,10 +302,10 @@ public:
      *  (altocúmulo/altostrato) queda DETRÁS, en el aire que el frente deja. Sacar las tres capas de
      *  la misma cobertura daba una sola: con cielo poco cubierto sólo existía el cúmulo. Aquí el
      *  cirro se hornea con los frentes ADELANTADOS `kCirrusLeadS` y el nivel medio ATRASADO
-     *  `kMidLagS`: con `kFrontRevolutionS` = 1800 s, 150 s son 30° de planeta ≈ 3300 km, que es
-     *  el orden real de la antesala de cirros de una borrasca. */
-    static constexpr double kCirrusLeadS = 150.0;
-    static constexpr double kMidLagS     = 90.0;
+     *  `kMidLagS`: 1/12 de vuelta (30° de planeta ≈ 3300 km) y 1/20 (18°). Van como FRACCIÓN de la
+     *  vuelta para que cambiar el ritmo del clima no cambie la geometría de las capas. */
+    static constexpr double kCirrusLeadS = kFrontRevolutionS / 12.0;
+    static constexpr double kMidLagS     = kFrontRevolutionS / 20.0;
 
     /** @brief Factor del viento a la altura de la nube respecto al de superficie. Las nubes van con
      *  el viento de su cota, no con el de los 10 m del suelo, y a 1-2 km sopla 2-3 veces más: con el
@@ -475,9 +493,8 @@ public:
     static constexpr double kVortexSearchM = 60000.0;
 
     /** @brief Vida de un embudo (s de simulación) y cada cuánto puede repetirse su hueco.
-     *  Un tornado real dura entre minutos y media hora; 420 s con el reloj del clima
-     *  (`kFrontRevolutionS` = 1800) es casi un cuarto de vuelta del frente: se ve venir, pasa y se
-     *  va. `kVortexLifeS / kVortexCycleS` es el TECHO de cuánto tiempo puede estar ocupado un hueco
+     *  Un tornado real dura entre minutos y media hora: 420 s (ya físico, no depende del ritmo de
+     *  los frentes desde que estos van a su velocidad real, 04-11). `kVortexLifeS / kVortexCycleS` es el TECHO de cuánto tiempo puede estar ocupado un hueco
      *  —hoy el 3,9 %— y el suelo lo pone la condición, que casi siempre dice que no. Junto con el
      *  tamaño de celda, estos dos números SON la frecuencia con la que te pasa un tornado por encima;
      *  `weather_severe` la mide desde un punto fijo y la imprime. */
@@ -535,19 +552,46 @@ public:
 
 private:
     /** @brief Un frente: un casquete que gira alrededor de su eje a velocidad constante. */
+public:
+    /** @brief VIDA de una borrasca (s de clima): nace, viaja y muere, como las de verdad (3-7 días). Cada
+     *  hueco de frente vive `kFrontLifeMinS + kFrontLifeSpanS·hash` y al morir nace OTRA en otro sitio
+     *  (eje, punto, velocidad, tamaño y fuerza nuevos, del hash de la seed y de su generación).
+     *
+     *  ⚠️ POR QUÉ (04-11): con los frentes eternos, cada uno sobre SU círculo máximo, el ritmo de media hora lo
+     *  disimulaba (cada frente barría su carril 48 veces al día). A ritmo físico (`kFrontAdvanceMS`), medido en
+     *  120 días: el 14 % del planeta NUNCA tenía viento de > 10 m/s y la racha sin borrasca más larga era de 33
+     *  días de mediana (en latitudes medias de la Tierra pasa una cada 3-7 días). Siguen vivos `kFronts` a la vez
+     *  (nacimientos escalonados), con los mismos radios y fuerzas: la cobertura media no cambia de escala. */
+    static constexpr double kFrontLifeMinS  = 3.0 * 86400.0;
+    static constexpr double kFrontLifeSpanS = 4.0 * 86400.0;
+    /// Fracción de la vida en la que crece (y la del final en la que se deshace): la fuerza va de 0 a la suya
+    /// con un smoothstep. Sin rampa, el cambio de generación haría saltar el cielo y el viento.
+    static constexpr double kFrontRampFrac = 1.0 / 6.0;
+
+private:
+    /** @brief Un frente VIVO en un instante: un casquete que avanza alrededor de su eje. */
     struct Front {
-        glm::dvec3 axis{0, 1, 0};   ///< eje de giro (unitario)
-        glm::dvec3 start{1, 0, 0};  ///< centro en t=0 (unitario, perpendicular-ish al eje)
-        double     omega = 0.0;     ///< rad/s (con signo: los frentes no van todos en el mismo sentido)
-        double     radius = 0.3;    ///< radio ANGULAR del casquete (rad)
-        float      strength = 1.0f; ///< [0,1] cuánto tapa en su núcleo
+        glm::dvec3 axis{0, 1, 0};    ///< eje de giro (unitario)
+        glm::dvec3 center{1, 0, 0};  ///< centro en ese instante (unitario)
+        double     omega = 0.0;      ///< rad/s (con signo: los frentes no van todos en el mismo sentido)
+        double     radius = 0.3;     ///< radio ANGULAR del casquete (rad)
+        float      strength = 0.0f;  ///< [0,1] cuánto tapa en su núcleo, YA con la rampa de su vida
     };
+    /// Lo fijo de cada hueco: cuánto vive cada generación y el desfase de su reloj (nacimientos escalonados).
+    struct Slot { double lifeS = kFrontLifeMinS; double phaseS = 0.0; };
 
-    /** @brief Centro del frente i en el instante actual (girado sobre su eje). */
-    glm::dvec3 frontCenter(int i) const;
-    glm::dvec3 frontCenterAt(int i, double time) const;
+    /** @brief El frente del hueco i en el instante `time` (s de mundo); `leadS` (s de clima) lo adelanta sobre
+     *  SU trayectoria sin cambiar de generación ni de rampa (el vapor en altura es de la MISMA borrasca). */
+    Front liveFront(int i, double time, double leadS = 0.0) const;
+    /// Los frentes de ahora, adelantados (cirro) y atrasados (nivel medio): se calculan al mover el reloj.
+    void refreshLive();
+    float coverWith(const glm::dvec3& d, float humidity, const Front* fr) const;
+    /// `windAt` con los frentes y la racha de ahora ya calculados (ver `windAtMany`).
+    glm::dvec3 windAtWith(const glm::dvec3& dir, const Front* fr, const double* cosOut, float gust) const;
 
-    Front    m_fronts[kFronts]{};
+    Slot     m_slots[kFronts]{};
+    Front    m_live[3][kFronts]{};       ///< [0] ahora · [1] + kCirrusLeadS · [2] − kMidLagS
+    double   m_cosOut[kFronts]{};        ///< cos(radio) − margen de los de ahora (ver `windAtMany`)
     uint32_t m_seed = 0;
     double   m_time = 0.0;
     double   m_timeScale = 1.0;

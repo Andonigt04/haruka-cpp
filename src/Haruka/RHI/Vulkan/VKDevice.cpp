@@ -868,6 +868,7 @@ namespace Haruka::RHI::Vulkan
 
         b.hostVisible = (props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
         b.readback = (mem == BufferMemory::Readback);
+        b.upload   = (mem == BufferMemory::Upload);
         b.indirect = (usage == BufferUsage::Indirect);
         if (b.hostVisible && bytes > 0)
         {
@@ -890,7 +891,7 @@ namespace Haruka::RHI::Vulkan
         if (!b->mapped) { uploadViaStaging(*b, offset, bytes, data); return; }   // la copia puntual ya se ordena tras lo enviado
         if (offset + bytes > b->size) bytes = (offset < b->size) ? b->size - offset : 0;
         if (bytes == 0) return;
-        if (m_framesInFlight > 1 && !b->readback)
+        if (m_framesInFlight > 1 && !b->readback && !b->upload)
         {
             // ⚠️ La GPU puede estar leyendo este buffer para el frame anterior. Escribirlo encima
             // cambia a medio dibujar lo que ya se dibujó (la cámara, las instancias del terreno…).
@@ -991,6 +992,13 @@ namespace Haruka::RHI::Vulkan
             VkBufferCopy r{ (VkDeviceSize)srcOff, (VkDeviceSize)dstOff, bytes };
             vkCmdCopyBuffer(c, s->buffer, d->buffer, 1, &r);
         });
+    }
+
+    void* VKDevice::mappedWrite(BufferHandle h)
+    {
+        // Sin esperar a nadie (ver BufferMemory::Upload): quien escribe ya sabe que su copia acabó.
+        const VKBuffer* b = buffer(h);
+        return (b && b->upload) ? b->mapped : nullptr;
     }
 
     const void* VKDevice::mappedData(BufferHandle h)
@@ -2223,9 +2231,11 @@ namespace Haruka::RHI::Vulkan
                 m_frameFence = slot.fence;
                 slot.submitted = false;
                 m_frameActive = false;
+                flushFrameFences();
                 return;
             }
             slot.submitted = true;
+            flushFrameFences();   // detrás del frame, antes del present
             slot.frame     = m_frameIndex;
             slot.queryUsed = m_gpuQueryUsed;
             m_gpuScopesSlot[m_slot].swap(m_gpuScopesFrame);
@@ -2272,6 +2282,16 @@ if (m_swapchain && m_swapchain->valid())
         }
         m_frameActive = false;
         m_backbufferUsed = false;
+        flushFrameFences();   // sin command buffer (no debería quedar ninguna)
+    }
+
+    void VKDevice::flushFrameFences()
+    {
+        // Un envío VACÍO con fence señala cuando la cola acaba todo lo enviado antes: el frame.
+        for (VkFence f : m_frameFencesPending)
+            if (vkQueueSubmit(m_graphicsQueue, 0, nullptr, f) != VK_SUCCESS)
+                HARUKA_LOGE("RHI/VK", "flushFrameFences: vkQueueSubmit fallo (la fence no saltara)");
+        m_frameFencesPending.clear();
     }
 
     // ------------------------------------------------------------------ timestamps de GPU

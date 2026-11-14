@@ -596,6 +596,9 @@ Haruka::RHI::TextureHandle TerrestrialPlanet::propWhiteTex() {
 void TerrestrialPlanet::clearGPU() {
     RHI::Device* dev = RHI::device();
     if (!dev) return;
+    m_planetWater.releaseGpu();   // el agua sigue en la CPU; vuelve a la GPU en el próximo prepare
+    m_openSea.shutdown();         // se rehace del estado arrancado en el próximo prepare
+    m_planetWater.setRelaxation({}, 1.0); m_openSeaRelax = false;
     if (RHI::valid(m_vertexBuffer)) { dev->destroy(m_vertexBuffer); m_vertexBuffer = {}; }
     if (RHI::valid(m_indexBuffer))  { dev->destroy(m_indexBuffer);  m_indexBuffer  = {}; }
     if (RHI::valid(m_baseFieldTex)) { dev->destroy(m_baseFieldTex); m_baseFieldTex = {}; }
@@ -3166,6 +3169,13 @@ bool TerrestrialPlanet::groundView(const glm::dvec3& cameraPos, double radiusM, 
 void TerrestrialPlanet::prepare(const glm::dvec3& cameraPos, const glm::dvec3& viewDir,
                                 double fovYRad, double aspect, double viewportH,
                                 const glm::dvec3& viewUp) {
+    prepare(ViewCull::make(cameraPos, viewDir, fovYRad, aspect, viewportH, viewUp));
+}
+
+void TerrestrialPlanet::prepare(const ViewCull& view) {
+    m_frameView = view;   // la vista del frame, para los recortes del dibujo (vox) de este mismo frame
+    const glm::dvec3& cameraPos = view.camPos;
+    const glm::dvec3& viewDir   = view.viewDir;
     // LA VENTANA FINA DE LAGOS. Va aqui y no en el bake porque SIGUE AL OBSERVADOR: el bake se hace
     // una vez y esto se recentra al caminar. No bloquea — lanza un hilo y recoge cuando esta.
     {
@@ -3173,10 +3183,91 @@ void TerrestrialPlanet::prepare(const glm::dvec3& cameraPos, const glm::dvec3& v
         const glm::dvec3 rel = cameraPos - m_config.position;
         if (glm::length(rel) > 1.0) updateLakeWindow(rel);
     }
+    // EL AGUA DEL PLANETA (columnas): resolución por píxeles, marea y el paso. Antes del pase de nodos,
+    // que lee sus vistas. Solo si es ella la que manda y el cuerpo tiene agua.
+    // El frame de la GPU, antes del agua: su paso puede ir en él (`PlanetWater::gpuEnabled`, fuera de
+    // cualquier render pass, como el resto de este `prepare`).
     RHI::Device* dev = RHI::device();
-    if (!dev) return;
     RHI::Context* ctx = nullptr;
-    { HARUKA_PROFILE("planet.beginFrame"); ctx = dev->beginFrame(); }
+    if (dev) { HARUKA_PROFILE("planet.beginFrame"); ctx = dev->beginFrame(); }
+    if (Water::PlanetWater::enabled() && m_hasWater) {
+        HARUKA_PROFILE("planet.agua.columnas");
+        Water::PlanetWater::Frame pf;
+        pf.planet = this; pf.planetCenter = m_config.position; pf.planetRadius = m_config.radius;
+        pf.cameraPos = cameraPos; pf.radPerPx = view.radPerPx; pf.view = &view;
+        pf.dt = m_frameDt; pf.seaLevelM = m_oceanStateCPU.seaLevelM;
+        pf.weather = m_weatherSource;
+        pf.ctx = ctx;
+        m_planetWater.update(pf);
+    }
+    // EL MAR ABIERTO (HOS) sobre las columnas: su física a goteo y la cota del frame, en el mismo frame.
+    if (Water::OpenSea::enabled() && Water::PlanetWater::enabled() && m_hasWater && ctx) {
+        HARUKA_PROFILE("planet.agua.marAbierto"); HARUKA_GPU_SCOPE("agua.marAbierto");
+        m_openSeaClock += m_frameDt;
+        Water::OpenSea::Frame sf;
+        sf.ctx = ctx; sf.time = m_openSeaClock; sf.dt = m_frameDt; sf.cameraPos = cameraPos;
+        sf.planetCenter = m_config.position; sf.planetRadius = m_config.radius;
+        sf.seaLevelM = m_oceanStateCPU.seaLevelM; sf.weather = m_weatherSource;
+        m_openSea.update(sf);
+        // H5: las columnas toman el estado del mar abierto en su frontera (el mismo agua de un solver al otro). Cada
+        // frame: el tiempo de relajación sigue a la escala del mar que hay ahora.
+        if (m_openSea.ready()) {
+            const glm::dvec3 c = m_config.position; const double R = m_config.radius;
+            m_planetWater.setRelaxation([this, c, R](const Physics::Fluid::WaterColumns::RelaxBatch& q) {
+                thread_local std::vector<Water::OpenSea::Relax> rs;   // varias teselas a la vez (ver `RelaxBatch`)
+                rs.resize((size_t)q.n);
+                m_openSea.relaxTargets(q.key, q.n, q.cell, q.dir, q.cellM, q.depthM, c, R, rs.data());
+                for (int i = 0; i < q.n; ++i) {
+                    const auto& r = rs[(size_t)i];
+                    q.out[i].w = r.w; q.out[i].eta = r.eta; q.out[i].Q = r.Q;
+                }
+            }, m_openSea.relaxTau());
+            m_openSeaRelax = true;
+            // `HARUKA_WATER_TRANSECT=<s>`: DÓNDE SE PIERDE LA OLA. Un recorrido de la cámara hacia lo hondo (el rumbo con
+            // más fondo a 2 km), fijo desde el arranque; cada <s> s, por punto, cuánto se mueven las columnas, lo que suma
+            // el mar y el mar abierto tal cual, con el fondo, la celda y lo que el mar pasa a las columnas allí.
+            static const double s_transect = [] { const char* e = std::getenv("HARUKA_WATER_TRANSECT"); return e ? std::atof(e) : 0.0; }();
+            if (s_transect > 0.0) {
+                static constexpr int kN = 16;
+                static constexpr double kDist[kN] = { 0, 25, 50, 100, 150, 200, 300, 400, 600, 800, 1200, 1600, 2400, 3200, 4800, 6400 };
+                struct Stat { double n = 0, m = 0, q = 0; void add(double v) { if (!std::isfinite(v)) return; n += 1; const double d = v - m; m += d / n; q += d * (v - m); } double std() const { return n > 1 ? std::sqrt(q / n) : 0.0; } };
+                static glm::dvec3 s_pos[kN]; static bool s_ready = false; static double s_next = 0.0; static Stat s_col[kN], s_sea[kN], s_raw[kN];
+                // Solo con la cámara ya sobre agua de celdas finas: en los primeros frames aún no está en su sitio.
+                if (!s_ready && m_planetWater.depthAt(cameraPos) > 0.0 && m_planetWater.cellSizeAt(cameraPos) < 64.0) {
+                    const glm::dvec3 up = glm::normalize(cameraPos - c);
+                    const glm::dvec3 ref = std::abs(up.y) < 0.9 ? glm::dvec3(0, 1, 0) : glm::dvec3(1, 0, 0);
+                    const glm::dvec3 t1 = glm::normalize(glm::cross(ref, up)), t2 = glm::cross(t1, up);
+                    glm::dvec3 best = t1; double deepest = 1e30;
+                    for (int a = 0; a < 16; ++a) {
+                        const double th = a * 0.39269908169872414;
+                        const glm::dvec3 d = t1 * std::cos(th) + t2 * std::sin(th);
+                        const double h = sampleHeight(glm::normalize(up * R + d * 2000.0));
+                        if (h < deepest) { deepest = h; best = d; }
+                    }
+                    for (int i = 0; i < kN; ++i) s_pos[i] = c + glm::normalize(up * R + best * kDist[i]) * R;
+                    s_ready = true; s_next = m_openSeaClock + s_transect;
+                }
+                if (s_ready) for (int i = 0; i < kN; ++i) {
+                    const double cell = m_planetWater.cellSizeAt(s_pos[i]);
+                    s_col[i].add(m_planetWater.surfaceAt(s_pos[i]));
+                    s_sea[i].add(m_openSea.elevationAt(s_pos[i], cell));
+                    s_raw[i].add(m_openSea.stateAt(s_pos[i]).eta);
+                }
+                if (s_ready && m_openSeaClock >= s_next) {
+                    s_next = m_openSeaClock + s_transect;
+                    HARUKA_LOGI("Transecto", "t %.0f s · dist m | fondo m | celda m | peso mar | relax | sd columnas | sd suma mar | sd mar abierto | |v| columnas ahora", m_openSeaClock);
+                    for (int i = 0; i < kN; ++i) {
+                        const double cell = m_planetWater.cellSizeAt(s_pos[i]), depth = m_planetWater.depthAt(s_pos[i]);
+                        const Water::OpenSea::State st = m_openSea.stateAt(s_pos[i]);
+                        HARUKA_LOGI("Transecto", "%6.0f | %7.2f | %5.1f | %.2f | %.2f | %.3f | %.3f | %.3f | %.4f", kDist[i], depth, cell,
+                                    st.valid ? Water::OpenSea::drawWeight(cell, st.lambdaP) : 0.0, m_openSea.relaxTarget(s_pos[i], cell, depth).w,
+                                    s_col[i].std(), s_sea[i].std(), s_raw[i].std(), glm::length(m_planetWater.velocityAt(s_pos[i])));
+                        s_col[i] = {}; s_sea[i] = {}; s_raw[i] = {};
+                    }
+                }
+            }
+        }
+    }
     if (!ctx) return;
 
     // ── EL CAMPO VOLUMÉTRICO: streaming, remallado y ventana de recorte ────────────────────────
@@ -3211,8 +3302,8 @@ void TerrestrialPlanet::prepare(const glm::dvec3& cameraPos, const glm::dvec3& v
         }
         m_nodeRenderer.setBaseField(m_baseFieldTex);
         m_nodeRenderer.setHeightTex(m_heightTex);   // la MISMA elevación que el clipmap y la física
-        const double radPerPx = fovYRad / std::max(viewportH, 1.0);
-        const double cone     = Terrain::nodeFrustumConeHalfAngle(fovYRad, aspect);
+        const double radPerPx = view.radPerPx;
+        const double cone     = view.coneHalf;
         { HARUKA_PROFILE("v5.prepare");
         m_nodeRenderer.prepare(ctx, cameraPos, m_config.position, m_config.radius,
                                viewDir, radPerPx, cone, m_frameDt);
@@ -4071,12 +4162,26 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
                 w.surfDepthM = m_oceanParamsValid ? m_surfDepthM : 0.0f;
                 w.surfUpM    = m_surfUpM;
                 w.surfQuadM  = m_surfQuadM;
-                w.liquidClipOn = m_liquidClip.on;
-                w.liquidOrigin = m_liquidClip.origin;
-                w.liquidAxisX  = glm::vec3(m_liquidClip.axisX);
-                w.liquidAxisZ  = glm::vec3(m_liquidClip.axisZ);
-                w.liquidSizeX  = (float)m_liquidClip.sizeX;
-                w.liquidSizeZ  = (float)m_liquidClip.sizeZ;
+                // El agua de columnas, si es ella la que manda y ya está hecha.
+                w.columns = (Water::PlanetWater::enabled() && m_planetWater.ready()) ? &m_planetWater : nullptr;
+                if (w.columns && m_openSea.ready()) {
+                    const auto sb = m_openSea.binding();
+                    w.openSeaUBO = sb.params; w.openSeaSurface = sb.surface; w.openSeaWind = sb.wind;
+                }
+                if (w.columns) {
+                    // ¿El ojo bajo el agua? Con la cota que se nada aquí (columnas + mar abierto).
+                    const double lv = m_planetWater.surfaceAt(cameraPos);
+                    if (std::isfinite(lv)) {
+                        const double sea = lv + m_openSea.elevationAt(cameraPos, m_planetWater.cellSizeAt(cameraPos));
+                        const double eyeH = glm::length(cameraPos - m_config.position) - m_config.radius;
+                        w.eyeInWater = eyeH < sea ? 1 : 0;
+                    } else w.eyeInWater = 0;
+                }
+                if (m_waterOwner.lengthX > 0.0) {
+                    w.ownerOrigin = glm::vec4(glm::vec3(m_waterOwner.origin - cameraPos), 1.0f);
+                    w.ownerX = glm::vec4(glm::vec3(m_waterOwner.axisX), (float)m_waterOwner.lengthX);
+                    w.ownerZ = glm::vec4(glm::vec3(m_waterOwner.axisZ), (float)m_waterOwner.lengthZ);
+                }
                 m_nodeRenderer.setWater(w);
             }
             // ⚠️ `prepare` (compute) YA se despachó fuera del pase — ver prepareNodePass(). Aquí solo
@@ -4086,10 +4191,11 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
             // Las paredes del campo volumétrico, TRAS el terreno: las bocas ya están recortadas y
             // la cueva se ve por el agujero. Mismo `rotVP`, misma convención relativa al ojo.
             {
-                // La dirección de vista sale de la matriz de vista (fila -Z), como en el resto del pase.
-                const glm::mat3 r = glm::mat3(view);
-                const glm::vec3 viewDir = -glm::normalize(glm::vec3(r[0][2], r[1][2], r[2][2]));
-                m_voxRenderer.draw(m_vox, rotVP, cameraPos - m_config.position, m_sunDir, viewDir);
+                // Solo si la vista guardada en `prepare` es la de ESTA cámara: si no, sin recorte (nunca
+                // con una vista vieja, que quitaría lo que se ve).
+                const ViewCull::Pyramid pyr = m_frameView.pyramid();
+                const bool sameCam = glm::length(m_frameView.camPos - glm::dvec3(cameraPos)) < 1.0;
+                m_voxRenderer.draw(m_vox, rotVP, cameraPos - m_config.position, m_sunDir, sameCam ? &pyr : nullptr);
             }
             // ⚠️ EL PICO, NO EL INSTANTE. La sabana gruesa al girar dura UN frame, y este log muestrea
             // 1 de cada 120: el valor instantaneo casi siempre sale 0 aunque el bug este vivo. Se

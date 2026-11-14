@@ -490,6 +490,14 @@ namespace Haruka::RHI::OpenGL
             b.mapped = glMapNamedBufferRange(b.id, 0, (GLsizeiptr)bytes,
                                              GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
         }
+        else if (mem == BufferMemory::Upload)
+        {
+            // La CPU escribe, la GPU copia: inmutable + mapeo de ESCRITURA persistente y coherente.
+            const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+            glNamedBufferStorage(b.id, (GLsizeiptr)bytes, data, flags);
+            b.mapped = glMapNamedBufferRange(b.id, 0, (GLsizeiptr)bytes, flags);
+            b.upload = true;
+        }
         else
         {
             const GLenum hint = (mem == BufferMemory::Static) ? GL_STATIC_DRAW : GL_DYNAMIC_DRAW;
@@ -502,6 +510,7 @@ namespace Haruka::RHI::OpenGL
     {
         const GLBuffer* b = buffer(h);
         if (!b) return;
+        if (b->upload) { if (b->mapped && data) std::memcpy((char*)b->mapped + offset, data, bytes); return; }   // inmutable: por su mapeo
         glNamedBufferSubData(b->id, (GLintptr)offset, (GLsizeiptr)bytes, data);
     }
 
@@ -878,6 +887,12 @@ namespace Haruka::RHI::OpenGL
         // ImGui_ImplOpenGL3: el ImTextureID ES el nombre de textura de GL.
         const GLTexture* t = texture(h);
         return t ? (uint64_t)t->id : 0;
+    }
+
+    void* GLDevice::mappedWrite(BufferHandle h)
+    {
+        const GLBuffer* b = buffer(h);
+        return (b && b->upload) ? b->mapped : nullptr;
     }
 
     const void* GLDevice::mappedData(BufferHandle h)

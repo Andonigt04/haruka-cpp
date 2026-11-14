@@ -13,6 +13,8 @@
 #include <functional>
 #include "Octree.h"
 #include "WorldProvider.h"   // IWorldProvider — ventana abstracta al mundo (sin GL)
+#include "Environment.h"     // IEnvironment — el mundo que ven TODOS los solvers (rígido, tela, líquido)
+#include "WindField.h"
 
 namespace Haruka { namespace Physics {
 
@@ -57,6 +59,18 @@ struct RigidBody {
         glm::dvec3 center{0.0};
         glm::dquat rotation{1.0, 0.0, 0.0, 0.0};
         glm::dvec3 halfExtents{0.5};
+        /// kg de ESTA pieza. Si TODAS las cajas la dan, la masa se reparte por pieza (densidad propia:
+        /// el motor de hierro abajo, la cubierta de fibra arriba) y el centro de masas y la inercia
+        /// salen de ahí. Si falta en alguna, se reparte por volumen como siempre. El total sigue siendo
+        /// `RigidBody::mass`.
+        double     mass = 0.0;
+        /// m³ que la pieza DESPLAZA de verdad (su material, `masa/densidad`), para la flotación por volumen.
+        /// 0 = la caja entera (una pieza maciza, o estanca como un depósito). Un bloque de hierro de 75 kg
+        /// dibujado como caja de 0,13 m³ desplaza 0,01 m³: si no, flota como el corcho.
+        double     volume = 0.0;
+        /// ¿Tiene PIEL (el agua empuja en sus caras)? No en lo que ya modela su propio componente contra
+        /// el agua: una hélice (BEM) o un timón (perfil) frenarían dos veces.
+        bool       skin = true;
     };
     std::vector<CompoundBox> compound;        // solo si shape==Compound
 
@@ -123,6 +137,42 @@ struct RigidBody {
     // terreno siga la forma REAL (no solo esfera/caja): cada vértice se prueba contra el suelo. Es el
     // primer paso de "colisión por la forma del objeto" — el modelo por-puntos de la dirección.
     std::vector<glm::dvec3> points;
+
+    // ── EL VOLUMEN QUE DESPLAZA (opt-in): flotación con PAR ──────────────────────────────────────
+    //
+    // Sin esto el agua ve el cuerpo como una ESFERA en su centro con densidad fija (`waterForceOn`): da
+    // empuje pero ningún par, así que un casco no se adriza, no escora y no cabecea. Con esto el agua
+    // empuja CADA trozo donde está, y la estabilidad (altura metacéntrica, periodo de balanceo, vuelco)
+    // sale sola de la forma. Lo construye `buildHullSegments` (Physics/HullVolume.h) desde las piezas.
+    //
+    // Un segmento es una columna vertical (eje Y LOCAL) de planta cuadrada. `spillY` es la cota LOCAL a
+    // la que el agua de fuera llega a él: +inf = estanco (madera maciza, un compartimento cerrado);
+    // la borda de un bote abierto; el fondo si tiene un boquete. Mientras el agua no la supere, ese
+    // hueco DESPLAZA agua aunque esté vacío; cuando la supera, se inunda y deja de empujar.
+    struct HullSegment {
+        glm::vec3 center{0.0f};   ///< LOCAL (mismo marco que `compound`)
+        float     halfY  = 0.0f;  ///< medio alto en Y local
+        float     side   = 0.0f;  ///< lado de la planta (m)
+        float     spillY = 0.0f;  ///< cota LOCAL de entrada del agua (+inf = estanco)
+        float     fill   = 1.0f;  ///< fracción de la columna que DESPLAZA (una chapa fina, poco)
+        /// Área (m²) de sus caras que dan AL EXTERIOR, por eje local: +x,+y,+z y −x,−y,−z. Es la que
+        /// recibe el arrastre de presión: las caras interiores no ven el agua.
+        glm::vec3 wetPos{0.0f}, wetNeg{0.0f};
+    };
+    std::vector<HullSegment> hull;
+    /// La PIEL del casco: las caras de las piezas que dan al agua de fuera, con su normal de verdad. El
+    /// agua empuja sobre ellas (presión de impacto ½·ρ·Cp·(v·n)² a lo largo de −n, y fricción ITTC
+    /// tangente). Sin piel, el arrastre va a las caras de los vóxeles, que son siempre de ejes: una proa
+    /// fina parecería una escalera de paredes de frente.
+    struct HullPanel {
+        glm::vec3 center{0.0f};   ///< LOCAL
+        glm::vec3 normal{0.0f};   ///< LOCAL, hacia el agua
+        float     area   = 0.0f;  ///< m²
+        float     extent = 0.0f;  ///< medio lado del panel (para cuánto de él está mojado)
+        uint32_t  box    = 0;     ///< de qué caja de `compound` es (la pieza que recibe el agua)
+    };
+    std::vector<HullPanel> hullPanels;
+    double hullDragCd = 1.0;      ///< Cp de impacto (1 = estancamiento de una cara de frente)
 };
 
 /** @brief Un CONTACTO entre dos cuerpos. `normal` apunta de A hacia B (dirección para separarlos).
@@ -187,7 +237,7 @@ struct StaticCone {
  *
  * Owns rigid body storage, broad-phase acceleration structure, and collision state.
  */
-class PhysicsEngine {
+class PhysicsEngine : public IEnvironment {
 public:
     /** @brief Constructs an empty physics engine. */
     PhysicsEngine();
@@ -521,14 +571,33 @@ public:
      * cuerpo). `dt` solo se usa para el amortiguado; la fuerza devuelta ya es la del instante.
      *
      * @param gravityAcc aceleración gravitatoria en el punto (m/s²) — la misma que integra el llamador.
+     * @param comWorld   centro de masas en el mundo (para el par); null = `position`.
+     * @param torqueOut  par del agua sobre el centro de masas (N·m). Solo lo hay con `body.hull`: la
+     *                   esfera empuja en su centro y no da par.
      */
-    glm::dvec3 waterForceOn(RigidBody& body, const glm::dvec3& gravityAcc, double dt);
+    glm::dvec3 waterForceOn(RigidBody& body, const glm::dvec3& gravityAcc, double dt,
+                            const glm::dvec3* comWorld = nullptr, glm::dvec3* torqueOut = nullptr);
+    /** @brief Centro de masas del cuerpo en el mundo: el que calcula Jolt de su forma y sus masas por
+     *  pieza; sin Jolt, `position + orientation·comOffset`. Lo necesita quien aplica fuerzas fuera del
+     *  centro (una hélice, un timón) para poner su par en `externalTorque`. */
+    glm::dvec3 centerOfMassWorld(const RigidBody& b) const;
+    /** @brief Densidad del agua (kg/m³) que usa la flotación por volumen. */
+    static constexpr double kWaterDensity = 1025.0;
 
     /** @brief Sets the ambient WIND velocity (m/s) used for aerodynamic drag. The
      *  atmosphere (WorldSystem) provides it; the engine applies it per active body
      *  in integrateForces (O(bodies), inherentemente localizado — sin coste global). */
     void setWind(const glm::dvec3& windVel) { m_wind = windVel; }
     
+    // ── EL ENTORNO (IEnvironment): lo que ven las telas y los líquidos, el mismo de los rígidos ──
+    glm::dvec3 gravityAt(const glm::dvec3& worldPos) const override;
+    bool groundSphereAt(const glm::dvec3& worldPos, glm::dvec3& outCenter, double& outRadius) const override;
+    bool windNear(const glm::dvec3& center, double radius) const override;
+    glm::vec3 windAt(const glm::dvec3& worldPos) const override { return m_windZones.sample(worldPos); }
+    /** @brief Las ZONAS de viento local (tormenta, hechizo): las pone el juego, las avanza `advance`
+     *  con el reloj de la simulación y las leen todos los solvers por `windAt`. */
+    WindField& windZones() { return m_windZones; }
+
     /** @brief Returns collision events from last update. */
     const std::vector<CollisionInfo>& getCollisions() const { return collisions; }
     /** @brief Replaces broad-phase octree root. */
@@ -591,6 +660,10 @@ public:
     
 
 private:
+    /// Flotación por VOLUMEN (cuerpos con `hull`): fuerza y par por segmento. Ver `waterForceOn`.
+    glm::dvec3 hullWaterForce(RigidBody& body, const glm::dvec3& gravityAcc, const glm::dvec3& com,
+                              glm::dvec3* torqueOut);
+
     std::vector<std::shared_ptr<RigidBody>> bodies;
     std::vector<StaticBox>                  staticBoxes;
     std::vector<StaticOBB>                  placedOBBs;   // objetos colocados por el jugador
@@ -610,6 +683,7 @@ private:
     // pequeños para no zarandear al jugador; afecta sobre todo a objetos sueltos.
     std::function<void(const glm::dvec3&, const glm::dvec3&, double)> m_onWaterEntry; // splash al entrar al agua
     glm::dvec3 m_wind{0.0};
+    WindField  m_windZones;        // viento LOCAL por zonas (ver windZones)
     double     m_airDamp  = 0.10;  // amortiguación del aire (1/s) hacia velocidad 0
     double     m_windCoef = 0.010; // acoplamiento cuadrático con la vel. relativa al viento
 

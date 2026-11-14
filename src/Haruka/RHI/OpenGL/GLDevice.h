@@ -14,7 +14,7 @@
 namespace Haruka::RHI::OpenGL
 {
     // --- Recursos GL internos. Un handle.id == índice+1 en la tabla correspondiente. ---
-    struct GLBuffer  { GLuint id = 0; GLenum target = GL_ARRAY_BUFFER; void* mapped = nullptr; };
+    struct GLBuffer  { GLuint id = 0; GLenum target = GL_ARRAY_BUFFER; void* mapped = nullptr; bool upload = false; };
     struct GLTexture { GLuint id = 0; GLenum target = GL_TEXTURE_2D; };
     struct GLSampler { GLuint id = 0; };
 
@@ -68,6 +68,7 @@ namespace Haruka::RHI::OpenGL
             uint32_t         nativeBuffer(BufferHandle) override;
             uint64_t         imguiTextureId(TextureHandle) override;
             const void*      mappedData(BufferHandle) override;
+            void*            mappedWrite(BufferHandle) override;
             void             updateCubemapFace(TextureHandle tex, int face, int width, int height,
                                                 Format format, const void* data) override;
 

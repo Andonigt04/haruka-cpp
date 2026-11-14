@@ -759,13 +759,22 @@ struct PhysicsEngine::JoltImpl {
         if (!shape && b->shape == RigidBody::Shape::Compound && !b->compound.empty()) {
             // Una caja por pieza. El hueco del pasillo aparece solo: es donde no hay hija.
             JPH::StaticCompoundShapeSettings cs;
+            // Masa POR PIEZA si todas la dan: cada caja con su densidad (Jolt saca de ahí el centro de
+            // masas y la inercia; `addBody` luego escala al total `mass`).
+            const bool perPiece = std::all_of(b->compound.begin(), b->compound.end(),
+                                              [](const RigidBody::CompoundBox& c) { return c.mass > 0.0; });
             for (const auto& c : b->compound) {
+                // ⚠️ El radio de esquina por defecto de Jolt es 5 cm y la caja tiene que ser al menos así
+                // de gruesa (lo aserta en debug; en release la forma sale mal). Una tabla de 5 cm o una
+                // chapa de 1 cm lo incumplían: el radio se recorta a su medio grosor.
+                const glm::dvec3 he = c.halfExtents;
+                const float rad = std::min(JPH::cDefaultConvexRadius, (float)std::min({ he.x, he.y, he.z }));
+                auto* box = new JPH::BoxShape(JPH::Vec3((float)he.x, (float)he.y, (float)he.z), rad);
+                if (perPiece) box->SetDensity((float)(c.mass / (8.0 * he.x * he.y * he.z)));
                 cs.AddShape(JPH::Vec3((float)c.center.x, (float)c.center.y, (float)c.center.z),
                             JPH::Quat((float)c.rotation.x, (float)c.rotation.y,
                                       (float)c.rotation.z, (float)c.rotation.w),
-                            new JPH::BoxShape(JPH::Vec3((float)c.halfExtents.x,
-                                                        (float)c.halfExtents.y,
-                                                        (float)c.halfExtents.z)));
+                            box);
             }
             auto res = cs.Create();
             if (res.IsValid()) shape = res.Get();
@@ -789,6 +798,10 @@ struct PhysicsEngine::JoltImpl {
             b->ignoreProps ? JLayers::MOVING_NO_PROPS : JLayers::MOVING);
         s.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
         s.mMassPropertiesOverride.mMass = (float)b->mass;
+        // ⚠️ Jolt amortigua por defecto 0,05/s lineal y angular: un freno que no es de nadie. En un casco
+        // que flota por volumen lo pone el AGUA (presión y fricción en la piel), y ese de fábrica sobraba:
+        // a un buque de 15 800 t a 4 m/s le quitaba 3,2 MN, más que todo su casco junto.
+        if (!b->hull.empty()) { s.mLinearDamping = 0.0f; s.mAngularDamping = 0.0f; }
         // Un PERSONAJE no rueda: se le permite trasladar pero no girar. Si no, la esfera acumula
         // velocidad angular y el contacto la convierte en avance → sigue deslizando aunque se le ponga
         // la velocidad lineal a cero (justo el "no tiene fricción" que se veía).
@@ -1793,14 +1806,21 @@ struct PhysicsEngine::JoltImpl {
             // que en el JUEGO REAL nada flotaba: los cuerpos dinámicos caían al fondo del mar. La
             // fórmula es la misma que usa el otro integrador (una sola función, `waterForceOn`), así
             // que los dos caminos no pueden separarse.
-            F += eng->waterForceOn(*sp, gAcc, dt);
+            // Con casco (`hull`) el agua también da PAR, sobre el centro de masas que Jolt calculó.
+            glm::dvec3 Tw(0.0);
+            if (!sp->hull.empty()) {
+                const JPH::RVec3 c = bi.GetCenterOfMassPosition(it->second);
+                const glm::dvec3 comW = origin + glm::dvec3(c.GetX(), c.GetY(), c.GetZ());
+                F += eng->waterForceOn(*sp, gAcc, dt, &comW, &Tw);
+            } else {
+                F += eng->waterForceOn(*sp, gAcc, dt);
+            }
             F += sp->externalForce;   // lo que pone el juego (un ala, un propulsor): ver RigidBody
             if (finite3(F))
                 bi.AddForce(it->second, JPH::Vec3((float)F.x, (float)F.y, (float)F.z));
-            if (finite3(sp->externalTorque) && glm::dot(sp->externalTorque, sp->externalTorque) > 0.0)
-                bi.AddTorque(it->second, JPH::Vec3((float)sp->externalTorque.x,
-                                                   (float)sp->externalTorque.y,
-                                                   (float)sp->externalTorque.z));
+            const glm::dvec3 Tsum = sp->externalTorque + Tw;
+            if (finite3(Tsum) && glm::dot(Tsum, Tsum) > 0.0)
+                bi.AddTorque(it->second, JPH::Vec3((float)Tsum.x, (float)Tsum.y, (float)Tsum.z));
         }
         // ⚠️ SUB-PASOS SEGUN EL `dt`, NO UNO FIJO. Aqui iba `1` a secas con el `dt` crudo del frame.
         //
@@ -1937,6 +1957,19 @@ void PhysicsEngine::addBody(std::shared_ptr<RigidBody> body) {
     // Los DINÁMICOS los simula Jolt; los kinemáticos los dirige el juego (posición directa).
     if (m_jolt && !body->isKinematic) m_jolt->addBody(body.get());
 #endif
+}
+
+glm::dvec3 PhysicsEngine::centerOfMassWorld(const RigidBody& b) const {
+#ifdef HARUKA_HAS_JOLT
+    if (m_jolt) {
+        auto it = m_jolt->map.find(const_cast<RigidBody*>(&b));
+        if (it != m_jolt->map.end()) {
+            const JPH::RVec3 c = m_jolt->system.GetBodyInterface().GetCenterOfMassPosition(it->second);
+            return m_jolt->origin + glm::dvec3(c.GetX(), c.GetY(), c.GetZ());
+        }
+    }
+#endif
+    return b.position + b.orientation * b.comOffset;
 }
 
 bool PhysicsEngine::setIgnoreProps(const std::string& name, bool ignore) {
@@ -2108,11 +2141,37 @@ void PhysicsEngine::advance(double frameDt) {
         m_accum -= kFixedDt;
         ++m_lastSteps;
     }
+    // Las ráfagas y la vida de las zonas van con el reloj de la SIMULACIÓN, no con el del frame.
+    if (m_lastSteps > 0) m_windZones.advance((float)(m_lastSteps * kFixedDt));
+}
+
+glm::dvec3 PhysicsEngine::gravityAt(const glm::dvec3& worldPos) const {
+    if (!m_world) return gravity;
+    return World::Planet::gravityAt(m_world->gravBodies(), worldPos);
+}
+
+bool PhysicsEngine::groundSphereAt(const glm::dvec3& worldPos, glm::dvec3& outCenter, double& outRadius) const {
+    // El MISMO suelo del que se construye el de Jolt: `terrainHeightAt` sobre el planeta activo.
+    if (!m_world || !m_world->hasActivePlanet()) return false;
+    const double h = m_world->terrainHeightAt(worldPos);
+    if (!std::isfinite(h)) return false;
+    outCenter = m_world->activePlanetCenter();
+    outRadius = m_world->activePlanetRadius() + h;
+    return true;
+}
+
+bool PhysicsEngine::windNear(const glm::dvec3& center, double radius) const {
+    for (const auto& z : m_windZones.zones)
+        if (glm::length(center - z.center) < z.radius + radius) return true;
+    return false;
 }
 
 int PhysicsEngine::lastSteps() const { return m_lastSteps; }
 
-glm::dvec3 PhysicsEngine::waterForceOn(RigidBody& body, const glm::dvec3& gravityAcc, double dt) {
+glm::dvec3 PhysicsEngine::waterForceOn(RigidBody& body, const glm::dvec3& gravityAcc, double dt,
+                                       const glm::dvec3* comWorld, glm::dvec3* torqueOut) {
+    if (torqueOut) *torqueOut = glm::dvec3(0.0);
+    if (!body.hull.empty()) return hullWaterForce(body, gravityAcc, comWorld ? *comWorld : body.position, torqueOut);
     if (!m_world || !m_world->hasActivePlanet() || body.radius <= 1e-4 || body.mass <= 1e-9) {
         body.inWater = false;
         return glm::dvec3(0.0);
@@ -2180,6 +2239,160 @@ glm::dvec3 PhysicsEngine::waterForceOn(RigidBody& body, const glm::dvec3& gravit
     // la velocidad del agua mucho mas deprisa, que es literalmente lo que hace una rompiente. Con
     // `foam = 0` queda EXACTAMENTE el arrastre de antes, asi que el mar abierto no cambia ni un bit.
     F += (vWater - body.velocity) * (kDragRate * (1.0 + 2.0 * foam) * f * body.mass);
+    return F;
+}
+
+glm::dvec3 PhysicsEngine::hullWaterForce(RigidBody& body, const glm::dvec3& gravityAcc,
+                                         const glm::dvec3& com, glm::dvec3* torqueOut) {
+    // ── FLOTACIÓN POR VOLUMEN ────────────────────────────────────────────────────────────────────
+    // Cada segmento del casco empuja donde ESTÁ con ρ·g·(lo que tiene bajo el agua), y recibe arrastre
+    // de presión en las caras que dan fuera. La suma da la fuerza Y el par: la estabilidad sale de la
+    // forma (un casco ancho se adriza, uno alto y estrecho vuelca), no de un número declarado.
+    body.inWater = false;
+    if (!m_world || !m_world->hasActivePlanet()) return glm::dvec3(0.0);
+    const glm::dvec3 center = m_world->activePlanetCenter();
+    const double     R      = m_world->activePlanetRadius();
+    const glm::dmat3 rot    = glm::mat3_cast(glm::normalize(body.orientation));
+    const glm::dvec3 ax[3]  = { rot[0], rot[1], rot[2] };   // ejes locales en el mundo
+    const glm::dvec3 upB    = glm::normalize(body.position - center);
+    // Proyección de cada eje local sobre la vertical: cuánto "alto" da medio lado en cada eje.
+    const double ux = std::abs(glm::dot(ax[0], upB)), uy = glm::dot(ax[1], upB), uz = std::abs(glm::dot(ax[2], upB));
+    const double gMag = glm::length(gravityAcc);
+    const glm::dvec3 gDir = gMag > 0.0 ? gravityAcc / gMag : -upB;
+    const double rho = kWaterDensity;
+    const double foam = glm::clamp((double)m_world->waterFoamAt(body.position), 0.0, 1.0);
+    const double rhoEff = rho * (1.0 - 0.25 * foam);   // agua blanca: aireada (ver la esfera)
+    // Eslora para el Reynolds de la fricción: la mayor dimensión de la envolvente del cuerpo.
+    const double hullLen = 2.0 * std::max({ body.halfExtents.x, body.halfExtents.y, body.halfExtents.z });
+    constexpr double kWaterNu = 1.19e-6;   // m²/s, agua de mar a 15 °C
+
+    // ── EL AGUA BAJO EL CASCO, MUESTREADA UNA VEZ ───────────────────────────────────────────────
+    // ⚠️ Una consulta de agua del juego cuesta ~18 µs (medido): la lancha hacía ~13 000 por frame
+    // (segmentos + piel + velocidades) = 237 ms. Se pregunta en una REJILLA de ~128 puntos sobre la
+    // planta del casco (en su marco) y cada segmento/panel interpola. 0,3 m de paso en la lancha, 4 m
+    // en el acorazado: las olas que mueven un casco son más largas que eso.
+    constexpr double kWaterSamples = 128.0;
+    const double gx = std::max(body.halfExtents.x, 1e-3), gz = std::max(body.halfExtents.z, 1e-3);
+    const double step = std::max(std::sqrt(4.0 * gx * gz / kWaterSamples), 0.25);
+    const int nx = std::max(2, (int)std::ceil(2.0 * gx / step) + 1), nz = std::max(2, (int)std::ceil(2.0 * gz / step) + 1);
+    const double dxs = 2.0 * gx / (nx - 1), dzs = 2.0 * gz / (nz - 1);
+    thread_local std::vector<double> gH;
+    thread_local std::vector<glm::dvec3> gV;
+    gH.resize((size_t)nx * nz); gV.resize((size_t)nx * nz);
+    for (int k = 0; k < nz; ++k)
+        for (int i = 0; i < nx; ++i) {
+            const glm::dvec3 p = body.position + rot * glm::dvec3(-gx + i * dxs, 0.0, -gz + k * dzs);
+            gH[(size_t)k * nx + i] = m_world->waterSurfaceAt(p);
+            gV[(size_t)k * nx + i] = m_world->waterVelocityAt(p);
+        }
+    // Bilineal en el marco del casco; si una esquina no tiene agua, manda la más cercana.
+    auto waterAt = [&](const glm::vec3& local, double& h, glm::dvec3& v) {
+        const double fx = glm::clamp((local.x + gx) / dxs, 0.0, nx - 1.0), fz = glm::clamp((local.z + gz) / dzs, 0.0, nz - 1.0);
+        const int i0 = std::min((int)fx, nx - 2), k0 = std::min((int)fz, nz - 2);
+        const double tx = fx - i0, tz = fz - k0;
+        const size_t a = (size_t)k0 * nx + i0, b = a + 1, c = a + nx, d = c + 1;
+        const double nw = IWorldProvider::kNoWater * 0.5;
+        if (gH[a] > nw && gH[b] > nw && gH[c] > nw && gH[d] > nw) {
+            h = (gH[a] * (1 - tx) + gH[b] * tx) * (1 - tz) + (gH[c] * (1 - tx) + gH[d] * tx) * tz;
+            v = (gV[a] * (1 - tx) + gV[b] * tx) * (1 - tz) + (gV[c] * (1 - tx) + gV[d] * tx) * tz;
+        } else {
+            const size_t n = (tz < 0.5 ? (tx < 0.5 ? a : b) : (tx < 0.5 ? c : d));
+            h = gH[n]; v = gV[n];
+        }
+    };
+
+    glm::dvec3 F(0.0), T(0.0);
+    for (const RigidBody::HullSegment& s : body.hull) {
+        const glm::dvec3 pc = body.position + rot * glm::dvec3(s.center);
+        double waterH; glm::dvec3 vWaterS;
+        waterAt(s.center, waterH, vWaterS);
+        if (!(waterH > IWorldProvider::kNoWater * 0.5)) continue;
+        const double hc = glm::length(pc - center) - R;   // cota del centro del segmento
+        // Medio alto en el MUNDO del segmento inclinado (columna de Y local + planta cuadrada).
+        const double e = std::abs(uy) * s.halfY + 0.5 * s.side * (ux + uz);
+        const double f = e > 0.0 ? glm::clamp((waterH - (hc - e)) / (2.0 * e), 0.0, 1.0) : (waterH > hc ? 1.0 : 0.0);
+        if (f <= 0.0) continue;
+        body.inWater = true;
+        // ¿Ha entrado el agua? El punto de entrada está sobre el segmento, en su columna local.
+        if (std::isfinite(s.spillY)) {
+            const glm::dvec3 spill = body.position + rot * glm::dvec3(s.center.x, s.spillY, s.center.z);
+            if (waterH > glm::length(spill - center) - R) continue;   // inundado: el agua está dentro
+        }
+        const double vol = (double)s.side * s.side * 2.0 * s.halfY * s.fill;
+        // Centroide de la parte mojada: desde el extremo de ABAJO del segmento hasta la fracción f.
+        const double sgn = uy >= 0.0 ? 1.0 : -1.0;
+        const glm::dvec3 pb = pc - ax[1] * (sgn * s.halfY * (1.0 - f));
+        glm::dvec3 Fs = -gDir * (gMag * rhoEff * vol * f);
+
+        // Lo MOJADO de cada cara: los costados, en la fracción sumergida; la cara de abajo, entera en
+        // cuanto toca; la de arriba, solo cuando el segmento está debajo del todo.
+        float wPos[3], wNeg[3];
+        for (int k = 0; k < 3; ++k) { wPos[k] = s.wetPos[k] * (float)f; wNeg[k] = s.wetNeg[k] * (float)f; }
+        const float top = f >= 0.999 ? 1.0f : 0.0f;
+        if (sgn > 0.0) { wNeg[1] = s.wetNeg[1]; wPos[1] = s.wetPos[1] * top; }
+        else           { wPos[1] = s.wetPos[1]; wNeg[1] = s.wetNeg[1] * top; }
+
+        const bool voxelDrag = body.hullPanels.empty();   // con piel, el agua empuja en la piel (abajo)
+        const glm::dvec3 vPt  = voxelDrag ? body.velocity + glm::cross(body.angularVel, pb - com) : glm::dvec3(0.0);
+        const glm::dvec3 vRel = voxelDrag ? vWaterS - vPt : glm::dvec3(0.0);   // el agua respecto al casco
+        const double sp = glm::length(vRel);
+        if (voxelDrag && sp > 1e-6) {
+            const glm::dvec3 u = vRel / sp;
+            // PRESIÓN: ½·ρ·Cd·A·|v|·v con A = las caras mojadas que el agua golpea de frente.
+            double A = 0.0;
+            for (int k = 0; k < 3; ++k) {
+                const double d = glm::dot(ax[k], u);   // el agua viaja hacia +eje: golpea la cara −eje
+                A += d > 0.0 ? (double)wNeg[k] * d : -(double)wPos[k] * d;
+            }
+            Fs += vRel * (0.5 * rhoEff * body.hullDragCd * A * sp);
+            // FRICCIÓN (ITTC-57, medida): τ = ½·ρ·Cf·|v_t|·v_t sobre cada cara mojada, con la velocidad
+            // TANGENTE a esa cara. Cf = 0,075/(log₁₀Re − 2)², Re con la eslora del casco.
+            for (int k = 0; k < 3; ++k) {
+                const double Ak = (double)wPos[k] + wNeg[k];
+                if (Ak <= 0.0) continue;
+                const glm::dvec3 vt = vRel - ax[k] * glm::dot(vRel, ax[k]);
+                const double vtl = glm::length(vt);
+                if (vtl < 1e-6) continue;
+                const double Re = std::max(vtl * hullLen / kWaterNu, 1.0e4);
+                const double lg = std::log10(Re) - 2.0;
+                Fs += vt * (0.5 * rhoEff * (0.075 / (lg * lg)) * Ak * vtl);
+            }
+        }
+        F += Fs;
+        T += glm::cross(pb - com, Fs);
+    }
+
+    // ── LA PIEL: presión de impacto y fricción sobre las caras reales de las piezas ──
+    // p = ½·ρ·Cp·(v·n)² empujando hacia DENTRO (−n) en las caras que el agua golpea (v·n < 0, con v el
+    // agua respecto al casco y n hacia fuera): una cara de frente recibe todo, una proa a 10° sin² 10°
+    // ≈ 3 %, y un fondo en V que avanza con asiento recibe empuje hacia arriba (sustentación). Más la
+    // fricción ITTC-57 con la velocidad tangente a la cara.
+    for (const RigidBody::HullPanel& pn : body.hullPanels) {
+        const glm::dvec3 pc = body.position + rot * glm::dvec3(pn.center);
+        double waterH; glm::dvec3 vWaterP;
+        waterAt(pn.center, waterH, vWaterP);
+        if (!(waterH > IWorldProvider::kNoWater * 0.5)) continue;
+        const glm::dvec3 n = rot * glm::dvec3(pn.normal);
+        const double hc = glm::length(pc - center) - R;
+        const double ev = pn.extent * std::sqrt(std::max(0.0, 1.0 - glm::dot(n, upB) * glm::dot(n, upB)));
+        const double f = ev > 1e-6 ? glm::clamp((waterH - (hc - ev)) / (2.0 * ev), 0.0, 1.0) : (waterH > hc ? 1.0 : 0.0);
+        if (f <= 0.0) continue;
+        const double A = pn.area * f;
+        const glm::dvec3 vRel = vWaterP - (body.velocity + glm::cross(body.angularVel, pc - com));
+        const double vn = glm::dot(vRel, n);
+        glm::dvec3 Fp(0.0);
+        if (vn < 0.0) Fp += -n * (0.5 * rhoEff * body.hullDragCd * vn * vn * A);
+        const glm::dvec3 vt = vRel - n * vn;
+        const double vtl = glm::length(vt);
+        if (vtl > 1e-6) {
+            const double Re = std::max(vtl * hullLen / kWaterNu, 1.0e4);
+            const double lg = std::log10(Re) - 2.0;
+            Fp += vt * (0.5 * rhoEff * (0.075 / (lg * lg)) * A * vtl);
+        }
+        F += Fp;
+        T += glm::cross(pc - com, Fp);
+    }
+    if (torqueOut) *torqueOut = T;
     return F;
 }
 

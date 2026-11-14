@@ -14,6 +14,7 @@ void XPBDSolver::step(float dt) {
     const float invH = 1.0f / h;
     const float h2 = h * h;
 
+    sampleEnvironment();
     for (auto& c : attachments) c.force = glm::vec3(0.0f);
     for (int s = 0; s < n; ++s) {
         if (preSubstep) preSubstep(*this, h);
@@ -53,6 +54,24 @@ void XPBDSolver::dampAttached(float h) {
     }
 }
 
+void XPBDSolver::sampleEnvironment() {
+    m_env = StepEnv{};
+    m_env.gravity = gravity;
+    if (!environment) return;
+    const int n = particles.count();
+    // El centro y el radio envolvente de la tela, en local (floats pequeños).
+    glm::vec3 c(0.0f);
+    for (int i = 0; i < n; ++i) c += particles.position[i];
+    c /= float(n);
+    float r2 = 0.0f;
+    for (int i = 0; i < n; ++i) { const glm::vec3 d = particles.position[i] - c; r2 = std::max(r2, glm::dot(d, d)); }
+    const glm::dvec3 cw = particles.origin + glm::dvec3(c);
+    if (!std::isfinite(cw.x + cw.y + cw.z)) return;   // una partícula rota no llega al mundo
+    m_env.gravity = glm::vec3(environment->gravityAt(cw));
+    m_env.wind    = environment->windNear(cw, std::sqrt((double)r2));
+    m_env.ground  = collideGround && environment->groundSphereAt(cw, m_env.groundCenter, m_env.groundRadius);
+}
+
 void XPBDSolver::predict(float h) {
     const int n = particles.count();
     for (int i = 0; i < n; ++i) {
@@ -60,15 +79,9 @@ void XPBDSolver::predict(float h) {
             particles.prevPosition[i] = particles.position[i];
             continue;
         }
-        glm::vec3 g = gravity;
-        if (gravityProvider) g = gravityProvider(particles.worldPos(i));
-
-        // Localized wind: zero unless this particle is inside a wind zone, so a
-        // flag only billows where wind actually blows.
-        glm::vec3 w(0.0f);
-        if (windQuery) w = windQuery(particles.worldPos(i));
-
-        glm::vec3 a = g + w;
+        glm::vec3 a = m_env.gravity;
+        // Viento LOCAL: solo se consulta por partícula si alguna zona toca la tela.
+        if (m_env.wind) a += environment->windAt(particles.worldPos(i));
         if (i < (int)externalForce.size()) a += externalForce[i] * particles.inverseMass[i];
         particles.velocity[i] += a * h;
         particles.prevPosition[i] = particles.position[i];
@@ -84,16 +97,17 @@ void XPBDSolver::solveConstraints(float h2) {
 }
 
 void XPBDSolver::collide() {
-    if (!surfaceQuery) return;
+    if (!m_env.ground) return;
     const int n = particles.count();
     for (int i = 0; i < n; ++i) {
         if (particles.inverseMass[i] == 0.0f) continue;
-        glm::dvec3 wp = particles.worldPos(i);
-        glm::dvec3 surfW, nrm;
-        if (!surfaceQuery(wp, surfW, nrm)) continue;
-
+        // En DOBLE: el centro del planeta está a 6e6 m y en float eso es medio metro.
+        const glm::dvec3 d = particles.worldPos(i) - m_env.groundCenter;
+        const double l = glm::length(d);
+        if (!(l > 1e-6)) continue;
+        const glm::dvec3 nrm = d / l;
         // Signed distance above the surface along the outward normal.
-        double sd = glm::dot(wp - surfW, nrm);
+        const double sd = l - m_env.groundRadius;
         if (sd < 0.0) {
             // Push back onto the surface (local frame).
             glm::vec3 corr = glm::vec3(nrm * (-sd));

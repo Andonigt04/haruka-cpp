@@ -48,73 +48,86 @@ constexpr glm::dvec3 kNorth{0.0, 1.0, 0.0};
 void WeatherSystem::configure(uint32_t seed) {
     if (m_configured && m_seed == seed) return;   // idempotente: reconfigurar movería las tormentas
     m_seed = seed;
-
+    // Lo fijo de cada hueco: su vida y el desfase de su reloj, para que no nazcan todas a la vez.
     for (int i = 0; i < kFronts; ++i) {
-        Front& f = m_fronts[i];
-
-        // Eje de giro y punto de partida, independientes → el frente describe un círculo máximo
-        // inclinado cualquiera. Con el eje SIEMPRE en +Y todos los frentes irían en paralelo por
-        // latitudes fijas y el planeta tendría "carriles" de tormenta.
-        f.axis  = glm::normalize(spherePoint(hashf(seed, i, 0), hashf(seed, i, 1)));
-        glm::dvec3 s = spherePoint(hashf(seed, i, 2), hashf(seed, i, 3));
-        s -= f.axis * glm::dot(f.axis, s);                       // al plano perpendicular al eje
-        const double sl = glm::length(s);
-        f.start = (sl > 1e-9) ? s / sl : glm::normalize(glm::cross(f.axis, glm::dvec3(1, 0, 0)));
-
-        // Velocidad: unos van más rápido que otros y ~1/3 van al revés → los frentes se alcanzan,
-        // se cruzan y se separan. Con todos a la misma velocidad el patrón sería rígido.
-        const double rate = 0.55 + 0.9 * (double)hashf(seed, i, 4);
-        const double sign = (hashf(seed, i, 5) < 0.35f) ? -1.0 : 1.0;
-        f.omega = sign * rate * 2.0 * glm::pi<double>() / kFrontRevolutionS;
-
-        // Tamaño y fuerza. El radio angular manda en la ESCALA: 0.25 rad sobre la Tierra son ~1600 km
-        // de radio = una borrasca de verdad; 0.72 tapa medio hemisferio (un sistema de gran escala).
-        // ⚠️ SE INTENTO ENSANCHARLOS A 0,32-0,89 rad Y SE REVIRTIO, con la medida delante. La idea era
-        // subir la cobertura media por el termino que SI varia en espacio y tiempo, en vez de por el
-        // fondo (que es plano y actua como suelo). Pero un casquete de 0,89 rad tapa el 18,5 % de la
-        // esfera y con 14 frentes no quedan huecos: `weather_fronts` bajo a **111 muestras despejadas
-        // de 9600** y algunas horas se quedaban sin una sola — el cielo permanentemente cubierto que
-        // este fichero lleva dos parrafos avisando de no hacer.
-        //
-        // O sea que los frentes NO tienen holgura para levantar la media: ya cubren casi todo lo que
-        // pueden cubrir sin cerrar el planeta. Lo que de verdad limita la cobertura de este mundo es
-        // su HUMEDAD (media 0,286 contra la terrestre, mucho mas alta), y eso se decide en el bioma,
-        // no aqui.
-        // ⚠️ Y AL REVÉS (18-10): con 0,25-0,72 rad el cielo seguía con demasiada nube (Andoni: "todavía
-        // demasiadas nubes"), y estando bajo un frente el altocúmulo y el cúmulo lo cerraban. La banda
-        // nubosa de un sistema frontal real tiene cientos a ~2 000 km; con 0,12-0,40 rad (760-2 500 km
-        // de radio) hay más cielo limpio entre frentes y siguen pasando borrascas grandes.
-        f.radius   = 0.12 + 0.28 * (double)hashf(seed, i, 6);
-        f.strength = 0.55f + 0.45f * hashf(seed, i, 7);
+        Slot& sl = m_slots[i];
+        sl.lifeS  = kFrontLifeMinS + kFrontLifeSpanS * (double)hashf(seed, i, 8);
+        sl.phaseS = sl.lifeS * (double)hashf(seed, i, 9);
     }
     m_configured = true;
+    refreshLive();
 }
 
-glm::dvec3 WeatherSystem::frontCenter(int i) const {
-    return frontCenterAt(i, m_time);
+WeatherSystem::Front WeatherSystem::liveFront(int i, double time, double leadS) const {
+    const Slot& sl = m_slots[i];
+    const double tau = time * m_timeScale + sl.phaseS;          // reloj de clima del hueco
+    const double gen = std::floor(tau / sl.lifeS);
+    const double age = tau - gen * sl.lifeS;
+    // Cada generación, otra borrasca: la seed mezclada con el número de generación.
+    const uint32_t g  = (uint32_t)(int64_t)gen;
+    const uint32_t gs = m_seed ^ (g * 0x9E3779B9u + 0x7F4A7C15u);
+
+    Front f;
+    // Eje de giro y punto, independientes → el frente describe un círculo máximo inclinado cualquiera.
+    // Con el eje SIEMPRE en +Y todos irían en paralelo por latitudes fijas: "carriles" de tormenta.
+    f.axis = glm::normalize(spherePoint(hashf(gs, i, 0), hashf(gs, i, 1)));
+    glm::dvec3 st = spherePoint(hashf(gs, i, 2), hashf(gs, i, 3));
+    st -= f.axis * glm::dot(f.axis, st);                         // al plano perpendicular al eje
+    const double sl2 = glm::length(st);
+    st = (sl2 > 1e-9) ? st / sl2 : glm::normalize(glm::cross(f.axis, glm::dvec3(1, 0, 0)));
+
+    // Velocidad: unas más rápidas que otras y ~1/3 al revés → se alcanzan, se cruzan y se separan.
+    const double rate = 0.55 + 0.9 * (double)hashf(gs, i, 4);
+    const double sign = (hashf(gs, i, 5) < 0.35f) ? -1.0 : 1.0;
+    f.omega = sign * rate * 2.0 * glm::pi<double>() / kFrontRevolutionS;
+
+    // Tamaño y fuerza. ⚠️ Los radios 0,12-0,40 rad (760-2 500 km) son los del 18-10 (Andoni: "todavía demasiadas
+    // nubes" con 0,25-0,72; y 0,32-0,89 cerraba el planeta: `weather_fronts` bajó a 111 despejadas de 9600).
+    f.radius   = 0.12 + 0.28 * (double)hashf(gs, i, 6);
+    f.strength = 0.55f + 0.45f * hashf(gs, i, 7);
+
+    // La vida: crece, viaja, se deshace. El punto sembrado es el centro a MEDIA vida.
+    const double u = age / sl.lifeS;
+    const double r = kFrontRampFrac;
+    f.strength *= (float)(glm::smoothstep(0.0, r, u) * glm::smoothstep(0.0, r, 1.0 - u));
+    f.center = rotateAround(st, f.axis, f.omega * (age - 0.5 * sl.lifeS + leadS));
+    return f;
 }
-glm::dvec3 WeatherSystem::frontCenterAt(int i, double time) const {
-    const Front& f = m_fronts[i];
-    return rotateAround(f.start, f.axis, f.omega * time * m_timeScale);
+
+void WeatherSystem::refreshLive() {
+    if (!m_configured) return;
+    for (int i = 0; i < kFronts; ++i) {
+        m_live[0][i] = liveFront(i, m_time);
+        m_live[1][i] = liveFront(i, m_time, +kCirrusLeadS);
+        m_live[2][i] = liveFront(i, m_time, -kMidLagS);
+        m_cosOut[i]  = std::cos(m_live[0][i].radius) - 1e-9;
+    }
 }
 
 float WeatherSystem::cloudCoverAt(const glm::dvec3& dir, float humidity) const {
-    return cloudCoverAtTime(dir, humidity, m_time);
+    if (!m_configured) return 0.0f;
+    return coverWith(glm::normalize(dir), humidity, m_live[0]);
 }
 
-/// La misma cobertura con el reloj DESPLAZADO: el vapor en altura son los frentes adelantados
-/// (`kCirrusLeadS`) y atrasados (`kMidLagS`). Antes se copiaba el sistema entero para mover el
-/// reloj; por muestra eso son dos copias de 14 frentes y no hace falta.
+/// La cobertura en OTRO instante (los frentes de ese instante, calculados aquí). El vapor en altura
+/// de `sampleAt` no pasa por aquí: usa los frentes adelantados/atrasados de la MISMA borrasca, que se
+/// calculan al mover el reloj (`refreshLive`).
 float WeatherSystem::cloudCoverAtTime(const glm::dvec3& dir, float humidity, double time) const {
     if (!m_configured) return 0.0f;
-    const glm::dvec3 d = glm::normalize(dir);
+    if (time == m_time) return coverWith(glm::normalize(dir), humidity, m_live[0]);
+    Front fr[kFronts];
+    for (int i = 0; i < kFronts; ++i) fr[i] = liveFront(i, time);
+    return coverWith(glm::normalize(dir), humidity, fr);
+}
 
+float WeatherSystem::coverWith(const glm::dvec3& d, float humidity, const Front* fr) const {
     // Cobertura = lo que aportan los frentes que tapan el punto. Se suma en vez de tomar el máximo
     // para que dos frentes solapados den cielo REALMENTE cerrado (el clamp final lo acota).
     float cover = 0.0f;
     for (int i = 0; i < kFronts; ++i) {
-        const Front& f = m_fronts[i];
-        const double cosang = glm::clamp(glm::dot(d, frontCenterAt(i, time)), -1.0, 1.0);
+        const Front& f = fr[i];
+        if (f.strength <= 0.0f) continue;
+        const double cosang = glm::clamp(glm::dot(d, f.center), -1.0, 1.0);
         const double ang    = std::acos(cosang);
         if (ang >= f.radius) continue;
         // Perfil suave del casquete: 1 en el núcleo → 0 en el borde. `t·t·(3−2t)` = smoothstep.
@@ -318,30 +331,71 @@ WeatherSample WeatherSystem::sampleAt(const glm::dvec3& dir, float tempC, float 
     // temperatura (−40 / −10 °C), a la cota que toque en esta columna (ver `aloftFractionAt`).
     {
         const float bg = kFairWeatherCover * w.humidity;
-        w.column.vaporHigh = glm::clamp((cloudCoverAtTime(d, w.humidity, m_time + kCirrusLeadS / m_timeScale) - bg) / std::max(1.0f - bg, 0.05f), 0.0f, 1.0f);
-        w.column.vaporMid  = kFrontMidVaporShare * glm::clamp((cloudCoverAtTime(d, w.humidity, m_time - kMidLagS / m_timeScale) - bg) / std::max(1.0f - bg, 0.05f), 0.0f, 1.0f);
+        w.column.vaporHigh = glm::clamp((coverWith(d, w.humidity, m_live[1]) - bg) / std::max(1.0f - bg, 0.05f), 0.0f, 1.0f);
+        w.column.vaporMid  = kFrontMidVaporShare * glm::clamp((coverWith(d, w.humidity, m_live[2]) - bg) / std::max(1.0f - bg, 0.05f), 0.0f, 1.0f);
     }
 
+    const glm::dvec3 wind = windAt(d);
+    // La lluvia arrecia con el viento (la borrasca sopla y descarga a la vez): +30 % como techo.
+    const double speed = glm::length(wind);
+    w.precip = glm::clamp(w.precip * (float)(1.0 + 0.02 * glm::min(speed, 15.0)), 0.0f, 1.0f);
+    w.wind   = glm::vec3(wind);
+    return w;
+}
+
+glm::dvec3 WeatherSystem::windAt(const glm::dvec3& dir) const {
+    glm::dvec3 out;
+    windAtMany(&dir, 1, &out);
+    return out;
+}
+
+void WeatherSystem::windAtMany(const glm::dvec3* dirs, int n, glm::dvec3* out) const {
+    // Lo que solo depende del reloj, una vez.
+    // `cosOut`: por debajo de este coseno el punto está FUERA del frente seguro (con margen frente al redondeo de
+    // `acos`, que es lo que decide de verdad): sin `acos` para los que no tocan, mismo resultado.
+    // (Los frentes de ahora y sus `cosOut` ya están: se calculan al mover el reloj, `refreshLive`.)
+    const float gust = 0.75f + 0.5f * h01((uint32_t)(m_time * 0.35) * 2654435761u + m_seed);
+    for (int k = 0; k < n; ++k) out[k] = windAtWith(dirs[k], m_live[0], m_cosOut, gust);
+}
+
+glm::dvec3 WeatherSystem::windAtWith(const glm::dvec3& dir, const Front* fr, const double* cosOut, float gust) const {
+    const glm::dvec3 d = glm::normalize(dir);
     // ── VIENTO ──────────────────────────────────────────────────────────────────────────────────
+    // Solo el viento (sin la columna de aire): lo piden también las columnas del agua, celda a celda.
     // Marco tangente local (este/norte) para poder hablar de vientos zonales como en la Tierra.
     glm::dvec3 east = glm::cross(kNorth, d);
     const double el = glm::length(east);
     east = (el > 1e-6) ? east / el : glm::dvec3(1, 0, 0);       // en el polo el "este" degenera
     const glm::dvec3 north = glm::cross(d, east);
 
-    // (1) Circulación de fondo por bandas de latitud: alisios cerca del ecuador, poniente en
-    //     latitudes medias. `sin(2.6·lat)` cambia de signo hacia los 35° → las dos bandas.
-    const double lat   = std::asin(glm::clamp(glm::dot(d, kNorth), -1.0, 1.0));
-    const double zonal = -5.5 * std::sin(2.6 * lat) * std::cos(lat);
-    glm::dvec3 wind = east * zonal;
+    // (1) CIRCULACIÓN GENERAL (las tres células, como en la Tierra), igual en los dos hemisferios:
+    //       0-30°  alisios del ESTE que van hacia el ecuador (Hadley),
+    //      30-60°  PONIENTE que va hacia el polo (Ferrel), el más fuerte,
+    //      60-90°  levante polar, flojo.
+    //     Calmas en el ecuador, a 30° y a 60°, donde cambia la célula.
+    //
+    //     ⚠️ ERA `−5,5·sin(2,6·lat)·cos(lat)`, con dos errores (medido en `weather_wind_climate`):
+    //     (a) es IMPAR en la latitud, así que en el hemisferio sur los alisios soplaban del OESTE;
+    //     (b) `2,6·lat` solo llega a 180° a los 69°, así que el poniente no existía: levante de ecuador
+    //     a casi el polo. El viento medio del planeta salía 3,4 m/s (la Tierra, ~7) y el mar, liso.
+    const double lat  = std::asin(glm::clamp(glm::dot(d, kNorth), -1.0, 1.0));
+    const double alat = std::abs(lat);
+    const double s6 = std::sin(6.0 * alat), s2 = std::sin(2.0 * lat), sl = std::sin(lat);
+    const double polar = 1.0 - 0.5 * sl * sl * sl * sl;   // las células polares son más flojas
+    const double zonal = -s6 * (6.0 + 4.0 * s2 * s2) * polar;                          // + = poniente
+    const double merid = -2.0 * s6 * (lat >= 0.0 ? 1.0 : -1.0) * polar;               // + = hacia el norte
+    glm::dvec3 wind = east * zonal + north * merid;
 
     // (2) Cada frente arrastra el aire EN SU DIRECCIÓN DE AVANCE, con el peso de cuánto tapa. Así el
     //     viento gira cuando la tormenta pasa por encima, que es lo que se nota al jugar: primero
     //     cambia el viento, luego llega la nube. La velocidad del frente en el punto es ω × r.
     for (int i = 0; i < kFronts; ++i) {
-        const Front& f = m_fronts[i];
-        const glm::dvec3 c = frontCenter(i);
-        const double ang = std::acos(glm::clamp(glm::dot(d, c), -1.0, 1.0));
+        const Front& f = fr[i];
+        if (f.strength <= 0.0f) continue;
+        const glm::dvec3& c = f.center;
+        const double cd = glm::clamp(glm::dot(d, c), -1.0, 1.0);
+        if (cd < cosOut[i]) continue;
+        const double ang = std::acos(cd);
         if (ang >= f.radius) continue;
         const double t = 1.0 - ang / f.radius;
         const double wgt = f.strength * t * t * (3.0 - 2.0 * t);
@@ -349,14 +403,24 @@ WeatherSample WeatherSystem::sampleAt(const glm::dvec3& dir, float tempC, float 
         const double al = glm::length(adv);
         if (al < 1e-9) continue;
         // ⚠️ ERA `f.omega * 6371000.0 * 0.35` = la velocidad de AVANCE del frente, que son km/s
-        // porque el frente cruza el planeta en media hora. Ver `kFrontWindMS` en la cabecera: se
+        // porque el frente cruzaba el planeta en media hora (hasta 04-11). Ver `kFrontWindMS` en la cabecera: se
         // conserva el SIGNO de ω (los frentes retrógrados soplan al revés) y el peso, no su módulo.
         const double sign = (f.omega < 0.0) ? -1.0 : 1.0;
         wind += (adv / al) * (sign * (double)kFrontWindMS) * wgt;
+        // LA BORRASCA GIRA: el aire da vueltas alrededor de su centro (baja presión), ciclónico — contra
+        // las agujas del reloj en el hemisferio norte, a favor en el sur —, más fuerte a media distancia
+        // del centro y nulo en el ojo y en el borde. Sin esto el viento de un frente solo empujaba en
+        // la dirección de avance y el planeta tenía la mitad de viento que la Tierra (medido en
+        // `weather_wind_climate`): son las borrascas las que levantan el mar fuerte.
+        glm::dvec3 rot = glm::cross(c, d);
+        const double rl = glm::length(rot);
+        if (rl > 1e-9) {
+            const double hemi = glm::dot(c, kNorth) >= 0.0 ? 1.0 : -1.0;
+            wind += (rot / rl) * (hemi * (double)kCycloneWindMS * f.strength * 4.0 * t * (1.0 - t));
+        }
     }
 
     // (3) Racha: variación lenta y determinista (nada de rand()). ±25 % sobre el vector.
-    const float gust = 0.75f + 0.5f * h01((uint32_t)(m_time * 0.35) * 2654435761u + m_seed);
     wind *= (double)gust;
 
     // (4) TECHO. Aunque cada sumando esté acotado, 14 frentes solapados podrían apilarse; y este
@@ -366,12 +430,7 @@ WeatherSample WeatherSystem::sampleAt(const glm::dvec3& dir, float tempC, float 
         const double sp = glm::length(wind);
         if (sp > (double)kMaxWindMS) wind *= (double)kMaxWindMS / sp;
     }
-
-    // La lluvia arrecia con el viento (la borrasca sopla y descarga a la vez): +30 % como techo.
-    const double speed = glm::length(wind);
-    w.precip = glm::clamp(w.precip * (float)(1.0 + 0.02 * glm::min(speed, 15.0)), 0.0f, 1.0f);
-    w.wind   = glm::vec3(wind);
-    return w;
+    return wind;
 }
 
 // ════════════════════════════════════════════════════════════════════════════════════════════════

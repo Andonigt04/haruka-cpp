@@ -121,10 +121,9 @@ void testShellScatterGpu()
     if (!inited) { if (valid(fieldTex)) g_dev->destroy(fieldTex); return; }
 
     ShellScatter::Frame f;
-    f.camPos = cam; f.planetC = pc; f.planetR = R;
+    f.view = ViewCull::make(cam, glm::dvec3(fwd), glm::radians(60.0), (double)w / (double)h, (double)h, glm::dvec3(vUp));
+    f.planetC = pc; f.planetR = R;
     f.rot = glm::angleAxis(0.37, glm::normalize(glm::dvec3(1.0, 2.0, 3.0)));   // como la deja el viento
-    f.viewDir = glm::vec3(fwd); f.viewUp = glm::vec3(vUp);
-    f.tanHalfV = (float)std::tan(glm::radians(30.0)); f.aspect = (float)w / (float)h; f.heightPx = h;
     f.field = fieldTex; f.fieldPrev = fieldTex; f.blend = 1.0f;
     f.shellLoM = 1500.0; f.shellHiM = 2700.0 * 1.2;
 

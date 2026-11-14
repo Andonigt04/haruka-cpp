@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <vector>
 #include <glm/glm.hpp>
+#include "Haruka/Physics/Fluid/AirOnWater.h"
 
 #include "Haruka/RHI/RHIResources.h"
 
@@ -30,9 +31,26 @@ public:
         float dx = 0.05f;                 ///< lado de celda (m)
         float dt = 0.005f;                ///< paso (s)
         float gravity = 9.81f;
-        int   perCell = 8;                ///< partículas por celda al sembrar (2×2×2)
-        float densityGain = 0.0f;         ///< expansión de lo sobre-comprimido, fracción por paso (con
-                                          ///< cuentas por celda infla el agua quieta: 0,05 → +20 % en 2 s)
+        int   perCell = 8;                ///< partículas por celda al sembrar: 8 (2×2×2) o 27 (3×3×3)
+        /// Corrección de la DERIVA DE VOLUMEN (el agua se comprime despacio sin ella): como divergencia
+        /// objetivo (fracción del exceso por paso, con `densityBand` de banda muerta), y/o por POSICIÓN
+        /// (`densityPos`: desplazamiento = densityPos·dx²·∇exceso, sin dar velocidad). Ver `P_DIV`/`P_G2P`.
+        float densityGain = 0.0f, densityBand = 0.03f, densityPos = 0.0f;   // medido: por posición apagaba la ola
+        /// θ mínimo del fluido fantasma (fracción de celda hasta la superficie, de la cota de la columna).
+        /// 1 = superficie de PRIMER ORDEN (la presión del aire en el centro de la celda de aire): estable
+        /// aunque la ola rompa. < 1 es sub-celda, pero con olas que rompen la cota de la columna deja de
+        /// ser la superficie y un mar de partida EXPLOTABA (×4–×10 en 2000 pasos con 0,1–0,5, medido).
+        /// Hasta tener una superficie de verdad (campo de distancia), las olas pequeñas se resuelven con
+        /// celdas más finas, no con esto.
+        float surfaceThetaMin = 0.1f;
+        /// De qué sale la SUPERFICIE (tipo de celda, θ, cota): del campo suave de densidad (umbral 0,5)
+        /// o de la distancia de Zhu y Bridson (con bultos si hay pocas partículas: medido, 0,19 m de
+        /// "Hs" en un mar en calma con la partícula más alta a 0,015 m).
+        bool  surfaceFromDensity = true;
+        /// Proporción de FLIP mezclada con APIC (0 = APIC puro, que difumina un poco cada paso). Medido en
+        /// el banco (ola lineal, celdas de 20 cm): pérdida por periodo 7,8 % con 0 · 3,3 % con 0,9 · 2,2 %
+        /// con 0,97; con celdas de 10 cm y 0,97, FLIP mete ruido (calma a 0,14 m/s) y pierde un 9 %.
+        float flip = 0.9f;
         float sor = 1.7f;                 ///< ω del Gauss-Seidel rojo-negro
         int   pressureIters = 60;
         /// Pared móvil en x: x(t) = stroke/2·(1 + tanh((t − t0)/tau)). stroke 0 = pared quieta en 0.
@@ -40,7 +58,11 @@ public:
         /// Cota del lecho por columna (nx·nz, índice k·nx + i), en m desde el fondo del parche.
         std::vector<float> bed;
         float fillLevel = 0.5f;           ///< se siembra líquido entre el lecho y esta cota
+        /// Cota de llenado POR COLUMNA (nx·nz, k·nx + i); vacío = `fillLevel` en todas. Es el estado
+        /// INICIAL del agua (un test lo usa para soltar una superficie no plana), no una fuerza.
+        std::vector<float> fill;
         bool  periodicZ = false;          ///< través periódico (tanque de prueba) o con paredes
+        bool  periodicX = false;          ///< también a lo largo: un AZULEJO de mar abierto que se repite
         /// Esponja de los bordes ABIERTOS (x siempre; z si no es periódico): el agua de fuera está en
         /// reposo y lo que llega se frena en vez de rebotar contra la pared del parche. 0 = sin esponja.
         float spongeWidth = 0.0f, spongeRate = 0.0f;
@@ -63,17 +85,50 @@ public:
     /// Lo que empuja el agua desde fuera, por frame (antes de `step`). `windAccel`: aceleración de
     /// la capa de superficie (m/s², x y z locales) = esfuerzo del viento / (ρ agua · dx).
     void setForcing(const glm::vec2& windAccel, const std::vector<Sphere>& spheres);
+    /// EL VIENTO COMO PRESIÓN DEL AIRE sobre la superficie (lo que levanta olas): `windMS` en x y z
+    /// locales; `sheltering` = s de Jeffreys (ver `AirOnWater::kShelter`); `phillips` = amplitud de las ráfagas en ρa·u*².
+    void setWind(const glm::vec2& windMS, float sheltering = (float)AirOnWater::kShelter, float phillips = (float)AirOnWater::kPhillips);
+
+    /// EL AGUA DE FUERA por el borde abierto: `source` (p. ej. el azulejo de mar, periódico en x y z)
+    /// manda su velocidad en una franja de `width` m junto a los bordes no periódicos. Marco: un punto de aquí cae en la fuente en xz_f = R(θ)·xz/scale + offset,
+    /// y_f = y/scale + yOffset; la velocidad vuelve girada y ×√scale (Froude). `nullptr` la quita.
+    /// La fuente tiene que dar su paso ANTES que éste en cada frame.
+    /// La franja usa el perfil de Jacobsen (0 dentro, 1 en el borde); el agua que falta entra por el
+    /// borde hasta la cota de la fuente y la que sale se retira (BORDE ABIERTO).
+    struct Inflow { float width = 0.0f, angle = 0.0f, scale = 1.0f, yOffset = 0.0f; glm::vec2 offset{ 0.0f }; };
+    void setInflow(const ApicFluid* source, const Inflow& in);
+    /// LA MISMA ENTRADA, pero desde un nivel PROMEDIADO EN LA VERTICAL (`WaterColumns`, el mar): una cota y una velocidad
+    /// por columna de ESTE líquido. Nada de olas aquí: si la fuente trae una, entra; lo que haga después es de este solver.
+    /// `width` = ancho de la franja (m). `width` ≤ 0 la quita.
+    void setInflowColumns(float width);
+    /// Cada frame, antes de `step` (nx·nz, índice k·nx + i). `eta`: cota de la superficie en m desde el fondo del parche
+    /// (por debajo del lecho = seco). `vel`: (u, vertical EN LA SUPERFICIE, w).
+    void updateInflowColumns(const std::vector<float>& eta, const std::vector<glm::vec3>& vel);
+    RHI::BufferHandle faces() const { return m_faces; }
+
+    /// ASIENTA el agua recién sembrada: `steps` pasos con amortiguación global fuerte, sin viento ni
+    /// cuerpos, y el reloj vuelve a 0. Sin esto, el reparto con jitter de la siembra se reacomoda y ese
+    /// movimiento sigue dando vueltas en un dominio sin pérdidas (un azulejo): ~2 cm de "Hs" en calma.
+    /// Lo graba en frames propios (como `readParticles`).
+    void settle(int steps = 200);
 
     /// Graba `steps` pasos en `ctx` (fuera de un render pass). Cada paso son ~10 + 2·iteraciones
     /// dispatches: quien llama reparte los pasos entre frames (`dispatchesPerStep`).
     void step(RHI::Context* ctx, int steps = 1);
-    int  dispatchesPerStep() const { return 9 + 2 * m_cfg.pressureIters; }
+    int  dispatchesPerStep() const { return 19 + 2 * m_cfg.pressureIters; }
 
     /// Campo de DENSIDAD en los nodos (≈ 1 dentro, 0 fuera) para dibujar la superficie: nodos
     /// `fieldDims()` (x más rápido, z periódico), separados `dx`. Fuera del paso: se llama al dibujar.
     void buildField(RHI::Context* ctx);
     RHI::BufferHandle field() const { return m_field; }
-    glm::ivec3 fieldDims() const { return { m_cfg.nx + 1, m_cfg.ny + 1, m_cfg.nz + (m_cfg.periodicZ ? 0 : 1) }; }
+    glm::ivec3 fieldDims() const { return { m_cfg.nx + (m_cfg.periodicX ? 0 : 1), m_cfg.ny + 1, m_cfg.nz + (m_cfg.periodicZ ? 0 : 1) }; }
+    /// Cota de la superficie por columna (nx·nz floats, índice k·nx + i, m desde el fondo del parche):
+    /// lo que la física de cuerpos y los tests leen del agua.
+    RHI::BufferHandle surface() const { return m_surface; }
+    bool readSurface(std::vector<float>& eta);
+    /// Para el BANCO DE VERIFICACIÓN: las caras de velocidad (u | v | w, tras la proyección) y los tipos
+    /// de celda (0 aire · 1 líquido · 2 sólido). Con eso la CPU mide la divergencia que dejó la presión.
+    bool readGrid(std::vector<float>& faces, std::vector<uint32_t>& cellTypes);
 
     /// Copia las partículas a la CPU (dos frames: copia + espera). Para tests y muestreo.
     bool readParticles(std::vector<ParticleState>& out);
@@ -94,11 +149,19 @@ private:
     void bindAll(RHI::Context* ctx);
     void uploadParams();
 
-    // Un UBO por pase (0..11) + el segundo color de la presión (12).
-    static constexpr int kPassUbos = 13;
-    RHI::BufferHandle m_params{}, m_passUbo[kPassUbos]{}, m_particles{}, m_accum{}, m_faces{}, m_count{},
-                      m_type{}, m_pressure{}, m_rhs{}, m_bed{}, m_state{}, m_nodeAcc{}, m_field{}, m_solids{};
+    // Un UBO por pase (0..18) + el segundo color de la presión + la segunda capa de la extrapolación.
+    static constexpr int kPassUbos = 21;
+    RHI::BufferHandle m_params{}, m_passUbo[kPassUbos]{}, m_particles{}, m_accum{}, m_faces{},
+                      m_count{} /* [cuentas | tipo] */, m_pressure{} /* [presión | lado derecho | φ] */,
+                      m_bed{}, m_state{}, m_nodeAcc{}, m_field{}, m_solids{}, m_surface{}, m_free{}, m_sdfAcc{};
+    int m_seeded = 0;             ///< partículas vivas al sembrar (el resto del buffer son huecos libres)
     glm::vec2 m_wind{ 0.0f };
+    glm::vec4 m_air{ 0.0f };
+    float m_dampAll = 0.0f;
+    const ApicFluid* m_inSrc = nullptr;
+    RHI::BufferHandle m_inColVel{}, m_inColSurf{};   ///< la fuente de columnas (`setInflowColumns`)
+    float m_inColWidth = 0.0f;
+    Inflow m_in;
     int m_numSpheres = 0;
 };
 

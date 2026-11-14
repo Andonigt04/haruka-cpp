@@ -1019,6 +1019,13 @@ void testGrassBurstDraw()
     BufferHandle burstBuf = g_dev->createBuffer(BufferUsage::Storage, sizeof(bursts), bursts, BufferMemory::Dynamic);
     const uint32_t stateWord = 0u;
     BufferHandle stateBuf = g_dev->createBuffer(BufferUsage::Storage, sizeof(stateWord), &stateWord, BufferMemory::Dynamic);
+    // El suelo dibujado (bindings 4 y 5): el shader lee `uStamp[brote]` SIEMPRE. Sin atarlos hereda lo
+    // que dejó el test anterior y `uSnap[stamp.x]` lee fuera (page fault en Vulkan tras ColumnsGpuStep).
+    // Sello con un frame que no es el de `flags.w` (0): la mata se queda en el plano del brote.
+    const uint32_t stamps[4] = { 0u, 0xFFFFFFFFu, 0u, 0xFFFFFFFFu };
+    BufferHandle stampBuf = g_dev->createBuffer(BufferUsage::Storage, sizeof(stamps), stamps, BufferMemory::Dynamic);
+    const float snap[4] = {};
+    BufferHandle snapBuf = g_dev->createBuffer(BufferUsage::Storage, sizeof(snap), snap, BufferMemory::Dynamic);
     struct Cmd { uint32_t indexCount, instanceCount, firstIndex; int32_t vertexOffset; uint32_t firstInstance; };
     const Cmd cmd{ 3u, 1u, 0u, 0, 1u };   // SOLO el brote 1
     BufferHandle cmdBuf = g_dev->createBuffer(BufferUsage::Indirect, sizeof(cmd), &cmd, BufferMemory::Dynamic);
@@ -1048,6 +1055,8 @@ void testGrassBurstDraw()
             for (int i = 0; i < 5; ++i) c->bindTexture((uint32_t)i, t[i]);
             c->bindStorageBuffer(2, burstBuf);
             c->bindStorageBuffer(3, stateBuf);
+            c->bindStorageBuffer(4, stampBuf);
+            c->bindStorageBuffer(5, snapBuf);
             c->bindVertexBuffer(vb, 0);
             c->bindIndexBuffer(ib);
             c->drawIndexedIndirect(cmdBuf, 1, (uint32_t)sizeof(Cmd), 0);
@@ -1074,6 +1083,6 @@ void testGrassBurstDraw()
     CHECK(left == 0, "el brote 0 NO se dibuja: el shader lee el brote del firstInstance, no otro");
 
     if (valid(pipe)) g_dev->destroy(pipe);
-    for (BufferHandle b : { pfUbo, ppUbo, vb, ib, burstBuf, stateBuf, cmdBuf }) g_dev->destroy(b);
+    for (BufferHandle b : { pfUbo, ppUbo, vb, ib, burstBuf, stateBuf, stampBuf, snapBuf, cmdBuf }) g_dev->destroy(b);
     for (auto& x : t) g_dev->destroy(x);
 }

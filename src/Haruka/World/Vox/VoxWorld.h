@@ -340,6 +340,16 @@ namespace Haruka::World::Vox {
         /// Esfera (lo que hace el pico del jugador).
         int stroke(const glm::dvec3& worldPos, float radiusM, bool remove) { Brush b; b.shape = Brush::Shape::Sphere; b.radiusM = radiusM; b.op = remove ? Brush::Op::Remove : Brush::Op::Add; return stroke(worldPos, b); }
 
+        /** @brief DÓNDE ha cambiado el suelo: cada trazo (también cráter, deshacer y rehacer) deja aquí
+         *  su centro (relativo al centro del planeta) y su alcance. Es la ÚNICA fuente de "se ha
+         *  tocado el suelo aquí" para quien guarde una copia del lecho (el agua de columnas): da igual
+         *  si el trazo vino del jugador, de la red o de una explosión. Lo leen por número de serie. */
+        struct GroundEdit { glm::dvec3 pos{0.0}; double reachM = 0.0; uint64_t seq = 0; };
+        /// Los cambios con `seq > since` (los más viejos se olvidan: se guardan `kGroundEditKeep`), y
+        /// el último número en `latest`. Si se han perdido algunos, `lost` = true.
+        void groundEditsSince(uint64_t since, std::vector<GroundEdit>& out, uint64_t* latest, bool* lost = nullptr) const;
+        static constexpr size_t kGroundEditKeep = 256;
+
         /** @brief Deshace el último trazo de ESTA sesión (los cargados de fichero no se deshacen):
          *  se quita de todos los chunks que tocó, que se rehornean y reaplican lo que queda. El
          *  campo vuelve BIT A BIT a como estaba (`test_vox_brush`). @return false si no hay nada. */
@@ -444,6 +454,9 @@ namespace Haruka::World::Vox {
         struct HistoryEntry { glm::dvec3 worldPos; Brush brush; bool remove; bool designer; uint64_t seq; std::vector<VoxKey> keys; };
         std::vector<HistoryEntry> m_history, m_redo;
         uint64_t m_seq = 0;
+        std::vector<GroundEdit> m_groundEdits;   ///< anillo de los últimos `kGroundEditKeep` (ver groundEditsSince)
+        uint64_t m_groundEditSeq = 0;
+        void noteGroundEditNoLock(const glm::dvec3& worldPos, const Brush& b);
         void rebakeNoLock(VoxChunk& c, const VoxKey& key);
 
         // ⚠️ LO LEE LA FÍSICA DESDE SUS HILOS (los anillos de colisión se muestrean en workers) y lo

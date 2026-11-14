@@ -80,6 +80,9 @@ namespace Haruka::RHI
              *  El mapeo es PERSISTENTE: se hace al crear y vive hasta destroy(). Leerlo solo es
              *  válido tras esperar la fence del trabajo que lo escribió. */
             virtual const void*        mappedData(BufferHandle) = 0;
+            /** @brief Puntero mapeado para ESCRIBIR de un buffer BufferMemory::Upload (nullptr en el resto).
+             *  Persistente y sin esperas: no reescribir lo que una copia aún en vuelo lee. */
+            virtual void*              mappedWrite(BufferHandle) { return nullptr; }
             virtual TextureHandle      createTexture(const TextureDesc&) = 0;
             virtual SamplerHandle      createSampler(const SamplerDesc&) = 0;
             virtual PipelineHandle     createPipeline(const PipelineDesc&) = 0;

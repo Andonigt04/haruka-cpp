@@ -40,6 +40,9 @@
 #include "Haruka/Renderer/VoxRenderer.h"
 #include "Haruka/World/WeatherSystem.h"
 #include "Haruka/World/Water/WaterFill.h"          // WaterWindowResult: el relleno FINO de una ventana
+#include "Haruka/World/Water/PlanetWater.h"        // el agua del planeta en columnas (render + colisión)
+#include "Haruka/World/Water/OpenSea.h"            // el mar de viento de agua honda (HOS, bandas)
+#include "Haruka/World/ViewCull.h"                // la vista del frame: un solo recorte para todos
 #include <future>
 #include <mutex>
 #include "Haruka/Tools/ProcGraph/ProcGraph.h"
@@ -202,6 +205,8 @@ public:
     void prepare(const glm::dvec3& cameraPos, const glm::dvec3& viewDir = glm::dvec3(0,0,-1),
                  double fovYRad = 0.7854, double aspect = 1.777, double viewportH = 1080.0,
                  const glm::dvec3& viewUp = glm::dvec3(0.0));
+    /// Lo mismo con la vista del frame ya hecha (`ViewCull`, la de TODOS los recortes).
+    void prepare(const ViewCull& view);
 
     void render(const glm::dvec3& cameraPos, const glm::mat4& proj, const glm::mat4& view);
 
@@ -365,15 +370,12 @@ public:
     /// Camino preferente: los elementos son la fuente de verdad del plano orbital.
     void setOrbit(int parent, const OrbitElements& el);
     void setWeatherTime(double t) { m_weather.setTime(t); }
+    /// El clima que manda (el de `PlanetarySystem`: nubes, estado del mar): su viento empuja el agua de
+    /// columnas. ⚠️ `m_weather` de aquí es OTRO (duplicado, ver unified-physics); no se usa para el agua.
+    void setWeatherSource(const WeatherSystem* w) { m_weatherSource = w; }
     /** @brief VISTA DE EDICIÓN (IDE): sin la lámina de agua (mar y lagos no se dibujan; el campo
      *  y la física no cambian). */
     void setWaterVisible(bool on) { m_waterVisible = on; }
-    /// El parche del líquido 3D (lo pone `World/Water/LiquidPatch` cada frame): ahí el agua del
-    /// pase de nodos no se dibuja. `on = false` lo quita.
-    void setLiquidClip(bool on, const glm::dvec3& origin, const glm::dvec3& axisX, const glm::dvec3& axisZ,
-                       double sizeX, double sizeZ) {
-        m_liquidClip = { on, origin, axisX, axisZ, sizeX, sizeZ };
-    }
     /** @brief Vista de depuración del terreno (`terrain_node.frag`): 15 = cota sobre el nivel del
      *  mar (tinte + isolíneas + costa). −1 = la del entorno (`HARUKA_TERRAIN_V5_DEBUG`). */
     void setTerrainDebugView(int v) { m_nodeRenderer.setDebugViewOverride(v); m_editDebugView = v; }
@@ -448,8 +450,6 @@ private:
      */
     float m_seaLevelOffsetM = 0.0f;
     bool  m_waterVisible = true;   ///< ver setWaterVisible
-    struct LiquidClip { bool on = false; glm::dvec3 origin{ 0.0 }, axisX{ 1, 0, 0 }, axisZ{ 0, 0, 1 }; double sizeX = 0.0, sizeZ = 0.0; };
-    LiquidClip m_liquidClip;       ///< ver setLiquidClip
 
     /** @brief Ancho de la biome map horneada (2:1, alto = ancho/2). */
     int m_mapRes = 512;
@@ -792,6 +792,8 @@ private:
     // ventana de recorte para que el suelo no se dibuje sobre una boca.
     Vox::VoxWorld     m_vox;
     Renderer::VoxRenderer  m_voxRenderer;
+    ViewCull               m_frameView;   ///< la vista del frame (de `prepare`), para recortar al dibujar
+    const WeatherSystem*   m_weatherSource = nullptr;   ///< el clima de VERDAD (el de `PlanetarySystem`), para el agua
     std::string          m_voxEditsDir;      ///< carpeta de la PARTIDA para los trazos (vacía = no persiste)
     std::string          m_voxDesignerDir;   ///< carpeta del MUNDO para los trazos del editor
     std::vector<Vox::CaveDef>   m_sceneCaves;
@@ -811,6 +813,15 @@ public:
     bool groundView(const glm::dvec3& cameraPos, double radiusM, GroundView& out) const;
     Vox::VoxWorld&       vox()       { return m_vox; }
     const Vox::VoxWorld& vox() const { return m_vox; }
+    /// EL AGUA del cuerpo en columnas: dónde hay, cuánta y cómo corre (ver `PlanetWater.h`).
+    const Water::PlanetWater& planetWater() const { return m_planetWater; }
+    Water::PlanetWater&       planetWater()       { return m_planetWater; }
+    /// EL MAR ABIERTO sobre las columnas (ver `OpenSea.h`): lo dibuja el pase de agua y lo suma la colisión.
+    const Water::OpenSea& openSea() const { return m_openSea; }
+    /// La zona del agua que manda otro fluido (`PlanetarySystem::setWaterOwner`): el pase de agua no dibuja dentro.
+    struct WaterOwnerRect { glm::dvec3 origin{ 0.0 }, axisX{ 0.0 }, axisZ{ 0.0 }; double lengthX = 0.0, lengthZ = 0.0; };
+    void setWaterOwnerRect(const WaterOwnerRect& r) { m_waterOwner = r; }
+    WaterOwnerRect m_waterOwner;
     const Renderer::VoxRenderer& voxRenderer() const { return m_voxRenderer; }
     /// Dónde guarda la partida los trazos. Sin esto, lo picado se pierde al salir (se avisa una vez).
     void setVoxEditsDir(const std::string& dir) { m_voxEditsDir = dir; if (m_vox.configured()) m_vox.setSaveDir(dir); }
@@ -897,6 +908,13 @@ private:
     static Haruka::RHI::PipelineHandle s_pipeline;
     static Haruka::RHI::BufferHandle s_ubo;
     static bool s_shadersReady;
+
+    /// ⚠️ EL ÚLTIMO MIEMBRO, a propósito: se destruye el PRIMERO. Sus tareas en el pool muestrean el
+    /// lecho con `this`, y su destructor las espera antes de que se vaya nada de lo que leen.
+    Water::PlanetWater m_planetWater;
+    Water::OpenSea     m_openSea;
+    double             m_openSeaClock = 0.0;   ///< su reloj (s de juego desde que empezó)
+    bool               m_openSeaRelax = false; ///< ¿las columnas ya toman su estado en la frontera? (H5)
 };
 
 }} // namespace Haruka::World

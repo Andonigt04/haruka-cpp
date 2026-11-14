@@ -32,6 +32,7 @@ namespace Haruka::RHI::Vulkan
         // escribir la del frame N+1 no toca la que la GPU aún lee del N.
         bool           versioned = false;
         bool           readback  = false;   ///< BufferMemory::Readback: leer exige esperar a la GPU
+        bool           upload    = false;   ///< BufferMemory::Upload: la CPU escribe su mapeo, nunca se versiona
         bool           indirect  = false;   ///< lo escribe la GPU (contadores): nunca se versiona
         VkBuffer       vbuf[2]   = {};
         VkDeviceMemory vmem[2]   = {};
@@ -128,6 +129,7 @@ namespace Haruka::RHI::Vulkan
             uint32_t         nativeBuffer(BufferHandle) override;
             uint64_t         imguiTextureId(TextureHandle) override;
             const void*      mappedData(BufferHandle) override;
+            void*            mappedWrite(BufferHandle) override;
             void             updateCubemapFace(TextureHandle tex, int face, int width, int height,
                                                 Format format, const void* data) override;
 
@@ -364,6 +366,11 @@ namespace Haruka::RHI::Vulkan
             VkSemaphore renderFinishedFor(uint32_t image);
             VkFence                    m_frameFence = VK_NULL_HANDLE;
             bool                       m_frameActive = false;
+            /// Fences pedidas (`signalFence`) MIENTRAS se graba el frame: su command buffer aún no se ha
+            /// enviado, así que una fence enviada al momento saltaría ANTES que lo grabado. Se envían
+            /// en `endFrame`, justo detrás del frame (`flushFrameFences`).
+            std::vector<VkFence>       m_frameFencesPending;
+            void                       flushFrameFences();
             bool                       m_backbufferUsed = false;
             uint32_t                   m_currentImage = 0;
             /// Última imagen del swapchain PRESENTADA, y por tanto la única cuyo contenido está

@@ -65,7 +65,7 @@ public:
         Core::Camera*                   camera  = nullptr;
         World::Planet::PlanetarySystem* planets = nullptr;
         glm::vec3 windVec{0.0f};   ///< el viento del mundo (m/s, superficie)
-        int viewW = 0, viewH = 0;  ///< el framebuffer que se dibuja
+        World::ViewCull view;      ///< LA vista del frame (`Application::frameView()`)
     };
     /// Gira la retícula con el viento y siembra (compute: FUERA de cualquier render pass).
     void prepareClumps(RHI::Context* ctx, const ClumpFrame& f);

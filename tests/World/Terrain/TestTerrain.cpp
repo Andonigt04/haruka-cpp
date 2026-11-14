@@ -746,12 +746,14 @@ void test_weather_fronts() {
     CHECK(diff / 200.0f > 0.05f, "otra seed = otro clima (frentes en otro sitio)");
 
     float minC = 1e9f, maxC = -1e9f;
+    // Los frentes van a su velocidad real (04-11: 6,6-17 m/s, una borrasca tarda días en pasar): la ventana
+    // es de 20 días (antes 1 h, cuando un frente daba la vuelta al planeta en media hora).
     for (int ti = 0; ti < 120; ++ti) {
-        W.setTime(ti * 30.0);
+        W.setTime(ti * (20.0 * 86400.0 / 120.0));
         const float c2 = W.cloudCoverAt(probe, 0.6f);
         minC = std::min(minC, c2); maxC = std::max(maxC, c2);
     }
-    std::printf("    sobre un punto fijo en 1 h: cobertura %.2f → %.2f\n", minC, maxC);
+    std::printf("    sobre un punto fijo en 20 dias: cobertura %.2f → %.2f\n", minC, maxC);
     CHECK(maxC - minC > 0.25f, "los frentes PASAN: sobre un punto fijo el cielo cambia con el tiempo");
 }
 

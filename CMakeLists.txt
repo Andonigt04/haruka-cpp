@@ -57,6 +57,31 @@ set(PHYSICS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Octree.cpp")
 if(HARUKA_MOD_PHYSICS)
     list(APPEND PHYSICS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/PhysicsEngine.cpp")
 endif()
+# El AGUA EN COLUMNAS del planeta (el nivel grueso del líquido) también: la lleva el servidor. Usa la
+# esfera de cubo del terreno, que por eso vive aquí (y no en el motor ni en simbase: una sola copia).
+list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/WaterColumns\\.cpp$")
+list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/HosOcean\\.cpp$")
+list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/FineSea\\.cpp$")
+list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/SeaLadder\\.cpp$")
+list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/SpectralWaves\\.cpp$")
+list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/SpectralOcean\\.cpp$")
+list(FILTER ENGINE_SOURCES EXCLUDE REGEX "World/Terrain/CubeSphere\\.cpp$")
+list(APPEND PHYSICS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/World/Terrain/CubeSphere.cpp")
+if(HARUKA_MOD_FLUIDS)
+    list(APPEND PHYSICS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/WaterColumns.cpp"
+                                "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/HosOcean.cpp"
+                                "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/FineSea.cpp"
+                                "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/SeaLadder.cpp"
+                                "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/SpectralWaves.cpp"
+                                "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/SpectralOcean.cpp")
+endif()
+# Las TELAS (XPBD) también son física: misma librería, mismo entorno (`Physics/Environment.h`) que
+# los rígidos, y el servidor puede simularlas sin GL.
+list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/XPBD/.*\\.cpp$")
+if(HARUKA_MOD_SOFTBODY)
+    list(APPEND PHYSICS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/XPBD/XPBDSolver.cpp"
+                                "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/XPBD/Softbody.cpp")
+endif()
 add_library(HarukaPhysics STATIC ${PHYSICS_SOURCES})
 target_include_directories(HarukaPhysics PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src" "${GLM_INCLUDE_DIR}")
@@ -74,7 +99,6 @@ set_target_properties(HarukaConstruction PROPERTIES POSITION_INDEPENDENT_CODE ON
 
 # Per-module source patterns to exclude when the module is OFF.
 if(NOT HARUKA_MOD_SOFTBODY)
-    list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/XPBD/.*\\.cpp$")
     list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Renderer/SoftbodyRenderer\\.cpp$")
 endif()
 if(NOT HARUKA_MOD_FLUIDS)
@@ -102,15 +126,14 @@ list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Network/DefaultRules\\.cpp$")
 # suelo. Mismas fuentes que usa el engine, aquí en una lib GL-free reusable por el .so de reglas.
 add_library(haruka_simbase STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/World/Planet/PlanetGeology.cpp"
-    # El cubo↔esfera, que el servidor necesita para hablar de direcciones en la misma retícula que
-    # el cliente.
+    # (El cubo↔esfera, que el servidor necesita para hablar de direcciones en la misma retícula que
+    #  el cliente, viene ahora con HarukaPhysics, que simbase enlaza.)
     #
     # ⚠️ Aquí estaba también `reference_surface.cpp`, con el argumento de que el servidor debía
     # evaluar EL MISMO suelo que pisa el cliente. Buen argumento, implementación vacía: su `cornerM`
     # devolvía 0.0, así que lo que compartían era un cero. Retirada; el problema que describía ese
     # comentario SIGUE ABIERTO —el DGS valida contra el nivel del mar— y el arreglo real es que el
     # servidor reproduzca el bake de altura, no una clase que devuelve constantes.
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/World/Terrain/CubeSphere.cpp"
     # EL CLIMA (frentes deterministas). GL-free y aquí, no solo en el motor, por el mismo motivo
     # que la superficie de referencia: el servidor tiene que poder ver LA MISMA tormenta que el
     # cliente para validarla. Es una funcion pura de (seed, tiempo, direccion) → replicarla solo
