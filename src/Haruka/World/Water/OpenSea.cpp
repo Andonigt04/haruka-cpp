@@ -18,6 +18,8 @@
 #include "Haruka/Physics/Fluid/AirOnWater.h"
 #include "Haruka/Physics/Fluid/HosOcean.h"
 #include "Haruka/Physics/Fluid/SeaLadder.h"
+#include "Haruka/Physics/Fluid/SwellForcing.h"
+#include "Haruka/World/Water/PlanetSwell.h"
 #include "Haruka/RHI/RHIContext.h"
 #include "Haruka/RHI/RHIDevice.h"
 #include "Haruka/Renderer/GpuHosOcean.h"
@@ -56,7 +58,10 @@ std::string stateFile() {
 }
 }
 
-struct OpenSea::LadderPending { bool state = false, wind = false; std::vector<std::complex<double>> eh, ph; double ts = 0.0; glm::dvec2 U{ 0.0 }; };
+struct OpenSea::LadderPending {
+    bool state = false, wind = false; std::vector<std::complex<double>> eh, ph; double ts = 0.0; glm::dvec2 U{ 0.0 };
+    std::vector<float> swellE;   ///< el oleaje que llega (marco del trozo): con él, el trabajo rehace las tasas del mar de fondo
+};
 
 struct OpenSea::Band {
     std::unique_ptr<Renderer::GpuHosOcean> gpu;
@@ -86,6 +91,10 @@ struct OpenSea::Band {
     struct Snap { double time = 0.0; std::vector<SnapLvl> lv; };
     Snap snap, snapJob;
     uint64_t rateVer = ~0ull;   ///< las tasas del espejo que ya tiene la GPU (`pushRates`)
+    /// Las tasas del MAR DE FONDO (`SwellForcing`, del espejo, en el trabajo) y si son nuevas para la GPU.
+    std::vector<double> swA, swB;
+    bool swNew = false;
+    Physics::Fluid::SwellForcingStats swStats;
     std::array<Physics::Fluid::HosOcean::Fft2, OpenSea::kLevels> fft{};   ///< la de la malla de dibujo de cada nivel
     std::future<void> job;
     bool pendState = false, pendWind = false;
@@ -100,7 +109,8 @@ OpenSea::OpenSea() = default;
 OpenSea::~OpenSea() { shutdown(); }
 
 bool OpenSea::enabled() {
-    static const bool on = [] { const char* e = std::getenv("HARUKA_WATER_HOS"); return e && e[0] == '1'; }();
+    // Encendido por defecto desde el 14-11 (ver PlanetWater::enabled); `HARUKA_WATER_HOS=0` lo apaga para comparar.
+    static const bool on = [] { const char* e = std::getenv("HARUKA_WATER_HOS"); return !(e && e[0] == '0'); }();
     return on;
 }
 bool OpenSea::oneState() {
@@ -249,6 +259,7 @@ void OpenSea::rebuildBand(Band& B, Physics::Fluid::HosOcean& h, bool newDomain) 
     B.h = 1.9 / h.maxOmega();
     B.np = B.gpu->paddedN();
     B.rateVer = ~0ull;   // la banda nueva no lleva las tasas: se vuelven a dar (`pushRates`)
+    B.swA.clear(); B.swB.clear(); B.swNew = true;   // las del mar de fondo eran de otros k: fuera hasta el próximo cálculo
     // El largo de onda del pico, del espectro.
     {
         const auto sp = h.spectrum();
@@ -381,6 +392,8 @@ void OpenSea::update(const Frame& f) {
     }
     m_ctx = f.ctx;
     m_center = f.planetCenter;
+    m_now = f.time;
+    updateSwell(f);
     {   // Recentrar cuando el punto de la superficie bajo la cámara se aleja del ancla.
         const glm::dvec3 below = f.planetCenter + glm::normalize(f.cameraPos - f.planetCenter) * f.planetRadius;
         if (glm::length(below - m_anchor) > kReanchorM) reanchor(f);
@@ -396,6 +409,7 @@ void OpenSea::update(const Frame& f) {
     for (int b = 0; b < kBands; ++b) {
         Band& B = *m_band[b];
         Renderer::GpuHosOcean& g = *B.gpu;
+        g.refreshRates();
         const double t = f.time + B.clock;               // la hora del mar que toca ver ahora
         const bool behind = g.time() < t - kCatchUpS;    // la física va por detrás (al llegar, o tras una pausa)
         // EL ESTADO DE VUELTA: para el espejo de la escalera (cada `kMirrorS`; en el pasado, cada `kReplayStateS` de
@@ -442,8 +456,8 @@ void OpenSea::update(const Frame& f) {
         } else {
             if (!m_live) {   // AL DÍA: se dibuja, y a la malla del juego (afinar es exacto; `resizeBand` mira la validez)
                 m_live = true;
-                HARUKA_LOGI("MarAbierto", "el mar esta al dia: %.1f h de su pasado en %.1f s de juego (malla %d, trozo %.0f m, viento %.1f m/s)",
-                            (g.time() - B.stateSeaT0) / 3600.0, m_replayWall, g.n(), B.L, B.U);
+                HARUKA_LOGI("MarAbierto", "el mar esta al dia: %.1f h de su pasado en %.1f s de juego (%.1f h saltadas por no caber; malla %d, trozo %.0f m, viento %.1f m/s)",
+                            (g.time() - B.stateSeaT0) / 3600.0, m_replayWall, m_replayCutS / 3600.0, g.n(), B.L, B.U);
                 if (g.n() != m_nLive) B.resizeTo = m_nLive;
             }
             driveWind(B, Uc);
@@ -509,6 +523,11 @@ void OpenSea::update(const Frame& f) {
                     UcL, B0.U, B0.L, B0.gpu->n(), B0.lambdaP,
                     m_lastAvgMs, m_budgetMs, std::sqrt(s2 / 64.0), mx, ladderLevels(0), m_ladderMs,
                     B0.gpu->bandRatesOn() ? "tasas al grueso" : "sin tasas al grueso");
+        if (m_swell)
+            HARUKA_LOGI("MarAbierto", "mar de fondo: %s · Hs %.2f m, T %.1f s, ola de %.0f m, hacia %.0f° desde el este · en el trozo: "
+                        "cabe Hs %.2f, el estado tiene %.2f · %d olas con tasa (espejo N %d, GPU N %d)",
+                        m_swell->ready() ? "listo" : "arrancando", m_swellHs, m_swellTp, m_swellLp, m_swellDirDeg,
+                        m_swellTargetHs, m_swellStateHs, m_swellForced, B0.mirror ? B0.mirror->n() : 0, B0.gpu->n());
     }
 }
 
@@ -524,6 +543,23 @@ void OpenSea::lodLoop(const Frame& f) {
     if (!m_live) {
         // PONIÉNDOSE AL DÍA (ver `kReplayHours`): cuántos subpasos por frame, por el presupuesto de la carga.
         m_replaySub = std::clamp((int)std::lround(m_replaySub * kReplayBudgetMs / std::max(avg, 1e-3)), 4, 512);
+        // ¿CABE lo que falta en lo que queda de carga? (ver `kReplayWallS`). Ritmo = mar avanzado en la ventana.
+        Band& B = *m_band[0];
+        const double seaNow = B.gpu->time();
+        if (m_replaySeaT0 >= 0.0 && seaNow > m_replaySeaT0) {
+            const double rate = (seaNow - m_replaySeaT0) / kLodWindowS;            // s de mar por s de juego
+            const double left = (f.time + B.clock) - seaNow;                         // lo que falta
+            const double wallLeft = std::max(kReplayWallS - m_replayWall, kLodWindowS);
+            if (left > rate * wallLeft * 1.05) {
+                const double cut = left - rate * wallLeft;
+                for (int b = 0; b < kBands; ++b) m_band[b]->clock -= cut;           // la hora del mundo salta `cut`
+                m_replayCutS += cut;
+                HARUKA_LOGI("MarAbierto", "el pasado no cabe en %.0f s de carga: a %.0f s de mar por segundo, se saltan %.1f h "
+                            "del medio (quedan %.1f h; trozo %.0f m, viento %.1f m/s)",
+                            kReplayWallS, rate, cut / 3600.0, (left - cut) / 3600.0, B.L, B.U);
+            }
+        }
+        m_replaySeaT0 = seaNow;
         return;
     }
     if (f.time - m_lastResize < kLodCooldownS) return;
@@ -562,7 +598,22 @@ void OpenSea::resizeBand(Band& B, std::vector<std::complex<double>>& eh, std::ve
     h.setWind(B.windDir * B.U, Physics::Fluid::AirOnWater::kShelter, Physics::Fluid::AirOnWater::kPhillips);
     while (h.n() > n) h.coarsen();
     while (h.n() < n) h.refine();
-    if (twice) h.doubleDomain();
+    if (twice) {
+        h.doubleDomain();
+        // Los modos nuevos (el campo de L es periódico en 2L) son CERO exacto: una tasa no los mueve. La semilla de un
+        // mar que nunca es un espejo, para que el mar de fondo (o el viento) los pueda levantar.
+        Physics::Fluid::seedQuietModes(h, 1e-6, 0x5EA5EEDull ^ (uint64_t)std::lround(h.length()));
+    }
+    // EL MAR DE FONDO QUE YA HABÍA LLEGADO (ver `initSwellModes`): cada vez que la banda se rehace (al doblarse para
+    // que quepa, o la primera vez que el oleaje está listo), las olas con menos energía que la que llega la toman.
+    if (m_swell && m_swell->ready() && !m_swellE.empty() && m_swellHs > kSwellMinHs) {
+        const int put = Physics::Fluid::initSwellModes(m_swell->grid(), m_swellE.data(), h, 0x5E11ull ^ (uint64_t)m_frameNo);
+        double var = 0.0;
+        for (size_t c = 1; c < h.etaHat().size(); ++c) var += std::norm(h.etaHat()[c]);
+        if (put) HARUKA_LOGI("MarAbierto", "mar de fondo en el estado: %d olas puestas a lo que llega (trozo %.0f m, Hs ahora %.2f m)",
+                             put, h.length(), 4.0 * std::sqrt(var));
+        m_swellKicked = true;
+    }
     // LA VALIDEZ: ninguna malla con k_máx·Hs > kKhLimit (la serie de orden 3 diverge en la escala de la malla:
     // medido, revienta). Afinar un mar grande hasta la malla del juego puede pasarse: se queda en la que vale.
     {
@@ -606,26 +657,92 @@ void OpenSea::driveLadder(Band& B, int b, double t) {
     pend->state = B.pendState; pend->wind = B.pendWind;
     pend->eh = std::move(B.pendEh); pend->ph = std::move(B.pendPh); pend->ts = B.pendTs; pend->U = B.pendU;
     B.pendState = B.pendWind = false; B.pendEh.clear(); B.pendPh.clear();
+    if (!m_swellE.empty() && m_now - m_swellT >= kSwellEveryS) { pend->swellE = m_swellE; m_swellT = m_now; }
     B.job = Core::Jobs::jobs().submit(Core::Jobs::Priority::Background,
                                       [this, &B, b, target, pend] { ladderJob(B, b, target, *pend); });
 }
 
 void OpenSea::pushRates(Band& B) {
-    // F4b: lo que el nivel 0 dejó en el espejo (su banda y sus tasas, `FineSea::exchange`) al grueso de la GPU, solo si
-    // cambió. Con otra malla en la GPU que en el espejo (justo tras el lazo de ms), sin banda: si no, el grueso
-    // apagaría sus fuentes ahí sin recibir las de la escalera.
+    // F4b: lo que el nivel 0 dejó en el espejo (su banda y sus tasas, `FineSea::exchange`) al grueso de la GPU, y las
+    // del MAR DE FONDO (`SwellForcing`), solo si cambió algo. Las dos van en las MISMAS tasas por ola: donde la
+    // escalera da una (su banda, lo corto), manda ella; en el resto, el mar de fondo. Con otra malla en la GPU que en
+    // el espejo (justo tras el lazo de ms), ninguna: si no, el grueso apagaría sus fuentes sin recibir las de fuera.
     const auto& m = *B.mirror;
-    if (m.bandRatesVersion() == B.rateVer) return;
+    const bool ladderNew = m.bandRatesVersion() != B.rateVer;
+    if (!ladderNew && !B.swNew) return;
     B.rateVer = m.bandRatesVersion();
+    B.swNew = false;
     auto& g = *B.gpu;
-    if (m.n() == g.n() && m.bandRatesA().size() == (size_t)g.n() * g.n()) {
-        double lo, hi;
-        m.foreignBand(lo, hi);
-        g.setBandRates(m.bandRatesA(), m.bandRatesB());
-        g.setForeignBand(lo, hi);
-    } else {
-        g.setForeignBand(0.0, 0.0);
-        g.setBandRates({}, {});
+    const size_t NN = (size_t)g.n() * g.n();
+    if (m.n() != g.n()) { g.setForeignBand(0.0, 0.0); g.setBandRates({}, {}); return; }
+    std::vector<double> ra, rb;
+    double lo = 0.0, hi = 0.0;
+    if (m.bandRatesA().size() == NN) { ra = m.bandRatesA(); rb = m.bandRatesB(); m.foreignBand(lo, hi); }
+    if (B.swA.size() == NN) {
+        if (ra.empty()) { ra.assign(NN, 0.0); rb.assign(NN, 0.0); }
+        for (size_t c = 0; c < NN; ++c) {
+            if (ra[c] == 0.0) ra[c] = B.swA[c];
+            if (rb[c] == 0.0) rb[c] = B.swB[c];
+        }
+    }
+    if (ra.empty()) { g.setForeignBand(0.0, 0.0); g.setBandRates({}, {}); return; }
+    g.setBandRates(ra, rb);
+    g.setForeignBand(lo, hi);
+}
+
+void OpenSea::updateSwell(const Frame& f) {
+    // EL OLEAJE DEL PLANETA: arranca (días de pasado, de fondo) con el lecho del planeta como océano, y se mantiene al
+    // día con el reloj del CLIMA (el del mundo; el del mar es otro).
+    if (!f.bed || !f.weather) return;
+    if (!m_swell) {
+        m_swell = std::make_unique<PlanetSwell>();
+        PlanetSwell::Config c;
+        c.radius = f.planetRadius;
+        m_swell->init(c, PlanetSwell::oceanFromBed(f.bed));
+        m_swell->setParallel([](size_t n, const std::function<void(size_t)>& fn) {
+            Core::Jobs::jobs().parallelFor(0, n, fn, Core::Jobs::Priority::Background);
+        });
+    }
+    m_swell->update(*f.weather, f.weather->time());
+    if (!m_swell->ready() || !m_live || !m_band[0]) return;
+    if (f.time - m_swellT < kSwellEveryS && !m_swellE.empty()) return;
+    // El espectro que llega a la cámara, del marco del planeta (θ desde el ESTE) al del trozo: el este y el norte de
+    // aquí, llevados al trozo como el viento (`cameraWind`). Si el norte no queda a +90° del este, el trozo es de la
+    // otra mano y el espectro va en espejo.
+    const glm::dvec3 up = glm::normalize(f.cameraPos - f.planetCenter);
+    glm::dvec3 east = glm::cross(glm::dvec3(0, 1, 0), up);
+    east = glm::length(east) > 1e-9 ? glm::normalize(east) : m_t1;
+    const glm::dvec3 north = glm::cross(up, east);
+    auto toPatch = [&](const glm::dvec3& v) {
+        const glm::dvec2 a(glm::dot(v, m_t1), glm::dot(v, m_t2));
+        return glm::dvec2(m_rotC * a.x - m_rotS * a.y, m_rotS * a.x + m_rotC * a.y);
+    };
+    const glm::dvec2 ep = toPatch(east), np = toPatch(north);
+    const double ae = std::atan2(ep.y, ep.x);
+    const bool mirror = (ep.x * np.y - ep.y * np.x) < 0.0;
+    std::vector<float> Ew;
+    if (!m_swell->spectrumAt(up, Ew)) return;
+    const auto& grid = m_swell->grid();
+    m_swellE.assign(Ew.size(), 0.0f);
+    Physics::Fluid::rotateSpectrum(grid, Ew.data(), mirror ? ae : -ae, m_swellE.data(), mirror ? -1 : 1);
+    const auto st = m_swell->statsAt(up);
+    m_swellHs = st.Hs; m_swellTp = st.fp > 0.0 ? 1.0 / st.fp : 0.0; m_swellDirDeg = st.meanDir * 180.0 / kPi;
+    m_swellLp = Physics::Fluid::spectrumPeakWavelength(grid, m_swellE.data());
+    m_swellTargetHs = m_band[0]->swStats.targetHs; m_swellStateHs = m_band[0]->swStats.stateHs;
+    m_swellForced = m_band[0]->swStats.forced;
+    // La primera vez que hay oleaje y el trozo ya le vale: un rehecho de la banda con su misma malla, para ponerlo.
+    if (!m_swellKicked && m_swellHs > kSwellMinHs && !m_band[0]->doubling && !m_band[0]->resizeTo &&
+        m_band[0]->L >= kSwellHoldWaves * m_swellLp) {
+        m_band[0]->resizeTo = m_band[0]->gpu->n();
+        m_swellKicked = true;
+    }
+    // QUE QUEPA: el trozo se dobla (exacto, como cuando el mar crece) hasta tener `kSwellHoldWaves` olas de pico.
+    Band& B = *m_band[0];
+    if (m_swellHs > kSwellMinHs && m_swellLp > 0.0 && B.L < kSwellHoldWaves * m_swellLp && B.L * 2.0 <= kSwellMaxL &&
+        !B.doubling && !B.resizeTo) {
+        B.doubling = true;
+        HARUKA_LOGI("MarAbierto", "mar de fondo Hs %.2f m, ola de %.0f m (T %.1f s): el trozo de %.0f m se dobla para que quepa",
+                    m_swellHs, m_swellLp, m_swellTp, B.L);
     }
 }
 
@@ -659,6 +776,12 @@ void OpenSea::ladderJob(Band& B, int b, double target, const LadderPending& pend
         if (target - m.time() > 4.0 * kLadderDt) m.carryLinear(target - m.time() - kLadderDt, kc);
         while (target - m.time() > 1e-6) lad.step(std::min(kLadderDt, target - m.time()), carry);
     } else if (target > m.time()) m.carryLinear(target - m.time(), 0.0);   // sin niveles: solo la hora
+    // EL MAR DE FONDO: las tasas que llevan las olas del espejo (= el estado de la GPU, a la hora de la escalera) a la
+    // energía que trae el oleaje. Aquí, en el trabajo: es quien puede leer el espejo (y no se paga en el frame).
+    if (!pend.swellE.empty() && m_swell) {
+        B.swStats = Physics::Fluid::swellRates(m_swell->grid(), pend.swellE.data(), m, kSwellTauMinS, B.swA, B.swB);
+        B.swNew = true;
+    }
     snapLadder(B);
 }
 
@@ -781,6 +904,7 @@ bool OpenSea::enabled() { return false; }
 bool OpenSea::oneState() { return false; }
 void OpenSea::shutdown() {}
 void OpenSea::update(const Frame&) {}
+void OpenSea::updateSwell(const Frame&) {}
 double OpenSea::elevationAt(const glm::dvec3&, double) const { return 0.0; }
 double OpenSea::seaWind() const { return 0.0; }
 OpenSea::State OpenSea::stateAt(const glm::dvec3&) const { return {}; }

@@ -65,6 +65,7 @@ list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/FineSea\\.cpp$")
 list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/SeaLadder\\.cpp$")
 list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/SpectralWaves\\.cpp$")
 list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/SpectralOcean\\.cpp$")
+list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/SwellForcing\\.cpp$")
 list(FILTER ENGINE_SOURCES EXCLUDE REGEX "World/Terrain/CubeSphere\\.cpp$")
 list(APPEND PHYSICS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/World/Terrain/CubeSphere.cpp")
 if(HARUKA_MOD_FLUIDS)
@@ -73,7 +74,8 @@ if(HARUKA_MOD_FLUIDS)
                                 "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/FineSea.cpp"
                                 "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/SeaLadder.cpp"
                                 "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/SpectralWaves.cpp"
-                                "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/SpectralOcean.cpp")
+                                "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/SpectralOcean.cpp"
+                                "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/SwellForcing.cpp")
 endif()
 # Las TELAS (XPBD) también son física: misma librería, mismo entorno (`Physics/Environment.h`) que
 # los rígidos, y el servidor puede simularlas sin GL.

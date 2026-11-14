@@ -30,6 +30,7 @@
 #include <unordered_map>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <nlohmann/json.hpp>
 
 namespace Haruka::Game::Ports {
 
@@ -214,6 +215,10 @@ void railStep(const Rail& r, RailState& st, float dt, float speed, float resista
 
 // ── Serialización ───────────────────────────────────────────────────────────────────────────────
 
+/** @brief UN puerto desde su objeto JSON (el mismo formato que dentro de un PortSet). Lo usan los
+ *  ficheros de puertos y cualquier dato que declare puertos en sus piezas (los barcos por piezas).
+ *  Devuelve false si no tiene `id`. */
+bool parsePortJson(const nlohmann::json& e, Port& out);
 /** @brief Carga un PortSet desde JSON (formato en PLAN_PUERTOS.md §3). Devuelve false si no parsea. */
 bool loadPortSetJson(const std::string& path, PortSet& out);
 /** @brief Carga todos los *.json de un directorio al registro. Devuelve cuántos assets registró. */

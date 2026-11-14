@@ -58,6 +58,8 @@ public:
     void setForeignBand(double kLo, double kHi);
     void setBandRates(const std::vector<double>& rateA, const std::vector<double>& rateB);
     bool bandRatesOn() const { return m_ratesOn; }
+    /// 1×/frame, antes de grabar pases: vuelve a subir las tasas (el buffer es Dynamic, ver el .cpp).
+    void refreshRates();
     bool breakingOn() const { return m_breakOn; }
     int  activeBreakers() const { return m_brkActive; }
     long breakingEvents() const { return m_brkEvents; }
@@ -145,6 +147,8 @@ private:
     RHI::BufferHandle   m_params{}, m_tw{}, m_gP{}, m_gS{}, m_rEta{}, m_rState{}, m_brk{}, m_rBrk{}, m_rates{};
     double m_fLo = 0.0, m_fHi = 0.0;
     bool   m_ratesOn = false;
+    std::vector<float> m_rateHost;   ///< las tasas que se resuben cada frame (`refreshRates`)
+    uint64_t m_frame = 0, m_ratesFrame = ~0ull;
     std::map<Key, RHI::BufferHandle> m_uboCache;
     std::vector<Pass>   m_sub[kMaxSubsteps], m_tail, m_disp;   ///< cada subpaso · la cota tras ellos · la vista del juego
     RHI::BufferHandle   m_dispParams{};

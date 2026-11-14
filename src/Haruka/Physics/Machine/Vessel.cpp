@@ -74,6 +74,15 @@ bool loadVesselJson(const std::string& path, VesselDef& out, std::string* error)
         vp.part.ok = pj.value("ok", true);
         vp.part.material = pj.value("material", std::string());
         vp.system = pj.value("system", std::string("hull"));
+        vp.shape = pj.value("shape", std::string());
+        if (pj.contains("corners") && pj["corners"].is_array() && pj["corners"].size() == 4)
+            for (const auto& c : pj["corners"]) vp.corners.push_back(vec3Of(c, glm::dvec3(0.0)));
+        if (pj.contains("color")) vp.color = vec3Of(pj["color"], vp.color);
+        if (pj.contains("ports") && pj["ports"].is_array())
+            for (const auto& e : pj["ports"]) {
+                Game::Ports::Port port;
+                if (Game::Ports::parsePortJson(e, port)) vp.ports.push_back(std::move(port));
+            }
         vp.engine = pj.value("engine", 0);
         vp.shaft = pj.value("shaft", 0);
         if (pj.contains("dims") && pj["dims"].is_object())

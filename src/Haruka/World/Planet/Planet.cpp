@@ -3208,6 +3208,8 @@ void TerrestrialPlanet::prepare(const ViewCull& view) {
         sf.ctx = ctx; sf.time = m_openSeaClock; sf.dt = m_frameDt; sf.cameraPos = cameraPos;
         sf.planetCenter = m_config.position; sf.planetRadius = m_config.radius;
         sf.seaLevelM = m_oceanStateCPU.seaLevelM; sf.weather = m_weatherSource;
+        // El lecho del planeta (el de las columnas, a escala de cientos de km): de él sale el océano del mar de fondo.
+        sf.bed = [this](const glm::dvec3& d) { return (double)sampleHeight(d, 20000.0f); };
         m_openSea.update(sf);
         // H5: las columnas toman el estado del mar abierto en su frontera (el mismo agua de un solver al otro). Cada
         // frame: el tiempo de relajación sigue a la escala del mar que hay ahora.

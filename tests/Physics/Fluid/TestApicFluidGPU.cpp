@@ -16,6 +16,9 @@
 #include "RHI/Common/RHITestCommon.h"
 
 #include "Haruka/Physics/Fluid/ApicFluid.h"
+#include "Haruka/IO/ImageWriter.h"
+#include <cstring>
+#include <string>
 
 #include <algorithm>
 #include <chrono>
@@ -281,6 +284,168 @@ void testApicFluidColumnInflow() {
     CHECK(lost == 0, "nada se vuelve NaN");
     CHECK(best.lengthM >= 0.075, "hay TUBO sin pala: agua sobre un bolsillo de aire en >= 3 columnas seguidas");
     CHECK(xFull > 8.5 && xFull < 10.0, "y rompe en el mismo tramo que con la pala (9,2 m)");
+}
+
+// ── EL ROLLO A LA CARTA: una ola ANALÍTICA que entra por el borde, y a ver si rompe ──────────────────
+// Andoni (14-11): "un test artificial que hardcodea rollo de ola para ver la rompiente con analítico y con RHI". Lo
+// artificial se queda AQUÍ: lo que se escribe a mano es la ola que LLEGA (una solitaria de Boussinesq, cota y velocidad,
+// por la franja del borde con el mismo camino que usa el juego: `setInflowColumns` / `updateInflowColumns`). Lo que haga
+// en la playa —si vuelca, dónde, cuánto tubo— es del líquido 3D, que no sabe qué es una ola.
+//   · ANALÍTICO (CPU): la solitaria en PENDIENTE rompe con el índice medido de Grilli, Svendsen y Subramanya (1997),
+//     Hb/hb = 0,841·e^(6,421·S0), S0 = 1,521·s/√(H/h) (voluta entre 0,025 y 0,3), con Green (H ∝ h^−¼) hasta ahí. ⚠️ No
+//     McCowan (H/h 0,78): ese es el de FONDO PLANO, y con él este banco acusaba al líquido de romper "4,5 m tarde"
+//     cuando la película mostraba una voluta de libro (14-11). El PRIMER vuelco del líquido tiene que salir en ese punto;
+//     el tubo cae después, antes de la orilla.
+//   · RHI: el líquido en la GPU, el medidor de tubo de siempre y LAS IMÁGENES de la rompiente (perfil de lado: agua,
+//     aire y fondo; y la superficie dibujada con el material del agua) en `HARUKA_SHOT_DIR` (o build/crashlogs).
+//   · Contraprueba: la misma entrada con una ola pequeña (H/h = 0,1) no hace tubo.
+namespace {
+struct RolloRun { Pocket best; double bestT = 0.0; int lost = 0; double secs = 0.0; std::vector<ApicFluid::ParticleState> atBest;
+                  std::vector<double> stX, stH;
+                  double firstX = -1.0, firstT = -1.0; };   ///< el PRIMER vuelco (agua sobre aire en alguna columna)   ///< estaciones: x y la cresta más alta que pasó (m sobre el reposo)
+
+/// `lam`: escala de FROUDE del tanque de laboratorio (h 0,5 m): longitudes ×λ, tiempos ×√λ. Un líquido sin constantes con
+/// unidades escondidas rompe IGUAL a cualquier tamaño.
+RolloRun runRollo(double Hrel, double seconds, const char* shotTag, double lam = 1.0) {
+    RolloRun r;
+    ApicFluid::Config c = beachTank(0.0f);
+    c.wallStroke = 0.0f;
+    const float L = (float)lam, T = (float)std::sqrt(lam);
+    c.dx *= L; c.dt *= T; c.fillLevel *= L;
+    for (auto& b : c.bed) b *= L;
+    seconds *= T;
+    ApicFluid f;
+    if (!f.init(g_dev, c)) return r;
+    const float band = 0.5f * L;
+    f.setInflowColumns(band);
+    const double h = c.fillLevel, H = Hrel * h, g = 9.81;
+    const double kap = std::sqrt(3.0 * H / (4.0 * h * h * h)), cel = std::sqrt(g * (h + H));
+    const double x0 = -4.0 / kap;                      // la cresta empieza fuera: entra entera, sin escalón
+    const int keep = (int)std::lround(band / c.dx) + 4;
+    std::vector<float> eta((size_t)c.nx * c.nz, 0.0f);
+    std::vector<glm::vec3> vel((size_t)c.nx * c.nz, glm::vec3(0.0f));
+    const int perUpdate = 2;                           // la entrada se rehace cada 2 pasos (8 ms)
+    const int perRead = (int)std::lround(0.05 * T / c.dt);
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<ApicFluid::ParticleState> ps;
+    int sinceRead = 0;
+    // LA PELÍCULA: el perfil de TODO el tanque cada 0,5·√λ s, apilado (de arriba abajo) en una imagen.
+    std::vector<std::vector<unsigned char>> film;
+    double nextFilm = 0.0;
+    r.stX = { 1.5, 2.5, 4.0, 5.5, 7.0, 8.5, 9.5 };
+    for (auto& x : r.stX) x *= lam;
+    r.stH.assign(r.stX.size(), 0.0);
+    for (double t = 0.0; t < seconds; t += perUpdate * c.dt) {
+        for (int q = 0; q < keep; ++q) {
+            const double x = (q + 0.5) * c.dx, xi = kap * (x - x0 - cel * t);
+            const double sech = 1.0 / std::cosh(xi), e = H * sech * sech;
+            const double u = cel * e / (h + e);                                   // Boussinesq: u = c·η/(h + η)
+            const double w = 2.0 * kap * cel * e * std::tanh(xi);                 // ∂η/∂t en la superficie
+            for (int k = 0; k < c.nz; ++k) {
+                const size_t cc = (size_t)k * c.nx + q;
+                eta[cc] = (float)(h + e); vel[cc] = glm::vec3((float)u, (float)w, 0.0f);
+            }
+        }
+        f.updateInflowColumns(eta, vel);
+        advance(f, perUpdate);
+        sinceRead += perUpdate;
+        if (sinceRead < perRead) continue;
+        sinceRead = 0;
+        if (!f.readParticles(ps)) break;
+        const Occupancy o = occupancy(ps, c);
+        const Pocket p = findPocket(o, c, 8);
+        if (p.lengthM > r.best.lengthM) { r.best = p; r.bestT = f.simTime(); r.atBest = ps; }
+        if (r.firstX < 0.0 && p.lengthM > 0.0) { r.firstX = p.xM; r.firstT = f.simTime(); }
+        if (f.simTime() >= nextFilm) {
+            nextFilm += 0.5 * T;
+            std::vector<unsigned char> row((size_t)o.nx * o.ny * 3, 0);
+            for (int j = 0; j < o.ny; ++j)
+                for (int i = 0; i < o.nx; ++i) {
+                    unsigned char* px = &row[((size_t)(o.ny - 1 - j) * o.nx + i) * 3];
+                    if ((j + 0.5f) * c.dx < c.bed[(size_t)i]) { px[0] = 194; px[1] = 170; px[2] = 120; }
+                    else if (o.wet(i, j, 8)) { px[0] = 40; px[1] = 110; px[2] = 200; }
+                    else if (o.wet(i, j, 1)) { px[0] = 200; px[1] = 225; px[2] = 245; }
+                }
+            film.push_back(std::move(row));
+        }
+        for (size_t q = 0; q < r.stX.size(); ++q) {
+            const int i = (int)(r.stX[q] / c.dx);
+            const double still = std::max((double)c.fillLevel, (double)c.bed[(size_t)i]);
+            r.stH[q] = std::max(r.stH[q], surfaceAt(o, c, i, 8) - still);
+        }
+    }
+    r.secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    for (const auto& p : ps) if (!std::isfinite(p.x.x) || p.x.y < -0.01f) ++r.lost;
+    if (!film.empty()) {
+        const int W = c.nx, Hf = c.ny + 2;
+        std::vector<unsigned char> img((size_t)W * Hf * film.size() * 3, 255);
+        for (size_t fr = 0; fr < film.size(); ++fr)
+            std::memcpy(&img[(size_t)fr * Hf * W * 3], film[fr].data(), film[fr].size());
+        const char* dir = std::getenv("HARUKA_SHOT_DIR");
+        const std::string path = std::string(dir ? dir : "build/crashlogs") + "/" +
+                                 ((g_dev->backend() == Backend::Vulkan) ? "vk_" : "gl_") + "rollo_" + shotTag + "_pelicula.png";
+        if (Haruka::IO::writePNG(path, W, Hf * (int)film.size(), 3, img.data()))
+            std::printf("    pelicula: %s (%zu cuadros cada %.1f s, x 0..%.0f m)\n", path.c_str(), film.size(), 0.5 * T, c.nx * c.dx);
+    }
+
+    // LA IMAGEN DE LA ROMPIENTE: el perfil de lado en el momento del tubo más largo (o el último), ×3, recortado a
+    // 4 m alrededor del tubo. Agua azul, aire negro, fondo arena.
+    const std::vector<ApicFluid::ParticleState>& shot = r.atBest.empty() ? ps : r.atBest;
+    if (!shot.empty()) {
+        const Occupancy o = occupancy(shot, c);
+        const int cx = r.best.lengthM > 0.0 ? (int)(r.best.xM / c.dx) : o.nx - 200;
+        const int i0 = std::clamp(cx - 80, 0, o.nx - 160), wI = 160, S = 4;
+        const int W = wI * S, Hh = o.ny * S;
+        std::vector<unsigned char> img((size_t)W * Hh * 3, 0);
+        for (int y = 0; y < Hh; ++y)
+            for (int x = 0; x < W; ++x) {
+                const int i = i0 + x / S, j = o.ny - 1 - y / S;
+                unsigned char* px = &img[((size_t)y * W + x) * 3];
+                if ((j + 0.5f) * c.dx < c.bed[(size_t)i]) { px[0] = 194; px[1] = 170; px[2] = 120; }
+                else if (o.wet(i, j, 8)) { px[0] = 40; px[1] = 110; px[2] = 200; }
+                else if (o.wet(i, j, 1)) { px[0] = 200; px[1] = 225; px[2] = 245; }   // espuma: pocas partículas
+            }
+        const char* dir = std::getenv("HARUKA_SHOT_DIR");
+        const std::string path = std::string(dir ? dir : "build/crashlogs") + "/" +
+                                 ((g_dev->backend() == Backend::Vulkan) ? "vk_" : "gl_") + "rollo_" + shotTag + ".png";
+        if (Haruka::IO::writePNG(path, W, Hh, 3, img.data())) std::printf("    imagen: %s (x %.2f..%.2f m)\n", path.c_str(), i0 * c.dx, (i0 + wI) * c.dx);
+    }
+    return r;
+}
+} // namespace
+
+void testApicFluidRollo() {
+    BEGIN("liquido APIC: olas ANALITICAS de 0,5 m, 5 m y 20 m que entran por el borde rompen en TUBO donde dice la teoria; la pequena no");
+    // Andoni (14-11): "pon 3, uno de 0,5 m, otro de 5 y otro de 20 m". La misma playa 1:15 con la ola a 0,4 del fondo,
+    // escalada por Froude: fondo 1,25 / 12,5 / 50 m. La teoría escala igual; el líquido tiene que hacerlo también.
+    const double Hrel = 0.4, s = 1.0 / 15.0;
+    struct Caso { double H; const char* tag; };
+    for (const Caso& k : { Caso{ 0.5, "0p5m" }, Caso{ 5.0, "5m" }, Caso{ 20.0, "20m" } }) {
+        const double lam = k.H / (Hrel * 0.5), h = 0.5 * lam, beachX0 = 2.5 * lam, shoreX = beachX0 + h / s;
+        const double S0 = 1.521 * s / std::sqrt(Hrel), idx = 0.841 * std::exp(6.421 * S0);   // Grilli et al. 1997
+        const double hb = std::pow(k.H * std::pow(h, 0.25) / idx, 0.8), xb = beachX0 + (h - hb) / s;
+        std::printf("    == ola de %.1f m (fondo %.2f m, celda %.3f m) ==\n", k.H, h, 0.025 * lam);
+        std::printf("    ANALITICO (Grilli 1997): rompe con H/h %.2f, en x %.1f m (fondo %.2f m) · S0 %.2f -> %s · orilla en x %.1f m\n",
+                    idx, xb, hb, S0, (S0 > 0.025 && S0 < 0.3) ? "VOLUTA" : (S0 >= 0.3 ? "oscilante" : "decreciente"), shoreX);
+        const RolloRun r = runRollo(Hrel, 7.0, k.tag, lam);
+        std::printf("    RHI: primer vuelco en x %.1f m (t %.1f s; teoria %.1f, %+.1f %% de la playa) · tubo %.2f m de largo, %.2f m de alto, en x %.1f m · %.1f s de GPU\n",
+                    r.firstX, r.firstT, xb, 100.0 * (r.firstX - xb) / (shoreX - beachX0), r.best.lengthM, r.best.gapM, r.best.xM, r.secs);
+        for (size_t q = 0; q < r.stX.size(); ++q) {
+            const double x = r.stX[q], hx = x > beachX0 ? h - (x - beachX0) * s : h;
+            const double green = std::min(k.H * std::pow(h / std::max(hx, 1e-3 * lam), 0.25), idx * hx);
+            std::printf("      x %6.1f m (fondo %6.2f m): cresta %6.2f m · Green hasta Grilli %6.2f m (%+.0f %%)\n",
+                        x, hx, r.stH[q], green, 100.0 * (r.stH[q] / green - 1.0));
+        }
+        CHECK(r.lost == 0, "nada se escapa ni se vuelve NaN");
+        CHECK(r.best.lengthM >= 0.075 * lam, "hay TUBO: agua sobre un bolsillo de aire en >= 3 columnas seguidas");
+        CHECK(r.firstX > 0.0 && std::abs(r.firstX - xb) < 0.1 * (shoreX - beachX0), "el primer vuelco sale donde dice la teoria (10 % de la playa)");
+        CHECK(r.best.xM >= r.firstX && r.best.xM <= shoreX + 0.02 * (shoreX - beachX0), "y el tubo cae despues, en la orilla como mucho");
+    }
+    // Contraprueba (a la escala de laboratorio): una ola pequeña no hace tubo.
+    const RolloRun small = runRollo(0.1, 7.0, "pequena");
+    std::printf("    contraprueba H/h 0,10: S0 %.2f · tubo %.3f m · %.1f s de GPU\n", 1.521 * s / std::sqrt(0.1), small.best.lengthM, small.secs);
+    CHECK(small.lost == 0, "contraprueba: nada se escapa");
+    CHECK(small.best.lengthM < 0.075, "contraprueba: la ola pequena NO hace tubo");
 }
 
 // ── 3D DE VERDAD: una playa con un CANAL ─────────────────────────────────────────────────────────

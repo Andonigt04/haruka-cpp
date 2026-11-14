@@ -102,11 +102,11 @@ public:
 
     ~PlanetWater();
 
-    /// ¿Es ESTA el agua (render + colisión)? Mientras se valida en el juego, solo con
-    /// `HARUKA_WATER_COLUMNS=1`; sin ella todo sigue como antes, sin pagar nada de esto.
+    /// ¿Es ESTA el agua (render + colisión)? Sí, por defecto desde el 14-11; `HARUKA_WATER_COLUMNS=0` la
+    /// apaga solo para comparar con el agua vieja.
     static bool enabled();
-    /// ¿El paso de las columnas en la GPU, en el frame del juego (fase 2 M4)? `HARUKA_WATER_GPU=1` mientras
-    /// se mide. Va un paso por detrás: se lanza en un frame y se recoge frames después, sin esperar; con
+    /// ¿El paso de las columnas en la GPU, en el frame del juego (fase 2 M4)? Sí por defecto (sin GPU sigue
+    /// la CPU); `HARUKA_WATER_GPU=0` lo lleva a la CPU. Va un paso por detrás: se lanza en un frame y se recoge frames después, sin esperar; con
     /// él en vuelo no se parte, une, cava ni cambia la marea (se aplaza al siguiente frame libre).
     static bool gpuEnabled();
 

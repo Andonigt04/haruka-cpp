@@ -63,6 +63,26 @@ variables corre el agua vieja de Gerstner.
 - [ ] **La racha del clima es global**: ±25 % que salta cada ~3 s en todo el planeta a la vez.
   - No es física: la turbulencia es local.
   - Ya llega a la física del mar (3,6 → 5,2 m/s en 5 s).
+- [x] **14-11 MAR NUEVO INSTALADO por defecto** (Andoni: "instala el mar de manera definitiva"): columnas + paso en
+  GPU + HOS encendidos sin variables (`=0` solo para comparar); bake de Plant (`hos_sea_n256plant`) servido en las
+  dos copias (las de Jeffreys guardadas como `hos_sea_jeffreys_antes_plant.bin`). La repetición del pasado se acota a
+  `OpenSea::kReplayWallS` = 60 s de carga (con calma no acababa nunca: 52 ms/frame); al día, frame 24 ms = agua vieja.
+- [ ] **14-11 MAR DE FONDO ACOPLADO** (`World/Water/PlanetSwell` + `Physics/Fluid/SwellForcing`, tests `planet_swell`,
+  `swell_forcing`): oleaje del planeta (5°, arranque de 4 días en 11 s de fondo), el trozo HOS se dobla hasta que
+  caben 6 olas de pico, el mar que ya había llegado entra como estado y luego como tasas por ola (solo lo que falta en
+  la banda; tasas de la GPU resubidas cada frame: el buffer Dynamic las perdía 2 de cada 3 frames). En la costa de
+  31° N: Hs 0,4 m, T 6,8 s, ola de 73 m, rms junto a la cámara 0,16-0,23 m. FALTA: verlo de lejos (desde lo alto el
+  mar lejano sale liso: medir el dibujo a distancia); el oleaje durante la repetición del pasado.
+- [x] **14-11 BANCO DE ROMPIENTE** (`haruka_tests_rhi all ApicFluidRollo`, Andoni: ola artificial SOLO en el test): una
+  solitaria analítica H/h 0,4 entra por el borde (el camino de columnas del juego) en una playa 1:15, a tres escalas de
+  Froude (olas de 0,5 / 5 / 20 m). Teoría: índice de Grilli et al. 1997 para solitarias en pendiente (Hb/hb 2,35 con
+  S0 0,16, VOLUTA); ⚠️ no McCowan 0,78 (fondo plano: con él el banco acusaba al líquido de romper tarde). Medido en GL y
+  VK, igual a las tres escalas: primer vuelco a +4,7 % de la playa del punto teórico, tubo en la orilla; la ola pequeña
+  no vuelca. Imágenes y películas en `build/crashlogs/{gl,vk}_rollo_*`. El líquido 3D sabe romper: lo que falta en el
+  juego es que le llegue mar (el mar de fondo es de 0,4 m) y que `LiquidPatch` cueste ~5 ms.
+- [ ] **Sale LISO en la costa de 31° N** (Andoni 14-11 "no hay ni olas ni oleaje"): viento 0,8-1,1 m/s ahí porque la
+  franja de 30° es donde el zonal cruza cero y el clima no tiene remolinos (Tierra: ~4-5 m/s), y el MAR DE FONDO de
+  `SpectralOcean` no está acoplado. Siguiente: acoplar el mar de fondo; variabilidad sinóptica en la franja de calmas.
 - [ ] **El viento del clima es flojo**: media de 3,5 m/s, cuando sobre el mar de la Tierra es ~7 m/s.
   Se toca en `kFrontWindMS` y en el zonal de 5,5. Con el viento de hoy, el mar sale pequeño (rms ~1 cm).
 
@@ -254,9 +274,29 @@ variables corre el agua vieja de Gerstner.
     → rejilla de ~128 muestras bajo el casco; regulador de velocidad (pieza `governor`) en los diésel (en punto
     muerto se embalaban). `--agua-nueva` también en verde (lancha 33 nudos, acorazado 23; mar pequeño con el
     viento de juego ~4 m/s). El arranque se desacopla al pasar del ralentí (el acorazado subía a 1100 rpm).
-  - Siguiente: MANEJO EN PRIMERA PERSONA desde la cabina (Andoni 14-11): el jugador al timón (lancha
-    `rueda_timon`, acorazado `puente`), cámara en el marco del casco, teclas para gas/timón/marcha; la cámara de
-    persecución queda solo para los autotests. Luego: estela y olas propias (fase 3D: casco ↔ fluido).
+  - 14-11 ESTÉTICA Y COTAS: piezas redondas como cilindros (`shape` por pieza, `Survival/tools/part_shapes.py`;
+    `Data::shapeVisual`, compartido con los prefabricados; eje por la sección redonda); forro y espejo como
+    CHAPAS con sus 4 esquinas cosidas en una malla lisa por pintura (`Construction/PanelMesh`, pliegue 40°);
+    pintura como dato (`color` por pieza: obra viva roja/gris/teca; lancha blanca/antiincrustante/gris).
+    Acorazado con líneas más finas: Cb 0,72 → 0,53, calado 5,3 → 7,06 m, 28 nudos (real de su clase);
+    superestructura escalonada; mamparos ya no asoman por la cubierta. Lancha: espejo de chapa → 1850 kg y
+    40 nudos a 5165 rpm (antes 34: la popa de franjas de 3 cm pesaba y frenaba). Test `survival_tests shape_visual`.
+  - Falta de estética: BAÑERA de la lancha (hoy cubierta plana de banda a banda con asientos encima; hundirla
+    choca con el V8 a media eslora → llevar el motor a popa cambia asiento y eje: decidir); la caja de física de
+    una chapa que se estrecha es la del ancho MEDIO (sobresale la chapa dibujada hasta 0,22 m en la lancha y
+    0,56 m en el acorazado: el solape lo cierra, pero el voxelizado ve otra forma); torres/casetas siguen cajas.
+  - 14-11 MANEJO EN PRIMERA PERSONA, GENÉRICO (Andoni: "los vehículos son grupo de objetos generalizados"):
+    `Survival/scripts/Vehicles/ControlStation` (puesto = puerto `interact` "station" de cualquier pieza; E a
+    2,5 m o consola `puesto [0]`; cámara en el marco del cuerpo; canales sin significado W/S, A/D, R/Q,
+    Espacio; línea de estado del vehículo). Puertos en las piezas del barco con el parser de siempre
+    (`Ports::parsePortJson`, sacado de `loadPortSetJson`). El barco entra en el registro de `VehicleRuntime`
+    (`registerBodyVehicle`, ajeno: sus cuerpos son de `VesselRuntime`) y solo LEE los canales (palanca,
+    rueda con marca al centro, marcha, arranque). Tests `survival_tests vessel_stations`; autotest
+    `autotest_barcos.py lancha_puesto|acorazado_puesto` en verde (40 kn y 21 kn gobernando con teclas).
+  - Falta del manejo: caminar por la cubierta en marcha (el registro ya lo ofrece por envolvente; sin probar
+    con el barco: ¿choca el jugador con el casco compuesto?); el ocupante no se ve (sin cuerpo); el puesto de
+    la lancha deja la rueda fuera de cuadro (38° por debajo del ojo); escora +8° en recta a 40 kn (¿par de la
+    hélice? medir). Luego: estela y olas propias (casco ↔ fluido).
   - `survival_tests creature_world` "nace quieta" en rojo (11,7 m/s > 10): NO es de esto (igual con el radio
     de Jolt de fábrica; criaturas sin casco ni masa por pieza) — ¿de los cambios sin commit de Creatures/?
   - Cambio de comportamiento a vigilar: el radio de esquina de las cajas de Jolt se recorta al medio grosor

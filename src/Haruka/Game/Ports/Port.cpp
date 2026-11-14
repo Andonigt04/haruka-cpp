@@ -158,6 +158,40 @@ glm::vec3 vec3OrDefault(const nlohmann::json& j, const char* key, glm::vec3 def)
 }
 } // namespace
 
+bool parsePortJson(const nlohmann::json& e, Port& p) {
+    p = Port{};
+    p.id        = e.value("id", std::string{});
+    if (p.id.empty()) return false;                // un puerto sin id no es direccionable
+    p.position  = vec3OrDefault(e, "position", glm::vec3(0.0f));
+    if (e.contains("rotation") && e["rotation"].is_array() && e["rotation"].size() == 4)
+        p.rotation = glm::quat(e["rotation"][0].get<float>(), e["rotation"][1].get<float>(),
+                               e["rotation"][2].get<float>(), e["rotation"][3].get<float>());
+    parsePortClass(e.value("cls", std::string("mount")), p.cls);
+    p.kind      = e.value("kind", std::string{});
+    p.pairsWith = e.value("pairsWith", std::string{});
+    p.size      = e.value("size", 1);
+    p.partIndex = e.value("partIndex", -1);
+    p.radius    = e.value("radius", 0.15f);
+    if (e.contains("rail") && e["rail"].is_object()) {
+        const auto& r = e["rail"];
+        p.hasRail = true;
+        parseRailDof(r.value("dof", std::string("hinge")), p.rail.dof);
+        p.rail.speed = r.value("speed", 0.0f);
+        parseRailDrive(r.value("drive", std::string("manual")), p.rail.drive);
+        p.rail.axis = vec3OrDefault(r, "axis", glm::vec3(0.0f, 1.0f, 0.0f));
+        if (r.contains("limits") && r["limits"].is_array() && r["limits"].size() == 2)
+            p.rail.limits = glm::vec2(r["limits"][0].get<float>(), r["limits"][1].get<float>());
+        p.rail.motorForce = r.value("motorForce", 0.0f);
+        p.rail.compliance = r.value("compliance", 0.0f);
+        p.rail.damping    = r.value("damping", 0.0f);
+        p.rail.breakForce = r.value("breakForce", 0.0f);
+        // Un puerto con raíl ES de clase Rail aunque el fichero diga otra cosa: el mecanismo
+        // manda sobre la etiqueta, para que no haya dos verdades.
+        p.cls = PortClass::Rail;
+    }
+    return true;
+}
+
 bool loadPortSetJson(const std::string& path, PortSet& out) {
     std::ifstream f(path);
     if (!f) return false;
@@ -169,36 +203,7 @@ bool loadPortSetJson(const std::string& path, PortSet& out) {
     out.ports.clear();
     for (const auto& e : j["ports"]) {
         Port p;
-        p.id        = e.value("id", std::string{});
-        if (p.id.empty()) continue;                    // un puerto sin id no es direccionable
-        p.position  = vec3OrDefault(e, "position", glm::vec3(0.0f));
-        if (e.contains("rotation") && e["rotation"].is_array() && e["rotation"].size() == 4)
-            p.rotation = glm::quat(e["rotation"][0].get<float>(), e["rotation"][1].get<float>(),
-                                   e["rotation"][2].get<float>(), e["rotation"][3].get<float>());
-        parsePortClass(e.value("cls", std::string("mount")), p.cls);
-        p.kind      = e.value("kind", std::string{});
-        p.pairsWith = e.value("pairsWith", std::string{});
-        p.size      = e.value("size", 1);
-        p.partIndex = e.value("partIndex", -1);
-        p.radius    = e.value("radius", 0.15f);
-        if (e.contains("rail") && e["rail"].is_object()) {
-            const auto& r = e["rail"];
-            p.hasRail = true;
-            parseRailDof(r.value("dof", std::string("hinge")), p.rail.dof);
-            p.rail.speed = r.value("speed", 0.0f);
-            parseRailDrive(r.value("drive", std::string("manual")), p.rail.drive);
-            p.rail.axis = vec3OrDefault(r, "axis", glm::vec3(0.0f, 1.0f, 0.0f));
-            if (r.contains("limits") && r["limits"].is_array() && r["limits"].size() == 2)
-                p.rail.limits = glm::vec2(r["limits"][0].get<float>(), r["limits"][1].get<float>());
-            p.rail.motorForce = r.value("motorForce", 0.0f);
-            p.rail.compliance = r.value("compliance", 0.0f);
-            p.rail.damping    = r.value("damping", 0.0f);
-            p.rail.breakForce = r.value("breakForce", 0.0f);
-            // Un puerto con raíl ES de clase Rail aunque el fichero diga otra cosa: el mecanismo
-            // manda sobre la etiqueta, para que no haya dos verdades.
-            p.cls = PortClass::Rail;
-        }
-        out.ports.push_back(p);
+        if (parsePortJson(e, p)) out.ports.push_back(p);
     }
     return true;
 }

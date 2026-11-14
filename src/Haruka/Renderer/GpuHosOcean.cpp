@@ -285,10 +285,20 @@ void GpuHosOcean::setForeignBand(double kLo, double kHi) { m_fLo = kLo; m_fHi = 
 void GpuHosOcean::setBandRates(const std::vector<double>& rateA, const std::vector<double>& rateB) {
     const size_t NN = (size_t)m_n * m_n;
     if (!RHI::valid(m_rates) || rateA.size() != NN || rateB.size() != NN) { m_ratesOn = false; return; }
-    std::vector<float> r(NN * 2);
-    for (size_t c = 0; c < NN; ++c) { r[2 * c] = (float)rateA[c]; r[2 * c + 1] = (float)rateB[c]; }
-    m_dev->updateBuffer(m_rates, 0, r.size() * 4, r.data());
+    m_rateHost.resize(NN * 2);
+    for (size_t c = 0; c < NN; ++c) { m_rateHost[2 * c] = (float)rateA[c]; m_rateHost[2 * c + 1] = (float)rateB[c]; }
+    m_dev->updateBuffer(m_rates, 0, m_rateHost.size() * 4, m_rateHost.data());
+    m_ratesFrame = m_frame;
     m_ratesOn = true;
+}
+
+void GpuHosOcean::refreshRates() {
+    // ⚠️ El buffer de tasas es Dynamic: en Vulkan lleva UNA COPIA POR FRAME EN VUELO, y subido solo al cambiar, las
+    // otras copias se quedaban con las tasas viejas (o con ceros): la GPU las veía uno de cada ~3 frames (lo mismo que
+    // le pasó al mapa de viento, 27-10). Mientras haya tasas, se suben cada frame.
+    ++m_frame;
+    if (m_ratesOn && !m_rateHost.empty() && m_ratesFrame != m_frame)
+        m_dev->updateBuffer(m_rates, 0, m_rateHost.size() * 4, m_rateHost.data());
 }
 
 void GpuHosOcean::record(RHI::Context* c, const std::vector<Pass>& prog, RHI::BufferHandle params) {

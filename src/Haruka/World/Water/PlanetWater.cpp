@@ -42,13 +42,17 @@ Physics::Fluid::WaterColumns::TileKey unpack(uint64_t p) {
 
 PlanetWater::~PlanetWater() { reset(); }
 
+// EL MAR NUEVO ES EL DE SIEMPRE (Andoni, 14-11: "instala el mar de manera definitiva"): columnas, su paso
+// en la GPU y el mar abierto HOS van ENCENDIDOS por defecto. `=0` los apaga solo para comparar con el agua
+// vieja; no es un modo de juego. (Antes iban apagados y había que pedirlos con `=1`: quien no los ponía
+// veía el agua vieja y creía que el mar nuevo no tenía olas.)
 bool PlanetWater::enabled() {
-    static const bool on = [] { const char* e = std::getenv("HARUKA_WATER_COLUMNS"); return e && e[0] == '1'; }();
+    static const bool on = [] { const char* e = std::getenv("HARUKA_WATER_COLUMNS"); return !(e && e[0] == '0'); }();
     return on;
 }
 
 bool PlanetWater::gpuEnabled() {
-    static const bool on = [] { const char* e = std::getenv("HARUKA_WATER_GPU"); return e && e[0] == '1'; }();
+    static const bool on = [] { const char* e = std::getenv("HARUKA_WATER_GPU"); return !(e && e[0] == '0'); }();
     return on;
 }
 
@@ -167,7 +171,7 @@ void PlanetWater::startGpu() {
         }
     };
     m_cols.setAsyncStep(std::move(a));
-    HARUKA_LOGI("Agua", "columnas: el paso va en la GPU, en el frame (HARUKA_WATER_GPU=1)");
+    HARUKA_LOGI("Agua", "columnas: el paso va en la GPU, en el frame (HARUKA_WATER_GPU=0 lo lleva a la CPU)");
 }
 
 void PlanetWater::update(const Frame& f) {

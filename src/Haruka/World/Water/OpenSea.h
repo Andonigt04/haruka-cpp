@@ -39,10 +39,11 @@
  * no resuelve ni la forma de la ola ni lo que la frena) el grueso de la GPU apaga su viento y toma las tasas que el
  * nivel 0 mide en sí mismo, ola a ola (`pushRates`, `GpuHosOcean::setBandRates`).
  *
- * Detrás de `HARUKA_WATER_HOS=1` (y del agua de columnas) mientras se valida en el juego.
+ * Encendido por defecto (con el agua de columnas) desde el 14-11; `HARUKA_WATER_HOS=0` lo apaga para comparar.
  */
 #include <array>
 #include <complex>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -53,6 +54,7 @@
 namespace Haruka::RHI { class Context; class Device; }
 namespace Haruka::Renderer { class GpuHosOcean; }
 namespace Haruka::World { class WeatherSystem; }
+namespace Haruka::World::Water { class PlanetSwell; }
 namespace Haruka::Physics::Fluid { class HosOcean; }
 
 namespace Haruka::World::Water {
@@ -83,6 +85,13 @@ public:
     /// hacia esto (medido 04-11: 32 fijos = 17 ms/frame, 6 h de mar en 83 s; a N 64 cada subpaso ~0,5 ms, casi todo
     /// lanzar pases). Sin timestamps (GL) se queda en `kReplaySubsteps`.
     static constexpr double kReplayBudgetMs = 30.0;
+    /// CUÁNTO PASADO cabe: lo que se tarda en ponerse al día (s de juego). El pasado lo pide la física (`kReplayHours`),
+    /// pero el ritmo al que se repite depende del VIENTO: con calma el trozo baja a ~9 m, su ola más corta va deprisa
+    /// y los subpasos son minúsculos — medido 14-11 en la costa (31,08 / 126,06, ~1 m/s): a los 3 min seguía en el
+    /// pasado, gastando sus 30 ms por frame (frame 52 ms frente a 24). Así que, como el resto del LOD, cuánto se repite
+    /// lo decide el presupuesto: se mide el ritmo cada ventana y, si lo que falta no cabe en lo que queda de esto, se
+    /// salta la parte del medio del viento (se acaba siempre en el viento de AHORA). 60 s ≈ los 65 s aceptados el 04-11.
+    static constexpr double kReplayWallS = 60.0;
     /// Se recentra el trozo cuando la cámara se aleja tanto del ancla (el mar sigue continuo bajo ella).
     static constexpr double kReanchorM = 1000.0;
     /// La escalera (ver la cabecera): niveles dibujados por banda, puntos por celda del nivel en su malla de dibujo,
@@ -102,6 +111,9 @@ public:
         double     planetRadius = 0.0;
         double     seaLevelM = 0.0;
         const WeatherSystem* weather = nullptr;
+        /// La cota del LECHO del planeta en una dirección (m): de ella sale el océano del oleaje (`PlanetSwell`). Sin
+        /// ella no hay mar de fondo.
+        std::function<double(const glm::dvec3&)> bed;
     };
     /// Lo que ata el pase de agua (`lib/open_sea.glsl`): UBO 27, SSBO 22 (cota), SSBO 23 (lo que escribe la CPU:
     /// el mapa de viento y detrás la cota de los niveles de la escalera).
@@ -214,6 +226,8 @@ private:
     bool       m_live = false;
     int        m_nLive = 256;
     double     m_replayWall = 0.0;   ///< segundos de juego que lleva poniéndose al día
+    double     m_replaySeaT0 = -1.0; ///< hora del mar al empezar la ventana del lazo (para medir el ritmo del pasado)
+    double     m_replayCutS = 0.0;   ///< pasado saltado por no caber en `kReplayWallS` (s de mar)
     int        m_replayN = kReplayN, m_replaySub = kReplaySubsteps;
     uint64_t   m_frameNo = 0;
     // La GPU.
@@ -227,6 +241,20 @@ private:
     std::vector<float> m_q;              ///< el caudal de cada banda (np² × 2: Qx, Qy en el marco del trozo)
     double m_logT = 0.0;
     double m_relaxTau = 1.0;
+    // ── EL MAR DE FONDO (Andoni 14-11: "no hay ni olas ni oleaje"): el oleaje del planeta (`PlanetSwell`) entra en
+    // los modos del trozo como TASAS por ola (`SwellForcing`), y el trozo se dobla hasta que le caben sus olas.
+    /// Cada cuánto (s del mar) se mira el oleaje que llega y se rehacen sus tasas; olas de pico que tienen que caber
+    /// en el trozo; el trozo más grande al que se dobla por él; desde qué Hs se le hace sitio; el τ mínimo de llegada.
+    static constexpr double kSwellEveryS = 2.0, kSwellHoldWaves = 6.0, kSwellMaxL = 2048.0, kSwellMinHs = 0.05,
+                            kSwellTauMinS = 30.0;
+    std::unique_ptr<PlanetSwell> m_swell;
+    std::vector<float> m_swellE;         ///< el espectro que llega a la cámara, en el marco del TROZO
+    double m_swellT = -1e300, m_now = 0.0;
+    double m_swellHs = 0.0, m_swellLp = 0.0, m_swellTp = 0.0, m_swellDirDeg = 0.0;
+    double m_swellTargetHs = 0.0, m_swellStateHs = 0.0;   ///< lo que cabe en el trozo y lo que el estado tiene ahí
+    int    m_swellForced = 0;
+    bool   m_swellKicked = false;    ///< ya se puso en el estado el mar de fondo que había llegado
+    void   updateSwell(const Frame& f);
 };
 
 } // namespace Haruka::World::Water

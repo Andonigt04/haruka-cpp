@@ -31,6 +31,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+#include "Haruka/Game/Ports/Port.h"
 #include "Haruka/Physics/HullVolume.h"
 #include "Haruka/Physics/Machine/MarineDrive.h"
 #include "Haruka/Physics/Machine/PistonEngine.h"
@@ -44,6 +45,15 @@ struct VesselPart {
     glm::dvec3  pos{ 0.0 };                 ///< centro, marco del barco
     glm::dvec3  size{ 0.1 };                ///< caja (m)
     glm::dquat  rot{ 1.0, 0.0, 0.0, 0.0 };
+    std::string shape;                      ///< forma con la que se DIBUJA ("column", "wheel", "panel"…; vacío = caja). El motor no la interpreta: la física es la caja
+    /// Solo dibujo: las 4 esquinas EXACTAS de una chapa (`shape` "panel", marco del barco: c00 c01 en
+    /// una cuaderna, c10 c11 en la siguiente). La caja se solapa con sus vecinas para cerrar el casco;
+    /// dibujada así salía en dientes de sierra. Vacío = no es chapa.
+    std::vector<glm::dvec3> corners;
+    glm::dvec3  color{ -1.0 };              ///< pintura (0..1); x < 0 = el color de su material
+    /// PUERTOS de la pieza (mismo formato que los de un asset, `Game/Ports`), en su marco: un puesto de
+    /// mando es un puerto `interact` de `kind` "station". El motor no los interpreta.
+    std::vector<Game::Ports::Port> ports;
     int         engine = 0;                 ///< a qué MOTOR pertenece (sistema "engine")
     int         shaft  = 0;                 ///< a qué LÍNEA DE EJE (motores y piezas de "drive")
 };

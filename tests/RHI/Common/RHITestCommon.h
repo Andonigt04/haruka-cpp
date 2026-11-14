@@ -349,6 +349,7 @@ void testColumnsFineCoast();
 void testHosGpuStep();
 void testApicFluidBreaker();
 void testApicFluidColumnInflow();
+void testApicFluidRollo();
 void testApicFluidChannel();
 void testApicFluidSurface();
 void testApicFluidDraw();

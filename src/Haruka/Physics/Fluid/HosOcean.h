@@ -168,6 +168,9 @@ public:
                            std::vector<std::complex<double>>& deh, std::vector<std::complex<double>>& dph);
     /// |k| del modo c del estado (con el estiramiento de ahora).
     double modeK(size_t c) const { return m_kN[c]; }
+    /// kx y ky del modo c del estado (con el estiramiento de ahora): hacia dónde va su ola A (la B, al revés).
+    double modeKx(size_t c) const { return m_kxN[c]; }
+    double modeKy(size_t c) const { return m_kyN[c]; }
     /// ω y Kt (= ∂/∂z) de la parte lineal del modo c (para llevar el estado a otra hora fuera, como `carryLinear`).
     double modeOmega(size_t c) const { return m_om[c]; }
     double modeKt(size_t c) const { return m_kt[c]; }
