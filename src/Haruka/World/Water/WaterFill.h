@@ -74,9 +74,8 @@ inline constexpr float WATER_FILL_DRY = -1.0e30f;
 inline constexpr float WATER_FILL_MIN_DEPTH_M = 0.25f;
 
 /**
- * @brief THE GPU COPY of a lake window: level and fetch interleaved (RG32F), with the lake level
- *        carried `dilateTexels` texels beyond the shore (the SHORE texels: their fetch is stored
- *        NEGATIVE, which the shader reads as "unlimited" — they are dry).
+ * @brief THE GPU COPY of a lake window (R32F: the level), with the lake level carried `dilateTexels` texels
+ *        beyond the shore (the SHORE texels). (The fetch that rode in G went with the written waves, 14-11.)
  *
  * Why: the shoreline used to be where the interpolated DEPTH crossed zero inside each water
  * triangle, and a dry texel next to the lake had the SEA's level (0 m) — so the depth fell by
@@ -95,10 +94,9 @@ inline constexpr float WATER_FILL_MIN_DEPTH_M = 0.25f;
  * terraced lakes the upper level spilled over the lower one's shore. Among the lakes it may take, a
  * texel takes the highest. `heightM == nullptr`: every neighbour (only for tests that compare).
  */
-inline void lakeWindowGpuRG(const std::vector<float>& levelM, const std::vector<float>& fetchM, int w, int h,
-                            int dilateTexels, std::vector<float>& rg, const std::vector<float>* heightM = nullptr) {
-    rg.assign((size_t)w * h * 2, 0.0f);
-    for (size_t i = 0; i < (size_t)w * h; ++i) { rg[i * 2] = levelM[i]; rg[i * 2 + 1] = fetchM[i]; }
+inline void lakeWindowGpu(const std::vector<float>& levelM, int w, int h,
+                          int dilateTexels, std::vector<float>& out, const std::vector<float>* heightM = nullptr) {
+    out.assign(levelM.begin(), levelM.begin() + (std::ptrdiff_t)((size_t)w * h));
     if (dilateTexels <= 0) return;
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) {
@@ -107,15 +105,15 @@ inline void lakeWindowGpuRG(const std::vector<float>& levelM, const std::vector<
             // The fill leaves dry a texel up to `WATER_FILL_MIN_DEPTH_M` under the level (too shallow
             // to call lake): that is still the rim, not the outlet.
             const float ground = heightM ? (*heightM)[i] + WATER_FILL_MIN_DEPTH_M : std::numeric_limits<float>::max();
-            float best = WATER_FILL_DRY, bestFetch = 0.0f;
+            float best = WATER_FILL_DRY;
             for (int dy = -dilateTexels; dy <= dilateTexels; ++dy)
                 for (int dx = -dilateTexels; dx <= dilateTexels; ++dx) {
                     const int nx = x + dx, ny = y + dy;
                     if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
                     const size_t j = (size_t)ny * w + nx;
-                    if (levelM[j] > best && levelM[j] <= ground) { best = levelM[j]; bestFetch = fetchM[j]; }
+                    if (levelM[j] > best && levelM[j] <= ground) best = levelM[j];
                 }
-            if (best > WATER_FILL_DRY) { rg[i * 2] = best; rg[i * 2 + 1] = -std::fabs(bestFetch) - 1.0f; }
+            if (best > WATER_FILL_DRY) out[i] = best;
         }
 }
 /// The smallest lake the fine window keeps (texels, 62.5 m each: 4 = ~1.6 ha). Andoni's choice
@@ -125,27 +123,11 @@ inline constexpr int WATER_WINDOW_MIN_LAKE_TEXELS = 4;
 inline constexpr int LAKE_WINDOW_SHORE_TEXELS = 2;
 
 
-/// "Aquí el viento tiene todo el recorrido que quiera": el océano. Se elige un valor explícito, y no
-/// un infinito, para que el gemelo GLSL pueda compararlo con el mismo número.
-inline constexpr float WATER_FETCH_UNLIMITED = 1.0e7f;
-
 /// El resultado del relleno. `levelM` tiene un valor por téxel del bake, en el mismo orden.
 struct WaterFillResult {
     std::vector<float> levelM;        ///< cota de la lámina (m sobre el nivel del mar). `WATER_FILL_DRY` si no hay.
-    /// ── FETCH: cuánto recorrido de agua abierta hay para que el viento levante ola ──────────────
-    ///
-    /// ⚠️ SIN ESTO, UN LAGO DE MONTAÑA TIENE OLAS DE MAR ABIERTO, y no es estético: medido, un lago
-    /// de 3,21 m de fondo recibía **3,46 m de ola** — más alta que profundo era el lago. La causa es
-    /// que el oleaje sale de un único `OceanState` global (el viento sobre el océano) y el bajío lo
-    /// AMPLIFICA al entrar en agua somera, en vez de reconocer que ahí no hay recorrido para
-    /// levantarla.
-    ///
-    /// El fetch es la variable física que lo decide, y aquí sale casi gratis: el relleno ya conoce
-    /// las masas de agua conexas. Se guarda el DIÁMETRO EQUIVALENTE (`sqrt(área)`).
-    std::vector<float> fetchM;        ///< diámetro equivalente de la masa de agua (m). 0 si no hay.
     std::size_t        lakeCells = 0; ///< téxeles de LAGO (sin contar el océano)
     std::size_t        bodies    = 0; ///< masas de agua conexas encontradas (lagos)
-    float              biggestFetchM = 0.0f;  ///< el fetch del lago más grande
     std::size_t        seaCells  = 0; ///< téxeles por debajo del nivel del mar
     bool               hasWater  = false;  ///< ¿hay océano o lagos? Derivado, no configurado.
     float              deepestM  = 0.0f;   ///< el lago más hondo encontrado (m)
@@ -161,11 +143,11 @@ struct WaterFillResult {
  */
 inline WaterFillResult waterFillEquirect(const float* heightM, int w, int h, float seaLevelM = 0.0f,
                                         double planetRadiusM = 6371000.0) {
+    (void)planetRadiusM;   // (lo pedía el área del fetch, que se fue con las olas escritas; la firma se queda)
     WaterFillResult out;
     if (!heightM || w < 4 || h < 2) return out;
     const std::size_t N = (std::size_t)w * (std::size_t)h;
     out.levelM.assign(N, WATER_FILL_DRY);
-    out.fetchM.assign(N, 0.0f);
 
     std::vector<char> done(N, 0);
     // Montículo por nivel, el más BAJO primero. El `int` del par desempata: ver la nota de arriba.
@@ -236,34 +218,20 @@ inline WaterFillResult waterFillEquirect(const float* heightM, int w, int h, flo
     }
     out.hasWater = (out.seaCells > 0) || (out.lakeCells > 0);
 
-    // ── PASO 4: EL FETCH DE CADA MASA DE AGUA ───────────────────────────────────────────────────
-    //
-    // Componentes conexas sobre los téxeles de LAGO, con la MISMA topología de esfera que el relleno
-    // (si no, un lago a caballo del meridiano contaría como dos y su fetch saldría a la mitad).
-    // Recorrido con pila explícita: la recursión sobre un lago continental la desbordaría.
-    //
-    // ⚠️ EL ÁREA SE MIDE EN LA ESFERA, NO EN TÉXELES. Un téxel equirect cerca del polo cubre mucha
-    // menos superficie que uno en el ecuador (factor `cos(lat)`), así que contar téxeles le daría a
-    // un lago ártico un fetch varias veces mayor del real — justo donde los lagos abundan.
+    // ── PASO 4: CUÁNTAS MASAS DE AGUA (lagos) ──────────────────────────────────────────────────
+    // Componentes conexas sobre los téxeles de LAGO, con la MISMA topología de esfera que el relleno (si no, un
+    // lago a caballo del meridiano contaría como dos). Pila explícita: la recursión sobre un lago continental la
+    // desbordaría. (Medía también su área para el fetch de las olas escritas, que se fueron el 14-11.)
     if (out.lakeCells > 0) {
-        const double kPi  = 3.14159265358979323846;
-        const double dLon = 2.0 * kPi / (double)w;
-        const double dLat = kPi / (double)h;
-        const double R2   = planetRadiusM * planetRadiusM;
         std::vector<int> label(N, -1);
-        std::vector<std::size_t> stack, cells;
+        std::vector<std::size_t> stack;
         for (std::size_t seed = 0; seed < N; ++seed) {
             if (out.levelM[seed] <= WATER_FILL_DRY || label[seed] >= 0) continue;
             const int id = (int)out.bodies++;
-            double area = 0.0;
-            cells.clear();
             stack.clear(); stack.push_back(seed); label[seed] = id;
             while (!stack.empty()) {
                 const std::size_t c = stack.back(); stack.pop_back();
-                cells.push_back(c);
                 const int cx = (int)(c % (std::size_t)w), cy = (int)(c / (std::size_t)w);
-                const double lat = (0.5 - ((double)cy + 0.5) / (double)h) * kPi;
-                area += R2 * dLon * dLat * std::cos(lat);
                 neighbours(cx, cy, nx, ny);
                 for (int k = 0; k < 4; ++k) {
                     const std::size_t nc = (std::size_t)ny[k] * (std::size_t)w + (std::size_t)nx[k];
@@ -272,15 +240,8 @@ inline WaterFillResult waterFillEquirect(const float* heightM, int w, int h, flo
                     stack.push_back(nc);
                 }
             }
-            const float fetch = (float)std::sqrt(area > 0.0 ? area : 0.0);
-            for (std::size_t c : cells) out.fetchM[c] = fetch;
-            if (fetch > out.biggestFetchM) out.biggestFetchM = fetch;
         }
     }
-    // El OCÉANO no se etiqueta: es una sola masa que da la vuelta al planeta y su fetch es, a efectos
-    // del oleaje, ilimitado. Se marca con el centinela para que quien lea sepa "no lo limites".
-    for (std::size_t c = 0; c < N; ++c)
-        if (heightM[c] < seaLevelM) out.fetchM[c] = WATER_FETCH_UNLIMITED;
     return out;
 }
 
@@ -292,7 +253,7 @@ inline WaterFillResult waterFillEquirect(const float* heightM, int w, int h, flo
 // texel**, asi que una cuenca menor que eso NO EXISTE en el campo: el mapa da mares interiores, no
 // lagos. Y no se arregla subiendo la resolucion global, porque no llega ni de lejos:
 //
-//     resolucion    texel      celdas      memoria (altura+nivel+fetch)
+//     resolucion    texel      celdas      memoria (altura+nivel+fetch, cuando lo había)
 //        512 x 256   78,2 km    131 k      1,6 MB
 //       2048 x 1024  19,5 km    2,1 M       25 MB
 //       8192 x 4096   4,9 km     34 M      402 MB       <- y un lago mide ~1 km
@@ -330,18 +291,15 @@ struct WaterWindowResult {
     int   w = 0, h = 0;
     std::vector<float> heightM;   ///< el terreno FINO que se uso (m); util para el consumidor
     std::vector<float> levelM;    ///< cota de la lamina (m). `WATER_FILL_DRY` si no hay
-    std::vector<float> fetchM;    ///< diametro equivalente (m). Ver `clippedBodies`
     std::vector<uint8_t> clipped; ///< 1 = esta celda pertenece a una masa que TOCA el borde
     std::size_t lakeCells = 0;
     std::size_t bodies    = 0;
-    /// ⚠️ Masas que tocan el borde de la ventana. Su `fetchM` es una COTA INFERIOR: el lago sigue
-    /// fuera y aqui no se ve entero. Quien lo consuma debe quedarse con el fetch del relleno GRUESO
-    /// para esas, o ampliar la ventana. Sin esta cuenta, un lago cortado daria ola de charca.
+    /// Masas que tocan el borde de la ventana: siguen fuera y aqui no se ven enteras (su tamaño aqui no dice nada).
     std::size_t clippedBodies = 0;
     double texelM = 0.0;          ///< lado del texel de la ventana (m) en su latitud central
-    /// The GPU copy (`lakeWindowGpuRG`: level + fetch interleaved, the shore band included). Filled by
+    /// The GPU copy (`lakeWindowGpu`: the level, the shore band included). Filled by
     /// the planet's window job, empty otherwise.
-    std::vector<float> drawnRG;
+    std::vector<float> drawn;
     float  deepestM = 0.0f;
 };
 
@@ -370,7 +328,6 @@ inline WaterWindowResult waterFillWindow(int w, int h,
     out.w = w; out.h = h;
     out.heightM.assign(N, 0.0f);
     out.levelM.assign(N, WATER_FILL_DRY);
-    out.fetchM.assign(N, 0.0f);
     out.clipped.assign(N, 0);
 
     const double lon0 = lonC - halfLon, lat0 = latC - halfLat;
@@ -444,15 +401,14 @@ inline WaterWindowResult waterFillWindow(int w, int h,
         }
     }
 
-    // ── FETCH, y QUE MASAS ESTAN CORTADAS ───────────────────────────────────────────────────────
+    // ── QUE MASAS ESTAN CORTADAS, y fuera los charcos ───────────────────────────────────────────────────────
     if (out.lakeCells > 0) {
-        const double R2 = planetRadiusM * planetRadiusM;
         std::vector<int> label(N, -1);
         std::vector<std::size_t> stack, cells;
         for (std::size_t seed = 0; seed < N; ++seed) {
             if (out.levelM[seed] <= WATER_FILL_DRY || label[seed] >= 0) continue;
             const int id = (int)out.bodies++;
-            double area = 0.0; bool touches = false;
+            bool touches = false;
             cells.clear(); stack.clear();
             stack.push_back(seed); label[seed] = id;
             while (!stack.empty()) {
@@ -460,7 +416,6 @@ inline WaterWindowResult waterFillWindow(int w, int h,
                 cells.push_back(c);
                 const int cx = (int)(c % (std::size_t)w), cy = (int)(c / (std::size_t)w);
                 if (cx == 0 || cy == 0 || cx == w - 1 || cy == h - 1) touches = true;
-                area += R2 * dLon * dLat * std::cos(latOf(cy));
                 const int nx2[4] = { cx - 1, cx + 1, cx, cx };
                 const int ny2[4] = { cy, cy, cy - 1, cy + 1 };
                 for (int k = 0; k < 4; ++k) {
@@ -478,13 +433,12 @@ inline WaterWindowResult waterFillWindow(int w, int h,
             // a body is dry (150 lakes and 47 such rims left, 83 % of the water). Not one that touches
             // the window's edge: it goes on outside and its size here says nothing.
             if (!touches && cells.size() < (std::size_t)WATER_WINDOW_MIN_LAKE_TEXELS) {
-                for (std::size_t c : cells) { out.levelM[c] = WATER_FILL_DRY; out.fetchM[c] = 0.0f; }
+                for (std::size_t c : cells) out.levelM[c] = WATER_FILL_DRY;
                 out.lakeCells -= cells.size();
                 --out.bodies;
                 continue;
             }
-            const float fetch = (float)std::sqrt(area > 0.0 ? area : 0.0);
-            for (std::size_t c : cells) { out.fetchM[c] = fetch; out.clipped[c] = touches ? 1 : 0; }
+            for (std::size_t c : cells) out.clipped[c] = touches ? 1 : 0;
             if (touches) ++out.clippedBodies;
         }
         out.deepestM = 0.0f;   // over what is left
@@ -531,18 +485,6 @@ inline float waterWindowLevelAt(const WaterWindowResult& win, const glm::dvec3& 
     int x = (int)std::floor(uv.x * win.w); x = x < 0 ? 0 : (x >= win.w ? win.w - 1 : x);
     int y = (int)std::floor(uv.y * win.h); y = y < 0 ? 0 : (y >= win.h ? win.h - 1 : y);
     return win.levelM[(std::size_t)y * win.w + x];
-}
-
-/// Fetch en la ventana, NEAREST. `WATER_FETCH_UNLIMITED` si cae fuera o no hay masa ahi.
-inline float waterWindowFetchAt(const WaterWindowResult& win, const glm::dvec3& dir,
-                                double lonC, double latC, double invSpanLon, double invSpanLat) {
-    if (win.w <= 0 || win.h <= 0 || win.fetchM.empty()) return WATER_FETCH_UNLIMITED;
-    const glm::dvec2 uv = waterWindowUV(dir, lonC, latC, invSpanLon, invSpanLat);
-    if (uv.x < 0.0 || uv.x >= 1.0 || uv.y < 0.0 || uv.y >= 1.0) return WATER_FETCH_UNLIMITED;
-    int x = (int)std::floor(uv.x * win.w); x = x < 0 ? 0 : (x >= win.w ? win.w - 1 : x);
-    int y = (int)std::floor(uv.y * win.h); y = y < 0 ? 0 : (y >= win.h ? win.h - 1 : y);
-    const float f = win.fetchM[(std::size_t)y * win.w + x];
-    return (f > 0.0f) ? f : WATER_FETCH_UNLIMITED;
 }
 
 /**

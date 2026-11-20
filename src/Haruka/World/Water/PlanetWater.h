@@ -56,6 +56,11 @@ public:
     static constexpr double kSplitPx   = 24.0;     ///< se parte si su celda ocupa más
     static constexpr double kMergePx   = 10.0;     ///< se une si la de su madre ocuparía menos
     static constexpr int    kMaxTiles  = 600;
+    /// En REFERENCIA (`Settings::waterIsReference`) el tope de teselas sube a `kMaxTilesReference` (~3 M celdas, ~600 MB de RAM
+    /// a ~204 KB por tesela): con 600 el lazo topaba con él y BAJABA el detalle (el tope cuenta como sobrecoste) gastando 30 de
+    /// 120 ms (medido 16-11, `ref_q4_1116.log`).
+    static constexpr int    kMaxTilesReference = 3000;
+    static int maxTiles();
     /// EL LAZO DE MS (B12): lo que puede costar el paso de las columnas, de media por frame (ms de CPU,
     /// hilo principal), y el margen del detalle (1 = los píxeles de arriba tal cual). El coste va con
     /// las celdas DESPIERTAS: un mar en calma no cuesta y deja afinar. Pasos lentos y banda muerta
@@ -85,7 +90,13 @@ public:
         glm::dvec3 cameraPos{0.0};
         double     radPerPx = 1e-3;
         double     dt = 1.0 / 60.0;
+        /// EL ARRANQUE (ver `Planet` `kWaterWarmS`): de `dt`, cuánto es tiempo de más que el agua corre para ponerse al día.
+        /// Se acepta entero (sin el tope de `kMaxCatchUp`): las columnas lo dan en un paso largo con sus subpasos CFL.
+        double     warmS = 0.0;
         double     seaLevelM = 0.0;    ///< la marea
+        /// La longitud de onda de PICO del mar abierto (m, agua honda; 0 = no hay mar). Con ella se decide dónde las
+        /// columnas tienen que ser finas para LLEVAR ese oleaje (ver `chooseResolution`: la partición por física).
+        double     seaLambdaM = 0.0;
         /// LA VISTA DEL FRAME (`World/ViewCull.h`), la misma que recorta el terreno: lo que no se ve
         /// no se parte. Nulo = sin recorte (todo cuenta como visible).
         const ViewCull* view = nullptr;
@@ -117,14 +128,21 @@ public:
     /// CPU; con `gpuEnabled` vuelve a la GPU en el próximo `update` con contexto.
     void releaseGpu();
     bool ready() const { return m_ready; }
+    /// ¿La resolución lleva `s` segundos sin cambiar (sin partir ni unir, sin trabajos pendientes)? Para el arranque del agua
+    /// (`Planet::kWaterWarmS`): antes, la banda donde entra el mar aún es gruesa y no recibe nada.
+    bool resolutionSettled(double s) const { return m_ready && m_jobs.empty() && m_clock - m_lastResChange >= s; }
 
     /// Cota del agua (m sobre el radio) en un punto del mundo, o NaN si no hay agua cerca / aún no.
     /// Es la MISMA que dibuja el pase de agua (la de la celda, extendida a la orilla): si el suelo de
     /// ese punto queda por debajo, hay agua; la línea de costa la pone el suelo, igual que al dibujar.
     double surfaceAt(const glm::dvec3& worldPos) const;
     double depthAt(const glm::dvec3& worldPos) const;
+    /// Diagnóstico (`HARUKA_WATER_TRANSECT`): el suelo de Manning de las columnas aquí y su velocidad media.
+    double frictionFloorAt(const glm::dvec3& worldPos, double* meanSpeed = nullptr) const;
     /// El lado de la celda de columnas (m) en un punto del mundo, o 0.
     double cellSizeAt(const glm::dvec3& worldPos) const;
+    /// El lado de la celda y en `depth` su calado (m), de una sola búsqueda: lo que pide `OpenSea::elevationAt`.
+    double cellSizeAt(const glm::dvec3& worldPos, double* depth) const;
     /// EL MISMO AGUA DE OTRO SOLVER (ver `WaterColumns::setRelaxation`): el mar abierto en su frontera.
     void setRelaxation(Columns::RelaxFn fn, double tauS) { m_cols.setRelaxation(std::move(fn), tauS); }
     /// Velocidad del agua (m/s, marco del mundo) en un punto: la corriente de las columnas (media de la
@@ -135,10 +153,11 @@ public:
     /// nullptr si aún no está hecha (se hacen unas pocas por frame, `kViewBudgetMs`): quien dibuja usa
     /// entonces lo de antes para ese nodo. `version` sube cuando cambia (para no re-subirla si no).
     /// `wet` = la vista tiene agua o la toca (para no dibujar el pase de agua donde no hay).
-    /// `cellM`: el lado de la celda de columnas que hay en el nodo (en su centro): lo que el agua de aquí puede
-    /// contener (el mar abierto se dibuja donde las columnas no pueden: ver `OpenSea`).
+    /// `cellsHalf` (opcional): por muestra, un uint32 con dos medios floats (`kViewCellWords`): bajo = la celda de columnas
+    /// (m: el reparto con el mar abierto por PUNTO, `OpenSea::colOwn`) · alto = su AIREACIÓN (espuma, 0..1).
     const float* view(uint8_t face, uint8_t level, uint32_t x, uint32_t y, uint64_t* version, bool* wet,
-                      float* maxSurface = nullptr, float* cellM = nullptr);
+                      float* maxSurface = nullptr, const uint32_t** cellsHalf = nullptr);
+    static constexpr int kViewCellWords = Columns::kView * Columns::kView;
     static constexpr double kViewBudgetMs = 1.5;
     static constexpr int    kViewKeepFrames = 240;   ///< una vista sin usar tanto tiempo se suelta
 
@@ -162,11 +181,11 @@ private:
     };
     struct View {
         std::vector<float> s;
+        std::vector<uint32_t> cells;   ///< por muestra: celda | aireación, medios floats (ver `view`)
         uint64_t ver = 0, usedFrame = 0;
         bool stale = true;
         bool wet = false;
         float maxS = kDry;
-        float cellM = 0.0f;
     };
 
     void build(const Frame& f);
@@ -202,7 +221,33 @@ private:
     /// geometría de la madre en cada frame).
     struct Refused { uint64_t version = 0; std::chrono::steady_clock::time_point at; };
     std::unordered_map<uint64_t, Refused> m_mergeRefused;
+    /// LA PARTICIÓN POR FÍSICA (14-11, "que entre el mar"): por tesela hoja, el nivel que necesita para llevar el oleaje
+    /// del mar abierto (celda ≤ λ_local/8 donde las columnas son su dueño, kh < 3), 0 = ninguno. Caché: el fondo no
+    /// cambia y la λ despacio; se recalculan unas pocas por frame (`kPhysTilesPerFrame`).
+    struct PhysNeed { int level = 0; double lambda = 0.0; double depth = 0.0; };   ///< depth: el fondo en su centro (m)
+    /// EN QUÉ ORDEN RECIBE LA FÍSICA SU RESOLUCIÓN cuando el ms no da para toda la costa (15-11, Andoni "opción a"):
+    /// por lo que tarda la ola desde la tesela hasta lo que se ve (la cámara), t = distancia / √(g·h). La física pide
+    /// su celda solo donde t ≤ kPhysTravelS · detalle: el lazo de ms mueve ese umbral de forma continua (una tesela más
+    /// o menos), no niveles enteros de toda la banda (eso entraba en ciclo: detalle 0,02-1,97, la banda de 4 a 35 m cada
+    /// 30 s). Unir pide un 25 % de margen. Sin píxeles: los píxeles solo deciden el detalle del dibujo.
+    /// 15-11: 120 → 240 s (Andoni "sube kPhysTravelS"): con 120, la banda donde entra el mar (a ~1,6 km, ~95 s de viaje) se
+    /// quedaba en celdas de 17 m con el detalle del lazo por debajo de 1 y apenas entraba ola (λ 73 m).
+    static constexpr double kPhysTravelS = 240.0;
+    std::unordered_map<uint64_t, PhysNeed> m_physNeed;
+    static constexpr int kPhysTilesPerFrame = 24;
+    size_t m_physCursor = 0;
+    int physicsLevel(const Columns::TileKey& k, double seaLambdaM);
     static constexpr double kMergeRetryS = 5.0;
+    /// HISTÉRESIS DE LO FINO (15-11): un grupo recién partido no se une antes de `kFineHoldS` de juego. El lazo de ms
+    /// oscila (detalle 0,6-0,9 con el agua por encima del presupuesto) y movía el umbral de unir arriba y abajo: en la
+    /// banda por donde entra el mar las teselas se partían y unían cada pocos segundos (de 426 a 465 teselas en 25 s).
+    /// 30 s ≈ lo que tarda una ola en cruzar una tesela madre de costa (140-280 m a 5-14 m/s). No toca el presupuesto:
+    /// lo que se queda fino de más lo paga el lazo afinando menos en lo siguiente. Lo oculto sin sitio sí se une.
+    static constexpr double kFineHoldS = 30.0;
+    std::unordered_map<uint64_t, double> m_splitAt;   ///< madre partida → cuándo (`m_clock`)
+    int m_winSplits = 0, m_winMerges = 0;             ///< en la ventana del log
+    double m_lastResChange = 0.0;                     ///< `m_clock` del último partir/unir (ver `resolutionSettled`)
+    int    m_physDrop = 0;      ///< teselas que esperan resolución de física por estar más lejos (en viaje) que el umbral (log)
     std::unordered_map<uint64_t, View> m_views;
     std::unordered_map<uint64_t, uint64_t> m_leafVer;   ///< última versión vista de cada hoja
     struct TopCache { uint64_t ver = 0; double top = 0.0; };
@@ -211,6 +256,13 @@ private:
     bool   tileVisible(const Frame& f, const Columns::TileKey& k);
     std::vector<std::pair<uint64_t, uint64_t>> m_scratchVer;
     double   m_viewMsLeft = 0.0;                         ///< presupuesto de vistas a rehacer este frame
+    /// Las vistas que FALTAN van antes que las viejas por refrescar (una vieja sigue siendo agua; sin vista el nodo no
+    /// tiene agua nueva). Lazo cerrado: cada frame se reserva para las nuevas lo que costaron las que se quedaron sin hacer
+    /// el anterior (cuántas × su coste medio), y los refrescos solo gastan por encima de esa reserva. Sin esto los
+    /// refrescos (~43 por frame, todo el presupuesto) dejaban nodos sin vista PARA SIEMPRE (medido 14-11 en el juego).
+    double   m_newReserveMs = 0.0;   ///< del presupuesto de este frame, lo que solo pueden gastar las vistas nuevas
+    double   m_newViewMs = 0.1;      ///< coste medio de hacer una vista nueva (ms, media móvil)
+    int      m_newStarved = 0;       ///< vistas nuevas que este frame se quedaron sin presupuesto
     uint64_t m_frame = 0;
     uint64_t m_editSeq = 0;   ///< último cambio de suelo del vox ya aplicado al lecho
     void pullGroundEdits();

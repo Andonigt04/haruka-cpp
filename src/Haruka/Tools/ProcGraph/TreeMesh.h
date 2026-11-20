@@ -256,7 +256,7 @@ public:
 
     void evaluate(const Value* inputs, int, Value* outputs, int,
                   float, float, float) override {
-        int    seed   = m_seed + inputs[0].asInt();
+        int    seed   = (int)((uint32_t)m_seed + (uint32_t)inputs[0].asInt());  // suma con vuelta (sin UB)
         float  height = inputs[1].asFloat();
         float  trunkR = inputs[2].asFloat();
         float  canopy = inputs[3].asFloat();

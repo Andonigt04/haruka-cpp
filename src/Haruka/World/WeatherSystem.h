@@ -134,6 +134,16 @@ public:
     /// Viento de GIRO de una borrasca a media distancia de su centro (m/s, a fuerza 1): las
     /// extratropicales de la Tierra soplan 10-20 m/s en superficie. Ver `windAtWith`.
     static constexpr float kCycloneWindMS = 15.0f;
+    /// ── LOS REMOLINOS SINÓPTICOS (14-11) ─────────────────────────────────────────────────────────────
+    /// Altas y bajas de 750-1 900 km que viajan con el viento de su latitud y viven 2-5 días: la variabilidad que en
+    /// la Tierra tiene el viento en todas partes, también en las CALMAS donde cambia la célula (30°, 60°, ecuador).
+    /// Sin ellas la franja de 30° era una calma muerta (medido en la costa de 31° N: 0,8-1,1 m/s días seguidos) y el
+    /// mar salía liso aunque toda la física del agua estuviera (Andoni 14-11: "no hay ni olas ni oleaje"). Solo VIENTO:
+    /// no llevan vapor ni nube (las nubes son de los frentes). Deterministas por hash, como los frentes (el servidor
+    /// ve el mismo viento). Las bajas giran ciclónicas, las altas anticiclónicas y más flojas.
+    static constexpr int    kEddies = 80;
+    static constexpr float  kEddyWindMS = 9.0f;            ///< giro máximo de una baja (a media distancia del centro)
+    static constexpr double kEddyLifeMinS = 2.0 * 86400.0, kEddyLifeSpanS = 3.0 * 86400.0;
 
     /** @brief Cobertura a partir de la cual el frente descarga. Debajo hay nube pero no llueve —
      *  que es justo la mitad de "la lluvia cae de las nubes": nube sin lluvia SÍ existe.
@@ -592,6 +602,18 @@ private:
     Slot     m_slots[kFronts]{};
     Front    m_live[3][kFronts]{};       ///< [0] ahora · [1] + kCirrusLeadS · [2] − kMidLagS
     double   m_cosOut[kFronts]{};        ///< cos(radio) − margen de los de ahora (ver `windAtMany`)
+    /// Los remolinos de ahora (ver `kEddies`): centro, radio (rad), giro con signo (+ ciclónico) y su coseno de corte.
+    struct Eddy { glm::dvec3 center{ 1, 0, 0 }; double radius = 0.1, spin = 0.0, cosOut = 1.0; };
+    Eddy     m_eddy[kEddies]{};
+    Eddy     liveEddy(int i, double time) const;
+    /// QUÉ REMOLINOS TOCAN CADA SITIO, al mover el reloj: un cubo de 6×16×16 celdas (sin trigonometría para hallar la
+    /// celda) con la lista de los que la alcanzan. Cada muestra de viento mira solo los suyos (~5) y no los 80: sin
+    /// esto el viento costaba ×3 (95 → 300 ns por muestra, medido) y las columnas piden 4 096 por tesela.
+    static constexpr int kEddyCubeN = 16, kEddyCellMax = 24;
+    uint8_t  m_eddyCellN[6 * kEddyCubeN * kEddyCubeN]{};
+    uint8_t  m_eddyCell[6 * kEddyCubeN * kEddyCubeN][kEddyCellMax]{};
+    double   m_wobC = 1.0, m_wobS = 0.0;   ///< e^{−iφ} de la ondulación de las células, de ahora
+    static int eddyCubeCell(const glm::dvec3& d);
     uint32_t m_seed = 0;
     double   m_time = 0.0;
     double   m_timeScale = 1.0;

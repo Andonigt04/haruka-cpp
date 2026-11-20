@@ -34,7 +34,7 @@
 #include "Haruka/World/Water/WaterFill.h"   // WATER_FILL_DRY: el centinela del mapa de lagos
 #include "Haruka/World/Water/PlanetWater.h"
 #include "Haruka/World/Planet/Geology.h"       // GeologyConfig (addSimplePlanet/rebuildSimplePlanet)
-#include "Haruka/World/Water/OceanWave.h"   // gemelo CPU del oleaje: la física ve la MISMA ola
+#include "Haruka/World/Water/SeaState.h"   // gemelo CPU del oleaje: la física ve la MISMA ola
 #include "Haruka/Renderer/PrimitiveShapes.h"
 #include "Haruka/Core/Components/MeshRendererComponent.h"
 #include "Haruka/World/Props/PropLayer.h"           // PropLayerTable (propLayers del surfaceConfig)
@@ -318,78 +318,17 @@ void PlanetarySystem::updateOceanState(const glm::dvec3& cameraPos) {
         }
     }
 
-    // ── EL VIENTO QUE LEVANTA EL MAR ────────────────────────────────────────────────────────────
-    // El mismo campo de clima que mueve las nubes y la lluvia. Antes el oleaje era una tabla fija:
-    // una galerna y un día en calma daban olas idénticas.
+    // ── LA COTA DEL MAR: la marea, y nada más ──────────────────────────────────────────────────
+    // Las olas escritas (trenes de Gerstner levantados por el viento filtrado, la mar de fondo del clima y el ancla
+    // de su fase) se borraron el 14-11: las olas las pone la física (columnas + mar abierto, que leen el viento del
+    // clima por su cuenta).
+    m_oceanState.seaLevelM = (float)tideM;
+    {   static int s_lastTideCm = -100000;
+        const int cm = (int)std::lround(tideM * 100.0);
+        if (std::abs(cm - s_lastTideCm) >= 10) { s_lastTideCm = cm; HARUKA_LOGI("Mar", "marea %.2f m", tideM); }
+    }
     const WeatherSample ws = weatherAt(cameraPos);
-    // El viento del clima viene en el marco local del planeta; sus dos primeras componentes sirven
-    // de rumbo en el plano tangente, que es lo que `oceanStateFromWind` espera.
     const float speed = glm::length(ws.wind);
-    // ⚠️ FILTRADO, no instantáneo: el mar es una integral del viento (ver `SeaFollower`). Y con el
-    // ancla de la fase, que sin ella el mar entero subía en bloque (`OceanState::phase`).
-    const float nowS = Water::oceanClockSeconds();
-    const glm::vec2 wSea = m_sea.filterWind(glm::vec2(ws.wind.x, ws.wind.z), nowS);
-    // El mar de viento + la MAR DE FONDO que llega de lejos (ver `oceanAddSwell`: sin ella la costa
-    // estaba quieta con el viento flojo de casi siempre).
-    // LA MAR DE FONDO LA DICE EL CLIMA (`oceanSwellFromWeather`): el viento del clima en 24 puntos a
-    // 500, 1 000 y 2 000 km de aquí, cada 2 s del reloj del oleaje, y filtrada como el viento (la mar
-    // de fondo no aparece de golpe). Antes era un suelo fijo y el mar estaba agitado SIEMPRE.
-    {
-        if (nowS - m_swellSampleT > 2.0f || nowS < m_swellSampleT) {
-            m_swellSampleT = nowS;
-            glm::dvec3 east = glm::cross(glm::dvec3(0, 1, 0), dir);
-            east = (glm::length(east) > 1e-6) ? glm::normalize(east) : glm::dvec3(1, 0, 0);
-            const glm::dvec3 north = glm::cross(dir, east);
-            float U[24], D[24]; int n = 0;
-            for (double distM : { 5.0e5, 1.0e6, 2.0e6 }) {
-                const double ang = distM / pr;
-                for (int k = 0; k < 8; ++k) {
-                    const double az = k * 0.78539816339;
-                    const glm::dvec3 t = east * std::cos(az) + north * std::sin(az);
-                    const glm::dvec3 d2 = dir * std::cos(ang) + t * std::sin(ang);
-                    U[n] = glm::length(m_weather.sampleAt(d2, 15.0f, 0.5f).wind);
-                    D[n] = (float)distM; ++n;
-                }
-            }
-            m_swellTarget = Water::oceanSwellFromWeather(U, D, n);
-        }
-        // El PRIMER frame toma el objetivo tal cual (sin rampa desde cero: al cargar una partida el mar
-        // ya está como dice el clima). ⚠️ Antes el arranque comprobaba `m_swellAmp <= 0` DESPUÉS de
-        // sumarle el primer paso, que ya era > 0: el mar de fondo se quedaba en 0,00 con objetivo 0,77.
-        if (m_swellT < 0.0f) m_swellAmp = m_swellTarget;
-        const float dt = std::clamp(nowS - m_swellT, 0.0f, 5.0f);
-        m_swellT = nowS;
-        m_swellAmp += (m_swellTarget - m_swellAmp) * (1.0f - std::exp(-dt / Water::OCEAN_WIND_GROW_S));
-    }
-    m_oceanState = Water::oceanAddSwell(
-        Water::oceanStateFromWind(glm::length(wSea), wSea.x, wSea.y, (float)tideM), m_swellAmp);
-    if (m_sea.anchorFor(m_oceanState, cameraPos, pc, pr))
-        HARUKA_LOGI("Mar", "ancla del mar movida (%d): la camara estaba a mas de %.0f km",
-                    m_sea.reanchors, Water::SeaFollower::kReanchorM / 1000.0);
-
-    // ⚠️ EL VIENTO ES LA MITAD DE "NO VEO OLAS". La amplitud va con U² y `oceanStateFromWind` topa U
-    // por abajo en 4 m/s: con el clima en calma TODOS los trenes salen al 12 % de la tabla y el mar
-    // es un rizo de 15 cm. Eso no se distingue a ojo de "el mar no se dibuja" ni de "la celda se come
-    // la ola" (el otro log de `[Mar]`, en Planet.cpp) — por eso hay que ver el numero.
-    {   static int s_lastU = -999;
-        const float uSea = glm::length(wSea);
-        const int u = (int)std::lround(uSea);
-        if (u != s_lastU) {
-            s_lastU = u;
-            double sumAmp = 0.0;
-            for (int i = 0; i < Water::OCEAN_WAVES; ++i) sumAmp += m_oceanState.wave[i][1];
-            double sum2 = 0.0;
-            for (int i = 0; i < Water::OCEAN_WAVES; ++i) sum2 += m_oceanState.wave[i][1] * m_oceanState.wave[i][1];
-            HARUKA_LOGI("Mar", "mar de fondo del clima %.2f m (objetivo %.2f) · Hs %.2f m",
-                        m_swellAmp, m_swellTarget, 4.0 * std::sqrt(sum2 * 0.5));
-            HARUKA_LOGI("Mar", "viento del mar %.1f m/s (clima ahora %.1f)%s -> Sigma amp %.2f m (cresta-valle ~%.2f m) · lambda %.0f..%.0f m · marea %.2f m",
-                        uSea, speed,
-                        (uSea < Water::OCEAN_WIND_MIN) ? " (TOPADO: mar en calma)" : "",
-                        sumAmp, sumAmp * 2.0,
-                        (double)m_oceanState.wave[0][0],
-                        (double)m_oceanState.wave[Water::OCEAN_WAVES - 1][0], tideM);
-        }
-    }
 
     // ── TIEMPO ADVERSO: lo que hay y lo que viene ───────────────────────────────────────────────
     //
@@ -430,7 +369,7 @@ void PlanetarySystem::updateOceanState(const glm::dvec3& cameraPos) {
     }
 
     // Publicarlo a quien lo DIBUJA. La física lo lee de `oceanState()`, no de otra derivación.
-    if (auto* tpm = activeTerrestrialMut()) tpm->setOceanState(m_oceanState, glm::vec3(m_sea.anchor - cameraPos));
+    if (auto* tpm = activeTerrestrialMut()) tpm->setOceanState(m_oceanState);
 }
 
 void PlanetarySystem::updateOrbits(double /*dt*/) {
@@ -1166,68 +1105,14 @@ double PlanetarySystem::sampleWaterLevelOutsideOwner(const glm::dvec3& worldPos)
     // dibuja `terrain_node_water.vert` (un render y una colisión del mismo estado).
     // Y encima el MAR ABIERTO (HOS): la parte que las columnas de aquí no pueden contener, lo mismo que suma el pase
     // de agua (`lib/open_sea.glsl`).
-    if (const auto* tps = activeTerrestrial(); Water::PlanetWater::enabled() && tps && tps->planetWater().ready())
-        return levelM + tps->openSea().elevationAt(worldPos, tps->planetWater().cellSizeAt(worldPos));
-
-    // ── Y LA OLA, QUE HASTA AHORA NO EXISTÍA PARA LA FÍSICA ─────────────────────────────────────
-    //
-    // El render levanta olas de metro y medio con `harukaGerstner`; esto devolvía una cota plana.
-    // Resultado: una barca flota atravesando la cresta, un nadador sube y baja por una ola que para
-    // él no está, y el ahogamiento se decide contra un nivel que no es el que se ve. Es la misma
-    // discrepancia "lo que se pisa contra lo que se dibuja" del terreno, en el agua.
-    //
-    // `OceanWave.h` es el gemelo exacto del shader: mismas cifras, mismo orden. El reloj es el
-    // mismo que alimenta `uDebug.y`, así que la ola de la física va EN FASE con la que se ve.
-    glm::dvec3 pc; double pr = 0.0;
-    if (!getActivePlanet(pc, pr) || pr <= 0.0) return levelM;
-    const glm::dvec3 rel = worldPos - pc;
-    const double     r   = glm::length(rel);
-    if (r < 1e-9) return levelM;
-    const glm::dvec3 up  = rel / r;
-
-    // Profundidad bajo ESTE punto: el mismo criterio que el shader (nivel del agua − cota del suelo).
-    // La cota sale de la muestra que YA se hizo arriba: pedirla otra vez a `sampleTerrainHeight` era
-    // un segundo muestreo del terreno (el camino caliente del fluido lo llama ~1600 veces por frame) y,
-    // peor, abría la puerta a que la profundidad y la decisión "aquí hay mar" salieran de dos lecturas
-    // distintas del suelo.
-    const double depthRest = levelM - double(s.elevKm) * 1000.0;
-    if (depthRest <= 0.0) return levelM;
-
-    // EL MISMO reloj que llena `uDebug.y` en el shader — ahora de verdad. Aquí había un `static` local
-    // propio: otro origen de tiempo, o sea otra fase. Ver la nota de `oceanClockSeconds()`.
-    const float t = Water::oceanClockSeconds();
-    // La ola se evalúa en la superficie EN REPOSO, igual que en el vert — y RELATIVA AL ANCLA del
-    // mar, que es desde donde se mide la fase (ver `OceanState::phase`: con la posición
-    // planetocéntrica la fase era la misma en todo el mar).
-    const glm::vec3 wp = glm::vec3(pc + up * (pr + levelM) - m_sea.anchor);
-    // ⚠️ MISMO ORDEN QUE `ocean.tese`: primero la lámina trepa (swash), y la ola se evalúa sobre la
-    // profundidad ya trepada. Invertirlo aquí daría una cota parecida pero no la misma, y "parecida"
-    // es exactamente el fallo que se persigue — la orilla que se nada dejaría de ser la que se ve.
-    // El fetch ANTES de la trepada: un lago no respira con la mar de fondo del oceano (`oceanAmp`).
-    const auto* tpf = activeTerrestrial();
-    const float fetchM = tpf ? tpf->lakeFetchAt(up) : Water::WATER_FETCH_UNLIMITED;
-    // El FONDO SUAVE bajo el agua en reposo: lleva la fase (ver `oceanTrainPhase`). El mismo en la
-    // trepada y en la ola, y sin la trepada: si siguiera a la lamina, la fase latiria con ella.
-    const float bedM = tpf ? (float)(levelM - tpf->sampleHeight(up, Water::OCEAN_PHASE_BED_M))
-                           : Water::OCEAN_NO_BED;
-    const double swash = (double)Water::oceanSwash((float)depthRest, wp, glm::vec3(up), t,
-                                                   m_oceanState, fetchM, bedM);
-    const double level2 = levelM + swash;
-    const double depth2 = level2 - double(s.elevKm) * 1000.0;
-    if (depth2 <= 0.0) return level2;
-    const glm::vec3 wp2 = glm::vec3(pc + up * (pr + level2) - m_sea.anchor);
-    // ⚠️ EL FETCH VA AQUÍ TAMBIÉN, y no sólo en el shader: sin él la física seguiría flotando sobre
-    // la ola oceánica en un lago de montaña mientras el render dibuja el rizo que le toca — la misma
-    // discrepancia "lo que se pisa contra lo que se ve" que este fichero entero existe para impedir.
-    // ⚠️ Y LA PENDIENTE DEL FONDO, por lo mismo que el fetch: la ola REFRACTA al perder fondo, y si
-    // el shader la girara y la fisica no, la cresta que se ve y la que empuja apuntarian a distinto.
-    const glm::vec3 slopeH = tpf ? tpf->baseSlopeAt(up) : glm::vec3(0.0f);
-    // ⚠️ Y EL QUAD CON EL QUE SE DIBUJA AQUI. El desvanecido de Nyquist apaga los trenes cortos segun
-    // el quad del nodo; con el piso fijo de 4 m la fisica evaluaba 8 trenes donde el render (zancada
-    // 4, 9,5 m de celda) dibuja 3 — se nadaba una ola que no se ve. Ver `waterQuadAt`.
-    const float quadH = tpf ? tpf->waterQuadAt(up) : Water::OCEAN_MIN_QUAD_M;
-    return level2 + (double)Water::oceanWaveHeight(wp2, glm::vec3(up), t, (float)depth2,
-                                                            1.0f, m_oceanState, fetchM, slopeH, quadH, bedM);
+    if (const auto* tps = activeTerrestrial(); Water::PlanetWater::enabled() && tps && tps->planetWater().ready()) {
+        double depth = 0.0;
+        const double cell = tps->planetWater().cellSizeAt(worldPos, &depth);
+        return levelM + tps->openSea().elevationAt(worldPos, cell, depth);
+    }
+    // Sin columnas (o aún no listas): el agua QUIETA a su cota (mar a la marea, lago a su nivel). Las olas escritas
+    // (Gerstner + trepada, `OceanWave.h`) se borraron el 14-11: las olas son de la física (columnas + mar abierto).
+    return levelM;
 }
 
 double PlanetarySystem::sampleWaterDepth(const glm::dvec3& worldPos) const {
@@ -1239,13 +1124,6 @@ double PlanetarySystem::sampleWaterDepth(const glm::dvec3& worldPos) const {
 glm::dvec3 PlanetarySystem::sampleWaterVelocity(const glm::dvec3& worldPos) const {
     const Terrain::TerrainSample s = sampleSurface(worldPos);
     if (s.waterType == Terrain::WaterType::None) return glm::dvec3(0.0);
-    glm::dvec3 pc; double pr = 0.0;
-    if (!getActivePlanet(pc, pr) || pr <= 0.0) return glm::dvec3(0.0);
-    const glm::dvec3 rel = worldPos - pc;
-    const double     r   = glm::length(rel);
-    if (r < 1e-9) return glm::dvec3(0.0);
-    const glm::dvec3 up = rel / r;
-
     const double levelM = double(s.waterLevelKm) * 1000.0;
     const double depth  = levelM - double(s.elevKm) * 1000.0;
     if (depth <= 0.0) return glm::dvec3(0.0);
@@ -1253,51 +1131,13 @@ glm::dvec3 PlanetarySystem::sampleWaterVelocity(const glm::dvec3& worldPos) cons
     // canal, el agua que corre a llenar un hoyo, un río, sus olas — del MISMO estado que se dibuja.
     if (const auto* tpc = activeTerrestrial(); Water::PlanetWater::enabled() && tpc && tpc->planetWater().ready())
         return tpc->planetWater().velocityAt(worldPos);
-
-    const float     t  = Water::oceanClockSeconds();
-    const glm::vec3 wp = glm::vec3(pc + up * (pr + levelM) - m_sea.anchor);   // relativa al ancla
-    const auto* tpv = activeTerrestrial();
-    const float fetchV = tpv ? tpv->lakeFetchAt(up) : Water::WATER_FETCH_UNLIMITED;
-    const glm::vec3 slopeV = tpv ? tpv->baseSlopeAt(up) : glm::vec3(0.0f);
-    const float quadV = tpv ? tpv->waterQuadAt(up) : Water::OCEAN_MIN_QUAD_M;
-    const float bedV = tpv ? (float)(levelM - tpv->sampleHeight(up, Water::OCEAN_PHASE_BED_M))
-                           : Water::OCEAN_NO_BED;
-    glm::dvec3 v(Water::oceanWaveVelocity(wp, glm::vec3(up), t, (float)depth,
-                                          1.0f, m_oceanState, fetchV, slopeV, quadV, bedV));
-    return v;
+    return glm::dvec3(0.0);   // sin columnas: agua quieta (las olas escritas se borraron el 14-11)
 }
 
-float PlanetarySystem::sampleWaterFoam(const glm::dvec3& worldPos) const {
-    // Gemela EXACTA de `sampleWaterVelocity`: mismo muestreo, mismo reloj, mismo fetch y misma
-    // pendiente. Si estas dos se separaran, el agua blanca de la fisica caeria en otro sitio que la
-    // que se dibuja — que es la clase de discrepancia que `OceanWave.h` existe para impedir.
-    const Terrain::TerrainSample s = sampleSurface(worldPos);
-    if (s.waterType == Terrain::WaterType::None) return 0.0f;
-    glm::dvec3 pc; double pr = 0.0;
-    if (!getActivePlanet(pc, pr) || pr <= 0.0) return 0.0f;
-    const glm::dvec3 rel = worldPos - pc;
-    const double     r   = glm::length(rel);
-    if (r < 1e-9) return 0.0f;
-    const glm::dvec3 up = rel / r;
-
-    const double levelM = double(s.waterLevelKm) * 1000.0;
-    const double depth  = levelM - double(s.elevKm) * 1000.0;
-    if (depth <= 0.0) return 0.0f;
-    // Con el agua de columnas mandando no hay espuma escrita (el render tampoco la pinta): la de la
-    // física (resaltos, roturas) está por exponer.
-    if (const auto* tpc = activeTerrestrial(); Water::PlanetWater::enabled() && tpc && tpc->planetWater().ready())
-        return 0.0f;
-
-    const float     t  = Water::oceanClockSeconds();
-    const glm::vec3 wp = glm::vec3(pc + up * (pr + levelM) - m_sea.anchor);   // relativa al ancla
-    const auto* tpv = activeTerrestrial();
-    const float fetchV = tpv ? tpv->lakeFetchAt(up) : Water::WATER_FETCH_UNLIMITED;
-    const glm::vec3 slopeV = tpv ? tpv->baseSlopeAt(up) : glm::vec3(0.0f);
-    const float quadV = tpv ? tpv->waterQuadAt(up) : Water::OCEAN_MIN_QUAD_M;
-    const float bedV = tpv ? (float)(levelM - tpv->sampleHeight(up, Water::OCEAN_PHASE_BED_M))
-                           : Water::OCEAN_NO_BED;
-    return Water::oceanFoam(wp, glm::vec3(up), t, (float)depth,
-                                     1.0f, m_oceanState, fetchV, slopeV, quadV, bedV);
+float PlanetarySystem::sampleWaterFoam(const glm::dvec3&) const {
+    // Sin espuma escrita (se fue con el Gerstner, 14-11; el render tampoco la pinta): la de la física
+    // (resaltos, roturas) está por exponer.
+    return 0.0f;
 }
 
 double PlanetarySystem::sampleTerrainHeight(const glm::dvec3& worldPos) const {

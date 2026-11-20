@@ -33,7 +33,7 @@
 #include "Haruka/World/Props/ZoneShape.h"
 #include "Haruka/World/Planet/Orbit.h"                 // OrbitElements (Kepler con elementos precesantes)
 #include "Haruka/World/Planet/PlanetFields.h"        // FieldSample (fieldSampleAt)
-#include "Haruka/World/Water/OceanWave.h"            // OceanState: el estado del mar que se sube a la GPU
+#include "Haruka/World/Water/SeaState.h"            // OceanState: el estado del mar que se sube a la GPU
 #include "Haruka/World/Terrain/TerrainNodeRenderer.h" // v5: pase de terreno por nodos (HARUKA_TERRAIN_V5=1)
 #include "Haruka/World/Planet/GroundView.h"          // el suelo dibujado, para lo que se apoye en él en la GPU
 #include "Haruka/World/Vox/VoxWorld.h"             // el campo volumétrico: cuevas y lo que se pica
@@ -290,22 +290,9 @@ public:
     bool  hasWater() const { return m_hasWater; }
     /// Cota de la lámina del LAGO en esa dirección (m), o `WATER_FILL_DRY` si aquí no hay lago.
     /// El océano NO sale por aquí: lo decide la cota del terreno.
-    /// Unitario en el plano tangente hacia agua MENOS profunda (el fondo que SUBE), o el vector nulo
-    /// si el fondo es llano. Es lo que hace REFRACTAR la ola. GEMELO del bloque `slope` de
-    /// `terrain_node_water.vert`: mismo campo, mismo marco tangente y mismo paso de UN TEXEL.
-    glm::vec3 baseSlopeAt(const glm::dvec3& dir) const;
     float lakeLevelAt(const glm::dvec3& dir) const;
     /// `lakeLevelAt` with the window's DRAWN level (the shore band included): what the water pass draws.
     float lakeDrawnLevelAt(const glm::dvec3& dir) const;
-    /// Fetch en esa dirección (m). `WATER_FETCH_UNLIMITED` en el océano.
-    float lakeFetchAt(const glm::dvec3& dir) const;
-    /** @brief Lado del quad con el que se DIBUJA el agua bajo `dir` este frame (m), o el piso de
-     *  4 m si ningún nodo de agua la cubre. Ver `TerrainNodeRenderer::waterQuadAt`: es lo que hace
-     *  que la física apague los mismos trenes de ola que el render. */
-    float waterQuadAt(const glm::dvec3& dir) const {
-        const double q = m_nodeRenderer.waterQuadAt(dir, m_config.radius);
-        return (q > 0.0) ? (float)q : Water::OCEAN_MIN_QUAD_M;
-    }
 
     double sampleHeight(const glm::dvec3& dir) const;
 
@@ -392,20 +379,9 @@ public:
     void setTidalBodies(std::vector<MassiveBody> bodies) { m_tidalBodies = std::move(bodies); }
     const std::vector<MassiveBody>& tidalBodies() const { return m_tidalBodies; }
 
-    /**
-     * @brief Publica EL ESTADO DEL MAR de este frame (trenes de olas + cota de la lámina).
-     *
-     * ⚠️ ES LA ÚNICA FUENTE. Los trenes eran una tabla `const` duplicada a mano entre `OceanWave.h`
-     * y `ocean_wave.glsl`; desde que el oleaje depende del viento y la lámina de la marea, la tabla la
-     * calcula la CPU (`oceanStateFromWind`) y se sube tal cual. Quien la use para física TIENE que
-     * usar este mismo `OceanState`, no volver a derivarlo — ver `PlanetarySystem::oceanState()`.
-     *
-     * Sin llamarla, el UBO queda inválido y los shaders caen a la tabla de referencia: el mar de
-     * siempre, que es una degradación visible pero no una escena rota.
-     */
-    /// @param anchorRelEye  el ANCLA del mar (punto fijo del mundo desde el que se mide la fase de
-    ///        la ola) relativa a la cámara, en metros. Ver `OceanState::phase`.
-    void setOceanState(const Water::OceanState& st, const glm::vec3& anchorRelEye);
+    /// Publica EL ESTADO DEL MAR de este frame: la cota de la lámina (con la marea), al UBO del pase de agua y a las
+    /// columnas (su depósito). La calcula `PlanetarySystem::updateOceanState`.
+    void setOceanState(const Water::OceanState& st);
 
     // --- Stats de geometría del último frame (para el panel del editor) ---------------------
     /** @brief Lo que dibujó el planeta el último render: base + clipmap + agua, separados. */
@@ -580,8 +556,6 @@ private:
     // de 420 m, el resultado dependía del BORDE del parche (un lago aparecía al caminar) y no era
     // función de la posición, así que dos clientes no podían coincidir. Ver `WaterFill.h`.
     std::vector<float> m_waterCPU;
-    /// Fetch por téxel (diámetro equivalente de su masa de agua, m). Ver `WaterFill.h`.
-    std::vector<float> m_fetchCPU;
     // ¿Tiene este cuerpo agua EN ABSOLUTO? **Derivado del campo, no configurado.** Sin téxeles bajo
     // el nivel del mar no hay semilla para el relleno, así que una luna da `false` y todo el sistema
     // de agua puede salir por la puerta rápida en vez de pagarse a sí mismo sin nada que hacer.
@@ -623,7 +597,7 @@ private:
     struct LakeWindow {
         Water::WaterWindowResult r;
         double lonC = 0.0, latC = 0.0, invSpanLon = 0.0, invSpanLat = 0.0;
-        /// The level the GPU draws (`lakeWindowGpuRG`: carried past a rising shore). The water node
+        /// The level the GPU draws (`lakeWindowGpu`: carried past a rising shore). The water node
         /// filter (a node on the shore band must be drawn, or the lake ends on its edges) and the
         /// physics (`sampleSurface`: where you see a lake you can swim) read this one.
         Water::WaterWindowResult drawn;
@@ -669,9 +643,8 @@ private:
     /// se sale de la mitad interior, para que nunca quede menos de medio recuadro de margen delante.
     void updateLakeWindow(const glm::dvec3& observerDir);
     /// Muestreo NEAREST de la ventana, GEMELO EXACTO de `harukaWindowLakeAt` del .glsl.
-    /// Devuelve `WATER_FILL_DRY` / `WATER_FETCH_UNLIMITED` si el punto cae fuera.
+    /// Devuelve `WATER_FILL_DRY` si el punto cae fuera.
     float lakeWindowLevelAt(const glm::dvec3& dir) const;
-    float lakeWindowFetchAt(const glm::dvec3& dir) const;
 
     // CLIPMAP — la rejilla que da los 2 m cerca del jugador.
     // ── LA REJILLA DE ANILLOS. Se llamaba `m_clip*` y ya NO es del clipmap. ──────────────────────
@@ -818,6 +791,10 @@ public:
     Water::PlanetWater&       planetWater()       { return m_planetWater; }
     /// EL MAR ABIERTO sobre las columnas (ver `OpenSea.h`): lo dibuja el pase de agua y lo suma la colisión.
     const Water::OpenSea& openSea() const { return m_openSea; }
+    /// EL AGUA AL DÍA: terminó el arranque (`kWaterWarmS`: el reloj del agua corre deprisa hasta que el oleaje llega a la
+    /// costa). Antes, el agua de aquí aún está llegando a ×`kWaterWarmRate`: lo que se siembre de ella (la franja 3D) recibe
+    /// después un escalón (17-11: +0,28 m de nivel y ~60 columnas de espuma). Sin agua en columnas no hay arranque: al día.
+    bool waterAtPace() const;
     /// La zona del agua que manda otro fluido (`PlanetarySystem::setWaterOwner`): el pase de agua no dibuja dentro.
     struct WaterOwnerRect { glm::dvec3 origin{ 0.0 }, axisX{ 0.0 }, axisZ{ 0.0 }; double lengthX = 0.0, lengthZ = 0.0; };
     void setWaterOwnerRect(const WaterOwnerRect& r) { m_waterOwner = r; }
@@ -842,13 +819,8 @@ public:
 private:
     double m_frameDt = 1.0 / 60.0;   ///< dt canónico del motor; lo pone `PlanetarySystem::update`
 
-    // ESTADO DEL MAR del frame (trenes + cota de la lámina). Ver `setOceanState`.
-    /// ⚠️ Se guarda TAMBIÉN en CPU, no solo en el UBO: hace falta para poder decir cuántos trenes
-    /// sobreviven a Nyquist con la celda que el agua está dibujando (el log de `[Mar]`). Sin él, "el
-    /// mar está plano" y "el mar no se dibuja" se ven igual desde fuera.
+    // ESTADO DEL MAR del frame (la cota de la lámina). Ver `setOceanState`.
     Water::OceanState m_oceanStateCPU = Water::oceanDefaultState();
-    float m_surfHs = -1.0f;                       ///< la Hs con la que se barrió la franja
-    float m_surfDepthM = 0.0f, m_surfUpM = 0.0f, m_surfQuadM = 0.0f;  ///< franja de rompiente (ver `setOceanState`)
     Haruka::RHI::BufferHandle  m_oceanParamsUBO;
     bool                       m_oceanParamsValid = false;
 
@@ -914,6 +886,18 @@ private:
     Water::PlanetWater m_planetWater;
     Water::OpenSea     m_openSea;
     double             m_openSeaClock = 0.0;   ///< su reloj (s de juego desde que empezó)
+    /// EL ARRANQUE DEL AGUA (15-11, Andoni): las columnas empiezan en reposo y el oleaje tarda ~400 s en llegar de la banda
+    /// donde entra el mar a la orilla (medido). Al estar listas, el reloj del agua (columnas + mar abierto) corre
+    /// `kWaterWarmRate` veces más deprisa hasta sumar `kWaterWarmS` de más: el mar abierto se pone al día por su camino de
+    /// siempre (subpasos con presupuesto) y las columnas dan pasos largos. Física, nada inventado: el mismo mar, antes.
+    /// `HARUKA_WATER_WARM_S=<s>` (0 = sin arranque).
+    static constexpr double kWaterWarmS = 360.0, kWaterWarmRate = 40.0;
+    double             m_waterWarmLeft = -1.0;  ///< lo que falta de arranque (s de agua); < 0 = aún no empezó
+    double             m_waterWarmExtra = 0.0;  ///< el tiempo de más de este frame
+    double             m_waterWarmWall = 0.0;   ///< s de juego que lleva
+    double             m_colsWorldT = -1.0;     ///< la hora (reloj del agua) a la que van las columnas en el arranque
+    bool               m_warmFollow = false;    ///< las columnas siguen la hora de la física del mar (arranque en curso)
+    double             m_swellReadyAt = -1.0;   ///< reloj del agua cuando el mar de fondo llegó (el arranque espera tras él)
     bool               m_openSeaRelax = false; ///< ¿las columnas ya toman su estado en la frontera? (H5)
 };
 

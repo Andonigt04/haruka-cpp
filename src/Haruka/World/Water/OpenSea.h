@@ -79,7 +79,10 @@ public:
     /// Lo mismo si la física se queda atrás más de `kCatchUpS` (una pausa larga). A malla `kReplayN` (barata), con
     /// `kReplaySubsteps` subpasos por frame, el estado de vuelta cada `kReplayStateS` de mar (para doblar el trozo si
     /// crece); al día, la malla del juego (afinar es exacto). `HARUKA_SEA_REPLAY_H` / `_N` / `_SUBSTEPS` para medir.
-    static constexpr double kReplayHours = 6.0, kCatchUpS = 2.0, kReplayStateS = 300.0;
+    /// ⚠️ 0 DE SERIE desde el 14-11 (Andoni: "oleaje desde el principio"): el mar sale ya del estado horneado (un mar
+    /// desarrollado, al viento de ahora por Froude) sin esconderse ni gastar ~30 ms/frame recuperando su pasado; se pierde
+    /// la memoria de los vientos de antes. `HARUKA_SEA_REPLAY_H=6` la devuelve.
+    static constexpr double kReplayHours = 0.0, kCatchUpS = 2.0, kReplayStateS = 300.0;
     static constexpr int kReplayN = 64, kReplaySubsteps = 32;
     /// Lo que puede gastar la GPU por frame mientras se pone al día (ms): el lazo de ms mueve los subpasos por frame
     /// hacia esto (medido 04-11: 32 fijos = 17 ms/frame, 6 h de mar en 83 s; a N 64 cada subpaso ~0,5 ms, casi todo
@@ -129,19 +132,35 @@ public:
     void update(const Frame& f);
     void shutdown();
     bool ready() const { return m_ready; }
+    /// ¿Al día y dibujándose? (tras su pasado, si lo hay; ver `kReplayHours`)
+    bool live() const { return m_ready && m_live; }
+    /// ¿Ha llegado ya el mar de fondo del planeta (`PlanetSwell`) a este mar? (o no hay mar de fondo que esperar)
+    bool swellReady() const;
     /// Los buffers del pase de agua, con el ancla relativa al ojo del frame.
     Binding binding() const { return { m_paramsUBO, m_surface, m_windBuf }; }
 
     /// LA COTA del mar abierto que se DIBUJA y se NADA encima de las columnas en un punto del mundo, donde las
-    /// columnas tienen celdas de `colCellM` (m): la MISMA que dibuja el pase de agua (un frame de retraso). Solo
-    /// la parte que las columnas no pueden contener (ver `drawWeight`): lo que sí pueden ya lo llevan ellas.
-    double elevationAt(const glm::dvec3& worldPos, double colCellM) const;
-    /// CUÁNTO DE ESTE FLUIDO NO CABE EN LAS COLUMNAS: una malla lleva lo que tiene ≥ 4-8 celdas por largo
-    /// (resolución, no forma de ola). 0 con celdas ≤ λ/8, 1 con ≥ λ/4 (λ = la escala que más pesa aquí).
-    static double drawWeight(double colCellM, double lambdaM);
-    /// LO QUE TOMAN LAS COLUMNAS en su frontera (`WaterColumns::setRelaxation`): el estado de aquí, con peso donde
-    /// ellas lo pueden contener (1 − drawWeight) y donde dejan de valer como modelo (fondo hondo para esa escala:
-    /// kh de 2 a 3, el límite de una capa no hidrostática). Lo demás lo llevan ellas solas.
+    /// columnas tienen celdas de `colCellM` (m) y `depthM` de agua: la MISMA que dibuja el pase de agua (un frame de
+    /// retraso). Solo la parte que las columnas no llevan (ver `drawWeight`).
+    double elevationAt(const glm::dvec3& worldPos, double colCellM, double depthM) const;
+    /// DE QUIÉN ES LA ESCALA `lambdaM` AQUÍ ("dueño por física"): de las columnas donde su celda la RESUELVE (≤ λ/8
+    /// entera, ≥ λ/4 nada: una malla lleva lo que tiene 4-8 celdas por largo); si no, del mar abierto. Es lo que NO se
+    /// dibuja ni se nada del mar abierto (`drawWeight` = 1 − esto). En hondo (kh > 3) las columnas finas están atadas a
+    /// él (`relaxWeight` = 1), así que da igual quién lo dibuje; en somero (kh < 2) solo ellas valen (el mar abierto es
+    /// de aguas hondas: ni se asomera ni rompe).
+    /// Historia: 14-11 era smoothstep(2, 3, kh)·resolución (= `relaxWeight`): en somero el dueño volvía a ser el mar
+    /// abierto (medido 15-11: 'peso mar' 1,00 de 0 a 1200 m de la orilla, el mar hondo dibujado a 1 m de fondo encima de
+    /// las columnas). Se hizo porque las columnas no recibían la ola (se la comía la advección aguas arriba en celdas
+    /// gruesas: arreglado 15-11, `advSlope` en WaterColumns.cpp) y por grietas entre nodos (arregladas: la celda va por
+    /// muestra en las vistas). Función solo del punto: igual en GLSL (`harukaOpenSeaColOwn`). Sin columnas (celda 0): 0.
+    static double colOwn(double colCellM, double depthM, double lambdaM);
+    /// CON QUÉ PESO SE RELAJAN LAS COLUMNAS HACIA EL MAR ABIERTO (`relaxTarget`): donde él vale (kh de 2 a 3 para
+    /// arriba: hondo para esa escala) y ellas la resuelven (`colOwn`). En somero, libres: la ola entra por la banda.
+    static double relaxWeight(double colCellM, double depthM, double lambdaM);
+    /// CUÁNTO DE ESTE FLUIDO SE DIBUJA (y se nada) ENCIMA DE LAS COLUMNAS: 1 − `colOwn`.
+    static double drawWeight(double colCellM, double depthM, double lambdaM) { return 1.0 - colOwn(colCellM, depthM, lambdaM); }
+    /// LO QUE TOMAN LAS COLUMNAS en su frontera (`WaterColumns::setRelaxation`): el estado de aquí, con peso
+    /// `relaxWeight`. Lo demás lo llevan ellas solas.
     struct Relax { double w = 0.0, eta = 0.0; glm::dvec3 Q{ 0.0 }; };
     Relax relaxTarget(const glm::dvec3& worldPos, double colCellM, double depthM) const;
     /// `relaxTarget` por LOTES: `n` celdas `cell[i]` de una tesela de columnas (`key`, sin uso desde que no hay mapa
@@ -158,6 +177,11 @@ public:
     State stateAt(const glm::dvec3& worldPos) const;
     /// El viento (m/s) que lleva ahora la física del mar.
     double seaWind() const;
+    /// EL ARRANQUE DEL AGUA (`Planet::kWaterWarmS`): mientras va por detrás, mostrar el mar a la hora de su física (y no a
+    /// la hora objetivo), para que las columnas, que avanzan lo mismo, tomen un mar de verdad.
+    void setFollowPhysics(bool on) { m_followPhysics = on; }
+    /// La hora (del mundo) del mar que se mostró este frame: la de su física en el arranque; si no, la del reloj.
+    double shownWorldTime() const { return m_physicsWorldT; }
 
     /// Para el registro y los tests.
     int    activeBands() const;
@@ -165,6 +189,9 @@ public:
     int    ladderLevels(int b) const;
     double ladderMs() const { return m_ladderMs; }
     double bandLength(int b) const;
+    /// El mar de fondo aquí, para medirlo (tests): Hs y ola de pico que llegan, lo que cabe en el trozo y lo que tiene su estado.
+    struct SwellInfo { double hs = 0.0, lp = 0.0, targetHs = 0.0, stateHs = 0.0; };
+    SwellInfo swellInfo() const { return { m_swellHs, m_swellLp, m_swellTargetHs, m_swellStateHs }; }
 
 private:
     struct Band;
@@ -196,10 +223,13 @@ private:
     /// Lo que se espera que cueste la malla doble frente a la de ahora (N²·log N y subpasos √2 más cortos; medido
     /// 128 → 256: ×3,7): se sube solo si eso cabe en el presupuesto.
     static constexpr double kUpCost = 4.0;
-    double m_budgetMs = 1.0, m_winMs = 0.0, m_winT = 0.0, m_lastResize = -1e9, m_lastAvgMs = 0.0;
+    /// Presupuesto de GPU del mar abierto: 2 ms (Andoni 14-11, "poca definición": con 1 ms se quedaba en 128 sobre
+    /// 750 m, ~6 m por punto; 256 cuesta ~1,1 ms). `HARUKA_HOS_BUDGET_MS` lo cambia.
+    static constexpr double kHosBudgetMs = 2.0;   ///< ms de GPU del mar abierto con la calidad del agua en Medio
+    double m_budgetMs = kHosBudgetMs, m_winMs = 0.0, m_winT = 0.0, m_lastResize = -1e9, m_lastAvgMs = 0.0;
     int    m_winN = 0;
     void   lodLoop(const Frame& f);
-    void   resizeBand(Band& B, std::vector<std::complex<double>>& eh, std::vector<std::complex<double>>& ph, double t, int n, bool twice);
+    void   resizeBand(Band& B, std::vector<std::complex<double>>& eh, std::vector<std::complex<double>>& ph, double t, int n, int doublings);
     // LA ESCALERA (ver la cabecera).
     void   feedMirror(Band& B, const std::vector<std::complex<double>>& eh, const std::vector<std::complex<double>>& ph, double ts);
     /// Cada frame: si el trabajo de la escalera acabó, toma su foto y, si la escalera ya no va por delante de `t`,
@@ -224,6 +254,8 @@ private:
     /// dibuja y se nada); la malla a la que pasa al ponerse al día; el reloj del mundo al empezar a reproducir.
     std::unique_ptr<WeatherSystem> m_wx;
     bool       m_live = false;
+    bool       m_followPhysics = false;   ///< ver `setFollowPhysics`
+    double     m_physicsWorldT = 0.0;     ///< ver `shownWorldTime`
     int        m_nLive = 256;
     double     m_replayWall = 0.0;   ///< segundos de juego que lleva poniéndose al día
     double     m_replaySeaT0 = -1.0; ///< hora del mar al empezar la ventana del lazo (para medir el ritmo del pasado)

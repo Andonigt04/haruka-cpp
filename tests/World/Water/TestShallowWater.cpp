@@ -25,7 +25,6 @@
 #include "Common/TestCommon.h"
 
 #include "Haruka/Physics/Fluid/ShallowWater.h"
-#include "Haruka/World/Water/OceanWave.h"
 
 #include <glm/glm.hpp>
 #include <cmath>
@@ -239,75 +238,6 @@ void test_shallow_water_mountain_coverage() {
     CHECK(wetCells > 0, "hay agua que medir");
 }
 
-/**
- * @brief Un lago de montana recibe el OLEAJE DEL MAR, y a poca profundidad el bajio lo agranda.
- *
- * El agua interior y el oceano comparten superficie y shader a proposito (ver `lib/inland_water.glsl`:
- * "una superficie y una pregunta"), y fue la decision correcta — antes habia tres sistemas dibujando
- * agua y ninguno coincidia. Pero arrastra una consecuencia que nadie habia medido: en `ocean.tese` la
- * profundidad sale de `nivel - cota del suelo` y se pasa TAL CUAL a `harukaGerstner`, asi que un lago
- * de 3 m entra en el modelo de olas con bajio. El bajio es un efecto de COSTA: al perder fondo la ola
- * se acorta y crece hasta romper. Aplicado a una charca de montana da rompiente y espuma de playa en
- * un sitio donde, fisicamente, no puede haber mar de fondo: el oleaje largo necesita kilometros de
- * recorrido de viento, y un lago no los tiene.
- *
- * Este test no arregla nada. Pone el numero al lado de la impresion "se ve raro por las montanas".
- */
-void test_shallow_water_inherits_ocean_swell() {
-    beginTest("shallow_water_inherits_ocean_swell");
-
-    using Haruka::World::Water::oceanWaveHeight;
-    using Haruka::World::Water::oceanShoalAmp;
-
-    const glm::vec3 up = glm::normalize(glm::vec3(0.31f, 0.62f, 0.72f));
-    const glm::vec3 wp = up * (float)kR;
-
-    // Barrido en tiempo y espacio: una sola muestra podria caer en un nodo de la ola por casualidad.
-    auto peakToPeak = [&](float depth) {
-        float lo = 1e9f, hi = -1e9f;
-        for (int s = 0; s < 24; ++s) {
-            const glm::vec3 p = wp + glm::vec3(1.0f, 0.0f, 0.3f) * (float)(s * 7);
-            for (int k = 0; k < 40; ++k) {
-                const float h = Haruka::World::Water::oceanWaveHeight(p, up, 0.35f * k, depth);
-                lo = std::min(lo, h); hi = std::max(hi, h);
-            }
-        }
-        return hi - lo;
-    };
-
-    // Las profundidades NO son inventadas: son las que mide test_shallow_water_mountain_coverage
-    // sobre el mismo terreno sintetico (media 3,21 m, maxima 6,79 m).
-    const float lakeMean = 3.21f, lakeMax = 6.79f, openSea = 40.0f;
-
-    const float ppLakeMean = peakToPeak(lakeMean);
-    const float ppLakeMax  = peakToPeak(lakeMax);
-    const float ppSea      = peakToPeak(openSea);
-
-    std::printf("    altura de ola pico a pico, por profundidad del agua:\n");
-    std::printf("      lago de montana  %4.2f m de fondo -> %6.3f m de ola  (x%.2f del mar abierto)\n",
-                lakeMean, ppLakeMean, ppSea > 1e-6f ? ppLakeMean / ppSea : 0.0f);
-    std::printf("      lago mas hondo   %4.2f m de fondo -> %6.3f m de ola  (x%.2f)\n",
-                lakeMax, ppLakeMax, ppSea > 1e-6f ? ppLakeMax / ppSea : 0.0f);
-    std::printf("      mar abierto     %5.1f m de fondo -> %6.3f m de ola\n", openSea, ppSea);
-
-    // Factor de bajio directo, que es el termino que hace crecer la ola al perder fondo.
-    // El termino del bajio a amplitud de referencia 1 m: cuanto agranda (o recorta) la ola cada fondo.
-    std::printf("    factor de bajio (oceanShoalAmp, amp 1 m): lago %.3f · mar %.3f\n",
-                Haruka::World::Water::oceanShoalAmp(lakeMean, 1.0f), Haruka::World::Water::oceanShoalAmp(openSea, 1.0f));
-
-    // CONTRAPRUEBA: en agua MUY honda el bajio no debe hacer nada, o el numero del lago no seria
-    // atribuible al bajio sino al modelo entero.
-    const float ppAbyss = peakToPeak(4000.0f);
-    std::printf("    contraprueba: a 4000 m de fondo la ola es %.3f m (x%.2f del mar abierto)\n",
-                ppAbyss, ppSea > 1e-6f ? ppAbyss / ppSea : 0.0f);
-    CHECK(std::abs(ppAbyss - ppSea) < 0.25f * ppSea,
-          "en agua muy honda el bajio ya no cambia la ola (el efecto medido ES el bajio)");
-
-    // Lo que importa: el lago NO esta quieto. Que la ola sea comparable a la del mar en una charca de
-    // 3 m es lo que se ve como "raro". El umbral es flojo a proposito: documenta, no exige.
-    CHECK(ppLakeMean > 0.05f,
-          "un lago de 3 m recibe oleaje del mar (no es una lamina quieta)");
-}
 
 // ================================================================================================
 // FÍSICA DEL AGUA, ANALÍTICA: conservación, nivelado, desbordamiento y rotura de presa.
@@ -572,13 +502,12 @@ void test_shallow_water_cycle() {
     CHECK(sim.drain(1.0f, 1.0f) == 0.0, "CONTRAPRUEBA: sin lluvia, secar no quita nada");
 }
 
-// ── FRICCION DEL LECHO y FETCH DEL PARCHE (2026-09-18) ──────────────────────────────────────────
+// ── FRICCION DEL LECHO (2026-09-18) ──────────────────────────────────────────
 //
 // Andoni: "el agua dinamica palpita, no se queda quieta". Dos causas medidas, dos tests:
 //   1. El modelo de tuberias no tenia friccion: un estanque con un bulto seguia oscilando a los
 //      300 s (1,1 cm/s RMS). Ahora hay Manning por celda, y la `n` es DEL LECHO (bioma).
-//   2. El parche recibia el swell del oceano entero (fetch "ilimitado" fuera de lagos horneados).
-//      Ahora publica el diametro de su masa conexa y la ola es la de ese charco.
+//   2. (El fetch del parche se fue con las olas escritas, 14-11.)
 namespace {
 // Cuenca parabolica de 4 m con un lago hasta -1 m y un bulto de 30 cm; devuelve el cambio de cota
 // RMS entre dos instantes separados 1 s, tras `secs` segundos de simulacion.
@@ -640,54 +569,11 @@ void test_shallow_water_friction() {
     CHECK(sand.rmsEnd < none.rmsEnd * 0.5, "y la arena, con ser lisa, ya frena 2x respecto a nada");
 }
 
-void test_shallow_water_fetch() {
-    beginTest("shallow_water_fetch: un charco recibe la ola de SU tamano, no la del oceano");
-    using namespace Haruka::World::Water;
-    // Terreno plano; un charco de 20 m de diametro (celdas 4,4 m -> ~5x5) y un lago de 200 m.
-    ShallowWaterSim sim;
-    auto terrain = [&](const glm::dvec3&) { return 0.0; };
-    sim.init(glm::dvec3(0), glm::dvec3(1, 0, 0), glm::dvec3(0, 0, 1), glm::dvec3(0, 1, 0), kSpan, kN, terrain);
-    const double dx = sim.cellSize();
-    auto disc = [&](int ci, int cj, double diamM, float depth) {
-        for (int j = 0; j < kN; ++j) for (int i = 0; i < kN; ++i)
-            if (std::hypot((i - ci) * dx, (j - cj) * dx) <= diamM * 0.5) sim.addWater(i, j, depth);
-    };
-    disc(15, 15, 20.0, 0.30f);
-    disc(60, 60, 200.0, 3.0f);
-    sim.computeFetch();
-    const float fSmall = sim.fetchAt(15, 15), fBig = sim.fetchAt(60, 60), fDry = sim.fetchAt(40, 15);
-    std::printf("    fetch: charco de 20 m -> %.1f m · lago de 200 m -> %.1f m · seco -> %.1f\n", fSmall, fBig, fDry);
-    CHECK(fSmall > 12.0f && fSmall < 30.0f, "el charco de 20 m tiene un fetch de ~20 m (diametro equivalente, celdas de 4,4 m)");
-    CHECK(fBig > 170.0f && fBig < 230.0f, "el lago de 200 m, ~200 m");
-    CHECK(fDry == 0.0f, "en seco no hay fetch");
-    CHECK(fSmall < fBig, "y son masas distintas: el charco no hereda el fetch del lago");
-
-    // LO QUE CAMBIA EN LA OLA. Con el viento del clima (4 m/s), vaiven horizontal maximo en 30 cm de
-    // agua: con fetch ilimitado (lo que recibia el parche) contra el fetch del charco.
-    const Haruka::World::Water::OceanState st = Haruka::World::Water::oceanStateFromWind(4.0f, 1.0f, 0.0f);
-    const glm::vec3 up(0, 1, 0);
-    auto maxSway = [&](float fetch) {
-        float m = 0.0f;
-        for (int ti = 0; ti < 40; ++ti) for (int xi = 0; xi < 60; ++xi) {
-            const glm::vec3 p(1000.0f + xi * 1.7f, 0.0f, 500.0f);
-            const glm::vec3 d = Haruka::World::Water::oceanDisplacement(p, up, ti * 0.37f, 0.30f, 1.0f, st, fetch);
-            m = std::max(m, std::sqrt(d.x * d.x + d.z * d.z));
-        }
-        return m;
-    };
-    const float swayOcean = maxSway(Haruka::World::Water::WATER_FETCH_UNLIMITED), swayPond = maxSway(fSmall);
-    std::printf("    vaiven horizontal en 30 cm de agua a 4 m/s: fetch ilimitado %.3f m · fetch del charco %.4f m (x%.0f)\n",
-                swayOcean, swayPond, swayPond > 1e-6f ? swayOcean / swayPond : 0.0f);
-    CHECK(swayOcean > 0.2f, "CONTRAPRUEBA: con fetch ilimitado el charco de 30 cm oscila decimetros (lo que 'palpitaba')");
-    CHECK(swayPond < 0.02f, "con su fetch, milimetros: no se ve sobre celdas de 4,4 m");
-}
 
 // Registro: el grupo sale de la carpeta de este archivo (ver Common/TestCommon.h).
 HARUKA_REGISTER_TESTS(
     { "shallow_water_reanchor_stability", test_shallow_water_reanchor_stability },
     { "shallow_water_mountain_coverage", test_shallow_water_mountain_coverage },
-    { "shallow_water_inherits_ocean_swell", test_shallow_water_inherits_ocean_swell },
     { "shallow_water_physics", test_shallow_water_physics },
     { "shallow_water_cycle", test_shallow_water_cycle },
-    { "shallow_water_friction", test_shallow_water_friction },
-    { "shallow_water_fetch", test_shallow_water_fetch });
+    { "shallow_water_friction", test_shallow_water_friction });

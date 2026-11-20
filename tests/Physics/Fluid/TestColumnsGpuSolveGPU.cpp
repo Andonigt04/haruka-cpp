@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <set>
 #include <vector>
 
 #ifdef HARUKA_MOD_FLUIDS
@@ -178,12 +179,15 @@ void testColumnsGpuStep() {
     // M2: ADVECCIÓN Y AIRE (abrigo de Jeffreys + arrastre). 15 m/s: alimenta olas que caben en las celdas
     // de ~30 m y sobre 20 m de fondo (ver `windFeedsCell`). Sin ráfagas (phillips 0): la CPU las rehace a
     // mitad de paso y la GPU una vez por paso, y aquí se compara la aritmética.
-    {
+    // La segunda vuelta, además, con el marco girando (CORIOLIS, 15-11): Ω por la vertical del cuenco, f = 0,004 1/s
+    // (1,2 rad en los 300 s: que se note).
+    for (int rot = 0; rot < 2; ++rot) {
         WaterColumns c, d;
         auto makeWindy = [&](WaterColumns& w) {
             make(w);
             w.setAdvection(true);
             w.setWind([](const glm::dvec3&) { return glm::dvec3(0.0, 15.0, 0.0); }, Haruka::Physics::Fluid::AirOnWater::kShelter, 0.0, 1.0);
+            if (rot) w.setFrameRotation(glm::dvec3(0.002, 0.0, 0.0));
         };
         makeWindy(c); makeWindy(d);
         d.setExtCflMargin(1.0);
@@ -203,8 +207,8 @@ void testColumnsGpuStep() {
             if (!std::isfinite(sc) || !std::isfinite(sd)) continue;
             dmax = std::max(dmax, std::abs(sc - sd)); rel = std::max(rel, std::abs(sc - c.surfaceAt(glm::dvec3(1, 0, 0))));
         }
-        std::printf("    con advección y viento de 15 m/s: diferencia max %.2e m (relieve %.3f m) · |v| max CPU %.3f GPU %.3f m/s · %d pasos fuera · volumen GPU %+.1e\n",
-                    dmax, rel, c.maxSpeed(), d.maxSpeed(), ext, (d.totalVolume() - v0) / v0);
+        std::printf("    con advección y viento de 15 m/s%s: diferencia max %.2e m (relieve %.3f m) · |v| max CPU %.3f GPU %.3f m/s · %d pasos fuera · volumen GPU %+.1e\n",
+                    rot ? " y Coriolis (f 0,004)" : "", dmax, rel, c.maxSpeed(), d.maxSpeed(), ext, (d.totalVolume() - v0) / v0);
         CHECK(ext > 0, "los pasos con advección y aire se hicieron en la GPU");
         // La advección y el aire van en float (como en la CPU) pero sumados en otro orden.
         CHECK(dmax < 1e-4 * std::max(rel, 1e-3) + 1e-6, "con advección y viento, la misma superficie que la CPU");
@@ -362,7 +366,7 @@ void testColumnsGpuStep() {
 // GPU? Todo lo del juego menos el planeta:
 //  · el LECHO es el medido en el juego en 31,0899 / 126,066 rumbo 90 (`HARUKA_WATER_TRANSECT`, log
 //    `transect_shore_1105_2227`: de 0,94 m en la orilla a 17,7 m a 1,2 km), con playa seca detrás;
-//  · el MAR entra por la regla de `OpenSea::relaxTarget`: peso smoothstep(2, 3, kp·h)·(1 − drawWeight(celda, λp)),
+//  · el MAR entra por la regla de `OpenSea::relaxTarget`: peso `OpenSea::relaxWeight(celda, h, λp)` = smoothstep(2, 3, kp·h)·(1 − resolución),
 //    τ = 1/ωp, con el estado de un mar de viento de 15 m/s como el que sirvió el juego (sd ~0,17 m → Hs 0,68 m,
 //    λp 36 m): JONSWAP γ 3,3, unidireccional hacia la orilla, fases fijas, cada componente con su k del fondo;
 //  · el VIENTO de 15 m/s hacia la orilla también encima de las columnas, y el paso ASÍNCRONO de `PlanetWater`
@@ -378,17 +382,26 @@ void testColumnsFineCoast() {
     constexpr double R = 6371000.0, g = 9.81, kPi = 3.141592653589793;
     // El perfil medido (distancia mar adentro desde la orilla de la cámara, m → fondo, m).
     static const double prof[][2] = { { 0, 0.94 }, { 25, 1.46 }, { 50, 1.77 }, { 100, 2.74 }, { 150, 3.67 }, { 200, 4.53 },
-                                      { 300, 5.42 }, { 400, 6.42 }, { 600, 9.23 }, { 800, 13.55 }, { 1200, 17.72 } };
+                                      { 300, 5.42 }, { 400, 6.42 }, { 600, 9.23 }, { 800, 13.55 }, { 1200, 17.72 },
+                                      { 1600, 31.6 }, { 2000, 60.0 }, { 2400, 90.9 } };   // más allá: el transecto del juego (14-11), donde entra la λ 66 m
     constexpr int nProf = (int)(sizeof(prof) / sizeof(prof[0]));
+    // `COLUMNS_FINE_FLAT=<m>`: diagnóstico, FONDO LLANO de ese calado desde 400 m de la orilla (playa en rampa hasta
+    // allí, para que se lleve la ola) y la relajación por DISTANCIA (los últimos 600 m del mar): sondas cada 100 m.
+    // Para medir si el modelo pierde la ola AL PROPAGARLA, sin asomeramiento ni zona que dependa del fondo.
+    static const double s_flat = std::getenv("COLUMNS_FINE_FLAT") ? std::atof(std::getenv("COLUMNS_FINE_FLAT")) : 0.0;
+    static const double s_ramp = std::getenv("COLUMNS_FINE_RAMP") ? std::atof(std::getenv("COLUMNS_FINE_RAMP")) : 400.0;   // largo de la playa (m)
     auto depthOf = [](double s) {   // fondo (m, + hacia abajo); por fuera de lo medido sigue la pendiente del extremo
+        if (s_flat > 0.0) return s >= s_ramp ? s_flat : 0.9 + (s_flat - 0.9) * std::max(s, 0.0) / s_ramp;
         int i = 0;
         if (s <= prof[0][0]) i = 0; else if (s >= prof[nProf - 1][0]) i = nProf - 2; else while (prof[i + 1][0] < s) ++i;
         const double t = (s - prof[i][0]) / (prof[i + 1][0] - prof[i][0]);
         return prof[i][1] + t * (prof[i + 1][1] - prof[i][1]);
     };
-    const double beachM = 80.0, seaM = 1240.0, widthM = 140.0;   // playa seca detrás de la orilla · mar · ancho
+    const double beachM = 80.0, widthM = 140.0;   // playa seca detrás de la orilla · ancho
+    const double seaM = std::getenv("COLUMNS_FINE_SEA") ? std::atof(std::getenv("COLUMNS_FINE_SEA")) : 1240.0;   // mar (diagnóstico: más largo)
     // EL MAR: JONSWAP de Hs y λp (los del juego a 15 m/s), de 0,8·fp a 3·fp (λ de 56 a 4 m).
-    const double Hs = 0.68, lamP = 36.0, kP = 2.0 * kPi / lamP, omP = std::sqrt(g * kP), fP = omP / (2.0 * kPi);
+    const double Hs = std::getenv("COLUMNS_FINE_HS") ? std::atof(std::getenv("COLUMNS_FINE_HS")) : 0.68, lamP = std::getenv("COLUMNS_FINE_LAMBDA") ? std::atof(std::getenv("COLUMNS_FINE_LAMBDA")) : 36.0;   // diagnóstico: la λ de pico
+    const double kP = 2.0 * kPi / lamP, omP = std::sqrt(g * kP), fP = omP / (2.0 * kPi);
     constexpr int kComp = 32;
     double amp[kComp], om[kComp], ph[kComp];
     {
@@ -411,7 +424,15 @@ void testColumnsFineCoast() {
             amp[0] = std::sqrt(2.0 * m0); om[0] = std::sqrt(g * 2.0 * kPi / std::atof(e));
         }
     }
+    // `COLUMNS_FINE_TARGET_MODEL=1`: diagnóstico, el objetivo de la relajación con la dispersión DEL MODELO (una capa,
+    // ω² = g·h·k²/(1 + (kh)²/4)) en vez de la de Airy: si la ola sale entera de la zona, lo que se perdía era el desajuste.
+    static const bool s_modelDisp = std::getenv("COLUMNS_FINE_TARGET_MODEL") != nullptr;
+    auto kOfModel = [&](double w, double h) {   // (kh)² = x: w²(1 + x/4) = g·x/h → x = w²h / (g − w²h/4)
+        const double den = g - w * w * h / 4.0;
+        return den > 0.0 ? std::sqrt(w * w * h / den) / h : 1e3;
+    };
     auto kOf = [&](double w, double h) {   // dispersión lineal con fondo h (Newton)
+        if (s_modelDisp) return kOfModel(w, h);
         double k = w * w / g;
         for (int it = 0; it < 30; ++it) { const double th = std::tanh(k * h); const double f = g * k * th - w * w;
             const double df = g * th + g * k * h * (1.0 - th * th); k -= f / df; }
@@ -437,18 +458,24 @@ void testColumnsFineCoast() {
     }
     const double T = std::getenv("COLUMNS_FINE_T") ? std::atof(std::getenv("COLUMNS_FINE_T")) : 300.0;
     const double kStepS = 0.1, tMeas = std::max(0.0, T - 150.0);   // lo medido: los últimos 150 s (la ola tarda ~100 s en cruzar)
-    constexpr int kProbes = 7;
-    const double probeD[kProbes] = { 17.0, 14.0, 11.0, 8.0, 4.0, 2.0, 1.0 };   // fondos donde se mide (los 3 primeros: donde entra el mar)
+    constexpr int kProbes = 9;
+    const double probeD[kProbes] = { 30.0, 24.0, 17.0, 14.0, 11.0, 8.0, 4.0, 2.0, 1.0 };   // fondos donde se mide (los hondos, solo si el mar llega)
     double probeS[kProbes];
-    for (int p = 0; p < kProbes; ++p) { double s = 0.0; while (depthOf(s) < probeD[p]) s += 0.25; probeS[p] = s; }
+    for (int p = 0; p < kProbes; ++p) { double s = 0.0; while (depthOf(s) < probeD[p] && s < 1e5) s += 0.25; probeS[p] = s; }   // (fondo llano: las que no hay quedan fuera)
 
     for (const int L : levels) {
         // Las teselas: x hacia mar adentro, centradas en FRONT.
         const glm::dvec3 a0 = WaterColumns::cellCenterDir(tileKey(0, L, 1 << (L - 1), 1 << (L - 1)), 0.0, 16.0);
         const glm::dvec3 a1 = WaterColumns::cellCenterDir(tileKey(0, L, 1 << (L - 1), 1 << (L - 1)), 32.0, 16.0);
         const double tileM = glm::length(a1 - a0) * R, cellM = tileM / 32.0;
-        const int nx = (int)std::ceil((beachM + seaM) / tileM), ny = std::max(1, (int)std::lround(widthM / tileM));
-        const int x0 = (1 << (L - 1)) - nx / 2, y0 = (1 << (L - 1)) - ny / 2;
+        // `COLUMNS_FINE_MIXED` (abajo): el ancho par y alineado a las teselas gruesas (2×2 finas), o el lado grueso
+        // sale más ancho que el fino y el estrechamiento del canal refleja la ola (artefacto del test, no del borde).
+        static const bool s_mixedOn = std::getenv("COLUMNS_FINE_MIXED") != nullptr;
+        int nyW = std::max(1, (int)std::lround(widthM / tileM));
+        if (s_mixedOn) nyW = std::max(2, nyW + (nyW & 1));
+        const int nx = (int)std::ceil((beachM + seaM) / tileM), ny = nyW;
+        const int al = s_mixedOn ? ~1 : ~0;
+        const int x0 = ((1 << (L - 1)) - nx / 2) & al, y0 = ((1 << (L - 1)) - ny / 2) & al;
         const glm::dvec3 c0 = WaterColumns::cellCenterDir(tileKey(0, L, x0, y0), 0.0, 0.5 * 32.0 * ny);
         const glm::dvec3 c1 = WaterColumns::cellCenterDir(tileKey(0, L, x0 + nx - 1, y0), 32.0, 0.5 * 32.0 * ny);
         const glm::dvec3 ex = glm::normalize(c1 - c0);
@@ -470,15 +497,33 @@ void testColumnsFineCoast() {
         w.init(R, [=](const glm::dvec3& d, double) { return -depthOf(sOf(d)); },
                   [=](const glm::dvec3& d) { return depthOf(sOf(d)) > 0.0 ? 0.0 : std::numeric_limits<double>::quiet_NaN(); });
         w.reserveTiles(nx * ny + 8);
-        for (int y = 0; y < ny; ++y) for (int x = 0; x < nx; ++x) w.addTile(tileKey(0, L, x0 + x, y0 + y));
+        // `COLUMNS_FINE_MIXED=<m>`: diagnóstico, teselas del nivel L−1 (celda ×2) más allá de esa distancia a la orilla, como
+        // en el juego (8,7 m mar adentro, 4,4 m cerca): ¿se pierde la ola al cruzar el borde entre niveles?
+        static const double s_mixed = std::getenv("COLUMNS_FINE_MIXED") ? std::atof(std::getenv("COLUMNS_FINE_MIXED")) : 0.0;
+        std::set<std::pair<int, int>> coarse;
+        for (int y = 0; y < ny; ++y) for (int x = 0; x < nx; ++x) {
+            // Por tesela GRUESA: su borde hacia la orilla (i = 0) más allá de la distancia, o sus cuatro finas.
+            const double sc = sOf(WaterColumns::cellCenterDir(tileKey(0, L - 1, (x0 + x) >> 1, (y0 + y) >> 1), 0.0, 16.0));
+            if (s_mixed > 0.0 && sc > s_mixed) {
+                if (coarse.insert({ (x0 + x) >> 1, (y0 + y) >> 1 }).second) w.addTile(tileKey(0, L - 1, (x0 + x) >> 1, (y0 + y) >> 1));
+            } else w.addTile(tileKey(0, L, x0 + x, y0 + y));
+        }
+        if (!coarse.empty()) std::printf("    niveles mezclados: %zu teselas del nivel %d mas alla de %.0f m\n", coarse.size(), L - 1, s_mixed);
         w.setOpenSea(0.0, -200.0);
         if (std::getenv("COLUMNS_FINE_NOFRICTION")) w.setManning(0.0f);   // diagnóstico: ¿se la come el rozamiento?
-        if (std::getenv("COLUMNS_FINE_NOADV")) w.setAdvection(false);      // diagnóstico: ¿la advección?
+        if (std::getenv("COLUMNS_FINE_NOADV")) w.setAdvection(false);
+        if (std::getenv("COLUMNS_FINE_NONH")) w.setNonHydrostatic(false);   // diagnóstico: ¿se la come el no hidrostático?      // diagnóstico: ¿la advección?
         if (const char* e = std::getenv("COLUMNS_FINE_NHTOL")) w.setNhTolerance(std::atof(e));   // diagnóstico: ¿el solve NH corto?   // como `PlanetWater` (kOpenSeaBelowM): aquí ninguna celda es depósito
         // `COLUMNS_FINE_NOGUST=1`: sin ráfagas (para separar su coste de CPU).
         if (!std::getenv("COLUMNS_FINE_NOWIND")) w.setWind([=](const glm::dvec3&) { return -15.0 * ex; }, Haruka::Physics::Fluid::AirOnWater::kShelter,
                   std::getenv("COLUMNS_FINE_NOGUST") ? 0.0 : Haruka::Physics::Fluid::AirOnWater::kPhillips);
         double relaxMs = 0.0;
+        static const double s_relaxQ = std::getenv("COLUMNS_FINE_RELAX_Q") ? std::atof(std::getenv("COLUMNS_FINE_RELAX_Q")) : 1.0;
+        // `COLUMNS_FINE_RELAX_KH=a,b`: diagnóstico, la rampa de la relajación en kh de pico (la del juego, `OpenSea::relaxWeight`: 2,3).
+        double rkh0 = 2.0, rkh1 = 3.0;
+        if (const char* e = std::getenv("COLUMNS_FINE_RELAX_KH")) std::sscanf(e, "%lf,%lf", &rkh0, &rkh1);
+        // `COLUMNS_FINE_RELAX_RATE=x`: diagnóstico, el ritmo de la relajación en ω de pico (1 = el del juego).
+        const double rRate = std::getenv("COLUMNS_FINE_RELAX_RATE") ? std::atof(std::getenv("COLUMNS_FINE_RELAX_RATE")) : 1.0;
         if (!std::getenv("COLUMNS_FINE_NORELAX")) w.setRelaxation([&](const WaterColumns::RelaxBatch& q) {
             const auto r0 = std::chrono::steady_clock::now();
             const double t = w.time();
@@ -486,7 +531,8 @@ void testColumnsFineCoast() {
                 const int c = q.cell[i];
                 WaterColumns::RelaxTarget& r = q.out[i];
                 const double h = q.depthM[c];
-                r.w = smoothstep(2.0, 3.0, kP * h) * (1.0 - smoothstep(0.125, 0.25, q.cellM[c] / lamP));
+                r.w = (s_flat > 0.0 ? smoothstep(seaM - 600.0, seaM - 300.0, sOf(q.dir[c])) : smoothstep(rkh0, rkh1, kP * h))
+                    * (1.0 - smoothstep(0.125, 0.25, q.cellM[c] / lamP));
                 r.eta = 0.0; r.Q = glm::dvec3(0.0);
                 if (r.w <= 0.0) continue;
                 const double s = std::clamp(sOf(q.dir[c]), 0.0, (double)(nS - 1));
@@ -497,15 +543,16 @@ void testColumnsFineCoast() {
                     eta += e; qx += cel[row + k] * e;
                 }
                 r.eta = eta; r.Q = -ex * qx;   // hacia la orilla
+                if (s_relaxQ != 1.0) r.Q *= s_relaxQ;   // diagnóstico: `COLUMNS_FINE_RELAX_Q=<factor>` (0 = solo η; −1 = al revés)
             }
             relaxMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count();
-        }, 1.0 / omP);
+        }, 1.0 / (rRate * omP));
 
         Haruka::Renderer::GpuWaterColumns ag;
         CHECK(ag.init(g_dev), "el paso asíncrono se crea");
         Haruka::RHI::Context* cur = nullptr;
-        int launched = 0, collected = 0, failed = 0;
-        double launchMs = 0.0, collectMs = 0.0;
+        int launched = 0, collected = 0, failed = 0, nhShortN = 0;
+        double launchMs = 0.0, collectMs = 0.0, nhResMax = 0.0, nhItSum = 0.0;
         WaterColumns::AsyncStep as;
         as.launch = [&](WaterColumns::ExternalStepView& v, double h, int k) {
             HARUKA_GPU_SCOPE("agua.columnas");
@@ -515,16 +562,31 @@ void testColumnsFineCoast() {
         };
         as.collect = [&](WaterColumns::ExternalStepView& v, bool wait) {
             switch (ag.collect(cur, v, wait)) {
-                case Haruka::Renderer::GpuWaterColumns::Poll::Done: ++collected; collectMs += ag.collectMs(); return 1;
+                case Haruka::Renderer::GpuWaterColumns::Poll::Done:
+                    ++collected; collectMs += ag.collectMs(); nhShortN += ag.nhShort(); nhResMax = std::max(nhResMax, v.nhRes); nhItSum += v.nhIters;
+                    return 1;
                 case Haruka::Renderer::GpuWaterColumns::Poll::Pending: return wait ? (++failed, -1) : 0;
                 default: ++failed; return -1;
             }
         };
-        w.setAsyncStep(as);
+        if (!std::getenv("COLUMNS_FINE_CPU")) w.setAsyncStep(as);   // diagnóstico: `COLUMNS_FINE_CPU=1`, todo en la CPU
         const double v0 = w.totalVolume();
 
         // Lo medido en cada sonda: η (media, cuadrados, extremos), la velocidad hacia la orilla y la pendiente.
         struct Acc { double n = 0, se = 0, see = 0, su2 = 0, ss2 = 0, lo = 1e9, hi = -1e9; } acc[kProbes];
+        std::vector<double> flatS, flatN, flatSe, flatSee;   // `COLUMNS_FINE_FLAT`: las sondas cada 100 m
+        // y a lo ancho (5 filas, de un borde al otro) a 250 y 700 m: ¿se va la energía a modos transversales?
+        auto atRow = [&](double s, double cj) {
+            const double ci = (s + beachM) / cellM;
+            const int t = std::clamp((int)(ci / 32.0), 0, nx - 1);
+            return WaterColumns::cellCenterDir(tileKey(0, L, x0 + t, y0 + midTile), ci - 32.0 * t, cj);
+        };
+        const double rowCj[5] = { 0.5, 8.0, 16.0, 24.0, 31.5 }, rowS[2] = { 250.0, 700.0 };
+        double rowN[2][5] = {}, rowSe[2][5] = {}, rowSee[2][5] = {};
+        if (s_flat > 0.0) for (double fs = 100.0; fs < seaM - 250.0; fs += 100.0) flatS.push_back(fs);
+        flatN.assign(flatS.size(), 0.0); flatSe.assign(flatS.size(), 0.0); flatSee.assign(flatS.size(), 0.0);
+        // Las series (t, η, caudal h·u hacia la orilla) de cada sonda: para separar la energía por bandas (ver abajo).
+        std::vector<double> serT[kProbes], serE[kProbes], serQ[kProbes];
         double profRebuild = 0.0, profRelax = 0.0, profWake = 0.0, finishWall = 0.0, stepOnlyWall = 0.0, profSub = 0.0, profColl = 0.0;
         double gpuMs = 0.0, nhMs = 0.0, stepWallMs = 0.0; int gpuSteps = 0, maxBreak = 0, stepped = 0, frames = 0;
         const int nSteps = (int)std::lround(T / kStepS);
@@ -534,6 +596,7 @@ void testColumnsFineCoast() {
             const auto f0 = std::chrono::steady_clock::now();
             bool sample = false;
             if (w.stepInFlight() && w.finishStep(false)) sample = true;
+            if (std::getenv("COLUMNS_FINE_CPU") && stepped > 0) sample = true;   // sin GPU el paso acaba dentro de step()
             const auto f1 = std::chrono::steady_clock::now();
             finishWall += std::chrono::duration<double, std::milli>(f1 - f0).count();
             if (!w.stepInFlight() && stepped < nSteps) {
@@ -552,6 +615,14 @@ void testColumnsFineCoast() {
             if ((frames & 15) == 0) pumpWindowEvents();
             if (!sample || w.time() < tMeas) continue;
             maxBreak = std::max(maxBreak, w.lastBreakingCells());
+            if (s_flat > 0.0) for (int a = 0; a < 2; ++a) for (int r = 0; r < 5; ++r) {
+                const double e = w.surfaceAt(atRow(rowS[a], rowCj[r]));
+                if (std::isfinite(e)) { rowN[a][r] += 1; rowSe[a][r] += e; rowSee[a][r] += e * e; }
+            }
+            for (size_t p = 0; p < flatS.size(); ++p) {
+                const double e = w.surfaceAt(at(flatS[p]));
+                if (std::isfinite(e)) { flatN[p] += 1; flatSe[p] += e; flatSee[p] += e * e; }
+            }
             for (int p = 0; p < kProbes; ++p) {
                 const double e = w.surfaceAt(at(probeS[p]));
                 if (!std::isfinite(e)) continue;
@@ -560,6 +631,7 @@ void testColumnsFineCoast() {
                 Acc& A = acc[p];
                 A.n += 1; A.se += e; A.see += e * e; A.su2 += u * u; A.ss2 += std::isfinite(sl) ? sl * sl : 0.0;
                 A.lo = std::min(A.lo, e); A.hi = std::max(A.hi, e);
+                serT[p].push_back(w.time()); serE[p].push_back(e); serQ[p].push_back((probeD[p] + e) * u);
             }
         }
         const double areaKm2 = nx * ny * tileM * tileM * 1e-6;
@@ -576,11 +648,71 @@ void testColumnsFineCoast() {
                     profRebuild / sN, profRelax / sN, profWake / sN, profSub / sN, profColl / sN);
         for (int p = 0; p < kProbes; ++p) {
             const Acc& A = acc[p];
+            if (probeS[p] > seaM - 20.0) continue;   // el mar no llega a ese fondo
             if (A.n < 2) { std::printf("      fondo %.0f m (a %.0f m): sin datos\n", probeD[p], probeS[p]); continue; }
             const double mean = A.se / A.n, sd = std::sqrt(std::max(0.0, A.see / A.n - mean * mean));
             std::printf("      fondo %.0f m (a %4.0f m de la orilla): Hs %.3f m · cresta-valle max %.3f m · |u| rms %.3f m/s · pendiente rms %.4f\n",
                         probeD[p], probeS[p], 4.0 * sd, A.hi - A.lo, std::sqrt(A.su2 / A.n), std::sqrt(A.ss2 / A.n));
         }
+        // POR BANDAS (15-11): ¿la que se pierde camino de la orilla es la ola de pico o las cortas que la celda no
+        // resuelve (que se quedan en el mar a propósito: `colOwn`)? Por componente k, la proyección de η y del
+        // caudal en su ω (DFT a ω_k exacta, sin media): altura Hm0 = 4·√(Σ|η̂|²/2) y flujo de energía hacia la orilla
+        // g·Σ Re(η̂·conj(q̂))/2 (solo la parte hidrostática: en hondo q = c·η y sale ×c/cg del de verdad; en somero es
+        // el de verdad). "sin pérdidas": la Hm0 que daría el asomeramiento (Airy, a·√(cg30/cg)) desde lo que entra en 30 m.
+        {
+            const double edges[4] = { 0.0, 1.3 * fP, 2.0 * fP, 1e9 };
+            const char* names[3] = { "pico <1.3fp", "media 1.3-2fp", "cortas >2fp" };
+            std::printf("      por bandas: Hm0 medida | sin perdidas (m) · flujo hidrostatico medido (W/m):\n");
+            for (int p = 0; p < kProbes; ++p) {
+                const size_t n = serT[p].size();
+                if (probeS[p] > seaM - 20.0 || n < 16) continue;
+                double hb[3] = { 0, 0, 0 }, fb[3] = { 0, 0, 0 }, fi[3] = { 0, 0, 0 };
+                for (int k = 0; k < kComp; ++k) {
+                    if (amp[k] <= 0.0) continue;
+                    const double f = om[k] / (2.0 * kPi);
+                    const int b = f < edges[1] ? 0 : f < edges[2] ? 1 : 2;
+                    double er = 0, ei = 0, qr = 0, qi = 0;
+                    for (size_t i = 0; i < n; ++i) {
+                        const double c = std::cos(om[k] * serT[p][i]), sn = std::sin(om[k] * serT[p][i]);
+                        er += serE[p][i] * c; ei -= serE[p][i] * sn; qr += serQ[p][i] * c; qi -= serQ[p][i] * sn;
+                    }
+                    er *= 2.0 / n; ei *= 2.0 / n; qr *= 2.0 / n; qi *= 2.0 / n;
+                    hb[b] += 0.5 * (er * er + ei * ei);
+                    fb[b] += 0.5 * g * (er * qr + ei * qi);
+                    const double kk = kOf(om[k], probeD[p]), kh = kk * probeD[p];
+                    const double cg = 0.5 * om[k] / kk * (1.0 + 2.0 * kh / std::sinh(2.0 * kh));
+                    const double k30 = kOf(om[k], 30.0), kh30 = k30 * 30.0;
+                    const double cg30 = 0.5 * om[k] / k30 * (1.0 + 2.0 * kh30 / std::sinh(2.0 * kh30));
+                    fi[b] += 0.5 * amp[k] * amp[k] * cg30 / cg;   // a² que daría el asomeramiento sin pérdidas
+                }
+                std::printf("        fondo %4.0f m:", probeD[p]);
+                for (int b = 0; b < 3; ++b) std::printf("  %s %.3f | %.3f · %6.1f", names[b], 4.0 * std::sqrt(hb[b]), 4.0 * std::sqrt(fi[b]), fb[b]);
+                std::printf("\n");
+            }
+        }
+        if (std::getenv("COLUMNS_FINE_SNAP")) {   // diagnóstico: η (cm) cada 5 m de 0 a 800 m, al final
+            std::printf("      eta(s) cm:");
+            for (double fs = 0.0; fs <= 800.0; fs += 5.0) std::printf(" %.0f", 100.0 * w.surfaceAt(at(fs)));
+            std::printf("\n");
+        }
+        if (!flatS.empty()) {
+            std::printf("      fondo llano %.0f m · Hs por distancia a la orilla:", s_flat);
+            for (size_t p = 0; p < flatS.size(); ++p) {
+                const double m = flatSe[p] / std::max(1.0, flatN[p]);
+                std::printf(" %.0f:%.3f", flatS[p], 4.0 * std::sqrt(std::max(0.0, flatSee[p] / std::max(1.0, flatN[p]) - m * m)));
+            }
+            std::printf("\n");
+            for (int a = 0; a < 2; ++a) {
+                std::printf("      a %.0f m, Hs por fila (borde a borde):", rowS[a]);
+                for (int r = 0; r < 5; ++r) {
+                    const double m = rowSe[a][r] / std::max(1.0, rowN[a][r]);
+                    std::printf(" %.3f", 4.0 * std::sqrt(std::max(0.0, rowSee[a][r] / std::max(1.0, rowN[a][r]) - m * m)));
+                }
+                std::printf("\n");
+            }
+        }
+        std::printf("      solve no hidrostatico: peor |r|/|b| %.1e · pasos cortos de vueltas %d de %d · vueltas/paso %.0f\n",
+                    nhResMax, nhShortN, collected, collected ? nhItSum / collected : 0.0);
         std::printf("      columnas rompiendo (max) %d · relajacion de prueba (CPU sumada de todos los hilos) %.2f ms/paso\n",
                     maxBreak, stepped ? relaxMs / stepped : 0.0);
         CHECK(launched > 0 && failed == 0, "los pasos se dieron en la GPU, sin caer a la CPU");

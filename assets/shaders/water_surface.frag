@@ -10,13 +10,16 @@
 #include "lib/aerial.glsl"
 #include "lib/ocean_shade.glsl"
 
+// El MISMO bloque que `iso_mesh.vert` (GL exige definiciones idénticas entre etapas: con uno más corto no enlaza).
 layout(std140, binding = 0) uniform IsoMeshDraw {
     mat4 uViewProj; vec4 uOriginEye; vec4 uAxisX; vec4 uAxisY; vec4 uAxisZ;
     vec4 uMisc;         // x = profundidad (m) para el color y la opacidad · y = 1: vista de depuración
+    vec4 uEdge; vec4 uEdgeRect; vec4 uEdgeField; vec4 uEdgeDims;   // del vertex (el borde suave)
 };
 
 layout(location = 0) in vec3 vFragPos;
 layout(location = 1) in vec3 vNormal;
+layout(location = 2) in float vAttr;   // la AIREACIÓN del líquido (fracción de gas atrapado, 0..1): su espuma
 layout(location = 0) out vec4 fragColor;
 
 void main() {
@@ -36,7 +39,7 @@ void main() {
     const vec3 ambE = harukaSkyAmbient(n, up) + uSkyMoonGround.rgb * max(dot(n, uSkyMoonDir.xyz), 0.0);
     const vec3 Rv = reflect(normalize(vFragPos), n);
     vec4 c = harukaOceanShade(wp, vFragPos, n, n, L, uSkySunGround.rgb, ambE, harukaSkyRadiance(Rv, up),
-                              uMisc.x, 0.0, 0.0, dot(normalize(-vFragPos), normalize(wp)) < 0.0);
+                              uMisc.x, clamp(vAttr, 0.0, 1.0), 0.0, dot(normalize(-vFragPos), normalize(wp)) < 0.0);
     c.rgb = harukaAerialSkyLinear(c.rgb, vFragPos);
     fragColor = vec4(harukaDisplay(c.rgb), c.a);
 }

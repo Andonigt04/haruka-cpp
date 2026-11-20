@@ -80,7 +80,7 @@ private:
     RHI::BufferHandle   m_params{};
     static constexpr int kPasses = 11;
     RHI::BufferHandle   m_passUbo[kPasses]{};
-    static constexpr int kNhSlots = 21;   // 12 pases propios + los del solve (`lib/bicgstab.glsl`)
+    static constexpr int kNhSlots = 22;   // 12 pases propios + los del solve (`lib/bicgstab.glsl`) + Padé
     RHI::BufferHandle   m_nhUbo[kNhSlots]{};
     // Por binding (2..16, en orden) y los de lectura.
     Buf m_cH, m_cStat, m_cMan, m_cVec, m_cFA, m_cWind, m_sFlags, m_aScr, m_lQ, m_lGeo, m_bQ, m_bAB, m_bGeo, m_cbOff, m_cb;

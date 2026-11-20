@@ -32,7 +32,7 @@ layout(local_size_x = 128) in;
 layout(std140, binding = 0) uniform FluidParams {
     ivec4 uDims;     // nx, ny, nz, partículas
     vec4  uGrid;     // dx, dt, gravedad, partículas por celda en reposo
-    vec4  uWall;     // pared móvil x(t) = S/2·(1 + tanh((t − t0)/τ)): S, t0, τ · ganancia de densidad
+    vec4  uWall;     // pared móvil x(t) = S/2·(1 + tanh((t − t0)/τ)): S, t0, τ · w = remuestreo: quitar la más cercana al flujo (A/B)
     vec4  uMisc;     // escala del punto fijo, ω (SOR), Lx, Ly
     vec4  uForce;    // xz = viento: aceleración de la capa de superficie (m/s²) · w = periodicidad: 1 = z, 2 = x (suma)
     vec4  uSponge;   // x = ancho de la esponja de los bordes abiertos (m) · y = tasa (1/s) · z = esferas
@@ -42,10 +42,15 @@ layout(std140, binding = 0) uniform FluidParams {
     ivec4 uInDims;   // nx, ny, nz de la fuente · w = 1 otro líquido 3D · w = 2 campo de columnas (`setInflowColumns`)
     vec4  uInGrid;   // dx de la fuente · desfase de cota (y_fuente = y/s + éste) · s (largo aquí / largo allí) · ancho de la franja (m)
     vec4  uInXform;  // giro (cos, sin) y desplazamiento (x, z) de aquí a la fuente: xz_f = R·xz/s + d
-    vec4  uInRate;   // (libre)
-    vec4  uAir2;     // x = proporción FLIP (0 = APIC puro)
+    vec4  uInRate;   // x = peso de la HORIZONTAL en la relajación de zona · y = remuestreo (`Config::resample`) · z = bits: 1 sin extrapolar (depuración), 2 masa adaptativa · w = superficie de densidad
+    vec4  uAir2;     // x = proporción FLIP (0 = APIC puro) · y = relajación de ZONA (1/s, `Config::zoneRelaxRate`) ·
+                     // zw = pendiente de la superficie propia donde empieza / acaba de quedar libre
     vec4  uDensity;  // x = ganancia por velocidad (fracción/paso) · y = banda muerta · z = ganancia por posición
                      // · w = θ mínimo del fluido fantasma
+    vec4  uAeration; // LA AIREACIÓN del líquido (`Config::aeration*`): x = deformación umbral (1/s, 0 = sin) ·
+                     // y = ganancia (fracción/s al doble del umbral) · z = vida media (s) · w = rociada (fracción/s)
+    vec4  uRot;      // xyz = 2·Ω del marco en los ejes del parche (Coriolis, `Config::frameRotation`) · w = velocidad de
+                     // referencia de la ROCIADA (m/s, `Config::aerationSprayV`; 0 = a cualquier velocidad)
 };
 #define uDensityGain uDensity.x
 #define uDensityBand uDensity.y
@@ -55,7 +60,16 @@ layout(std140, binding = 1) uniform FluidPass {
     ivec4 uPass;     // x = pase · y = color (PRESS)
 };
 
+// x.w = la MASA de la partícula (19-11, punto 8: partículas con volumen): 1 = la nominal (dx³ / perCell de agua), 0 = muerta.
+// Todo lo que reparte (P2G, `splatParticle`, la superficie) pesa por ella; las cuentas por celda (`uCellU`) son masa en
+// unidades de 1/`MQ` de partícula. Con todas a 1, lo mismo bit a bit que antes.
 struct Particle { vec4 x; vec4 v; vec4 cu; vec4 cv; vec4 cw; };
+const int MQ = 16;
+// `uCellU[c]` (cuentas, del P2G): el NÚMERO de partículas en los 16 bits altos y la MASA (en 1/MQ) en los bajos. Lo que rellena agua
+// (el hueco estirado, el borde) mira la masa; lo que mira el MUESTREO (apiñado, escaso), el número. Con masa 1, lo mismo.
+int cellMassP(uint u) { return int(u & 0xFFFFu) / MQ; }
+int cellCount(uint u) { return int(u >> 16); }
+const float kMinMass = 0.25, kMaxMass = 2.0;   // la masa de una partícula: entre esto (resolución) y esto (con 4, nodos de burbuja en el dibujo)
 layout(std430, binding = 2) buffer Particles { Particle uP[]; };
 layout(std430, binding = 3) buffer Accum     { int   uAcc[]; };    // [0,N) momento · [N,2N) peso
 layout(std430, binding = 4) buffer Faces     { float uVel[]; };    // u | v | w concatenadas
@@ -65,7 +79,22 @@ layout(std430, binding = 4) buffer Faces     { float uVel[]; };    // u | v | w 
 layout(std430, binding = 5) buffer CellU { uint  uCellU[]; };      // tipo: 0 aire · 1 líquido · 2 sólido
 layout(std430, binding = 7) buffer CellF { float uCellF[]; };
 layout(std430, binding = 9) readonly buffer Bed { float uBed[]; }; // cota del lecho por columna (i,k)
-layout(std430, binding = 10) buffer State    { vec4  uState; };    // x = tiempo
+// x = tiempo · y = umbral de QUITAR del remuestreo (partículas por celda; 0 = sin arrancar, ver `P_TICK`) ·
+// uStats (del paso anterior, `P_EMIT`): x = celdas de agua del interior, y = sus partículas · w = PRESUPUESTO del remuestreo
+// (partículas añadidas por `P_EMIT` aún sin quitar por `P_THIN`; no se borra en `P_TICK`, ver `P_THIN`).
+// uResid (`P_RESID`, de este paso): el RESIDUO de la presión en fracción de VOLUMEN por paso (divergencia que queda ·
+// dt): x = el peor (bits de float), y = el peor lado derecho (bits), z = celdas de agua, w = suma en 1e-7 (tope 1e-3).
+// uResidAt.x: DÓNDE está el peor (cubo de log2 del residuo en los 8 bits altos, la celda en los 24 bajos; el mayor gana).
+// uMass: CONTADORES de masa, acumulados (nunca se borran; `ApicFluid::readMassCounters`): x = partículas que mete el borde abierto
+// (`P_EMIT`) · y = las que añade el remuestreo · z = las que quita el remuestreo (`P_THIN`) · w = las que salen por el borde (G2P).
+// uDeep (de este paso: lo pone a 0 `P_TICK`, lo suma `P_EMIT`, lo lee `P_DIV`): x = celdas HONDAS (agua con sus 6 vecinas de agua),
+// y = su densidad suave sumada (·256: cabe en 32 bits hasta ~8 M celdas). La COMPRESIÓN MEDIA del agua = y/256/x − 1 (ver `P_DIV`, modo 8).
+// z = celdas de AGUA en las columnas del borde abierto (las suma `P_EMIT`), w = la z del paso anterior (la deja `P_TICK`): el área
+// mojada del borde, para la VÁLVULA (`valveSpeed`).
+// uLive.x: COTA de los huecos de partícula en uso (todo hueco ≥ ella está muerto): la pone `P_FREE_REBUILD` tras ordenar (la primera
+// muerta: el orden deja las vivas juntas al principio) y la sube cada hueco que se saca de la pila (`atomicMax`). Los pases por
+// partícula saltan los GRUPOS enteros por encima (ver `main`): juntar partículas (la masa adaptativa) ahorra hilos de verdad.
+layout(std430, binding = 10) buffer State    { vec4  uState; ivec4 uStats; uvec4 uResid; uvec4 uResidAt; ivec4 uMass; ivec4 uDeep; ivec4 uLive; };
 // Campo de DENSIDAD en los nodos (esquinas de celda), para dibujar: (nx+1)·(ny+1)·nz, z periódico.
 layout(std430, binding = 11) buffer NodeAcc   { int   uNodeAcc[]; };
 layout(std430, binding = 12) buffer NodeField { float uField[]; };   // ≈ 1 dentro del líquido, 0 fuera
@@ -82,10 +111,15 @@ layout(std430, binding = 17) buffer FreeList { int uFreeTop; int uFree[]; };
 // LA SUPERFICIE DE DISTANCIA (Zhu y Bridson 2005) por celda: acumuladores en punto fijo [Σw, Σw·(x−c)]
 // (4 enteros por celda) y φ (m, < 0 dentro del agua).
 layout(std430, binding = 18) buffer SdfAcc { int uSdfAcc[]; };
+// El NIVEL 0 del multigrid de la presión (`Renderer::GpuGridMultigrid`, `Config::pressureMgCycles`): [x | b | d | wx | wy | wz].
+// (GL: con éste, 16 bloques de almacenamiento: el tope.)
+layout(std430, binding = 19) buffer MgLevel0 { float uMg[]; };
 
 const int P_TICK = 0, P_CLEAR = 1, P_P2G = 2, P_MARK = 3, P_FACES = 4, P_DIV = 5, P_PRESS = 6,
           P_PROJECT = 7, P_G2P = 8, P_NODE_CLEAR = 9, P_SPLAT = 10, P_FIELD = 11, P_ETA = 12, P_AIR = 13,
-          P_EMIT = 14, P_EXTRAP = 15, P_SDF_CLEAR = 16, P_SDF_SPLAT = 17, P_SDF = 18;
+          P_EMIT = 14, P_EXTRAP = 15, P_SDF_CLEAR = 16, P_SDF_SPLAT = 17, P_SDF = 18, P_THIN = 19, P_RESID = 20, P_MG_EXPORT = 21, P_MG_IMPORT = 22, P_FREE_REBUILD = 23,
+          P_SPLIT = 24;
+shared vec4 sResid[128];   // `P_RESID`: (peor, peor lado derecho, celdas, suma)
 const uint AIR = 0u, LIQUID = 1u, SOLID = 2u;
 
 int nx() { return uDims.x; }
@@ -111,6 +145,21 @@ int nodeIndex(int i, int j, int k) { return (k * (ny() + 1) + j) * nxU() + i; }
 int wrapZ(int k) { return ((k % nz()) + nz()) % nz(); }
 int wrapX(int i) { return ((i % nx()) + nx()) % nx(); }
 int column(int i, int k) { return wrapZ(k) * nx() + wrapX(i); }
+// LA MASA ADAPTATIVA (20-11, punto 8 parte 2, modo 8): donde el agua es HONDA y TRANQUILA bastan pocas partículas pesadas
+// (`kDeepCount` por celda, hasta `kMaxMassDeep`); arriba (a menos de `kDeepCells` celdas de la superficie de su columna), en la
+// rompiente (cizalla de la C, `kCalmShear` m/s de una cara a otra) y con aireación, las de siempre (masa 1). Por FÍSICA, no por
+// distancia a la cámara. Lo que se ahorra es el coste por partícula (sort, p2g, g2p, splat): el lecho de una franja es casi todo hondo.
+const int   kDeepCount = 2;
+const float kMaxMassDeep = 4.0, kDeepCells = 3.0, kCalmShear = 0.15;
+bool deepCalmCell(ivec3 c) {
+    // (`uInRate.z` bit 2: encendida, `Config::adaptiveMass` / `APIC_ADAPTIVE`.)
+    return int(uInRate.y + 0.5) == 8 && (int(uInRate.z + 0.5) & 2) != 0
+        && (float(c.y) + 1.0) * dx() < uSurf[column(c.x, c.z)] - kDeepCells * dx();
+}
+bool calmParticle(int id) {
+    const float sh = dx() * sqrt(dot(uP[id].cu.xyz, uP[id].cu.xyz) + dot(uP[id].cv.xyz, uP[id].cv.xyz) + dot(uP[id].cw.xyz, uP[id].cw.xyz));
+    return uP[id].v.w < 0.01 && sh < kCalmShear;
+}
 int cellIndex(int i, int j, int k) { return (k * ny() + j) * nx() + i; }
 
 // ── La pared móvil ──
@@ -167,6 +216,29 @@ void faceCells(ivec4 f, out ivec3 a, out ivec3 b) {
     a = b; a[f.x] -= 1;
 }
 
+// EL BORDE DE PRESIÓN (20-11, modo 8 con borde abierto): fuera del borde, por DEBAJO de la superficie del mar de fuera, una celda
+// FANTASMA de agua con la presión hidrostática de ese mar (Dirichlet: p·dt/ρ = g·dt·(η − y), las unidades de `uCellF`; la
+// gravedad ya va en la velocidad). La velocidad normal del borde = la del mar + la corrección de presión (`P_PROJECT`): si dentro
+// está más alto que fuera, el agua SALE sola. Con la velocidad IMPUESTA no podía: la válvula pedía −4 mm/s y no salía, el
+// integral se cargaba y se vaciaba de golpe (`ApicFluidGameLevel`, como el juego: −2 cm a los 110 s). Por encima del mar, la pared
+// de siempre (lo que sobre lo quita `P_G2P`).
+float inflowSurfaceAt(vec2 xzHere);
+bool openEdges();
+bool pressureEdge() { return openEdges() && int(uInRate.y + 0.5) == 8; }
+bool ghostLiquid(ivec3 c, out float pGhost) {
+    pGhost = 0.0;
+    if (!pressureEdge() || c.y < 0 || c.y >= ny()) return false;
+    // Solo en el EXTREMO DE MAR (x < 0: la franja de `LiquidPatch` va orientada con el mar en su lado x = 0). En el de tierra la
+    // presión del mar de fuera no casa con la ola asomerada de dentro y la hacía romper (`CalmFoam` 37×1 m con mar de fondo:
+    // espuma 5 de 5, aireación 0,95); ahí, la velocidad impuesta y la banda de Jacobsen, que la absorben.
+    if (periodicX() || c.x >= 0 || (!periodic() && (c.z < 0 || c.z >= nz()))) return false;
+    const float seaY = inflowSurfaceAt((vec2(c.xz) + 0.5) * dx());
+    const float y = (float(c.y) + 0.5) * dx();
+    if (y >= seaY) return false;
+    pGhost = uGrid.z * dt() * (seaY - y);
+    return true;
+}
+
 /// ¿Está `p` dentro de una esfera sólida (con holgura `pad`)? Devuelve su índice o −1.
 int solidAt(vec3 p, float pad) {
     const int n = int(uSponge.z);
@@ -182,6 +254,8 @@ int solidAt(vec3 p, float pad) {
 /// (su centro quedó detrás): la cara que separa la pared del agua está delante de `wallX`.
 bool openEdges() { return uInDims.w >= 1; }
 vec3 inflowVelocity(vec3 x);
+float valveSpeed();          // (más abajo: la válvula del borde)
+vec3 inwardNormal(vec3 x);
 
 float solidVelocity(ivec4 f) {
     const vec3 p = (vec3(f.yzw) + latticeShift(f.x)) * dx();
@@ -190,7 +264,9 @@ float solidVelocity(ivec4 f) {
     if (openEdges()) {
         const bool edgeX = f.x == 0 && !periodicX() && (f.y == 0 || f.y == nx());
         const bool edgeZ = f.x == 2 && !periodic() && (f.w == 0 || f.w == nz());
-        if (edgeX || edgeZ) return inflowVelocity(p)[f.x];
+        // + la VÁLVULA (`valveSpeed`), solo aquí y en lo que entra (`P_EMIT`): no en la banda de relajación, que la convertía en
+        // una corriente media de 5,5 m en cada extremo (20-11, `CalmFoam` 37×1 m: espuma 5 de 5 en la banda del lado de la playa).
+        if (edgeX || edgeZ) return (inflowVelocity(p) + valveSpeed() * inwardNormal(p))[f.x];
     }
     const int s = solidAt(p, 0.5 * dx());
     if (s >= 0) return uSolid[2 * s + 1][f.x];
@@ -221,7 +297,18 @@ vec3 bspline(float f) {
     return vec3(0.5 * (1.5 - f) * (1.5 - f), 0.75 - (f - 1.0) * (f - 1.0), 0.5 * (f - 0.5) * (f - 0.5));
 }
 
-void p2gComponent(int comp, vec3 xp, float vel, vec3 c) {
+/// Lo que una partícula deja en un nodo del P2G (momento | peso), en punto fijo. UNA función para los dos caminos (global y
+/// memoria compartida) y `precise` (sin fusionar en FMA): el compilador contraía distinto la misma expresión en cada uno y el
+/// `round` caía a veces en otro entero (18-11, `ApicFluidP2GExact`).
+ivec2 p2gNode(vec3 wx, vec3 wy, vec3 wz, ivec3 base, vec3 s, int a, int b, int e, float vel, vec3 c, float mass) {
+    precise float w = wx[a] * wy[b] * wz[e] * mass;
+    precise vec3 d = (vec3(base + ivec3(a, b, e)) - s) * dx();
+    precise float m = w * (vel + dot(c, d)) * uMisc.x;
+    precise float ww = w * uMisc.x;
+    return ivec2(int(round(m)), int(round(ww)));
+}
+
+void p2gComponent(int comp, vec3 xp, float vel, vec3 c, float mass) {
     const vec3 s = xp / dx() - latticeShift(comp);
     const ivec3 base = ivec3(floor(s - 0.5));
     const vec3 f = s - vec3(base);
@@ -231,26 +318,10 @@ void p2gComponent(int comp, vec3 xp, float vel, vec3 c) {
     for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) for (int e = 0; e < 3; ++e) {
         const int fi = faceIndex(comp, base.x + a, base.y + b, base.z + e);
         if (fi < 0) continue;
-        const float w = wx[a] * wy[b] * wz[e];
-        const vec3 d = (vec3(base + ivec3(a, b, e)) - s) * dx();
-        atomicAdd(uAcc[fi], int(round(w * (vel + dot(c, d)) * FX)));
-        atomicAdd(uAcc[N + fi], int(round(w * FX)));
+        const ivec2 mw = p2gNode(wx, wy, wz, base, s, a, b, e, vel, c, mass);
+        atomicAdd(uAcc[fi], mw.x);
+        atomicAdd(uAcc[N + fi], mw.y);
     }
-}
-
-/// La velocidad del P2G (antes de fuerzas y presión, guardada por `P_FACES`) en una partícula: para FLIP.
-float g2pOld(int comp, vec3 xp) {
-    const vec3 s = xp / dx() - latticeShift(comp);
-    const ivec3 base = ivec3(floor(s - 0.5));
-    const vec3 f = s - vec3(base);
-    const vec3 wx = bspline(f.x), wy = bspline(f.y), wz = bspline(f.z);
-    float r = 0.0;
-    for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) for (int e = 0; e < 3; ++e) {
-        const int fi = faceIndex(comp, base.x + a, base.y + b, base.z + e);
-        if (fi < 0) continue;
-        r += wx[a] * wy[b] * wz[e] * intBitsToFloat(uAcc[fi]);
-    }
-    return r;
 }
 
 void g2pComponent(int comp, vec3 xp, out float vel, out vec3 c) {
@@ -269,6 +340,188 @@ void g2pComponent(int comp, vec3 xp, out float vel, out vec3 c) {
         c   += w * u * d;
     }
     c *= 4.0 / (dx() * dx());   // D⁻¹ de la cuadrática: D = dx²/4
+}
+
+// ── EL P2G EN MEMORIA COMPARTIDA (18-11) ──
+// Con las partículas ORDENADAS por celda (`Config::sortEvery`), un grupo de 128 cae en una caja pequeña de nodos (~16 celdas
+// seguidas de una fila: 19×3×3 por componente). Cada componente: la caja del grupo; si cabe en `P2G_TILE`, los 27 atomicAdd de
+// cada partícula van a memoria compartida y el grupo vuelca cada nodo UNA vez a la global; si no (el grupo cruza el final de
+// una fila), el camino global de siempre. Enteros en punto fijo: la suma es la misma, bit a bit, por cualquiera de los dos.
+const int P2G_TILE = 1024;
+shared int sP2G[2 * P2G_TILE];   // [momento | peso]
+shared int sBox[6];              // caja del grupo: mínimo xyz · máximo xyz (nodos)
+
+void p2gComponentGroup(int comp, bool alive, vec3 xp, float vel, vec3 c, float mass) {
+    const int lid = int(gl_LocalInvocationID.x);
+    const vec3 s = xp / dx() - latticeShift(comp);
+    const ivec3 base = ivec3(floor(s - 0.5));
+    if (lid == 0) { sBox[0] = sBox[1] = sBox[2] = 0x7FFFFFFF; sBox[3] = sBox[4] = sBox[5] = -0x7FFFFFFF; }
+    barrier();
+    if (alive) {
+        atomicMin(sBox[0], base.x); atomicMin(sBox[1], base.y); atomicMin(sBox[2], base.z);
+        atomicMax(sBox[3], base.x + 2); atomicMax(sBox[4], base.y + 2); atomicMax(sBox[5], base.z + 2);
+    }
+    barrier();
+    const ivec3 lo = ivec3(sBox[0], sBox[1], sBox[2]);
+    const ivec3 ext = ivec3(sBox[3], sBox[4], sBox[5]) - lo + 1;
+    const bool any = sBox[3] >= sBox[0];
+    const int vol = any ? ext.x * ext.y * ext.z : 0;
+    barrier();   // todos leyeron la caja antes de que la siguiente componente la reinicie
+    if (!any) return;
+    if (vol > P2G_TILE || uPass.z != 0) {   // no cabe (o `APIC_P2G_GLOBAL`): global; todo el grupo toma la misma rama
+        if (alive) p2gComponent(comp, xp, vel, c, mass);
+        return;
+    }
+    for (int t = lid; t < 2 * vol; t += 128) sP2G[t < vol ? t : P2G_TILE + t - vol] = 0;
+    barrier();
+    if (alive) {
+        const vec3 f = s - vec3(base);
+        const vec3 wx = bspline(f.x), wy = bspline(f.y), wz = bspline(f.z);
+        const float FX = uMisc.x;
+        for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) for (int e = 0; e < 3; ++e) {
+            const ivec3 q = base + ivec3(a, b, e) - lo;
+            const int t = (q.z * ext.y + q.y) * ext.x + q.x;
+            const ivec2 mw = p2gNode(wx, wy, wz, base, s, a, b, e, vel, c, mass);
+            atomicAdd(sP2G[t], mw.x);
+            atomicAdd(sP2G[P2G_TILE + t], mw.y);
+        }
+    }
+    barrier();
+    const int N = numFaces();
+    for (int t = lid; t < vol; t += 128) {
+        const int m = sP2G[t], w = sP2G[P2G_TILE + t];
+        if (m == 0 && w == 0) continue;
+        const ivec3 q = lo + ivec3(t % ext.x, (t / ext.x) % ext.y, t / (ext.x * ext.y));
+        const int fi = faceIndex(comp, q.x, q.y, q.z);
+        if (fi < 0) continue;
+        if (m != 0) atomicAdd(uAcc[fi], m);
+        if (w != 0) atomicAdd(uAcc[N + fi], w);
+    }
+    barrier();   // el volcado acabó antes de que la siguiente componente reutilice la memoria
+}
+
+// ── LOS DOS REPARTOS DE CADA PASO EN MEMORIA COMPARTIDA (19-11), como el P2G de arriba ──
+// `P_SPLAT` (el campo suave: presencia | aireación, 27 nodos por partícula) y `P_SDF_SPLAT` (la superficie de distancia: 4 enteros
+// en 27 celdas). Con las partículas ordenadas, el grupo cae en una caja pequeña: los atomicAdd van a memoria compartida y cada
+// nodo/celda se vuelca UNA vez. Enteros en punto fijo: lo mismo, bit a bit, que el global (`APIC_SPLAT_GLOBAL=1`, A/B y si la
+// caja no cabe). Reusan `sP2G`/`sBox` (otro pase).
+void splatParticle(vec3 xp, float aer, float mass);   // (más abajo)
+bool groupBox(bool alive, ivec3 lo0, ivec3 hi0, int cap, out ivec3 lo, out ivec3 ext, out int vol) {
+    const int lid = int(gl_LocalInvocationID.x);
+    if (lid == 0) { sBox[0] = sBox[1] = sBox[2] = 0x7FFFFFFF; sBox[3] = sBox[4] = sBox[5] = -0x7FFFFFFF; }
+    barrier();
+    if (alive) {
+        atomicMin(sBox[0], lo0.x); atomicMin(sBox[1], lo0.y); atomicMin(sBox[2], lo0.z);
+        atomicMax(sBox[3], hi0.x); atomicMax(sBox[4], hi0.y); atomicMax(sBox[5], hi0.z);
+    }
+    barrier();
+    lo = ivec3(sBox[0], sBox[1], sBox[2]);
+    ext = ivec3(sBox[3], sBox[4], sBox[5]) - lo + 1;
+    const bool any = sBox[3] >= sBox[0];
+    vol = any ? ext.x * ext.y * ext.z : 0;
+    barrier();
+    return any && vol <= cap && uPass.z == 0;   // todo el grupo toma la misma rama
+}
+
+void splatGroup(bool alive, vec3 xp, float aer, float mass) {
+    const int lid = int(gl_LocalInvocationID.x);
+    const vec3 s = xp / dx();
+    const ivec3 base = ivec3(floor(s - 0.5));
+    ivec3 lo, ext; int vol;
+    if (!groupBox(alive, base, base + 2, P2G_TILE, lo, ext, vol)) { if (alive) splatParticle(xp, aer, mass); return; }
+    for (int t = lid; t < 2 * vol; t += 128) sP2G[t < vol ? t : P2G_TILE + t - vol] = 0;
+    barrier();
+    if (alive) {
+        const vec3 f = s - vec3(base);
+        const vec3 wx = bspline(f.x), wy = bspline(f.y), wz = bspline(f.z);
+        for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) for (int e = 0; e < 3; ++e) {
+            const ivec3 q = base + ivec3(a, b, e) - lo;
+            const int t = (q.z * ext.y + q.y) * ext.x + q.x;
+            const float wq = wx[a] * wy[b] * wz[e] * uMisc.x * mass;
+            atomicAdd(sP2G[t], int(round(wq)));
+            if (uAeration.x > 0.0) atomicAdd(sP2G[P2G_TILE + t], int(round(wq * aer)));
+        }
+    }
+    barrier();
+    for (int t = lid; t < vol; t += 128) {
+        const int m = sP2G[t], w = sP2G[P2G_TILE + t];
+        if (m == 0 && w == 0) continue;
+        int i = lo.x + t % ext.x;
+        const int j = lo.y + (t / ext.x) % ext.y;
+        int k = lo.z + t / (ext.x * ext.y);
+        if (periodic()) k = wrapZ(k); else if (k < 0 || k > nz()) continue;   // las mismas reglas que `splatParticle`
+        if (periodicX()) i = wrapX(i); else if (i < 0 || i > nx()) continue;
+        if (j < 0 || j > ny()) continue;
+        if (m != 0) atomicAdd(uNodeAcc[nodeIndex(i, j, k)], m);
+        if (w != 0) atomicAdd(uNodeAcc[numNodes() + nodeIndex(i, j, k)], w);
+    }
+}
+
+void sdfSplatGroup(bool alive, vec3 p, float mass) {
+    const int lid = int(gl_LocalInvocationID.x);
+    const ivec3 c0 = ivec3(floor(p / dx()));
+    const float R = dx(), FX = uMisc.x;
+    ivec3 lo, ext; int vol;
+    const bool useShared = groupBox(alive, c0 - 1, c0 + 1, (2 * P2G_TILE) / 4, lo, ext, vol);
+    if (useShared) { for (int t = lid; t < 4 * vol; t += 128) sP2G[t] = 0; barrier(); }
+    if (alive) {
+        for (int a = -1; a <= 1; ++a) for (int b = -1; b <= 1; ++b) for (int e = -1; e <= 1; ++e) {
+            const ivec3 cu = c0 + ivec3(a, b, e);
+            ivec3 c = cu;
+            if (c.y < 0 || c.y >= ny()) continue;
+            if (periodicX()) c.x = wrapX(c.x); else if (c.x < 0 || c.x >= nx()) continue;
+            if (periodic()) c.z = wrapZ(c.z); else if (c.z < 0 || c.z >= nz()) continue;
+            // El centro de esa celda, junto a ESTA partícula (con la vuelta periódica deshecha).
+            const vec3 cc = (vec3(cu) + 0.5) * dx();
+            const vec3 d = p - cc;
+            const float s2 = dot(d, d) / (R * R);
+            if (s2 >= 1.0) continue;
+            const float w = (1.0 - s2) * (1.0 - s2) * (1.0 - s2) * mass;
+            const ivec4 v = ivec4(int(round(w * FX)), int(round(w * d.x * FX)), int(round(w * d.y * FX)), int(round(w * d.z * FX)));
+            if (useShared) {
+                const ivec3 q = cu - lo;
+                const int t = 4 * ((q.z * ext.y + q.y) * ext.x + q.x);
+                atomicAdd(sP2G[t], v.x); atomicAdd(sP2G[t + 1], v.y); atomicAdd(sP2G[t + 2], v.z); atomicAdd(sP2G[t + 3], v.w);
+            } else {
+                const int ci = 4 * cellIndex(c.x, c.y, c.z);
+                atomicAdd(uSdfAcc[ci], v.x); atomicAdd(uSdfAcc[ci + 1], v.y); atomicAdd(uSdfAcc[ci + 2], v.z); atomicAdd(uSdfAcc[ci + 3], v.w);
+            }
+        }
+    }
+    if (!useShared) return;
+    barrier();
+    for (int t = lid; t < vol; t += 128) {
+        const ivec4 v = ivec4(sP2G[4 * t], sP2G[4 * t + 1], sP2G[4 * t + 2], sP2G[4 * t + 3]);
+        if (v == ivec4(0)) continue;
+        ivec3 c = lo + ivec3(t % ext.x, (t / ext.x) % ext.y, t / (ext.x * ext.y));
+        if (c.y < 0 || c.y >= ny()) continue;
+        if (periodicX()) c.x = wrapX(c.x); else if (c.x < 0 || c.x >= nx()) continue;
+        if (periodic()) c.z = wrapZ(c.z); else if (c.z < 0 || c.z >= nz()) continue;
+        const int ci = 4 * cellIndex(c.x, c.y, c.z);
+        atomicAdd(uSdfAcc[ci], v.x); atomicAdd(uSdfAcc[ci + 1], v.y); atomicAdd(uSdfAcc[ci + 2], v.z); atomicAdd(uSdfAcc[ci + 3], v.w);
+    }
+}
+
+/// La velocidad de la rejilla en la partícula, su C (APIC) y la del P2G de antes de fuerzas y presión (guardada por `P_FACES`,
+/// para FLIP), en UN recorrido (18-11: antes la de FLIP era otro recorrido aparte, con su `faceIndex` y su B-spline:
+/// G2P era el pase más caro de la franja, 0,84 ms).
+void g2pComponentFlip(int comp, vec3 xp, out float vel, out vec3 c, out float old) {
+    const vec3 s = xp / dx() - latticeShift(comp);
+    const ivec3 base = ivec3(floor(s - 0.5));
+    const vec3 f = s - vec3(base);
+    const vec3 wx = bspline(f.x), wy = bspline(f.y), wz = bspline(f.z);
+    vel = 0.0; c = vec3(0.0); old = 0.0;
+    for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) for (int e = 0; e < 3; ++e) {
+        const int fi = faceIndex(comp, base.x + a, base.y + b, base.z + e);
+        if (fi < 0) continue;
+        const float w = wx[a] * wy[b] * wz[e];
+        const vec3 d = (vec3(base + ivec3(a, b, e)) - s) * dx();
+        const float u = uVel[fi];
+        vel += w * u;
+        c   += w * u * d;
+        old += w * intBitsToFloat(uAcc[fi]);
+    }
+    c *= 4.0 / (dx() * dx());
 }
 
 // ── LA FUENTE: velocidad del otro líquido en un punto suyo (trilineal sobre su rejilla MAC, periódica
@@ -345,6 +598,28 @@ float inflowSurfaceAt(vec2 xzHere) {
 }
 
 /// La velocidad de la fuente en un punto de AQUÍ, en el marco de aquí.
+// LA VÁLVULA DEL BORDE (20-11, modo 8, el remuestreo que conserva): el nivel medio del parche lo lleva el agua que ENTRA o SALE por
+// el borde abierto, no partículas creadas o quitadas dentro. `LevelLoop::drive` da el ritmo de nivel que falta (m/s, `uForce.y`,
+// + = falta agua); aquí, la velocidad media normal que lo da: ritmo · área del parche / área mojada del borde (`uDeep.w`), en la CARA
+// del borde y en lo que entra (`solidVelocity`, `P_EMIT`), no en la banda de relajación. Con el
+// borde solo de meter y el lazo quitando dentro, lo que se quitaba lo reponía el borde: una bomba (`ApicFluidCalmFoam` 37×1 m).
+float valveSpeed() {
+    return (int(uInRate.y + 0.5) == 8 && uDeep.w > 0) ? uForce.y * float(nx() * nz()) / float(uDeep.w) : 0.0;
+}
+/// La normal hacia DENTRO del borde abierto más cercano a `x` (0 si no hay ninguno).
+vec3 inwardNormal(vec3 x) {
+    float best = 1e30; vec3 n = vec3(0.0);
+    if (!periodicX()) {
+        if (x.x < best) { best = x.x; n = vec3(1.0, 0.0, 0.0); }
+        if (uMisc.z - x.x < best) { best = uMisc.z - x.x; n = vec3(-1.0, 0.0, 0.0); }
+    }
+    if (!periodic()) {
+        const float lz = float(nz()) * dx();
+        if (x.z < best) { best = x.z; n = vec3(0.0, 0.0, 1.0); }
+        if (lz - x.z < best) { best = lz - x.z; n = vec3(0.0, 0.0, -1.0); }
+    }
+    return n;
+}
 vec3 inflowVelocity(vec3 x) {
     if (uInDims.w == 2) return inflowColVel(x);
     const float sc = uInGrid.z;
@@ -426,31 +701,345 @@ float surfaceTheta(ivec3 a, ivec3 b) {
     return clamp(pa / (pa - pb), uDensity.w, 1.0);
 }
 
+/// LA B-SPLINE DE UNA PARTÍCULA EN LOS NODOS del campo suave (presencia | aireación), en PUNTO FIJO: `sgn` = +1 la pone, −1 la
+/// quita. Entero y con el mismo redondeo en los dos sentidos: quitar deshace poner EXACTAMENTE, en cualquier orden. Con eso el
+/// campo del final de un paso sirve al siguiente: el emisor suma las que crea y el remuestreo resta las que quita (18-11: antes
+/// se repartían todas dos veces por frame, en el paso y en `buildField`, ~0,28 ms cada vez en la franja del juego).
+/// `mass` con signo: + reparte la partícula, − la quita (la que se va).
+void splatParticle(vec3 xp, float aer, float mass) {
+    const int sgn = mass < 0.0 ? -1 : 1;
+    const float am = abs(mass);
+    const vec3 s = xp / dx();
+    const ivec3 base = ivec3(floor(s - 0.5));
+    const vec3 f = s - vec3(base);
+    const vec3 wx = bspline(f.x), wy = bspline(f.y), wz = bspline(f.z);
+    for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) for (int e = 0; e < 3; ++e) {
+        int i = base.x + a;
+        const int j = base.y + b;
+        int k = base.z + e;
+        if (periodic()) k = wrapZ(k); else if (k < 0 || k > nz()) continue;
+        if (periodicX()) i = wrapX(i); else if (i < 0 || i > nx()) continue;
+        if (j < 0 || j > ny()) continue;
+        const float wq = wx[a] * wy[b] * wz[e] * uMisc.x * am;
+        atomicAdd(uNodeAcc[nodeIndex(i, j, k)], sgn * int(round(wq)));
+        if (uAeration.x > 0.0) atomicAdd(uNodeAcc[numNodes() + nodeIndex(i, j, k)], sgn * int(round(wq * aer)));
+    }
+}
+
 void main() {
     const int id = int(gl_GlobalInvocationID.x);
     const int pass = uPass.x;
+    // Los pases POR PARTÍCULA: el grupo entero por encima de la cota de huecos en uso (`uLive.x`) no tiene ninguna viva. Uniforme
+    // por grupo (todos sus hilos leen la cota antes de cualquier barrera; en estos pases nadie la cambia salvo `P_SPLIT`, donde
+    // lo de encima de la cota vieja es solo la gemela recién creada).
+    if ((pass == P_SPLIT || pass == P_THIN || pass == P_P2G || pass == P_SPLAT || pass == P_SDF_SPLAT || pass == P_G2P)
+        && int(gl_WorkGroupID.x) * 128 >= uLive.x) return;
 
     // BORDE ABIERTO: en la capa de celdas del borde, bajo la cota del agua de fuera, donde faltan
     // partículas (cuentas del paso anterior) entran nuevas con la velocidad de fuera.
     if (pass == P_EMIT) {
-        if (!openEdges() || id >= numCells()) return;
+        if (id >= numCells()) return;
         const int i = id % nx(), j = (id / nx()) % ny(), k = id / (nx() * ny());
+        // EL REMUESTREO, LA MITAD QUE AÑADE (`Config::resample`; cuentas y tipos del paso anterior): una celda de AGUA que no
+        // toca el aire y se quedó con menos de 5/8 de sus partículas (el agua se estiró) recibe hasta 3/4, con la velocidad y la
+        // C de la rejilla. Así no llega a bajar de densidad 0,5 y `P_MARK` no la hace aire (una burbuja que no existe).
+        // ⚠️ EN EL CÓDIGO: por debajo de 4/8, hasta 5/8 — justo en el umbral del dibujo (0,5): a veces queda un nodo suelto en
+        // 0,43-0,50 (`ApicFluidCalmFoam`, ~1 de 3 ejecuciones). 17-11 probado "< 5/8 hasta 6/8": PEOR (`MatchesSea` +15,8 % de
+        // partículas y cresta 1,41 a; `SeaTile` rebrota): el lazo de quitar no lo compensa. No subir el umbral fijo.
+        // Probado también "una más por paso si un nodo de la celda < 0,6" (lo que se dibuja): PEOR (`CalmFoam` mar de fondo
+        // 20 cm con burbujas 3 de 3, rompiente 6-8 antes del vuelco): lo que se añade aquí lo quita el lazo en otro sitio.
+        const int resMode = int(uInRate.y + 0.5);
+        if ((resMode == 1 || resMode == 2 || resMode == 6 || resMode == 8) && uCellU[numCells() + id] == LIQUID) {
+            bool interior = true, deep = true;
+            const ivec3 nb6[6] = ivec3[6](ivec3(-1, 0, 0), ivec3(1, 0, 0), ivec3(0, -1, 0), ivec3(0, 1, 0), ivec3(0, 0, -1), ivec3(0, 0, 1));
+            for (int q = 0; q < 6; ++q) {
+                const uint tq = typeAt(i + nb6[q].x, j + nb6[q].y, k + nb6[q].z);
+                if (tq == AIR) interior = false;
+                if (tq != LIQUID) deep = false;
+            }
+            const int want = int(uGrid.w), have = cellMassP(uCellU[id]);
+            // La medida del lazo (`P_TICK`): las celdas de agua que no tocan aire ni sólido, y sus partículas (el NÚMERO: el muestreo).
+            if (deep) {
+                atomicAdd(uStats.x, 1); atomicAdd(uStats.y, cellCount(uCellU[id]));
+                atomicAdd(uDeep.x, 1); atomicAdd(uDeep.y, int(cellDensity(i, j, k) * 256.0 + 0.5));
+            }
+            // EL AGUA QUE FALTA (19-11, `Config::massRate` con el nivel BAJO, ver `P_TICK`): una más en una celda de dentro por debajo
+            // de 7/8 (donde menos densidad hay: sin apiñar), mientras queden permisos de este paso (`uStats.z`). No cuenta para lo
+            // que `P_THIN` puede quitar: es agua que faltaba, no remuestreo.
+            // El HUECO de verdad (masa < 4/8): se tapa CREANDO agua, también en el modo 8 — partir y mudar no llegaban (burbujas
+            // sueltas en `MatchesSea`/`CalmFoam`). Lo creado lo devuelve el lazo del nivel (`LevelLoop::drive`, `Config::massRate`).
+            const bool stretched = have * 2 < want;
+            const bool fill = !stretched && (resMode == 1 || resMode == 8) && interior && have * 8 < want * 7 && uStats.z > 0;
+            if (interior && (stretched || fill)) {
+                const int target = stretched ? (want * 5 + 7) / 8 : have + 1;
+                for (int n = have; n < target; ++n) {
+                    if (fill && atomicAdd(uStats.z, -1) <= 0) { atomicAdd(uStats.z, 1); break; }
+                    const int top = atomicAdd(uFreeTop, -1);
+                    if (top <= 0) { atomicAdd(uFreeTop, 1); if (fill) atomicAdd(uStats.z, 1); break; }
+                    const int slot = uFree[top - 1];
+                    atomicMax(uLive.x, slot + 1);   // la cota de los huecos en uso (`uLive`)
+                    // EN su celda: `hash31` da [−1, 1) → ·0,5 + 0,5. ⚠️ Hasta el 18-11 iba sin eso: la mitad de las nuevas caían en
+                    // la celda de abajo/izquierda/atrás (aire, o bajo el lecho).
+                    const vec3 jit = vec3(hash31(ivec3(slot, n, 7)), hash31(ivec3(slot, n, 8)), hash31(ivec3(slot, n, 9))) * 0.5 + 0.5;
+                    Particle q;
+                    q.x = vec4((vec3(i, j, k) + jit) * dx(), 1.0);
+                    float vc; vec3 cc;
+                    g2pComponent(0, q.x.xyz, vc, cc); q.v.x = vc; q.cu = vec4(cc, 0.0);
+                    g2pComponent(1, q.x.xyz, vc, cc); q.v.y = vc; q.cv = vec4(cc, 0.0);
+                    g2pComponent(2, q.x.xyz, vc, cc); q.v.z = vc; q.cw = vec4(cc, 0.0);
+                    q.v.w = 0.0;
+                    uP[slot] = q;
+                    splatParticle(q.x.xyz, 0.0, q.x.w);
+                    // El presupuesto de `P_THIN` (lo que falta no se devuelve). Modo 8: en MASA (1/MQ): la víctima que lo gasta pesa
+                    // 0,25-1, y contando partículas se devolvía menos de lo creado (20-11: +15 k de agua en 60 s con la válvula).
+                    if (!fill) atomicAdd(uStats.w, resMode == 8 ? MQ : 1);
+                    atomicAdd(uMass.y, 1);
+                }
+            }
+        }
+        if (!openEdges()) return;
+
         const bool edge = (!periodicX() && (i == 0 || i == nx() - 1)) || (!periodic() && (k == 0 || k == nz() - 1));
+        if (edge && uCellU[numCells() + (id)] == LIQUID) atomicAdd(uDeep.z, 1);   // el área mojada del borde (la válvula)
         if (!edge || uCellU[numCells() + (id)] == SOLID) return;
         const vec3 c0 = vec3(i, j, k) * dx();
-        if (c0.y + 0.5 * dx() > inflowSurfaceAt(c0.xz + 0.5 * dx())) return;
-        const int want = int(uGrid.w), have = int(uCellU[id]);
-        if (have * 3 > want * 2) return;                       // ya hay agua (más de 2/3)
+        const float seaY = inflowSurfaceAt(c0.xz + 0.5 * dx());
+        // Modo 8 (el borde en los dos sentidos, ver `P_G2P`): SUB-CELDA — la celda que corta la superficie del mar se llena hasta
+        // su fracción bajo el mar, y las nuevas caen en esa parte; G2P quita las de encima. Lo de siempre: solo celdas enteras
+        // hasta la mitad (`c0.y + dx/2`) — ±1/2 celda de banda muerta, que con el agua sin comprimir dejaba el nivel +25-40 mm.
+        const bool twoWay = int(uInRate.y + 0.5) == 8;
+        const float frac = twoWay ? clamp((seaY - c0.y) / dx(), 0.0, 1.0) : (c0.y + 0.5 * dx() > seaY ? 0.0 : 1.0);
+        if (frac <= 0.0) return;
+        const int want = twoWay ? int(float(uGrid.w) * frac + 0.5) : int(uGrid.w), have = cellMassP(uCellU[id]);
+        if (want <= 0 || have * 3 > want * 2) return;          // ya hay agua (más de 2/3)
         for (int n = have; n < want; ++n) {
             const int top = atomicAdd(uFreeTop, -1);
             if (top <= 0) { atomicAdd(uFreeTop, 1); break; }
             const int slot = uFree[top - 1];
-            const vec3 jit = vec3(hash31(ivec3(slot, n, 1)), hash31(ivec3(slot, n, 2)), hash31(ivec3(slot, n, 3))) * 0.5 + 0.5;
+            atomicMax(uLive.x, slot + 1);   // la cota de los huecos en uso (`uLive`)
+            vec3 jit = vec3(hash31(ivec3(slot, n, 1)), hash31(ivec3(slot, n, 2)), hash31(ivec3(slot, n, 3))) * 0.5 + 0.5;
+            if (twoWay) jit.y *= frac;
             Particle q;
             q.x = vec4(c0 + jit * dx(), 1.0);
-            q.v = vec4(inflowVelocity(q.x.xyz), 0.0);
+            q.v = vec4(inflowVelocity(q.x.xyz) + valveSpeed() * inwardNormal(q.x.xyz), 0.0);
+            if (pressureEdge()) q.v.y = 0.0;   // con borde de presión, la vertical no se impone (ver la banda de Jacobsen)
             q.cu = vec4(0.0); q.cv = vec4(0.0); q.cw = vec4(0.0);
             uP[slot] = q;
+            splatParticle(q.x.xyz, 0.0, q.x.w);
+            atomicAdd(uMass.x, 1);
+        }
+        return;
+    }
+    // EL REMUESTREO QUE MUDA (`Config::resample`, modo `m`, solo A/B): una partícula de una celda de agua con TODAS sus partículas (o
+    // más) se muda a una vecina de agua que no toca el aire y se quedó con menos de 5/8, con su velocidad y su C: no se crea ni
+    // se destruye agua ni movimiento. Contadores en `uSdfAcc` (`P_SDF_CLEAR` los dejó a 0): [4c] las que salen de c (hasta
+    // dejarla en 3/4), [4c+1] las que entran en c (hasta llenarla a 3/4). Cuentas y tipos del paso anterior.
+    // PARTIR (19-11, punto 8, modo 8 del remuestreo): en una celda de agua de dentro con POCAS partículas (el muestreo se estiró),
+    // una de masa ≥ 2·kMinMass se parte en dos mitades; la gemela, en otro punto de la celda, con su velocidad, su C y su aireación.
+    // El agua no cambia (el campo: −m/2 aquí, +m/2 allí) y el hueco se cubre: lo que hacía `P_EMIT` creando agua. Hasta 5/8 por celda.
+    if (pass == P_SPLIT) {
+        if (int(uInRate.y + 0.5) != 8 || id >= uDims.w) return;
+        const float m = uP[id].x.w;
+        if (m <= 0.0) return;
+        ivec3 c = ivec3(floor(uP[id].x.xyz / dx()));
+        if (periodicX()) c.x = wrapX(c.x);
+        if (periodic()) c.z = wrapZ(c.z);
+        c = clamp(c, ivec3(0), ivec3(nx() - 1, ny() - 1, nz() - 1));
+        const int cid = cellIndex(c.x, c.y, c.z);
+        if (uCellU[numCells() + cid] != LIQUID) return;
+        const int want = int(uGrid.w), n = cellCount(uCellU[cid]);
+        const ivec3 nb[6] = ivec3[6](ivec3(-1, 0, 0), ivec3(1, 0, 0), ivec3(0, -1, 0), ivec3(0, 1, 0), ivec3(0, 0, -1), ivec3(0, 0, 1));
+        // MUDAR (lo que partir no puede: una celda con poca MASA, el agua se estiró de verdad): de una celda llena de masa, una
+        // partícula pasa a una vecina de dentro con menos de 5/8, con su velocidad y su C (el modo `m` de antes, ahora como
+        // complemento). Sin esto, partiendo y juntando quedaban 2-6 nodos de burbuja en el dibujo (`ApicFluidMassConserved`).
+        const int have = cellMassP(uCellU[cid]);
+        // (Probado 19-11: mudar desde vecinas a 6/8: PEOR, `CalmFoam` 40/48 y 11 celdas de burbuja en `MatchesSea`: abre huecos
+        // en la que da.)
+        if (have >= want) {
+            // Con la masa adaptativa, mudar una pesada abre un hueco en la que da: solo las de masa ≤ 1. (Sin ella, como siempre:
+            // limitarlo multiplicaba ×5 el partir/juntar en `MassConserved`.)
+            if ((int(uInRate.z + 0.5) & 2) != 0 && m > 1.0 + 1e-6) return;
+            const int keep = (want * 3 + 3) / 4, start = id % 6;
+            for (int r = 0; r < 6; ++r) {
+                ivec3 nn = c + nb[(start + r) % 6];
+                if (nn.y < 0 || nn.y >= ny()) continue;
+                if (periodicX()) nn.x = wrapX(nn.x); else if (nn.x < 0 || nn.x >= nx()) continue;
+                if (periodic()) nn.z = wrapZ(nn.z); else if (nn.z < 0 || nn.z >= nz()) continue;
+                const int nid = cellIndex(nn.x, nn.y, nn.z), nHave = cellMassP(uCellU[nid]);
+                if (uCellU[numCells() + nid] != LIQUID || nHave * 8 >= want * 5) continue;
+                bool interior = true;
+                for (int q = 0; q < 6 && interior; ++q) if (typeAt(nn.x + nb[q].x, nn.y + nb[q].y, nn.z + nb[q].z) == AIR) interior = false;
+                if (!interior) continue;
+                if (atomicAdd(uSdfAcc[4 * cid], 1) >= have - keep) return;
+                if (atomicAdd(uSdfAcc[4 * nid + 1], 1) >= keep - nHave) { atomicAdd(uSdfAcc[4 * cid], -1); continue; }
+                const vec3 jit = vec3(hash31(ivec3(id, nid, 11)), hash31(ivec3(id, nid, 12)), hash31(ivec3(id, nid, 13))) * 0.5 + 0.5;
+                splatParticle(uP[id].x.xyz, uP[id].v.w, -m);
+                uP[id].x.xyz = (vec3(nn) + jit) * dx();
+                splatParticle(uP[id].x.xyz, uP[id].v.w, m);
+                return;
+            }
+            return;
+        }
+        // LA SUPERFICIE, LIGERA (19-11): donde la celda toca el aire, una de masa > 1 se parte siempre (con su tope de celda). Las
+        // pesadas nacen al JUNTAR en lo hondo y las olas las suben; arriba dejaban el agua en grumos (el doble de densidad en un
+        // punto, huecos alrededor) y salían nodos de burbuja en el dibujo bajo la cresta (`CalmFoam` 37×1 m, campo 0,11-0,17).
+        bool surface = false;
+        for (int q = 0; q < 6; ++q) if (typeAt(c.x + nb[q].x, c.y + nb[q].y, c.z + nb[q].z) == AIR) surface = true;
+        // Y fuera de lo hondo tranquilo (cerca de la superficie, rompiente), la pesada que SUBE se parte antes de llegar arriba (una
+        // por celda y paso): la masa adaptativa vuelve a la nominal donde el detalle importa.
+        const bool deepC = deepCalmCell(c), adaptive = (int(uInRate.z + 0.5) & 2) != 0;
+        // (Sin la masa adaptativa, solo en la superficie, como siempre: en todas partes partía lo que se junta en lo hondo, ×5.)
+        const bool lighten = (surface || (adaptive && !deepC)) && m > 1.0 + 1e-6;
+        const int target = deepC ? kDeepCount : want;
+        if (!lighten && (surface || n * 2 >= target || m < 2.0 * kMinMass)) return;
+        if (atomicAdd(uSdfAcc[4 * cid + 2], 1) >= max((target * 5 + 7) / 8 - n, lighten ? 1 : 0)) return;
+        const int top = atomicAdd(uFreeTop, -1);
+        if (top <= 0) { atomicAdd(uFreeTop, 1); return; }
+        const int slot = uFree[top - 1];
+        atomicMax(uLive.x, slot + 1);   // la cota de los huecos en uso (`uLive`)
+        const vec3 jit = vec3(hash31(ivec3(slot, id, 21)), hash31(ivec3(slot, id, 22)), hash31(ivec3(slot, id, 23))) * 0.5 + 0.5;
+        Particle q = uP[id];
+        // (Probado 19-11: en la superficie, la gemela PEGADA a la madre (±0,15 celda): PEOR, `CalmFoam` 43/48, 22 columnas de espuma
+        // y el triple de partir/juntar. En cualquier punto de su celda, 47/48.)
+        q.x.xyz = (vec3(c) + jit) * dx();
+        // (Probado 20-11: en la superficie, la gemela a la ALTURA de la madre: el nivel de `CalmFoam` 37×1 m no cambia, y
+        // `MassConserved` parte/junta +40 %.)
+        q.x.w = 0.5 * m;
+        splatParticle(uP[id].x.xyz, uP[id].v.w, -0.5 * m);
+        uP[id].x.w = 0.5 * m;
+        uP[slot] = q;
+        splatParticle(q.x.xyz, q.v.w, q.x.w);
+        atomicAdd(uMass.y, 1);
+        return;
+    }
+    if (pass == P_THIN) {
+        const int mode = int(uInRate.y + 0.5);
+        if (id >= uDims.w || uP[id].x.w <= 0.0 || mode == 0 || mode == 2) return;
+        if (mode == 1 || mode == 6 || mode == 8) {
+            // DE SERIE: QUITAR las que pasan del umbral del lazo (`P_TICK`) en una celda de agua que no toca el aire (el agua se apiñó). Con la mitad que
+            // añade (`P_EMIT`, por debajo de 4/8) es simétrico: medido en `ApicFluidMatchesSea` +0,3 % de partículas en 2 min.
+            ivec3 c = ivec3(floor(uP[id].x.xyz / dx()));
+            if (periodicX()) c.x = wrapX(c.x);
+            if (periodic()) c.z = wrapZ(c.z);
+            c = clamp(c, ivec3(0), ivec3(nx() - 1, ny() - 1, nz() - 1));
+            // Modo 8, honda y tranquila: el objetivo es `kDeepCount` (la masa adaptativa), no el del lazo.
+            const bool deepC = mode == 8 && deepCalmCell(c);
+            const int cid = cellIndex(c.x, c.y, c.z), hi = deepC ? kDeepCount : max(int(uState.y + 0.5), int(uGrid.w) + 1);   // el lazo (`P_TICK`)
+            if (cellCount(uCellU[cid]) <= hi || uCellU[numCells() + cid] != LIQUID) return;
+            const ivec3 nb[6] = ivec3[6](ivec3(-1, 0, 0), ivec3(1, 0, 0), ivec3(0, -1, 0), ivec3(0, 1, 0), ivec3(0, 0, -1), ivec3(0, 0, 1));
+            // Ni junto al aire (la superficie) ni junto a un SÓLIDO (paredes, lecho): ahí las partículas se amontonan contra el
+            // sólido por geometría, y quitarlas abría un hueco que movía el agua quieta (`ApicFluidBody`: 0,06 → 0,34 m/s).
+            for (int q = 0; q < 6; ++q) if (typeAt(c.x + nb[q].x, c.y + nb[q].y, c.z + nb[q].z) != LIQUID) return;
+            // DE UNA EN UNA por celda y paso: quitar de golpe todo lo que sobra abre un hueco que da un tirón de presión (medido en
+            // `ApicFluidBody`: el agua quieta junto a las paredes, donde se amontonan, llegaba a 1,19 m/s; sin quitar, 0,06).
+            // CUÁL, sin depender del orden en memoria (18-11): dos pases, el color 0 elige (máximo de una clave) y el 1 quita la
+            // elegida. ⚠️ Antes quitaba "la primera que llegaba" al contador, en la práctica la de índice más bajo de la celda;
+            // con las partículas ORDENADAS por celda (`Config::sortEvery`) los índices cambian y `ApicFluidMatchesSea` acababa
+            // con +10 % de partículas (sin orden +3,4 %). La clave (`uWall.w`, ver `uploadParams`): de serie la que MÁS se aparta
+            // del flujo de su celda; desempate (y modo 0) por un hash de la partícula y del paso.
+            uint h = uint(id) * 0x9E3779B9u ^ floatBitsToUint(uState.x) * 0x85EBCA6Bu;
+            h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
+            // El flujo de la celda: la media de sus 6 caras. Clave = (lejanía, o cercanía en el modo 1) en los bits altos · hash.
+            int key = int((h >> 1) | 1u);
+            if (uWall.w > 0.5) {
+                const vec3 vc = 0.5 * vec3(uVel[faceIndex(0, c.x, c.y, c.z)] + uVel[faceIndex(0, c.x + 1, c.y, c.z)],
+                                           uVel[faceIndex(1, c.x, c.y, c.z)] + uVel[faceIndex(1, c.x, c.y + 1, c.z)],
+                                           uVel[faceIndex(2, c.x, c.y, c.z)] + uVel[faceIndex(2, c.x, c.y, c.z + 1)]);
+                const float dev = length(uP[id].v.xyz - vc);
+                const int far = int(clamp(dev * 1000.0, 1.0, 65535.0));
+                key = ((uWall.w > 1.5 ? far : int(clamp(65535.0 / (1.0 + dev * 100.0), 1.0, 65535.0))) << 15) | int(h & 0x7FFFu);
+            }
+            // MODO 8 (19-11, punto 8): JUNTAR en vez de quitar. La víctima (masa ≤ 1) da su masa a otra de su celda (la receptora,
+            // masa ≤ kMaxMass − 1, elegida por otra clave) y desaparece: el agua no cambia (ver `ApicFluidMassConserved`). Colores:
+            // 0 elige la víctima · 1 la receptora · 2 la víctima deja su masa en la celda y se va · 3 la receptora la suma.
+            if (mode == 8) {
+                const float m = uP[id].x.w;
+                // Honda y tranquila: víctima y receptora hasta la mitad de `kMaxMassDeep` (juntas, hasta él), las dos tranquilas.
+                const float vMax = deepC ? 0.5 * kMaxMassDeep : 1.0;
+                const bool victimOk = m <= vMax + 1e-6 && (!deepC || calmParticle(id));
+                if (uPass.y == 0) { if (victimOk) atomicMax(uSdfAcc[4 * cid + 1], key); return; }
+                const bool isVictim = victimOk && key == uSdfAcc[4 * cid + 1];
+                uint h2 = h * 0x27D4EB2Du; h2 ^= h2 >> 15;
+                const int key2 = int((h2 >> 1) | 1u);
+                const bool recvOk = deepC ? (m <= 0.5 * kMaxMassDeep + 1e-6 && calmParticle(id)) : m <= kMaxMass - 1.0;
+                if (uPass.y == 1) { if (!isVictim && recvOk) atomicMax(uSdfAcc[4 * cid + 2], key2); return; }
+                if (uPass.y == 2) {
+                    if (!isVictim || atomicAdd(uSdfAcc[4 * cid], 1) != 0) return;
+                    // DEVOLVER lo creado al tapar huecos (`P_EMIT`, permisos `uStats.w` en masa 1/MQ): la víctima se QUITA en vez de
+                    // juntarse. Así el remuestreo conserva el agua; el nivel lo lleva la válvula del borde (`valveSpeed`).
+                    const int mq = max(int(round(m * float(MQ))), 1);
+                    if (atomicAdd(uStats.w, -mq) >= mq) {
+                        splatParticle(uP[id].x.xyz, uP[id].v.w, -m); uP[id].x.w = 0.0; uFree[atomicAdd(uFreeTop, 1)] = id;
+                        atomicAdd(uMass.z, 1);
+                        return;
+                    }
+                    atomicAdd(uStats.w, mq);
+                    if (uSdfAcc[4 * cid + 2] == 0) return;   // sin receptora: se queda
+                    // La receptora la lee entera (color 3): su índice aquí y su masa en `cu.w` (libre), que `x.w` = 0 la da por muerta.
+                    // Su hueco no se reusa hasta el paso siguiente (`P_EMIT`/`P_SPLIT` van antes).
+                    uSdfAcc[4 * cid + 3] = id + 1;
+                    uP[id].cu.w = m;
+                    splatParticle(uP[id].x.xyz, uP[id].v.w, -m); uP[id].x.w = 0.0; uFree[atomicAdd(uFreeTop, 1)] = id;
+                    atomicAdd(uMass.z, 1);
+                    return;
+                }
+                if (isVictim || key2 != uSdfAcc[4 * cid + 2] || uSdfAcc[4 * cid + 3] == 0) return;
+                const int vid = uSdfAcc[4 * cid + 3] - 1;
+                const float mv = uP[vid].cu.w;
+                // EL MOMENTO TAMBIÉN (20-11): velocidad, C y aireación, la media por masa. Antes la receptora se quedaba con las
+                // suyas y el momento de la víctima se perdía (la víctima es la que MÁS se aparta del flujo de su celda).
+                const float wr = m / (m + mv), wv = mv / (m + mv);
+                splatParticle(uP[id].x.xyz, uP[vid].v.w, mv);   // la masa de la víctima, ahora aquí (con SU aireación: el campo = Σ m·a)
+                uP[id].v = wr * uP[id].v + wv * uP[vid].v;
+                uP[id].cu.xyz = wr * uP[id].cu.xyz + wv * uP[vid].cu.xyz;
+                uP[id].cv.xyz = wr * uP[id].cv.xyz + wv * uP[vid].cv.xyz;
+                uP[id].cw.xyz = wr * uP[id].cw.xyz + wv * uP[vid].cw.xyz;
+                uP[id].x.w = m + mv;
+                return;
+            }
+            if (uPass.y == 0) { atomicMax(uSdfAcc[4 * cid + 1], key); return; }
+            if (key == uSdfAcc[4 * cid + 1] && atomicAdd(uSdfAcc[4 * cid], 1) == 0) {
+                // ⚠️ SOLO LO QUE SE AÑADIÓ (19-11, `ApicFluidGameLevel`): el remuestreo no crea ni destruye agua. El lazo de arriba
+                // mira las celdas HONDAS, y ahí el agua está algo COMPRIMIDA (el residuo de la presión): el umbral bajaba al mínimo
+                // y quitaba agua comprimida → masa perdida. La franja del juego en agua QUIETA perdía 2,8 % de partículas y se hundía
+                // 2,5 cm a los ~170 s (con olas, 3-4 cm desde los 30-60 s), con el lazo del nivel saturado; sin remuestreo, ±4 mm.
+                // La compresión es de `densityGain`. Pero quitar sin tope es lo que borra el relieve congelado (`SeaTile`) y las
+                // burbujas (`CalmFoam`), así que el presupuesto (modo 1) solo va cuando el nivel BAJA (`ApicFluid::LevelLoop`);
+                // si no, modo 6, sin tope (lo de antes).
+                if (mode == 1 && atomicAdd(uStats.w, -1) <= 0) { atomicAdd(uStats.w, 1); return; }
+                splatParticle(uP[id].x.xyz, uP[id].v.w, -uP[id].x.w); uP[id].x.w = 0.0; uFree[atomicAdd(uFreeTop, 1)] = id;
+                atomicAdd(uMass.z, 1);
+            }
+            return;
+        }
+        // MODO `m` (5, A/B): MUDAR en vez de quitar (abajo). Medido: tampoco salva `ApicFluidSeaTile` (4 %) y `MatchesSea` peor.
+        if (uPass.y != 0) return;   // (un solo pase: el segundo color es del modo de serie)
+        ivec3 c = ivec3(floor(uP[id].x.xyz / dx()));
+        if (periodicX()) c.x = wrapX(c.x);
+        if (periodic()) c.z = wrapZ(c.z);
+        c = clamp(c, ivec3(0), ivec3(nx() - 1, ny() - 1, nz() - 1));
+        const int cid = cellIndex(c.x, c.y, c.z), want = int(uGrid.w), keep = (want * 3 + 3) / 4;
+        const int have = cellCount(uCellU[cid]);
+        if (have < want || uCellU[numCells() + cid] != LIQUID) return;
+        const ivec3 nb6[6] = ivec3[6](ivec3(-1, 0, 0), ivec3(1, 0, 0), ivec3(0, -1, 0), ivec3(0, 1, 0), ivec3(0, 0, -1), ivec3(0, 0, 1));
+        const int start = id % 6;   // vecina por la que empezar: reparte sin preferir una dirección
+        for (int r = 0; r < 6; ++r) {
+            ivec3 n = c + nb6[(start + r) % 6];
+            if (n.y < 0 || n.y >= ny()) continue;
+            if (periodicX()) n.x = wrapX(n.x); else if (n.x < 0 || n.x >= nx()) continue;
+            if (periodic()) n.z = wrapZ(n.z); else if (n.z < 0 || n.z >= nz()) continue;
+            const int nid = cellIndex(n.x, n.y, n.z), nHave = cellCount(uCellU[nid]);
+            if (uCellU[numCells() + nid] != LIQUID || nHave * 8 >= want * 5) continue;
+            bool interior = true;
+            for (int q = 0; q < 6 && interior; ++q) if (typeAt(n.x + nb6[q].x, n.y + nb6[q].y, n.z + nb6[q].z) == AIR) interior = false;
+            if (!interior) continue;
+            if (atomicAdd(uSdfAcc[4 * cid], 1) >= have - keep) return;              // esta celda ya dio lo que le sobra
+            if (atomicAdd(uSdfAcc[4 * nid + 1], 1) >= keep - nHave) { atomicAdd(uSdfAcc[4 * cid], -1); continue; }   // esa ya está
+            const vec3 jit = vec3(hash31(ivec3(id, nid, 11)), hash31(ivec3(id, nid, 12)), hash31(ivec3(id, nid, 13))) * 0.5 + 0.5;   // en su celda
+            splatParticle(uP[id].x.xyz, uP[id].v.w, -uP[id].x.w);
+            uP[id].x.xyz = (vec3(n) + jit) * dx();
+            splatParticle(uP[id].x.xyz, uP[id].v.w, uP[id].x.w);
+            return;
         }
         return;
     }
@@ -463,27 +1052,9 @@ void main() {
         return;
     }
     if (pass == P_SDF_SPLAT) {
-        if (id >= uDims.w || uP[id].x.w < 0.5) return;
-        const vec3 p = uP[id].x.xyz;
-        const ivec3 c0 = ivec3(floor(p / dx()));
-        const float R = dx(), FX = uMisc.x;
-        for (int a = -1; a <= 1; ++a) for (int b = -1; b <= 1; ++b) for (int e = -1; e <= 1; ++e) {
-            ivec3 c = c0 + ivec3(a, b, e);
-            if (c.y < 0 || c.y >= ny()) continue;
-            if (periodicX()) c.x = wrapX(c.x); else if (c.x < 0 || c.x >= nx()) continue;
-            if (periodic()) c.z = wrapZ(c.z); else if (c.z < 0 || c.z >= nz()) continue;
-            // El centro de esa celda, junto a ESTA partícula (con la vuelta periódica deshecha).
-            const vec3 cc = (vec3(c0 + ivec3(a, b, e)) + 0.5) * dx();
-            const vec3 d = p - cc;
-            const float s2 = dot(d, d) / (R * R);
-            if (s2 >= 1.0) continue;
-            const float w = (1.0 - s2) * (1.0 - s2) * (1.0 - s2);
-            const int ci = 4 * cellIndex(c.x, c.y, c.z);
-            atomicAdd(uSdfAcc[ci], int(round(w * FX)));
-            atomicAdd(uSdfAcc[ci + 1], int(round(w * d.x * FX)));
-            atomicAdd(uSdfAcc[ci + 2], int(round(w * d.y * FX)));
-            atomicAdd(uSdfAcc[ci + 3], int(round(w * d.z * FX)));
-        }
+        // Ningún hilo sale antes de las barreras de `sdfSplatGroup` (ver arriba; el reparto, el de siempre).
+        const bool alive = id < uDims.w && uP[min(id, uDims.w - 1)].x.w > 0.0;
+        sdfSplatGroup(alive, alive ? uP[id].x.xyz : vec3(0.0), alive ? uP[id].x.w : 0.0);
         return;
     }
     if (pass == P_SDF) {
@@ -505,7 +1076,35 @@ void main() {
         return;
     }
     if (pass == P_TICK) {
-        if (id == 0) uState.x += dt();
+        if (id == 0) {
+            uState.x += dt();
+            // EL REMUESTREO EN LAZO CERRADO (`Config::resample`): el umbral de QUITAR se mueve para que el agua del interior
+            // tenga de media sus `perCell` partículas por celda (la del reposo). Con un número fijo era un filo de navaja
+            // (medido en `ApicFluidMatchesSea`: 10/8 la vaciaba, −47 % de partículas; 12/8 la apiñaba, +7,8 % y cresta 1,25 a;
+            // 11/8 casi): el equilibrio entre lo que se añade y lo que se quita depende de cuánto se mueva el agua. PI acotado.
+            const float want = uGrid.w;
+            if (uState.y <= 0.0) uState.y = 1.5 * want;
+            if (uStats.x > 0) {
+                const float mean = float(uStats.y) / float(uStats.x);
+                uState.y = clamp(uState.y + 2.0 * (want - mean) * dt(), want + 1.0, 2.0 * want);   // integral: 2 /s por partícula
+            }
+            // El presupuesto del remuestreo se queda mientras se usa (modo 1); sin él (6), a 0: cuenta desde que se enciende.
+            // EL MANDO DE MASA (`Config::massRate`, partículas por paso en `uForce.y`, con signo; la fracción se acumula en
+            // `uState.z`): lo positivo son permisos de RELLENAR este paso (`uStats.z`, ver `P_EMIT`); lo negativo, más presupuesto
+            // de QUITAR (`uStats.w`, ver `P_THIN`).
+            // Modo 8: `uForce.y` es el ritmo de nivel de la VÁLVULA del borde (m/s, `valveSpeed`), no permisos: el remuestreo solo
+            // devuelve lo que crea al tapar huecos.
+            if (int(uInRate.y + 0.5) == 8) uStats = ivec4(0, 0, 0, uStats.w);
+            else if (int(uInRate.y + 0.5) == 1) {
+                uState.z += uForce.y;
+                const float whole = uState.z >= 0.0 ? floor(uState.z) : -floor(-uState.z);
+                uState.z -= whole;
+                uStats = ivec4(0, 0, max(int(whole), 0), uStats.w + max(-int(whole), 0));
+            } else uStats = ivec4(0);
+            uResid = uvec4(0u);
+            uResidAt = uvec4(0u);
+            uDeep = ivec4(0, 0, 0, uDeep.z);
+        }
         return;
     }
     if (pass == P_CLEAR) {
@@ -515,16 +1114,19 @@ void main() {
         return;
     }
     if (pass == P_P2G) {
-        if (id >= uDims.w || uP[id].x.w < 0.5) return;
-        const Particle p = uP[id];
-        p2gComponent(0, p.x.xyz, p.v.x, p.cu.xyz);
-        p2gComponent(1, p.x.xyz, p.v.y, p.cv.xyz);
-        p2gComponent(2, p.x.xyz, p.v.z, p.cw.xyz);
+        // Ningún hilo sale antes de las barreras de `p2gComponentGroup` (el pase es uniforme en todo el dispatch).
+        const bool alive = id < uDims.w && uP[min(id, uDims.w - 1)].x.w > 0.0;
+        Particle p;
+        if (alive) p = uP[id]; else { p.x = vec4(0.0); p.v = vec4(0.0); p.cu = vec4(0.0); p.cv = vec4(0.0); p.cw = vec4(0.0); }
+        p2gComponentGroup(0, alive, p.x.xyz, p.v.x, p.cu.xyz, p.x.w);
+        p2gComponentGroup(1, alive, p.x.xyz, p.v.y, p.cv.xyz, p.x.w);
+        p2gComponentGroup(2, alive, p.x.xyz, p.v.z, p.cw.xyz, p.x.w);
+        if (!alive) return;
         ivec3 c = ivec3(floor(p.x.xyz / dx()));
         if (periodicX()) c.x = wrapX(c.x);
         if (periodic()) c.z = wrapZ(c.z);
         c = clamp(c, ivec3(0), ivec3(nx() - 1, ny() - 1, nz() - 1));
-        atomicAdd(uCellU[cellIndex(c.x, c.y, c.z)], 1u);
+        atomicAdd(uCellU[cellIndex(c.x, c.y, c.z)], (1u << 16) + uint(round(p.x.w * float(MQ))));   // una partícula · su masa
         return;
     }
     if (pass == P_MARK) {
@@ -564,6 +1166,16 @@ void main() {
             }
         } else {
             vel = uVel[id];
+            // El borde de presión: la cara entre el agua de dentro y el mar de fuera (fantasma) lleva la velocidad del mar (la
+            // de `P_FACES`, `solidVelocity`) MÁS la corrección de presión.
+            float pga, pgb;
+            const bool ga = ghostLiquid(a, pga), gb = ghostLiquid(b, pgb);
+            if ((ga && tb == LIQUID) || (gb && ta == LIQUID)) {
+                const float pa = ga ? pga : presAt(a.x, a.y, a.z), pb = gb ? pgb : presAt(b.x, b.y, b.z);
+                uVel[id] = vel - (pb - pa) / dx();
+                uAcc[numFaces() + id] = 1;
+                return;
+            }
             if (ta == LIQUID || tb == LIQUID) {
                 // Entre agua y aire, el gradiente es hasta la SUPERFICIE (a θ), como en la presión.
                 float th = 1.0;
@@ -590,7 +1202,7 @@ void main() {
     // con la superficie sub-celda (correcciones de 1/θ en las caras del agua) mezclaban dos campos
     // distintos y ganaban energía: un mar de partida explotaba.
     if (pass == P_EXTRAP) {
-        if (id >= numFaces() || uInRate.z > 0.5) return;   // uInRate.z = 1: sin extrapolar (depuración)
+        if (id >= numFaces() || (int(uInRate.z + 0.5) & 1) != 0) return;   // uInRate.z bit 1: sin extrapolar (depuración)
         const int N = numFaces();
         if (uAcc[N + id] != 0) return;
         const ivec4 f = faceCoords(id);
@@ -635,7 +1247,16 @@ void main() {
         }
         if (edge) excess = max(excess, 0.0);
         const float band = uSponge.w > 0.0 ? 0.0 : uDensityBand;
-        excess = sign(excess) * max(abs(excess) - band, 0.0);
+        // LA COMPRESIÓN MEDIA, ENTERA (20-11, modo 8 del remuestreo, el que conserva el agua): la banda muerta es para el RUIDO de
+        // una celda a otra, pero también dejaba sin tocar una compresión UNIFORME por debajo de ella (medido en
+        // `ApicFluidMassConserved`: +2,8 → +3,9 % en las celdas hondas, con la banda de 3 %), y el lazo del nivel la tapaba
+        // METIENDO agua (+2 %). Aquí la banda va sobre lo que se aparta de la media (`uDeep`, de este paso) y la media se corrige
+        // entera; el nivel lo lleva la masa (`LevelLoop::drive`). Junto a la superficie o un sólido, lo de siempre.
+        if (int(uInRate.y + 0.5) == 8 && !edge && uDeep.x > 0) {
+            const float mean = float(uDeep.y) / (256.0 * float(uDeep.x)) - 1.0;
+            const float local = excess - mean;
+            excess = mean + sign(local) * max(abs(local) - band, 0.0);
+        } else excess = sign(excess) * max(abs(excess) - band, 0.0);
         const float target = uDensityGain * excess / dt();
         uCellF[numCells() + (id)] = (target - div) * dx() * dx();
         return;
@@ -648,6 +1269,8 @@ void main() {
         const ivec3 nb[6] = ivec3[6](ivec3(-1, 0, 0), ivec3(1, 0, 0), ivec3(0, -1, 0), ivec3(0, 1, 0), ivec3(0, 0, -1), ivec3(0, 0, 1));
         for (int q = 0; q < 6; ++q) {
             const ivec3 c = ivec3(i, j, k) + nb[q];
+            float pg;
+            if (ghostLiquid(c, pg)) { sum += pg; diag += 1.0; continue; }   // el mar de fuera (borde de presión)
             const uint t = typeAt(c.x, c.y, c.z);
             if (t == SOLID) continue;
             // Vecina de AIRE: la presión del aire va en la SUPERFICIE (a θ del centro), no en su centro.
@@ -657,6 +1280,96 @@ void main() {
         }
         const float pNew = diag > 0.0 ? (sum + uCellF[numCells() + (id)]) / diag : 0.0;
         uCellF[id] = mix(uCellF[id], pNew, uMisc.y);
+        return;
+    }
+    // LA PRESIÓN POR MULTIGRID: el mismo sistema que `P_PRESS` (fila de cada celda líquida: diag·p − Σ p de las vecinas
+    // líquidas = b + Σ (1/θ)·p del aire), escrito como esténcil para `grid_multigrid.comp`: acoplamiento 1 entre dos líquidas,
+    // el aire (Dirichlet, a θ) a la diagonal y al lado derecho, el sólido nada (Neumann). x arranca de la presión anterior.
+    if (pass == P_MG_EXPORT) {
+        const int n = numCells();
+        if (id >= n) return;
+        float x = 0.0, b = 0.0, d = 0.0;
+        vec3 w = vec3(0.0);
+        if (uCellU[n + id] == LIQUID) {
+            const int i = id % nx(), j = (id / nx()) % ny(), k = id / (nx() * ny());
+            const ivec3 nb[6] = ivec3[6](ivec3(-1, 0, 0), ivec3(1, 0, 0), ivec3(0, -1, 0), ivec3(0, 1, 0), ivec3(0, 0, -1), ivec3(0, 0, 1));
+            b = uCellF[n + id];
+            for (int q = 0; q < 6; ++q) {
+                const ivec3 c = ivec3(i, j, k) + nb[q];
+                float pg;
+                if (ghostLiquid(c, pg)) { d += 1.0; b += pg; continue; }   // el mar de fuera (borde de presión), Dirichlet
+                const uint t = typeAt(c.x, c.y, c.z);
+                if (t == SOLID) continue;
+                if (t == AIR) { const float wa = 1.0 / surfaceTheta(ivec3(i, j, k), c); d += wa; b += wa * presAt(c.x, c.y, c.z); }
+                else d += 1.0;
+            }
+            w = vec3(typeAt(i + 1, j, k) == LIQUID ? 1.0 : 0.0, typeAt(i, j + 1, k) == LIQUID ? 1.0 : 0.0,
+                     typeAt(i, j, k + 1) == LIQUID ? 1.0 : 0.0);
+            x = uCellF[id];
+        }
+        uMg[id] = x; uMg[n + id] = b; uMg[2 * n + id] = d;
+        uMg[3 * n + id] = w.x; uMg[4 * n + id] = w.y; uMg[5 * n + id] = w.z;
+        return;
+    }
+    if (pass == P_MG_IMPORT) {
+        if (id >= numCells() || uCellU[numCells() + id] != LIQUID) return;
+        uCellF[id] = uMg[id];
+        return;
+    }
+    // LA PILA DE HUECOS LIBRES, rehecha tras ORDENAR las partículas por celda (`Renderer::GpuCellSort`, cada
+    // `Config::sortEvery` pasos): los muertos quedaron juntos AL FINAL, así que el hueco `id` va a la posición n−1−id de la pila
+    // y la cima es n − (primer muerto).
+    if (pass == P_FREE_REBUILD) {
+        const int n = uDims.w;
+        if (id >= n) return;
+        if (uP[id].x.w <= 0.0) {
+            uFree[n - 1 - id] = id;
+            if (id == 0 || uP[id - 1].x.w > 0.0) { uFreeTop = n - id; uLive.x = id; }   // la primera muerta: la cota (`uLive`)
+        } else if (id == n - 1) { uFreeTop = 0; uLive.x = n; }
+        return;
+    }
+    // EL RESIDUO de la presión tras las iteraciones (`Config::measureResidual`): r = b − A·p con el mismo esténcil. r/dx² es
+    // la divergencia que le queda a la velocidad proyectada; por dt, la fracción de VOLUMEN que la celda gana o pierde en
+    // este paso. Es lo que dice si las iteraciones bastan (no un número fijo).
+    if (pass == P_RESID) {
+        // Reducción en el grupo (memoria compartida) y UN atómico por grupo: con uno por celda, decenas de miles chocaban en
+        // cuatro direcciones. Ningún hilo sale antes de las barreras (el pase es uniforme en todo el dispatch).
+        float e = 0.0, eb = 0.0; uint n = 0u;
+        if (id < numCells() && uCellU[numCells() + (id)] == LIQUID) {
+            const int i = id % nx(), j = (id / nx()) % ny(), k = id / (nx() * ny());
+            float sum = 0.0, diag = 0.0;
+            const ivec3 nb[6] = ivec3[6](ivec3(-1, 0, 0), ivec3(1, 0, 0), ivec3(0, -1, 0), ivec3(0, 1, 0), ivec3(0, 0, -1), ivec3(0, 0, 1));
+            for (int q = 0; q < 6; ++q) {
+                const ivec3 c = ivec3(i, j, k) + nb[q];
+                const uint t = typeAt(c.x, c.y, c.z);
+                if (t == SOLID) continue;
+                const float w = (t == AIR) ? 1.0 / surfaceTheta(ivec3(i, j, k), c) : 1.0;
+                sum += w * presAt(c.x, c.y, c.z);
+                diag += w;
+            }
+            const float b = uCellF[numCells() + (id)];
+            const float toVol = dt() / (dx() * dx());
+            e = abs(sum + b - diag * uCellF[id]) * toVol;
+            eb = abs(b) * toVol;
+            n = 1u;
+        }
+        if (n > 0u && e > 0.0) {
+            const uint bucket = uint(clamp(log2(e) * 4.0 + 128.0, 0.0, 255.0));
+            atomicMax(uResidAt.x, (bucket << 24) | uint(id & 0xFFFFFF));
+        }
+        const uint l = gl_LocalInvocationID.x;
+        sResid[l] = vec4(e, eb, float(n), min(e, 1e-3) * 1e7);
+        barrier();
+        for (uint w = 64u; w > 0u; w >>= 1) {
+            if (l < w) { const vec4 o = sResid[l + w], m = sResid[l]; sResid[l] = vec4(max(m.x, o.x), max(m.y, o.y), m.z + o.z, m.w + o.w); }
+            barrier();
+        }
+        if (l == 0u && sResid[0].z > 0.0) {
+            atomicMax(uResid.x, floatBitsToUint(sResid[0].x));
+            atomicMax(uResid.y, floatBitsToUint(sResid[0].y));
+            atomicAdd(uResid.z, uint(sResid[0].z + 0.5));
+            atomicAdd(uResid.w, uint(sResid[0].w + 0.5));
+        }
         return;
     }
     // ── EL AIRE SOBRE EL AGUA ───────────────────────────────────────────────────────────────────────
@@ -731,26 +1444,15 @@ void main() {
         return;
     }
 
-    // ── EL CAMPO PARA DIBUJAR (no lo usa el paso) ──
+    // ── EL CAMPO SUAVE (lo usa el paso —superficie, densidad, rociada— y de él sale el dibujo) ──
     if (pass == P_NODE_CLEAR) {
-        if (id < numNodes()) uNodeAcc[id] = 0;
+        if (id < numNodes()) { uNodeAcc[id] = 0; uNodeAcc[numNodes() + id] = 0; }   // presencia | aireación
         return;
     }
     if (pass == P_SPLAT) {
-        if (id >= uDims.w || uP[id].x.w < 0.5) return;
-        const vec3 s = uP[id].x.xyz / dx();
-        const ivec3 base = ivec3(floor(s - 0.5));
-        const vec3 f = s - vec3(base);
-        const vec3 wx = bspline(f.x), wy = bspline(f.y), wz = bspline(f.z);
-        for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) for (int e = 0; e < 3; ++e) {
-            int i = base.x + a;
-            const int j = base.y + b;
-            int k = base.z + e;
-            if (periodic()) k = wrapZ(k); else if (k < 0 || k > nz()) continue;
-            if (periodicX()) i = wrapX(i); else if (i < 0 || i > nx()) continue;
-            if (j < 0 || j > ny()) continue;
-            atomicAdd(uNodeAcc[nodeIndex(i, j, k)], int(round(wx[a] * wy[b] * wz[e] * uMisc.x)));
-        }
+        // Ningún hilo sale antes de las barreras de `splatGroup` (lo mismo que `splatParticle`, por grupo).
+        const bool alive = id < uDims.w && uP[min(id, uDims.w - 1)].x.w > 0.0;
+        splatGroup(alive, alive ? uP[id].x.xyz : vec3(0.0), alive ? uP[id].v.w : 0.0, alive ? uP[id].x.w : 0.0);
         return;
     }
     if (pass == P_FIELD) {
@@ -771,22 +1473,53 @@ void main() {
         const int ii = periodicX() ? i : clamp(i, 1, nx() - 1);
         const int kk = periodic() ? k : clamp(k, 1, nz() - 1);
         uField[id] = float(uNodeAcc[nodeIndex(ii, jj, kk)]) / (uMisc.x * uGrid.w);
+        // La AIREACIÓN del nodo: la media de la de sus partículas, pesada como la presencia.
+        const int acc = uNodeAcc[nodeIndex(ii, jj, kk)];
+        uField[numNodes() + id] = acc > 0 ? clamp(float(uNodeAcc[numNodes() + nodeIndex(ii, jj, kk)]) / float(acc), 0.0, 1.0) : 0.0;
         return;
     }
     if (pass == P_G2P) {
-        if (id >= uDims.w || uP[id].x.w < 0.5) return;
+        if (id >= uDims.w || uP[id].x.w <= 0.0) return;
         Particle p = uP[id];
-        vec3 v; vec3 cu, cv, cw;
-        g2pComponent(0, p.x.xyz, v.x, cu);
-        g2pComponent(1, p.x.xyz, v.y, cv);
-        g2pComponent(2, p.x.xyz, v.z, cw);
+        vec3 v; vec3 cu, cv, cw; vec3 vOld;
+        g2pComponentFlip(0, p.x.xyz, v.x, cu, vOld.x);
+        g2pComponentFlip(1, p.x.xyz, v.y, cv, vOld.y);
+        g2pComponentFlip(2, p.x.xyz, v.z, cw, vOld.z);
+        // LA AIREACIÓN (ver `uAeration`): gana gas donde el líquido se DESGARRA junto a la superficie libre (|S|, la
+        // parte simétrica de su gradiente C) o va suelto por el aire; lo pierde con su vida media. Genérica: los
+        // números son del líquido, no de un agua.
+        if (uAeration.x > 0.0) {
+            const mat3 G = mat3(cu, cv, cw);                 // columnas = gradientes de u, v, w
+            const mat3 S = 0.5 * (G + transpose(G));
+            const float sMag = sqrt(2.0 * (dot(S[0], S[0]) + dot(S[1], S[1]) + dot(S[2], S[2])));
+            const ivec3 pc = clamp(ivec3(floor(p.x.xyz / dx())), ivec3(0), ivec3(nx() - 1, ny() - 1, nz() - 1));
+            const uint here = uCellU[numCells() + cellIndex(pc.x, pc.y, pc.z)];
+            // Vecinas: ¿toca aire (superficie libre)? ¿toca agua (sigue PEGADA al cuerpo de agua)?
+            bool touchAir = false, touchLiquid = false;
+            for (int q = 0; q < 6; ++q) {
+                ivec3 nb = pc; nb[q >> 1] += (q & 1) == 0 ? 1 : -1;
+                if (nb.y < 0 || nb.y >= ny()) continue;
+                if (periodic()) nb.z = wrapZ(nb.z); else if (nb.z < 0 || nb.z >= nz()) continue;
+                if (periodicX()) nb.x = wrapX(nb.x); else if (nb.x < 0 || nb.x >= nx()) continue;
+                const uint t = uCellU[numCells() + cellIndex(nb.x, nb.y, nb.z)];
+                touchAir = touchAir || t == AIR; touchLiquid = touchLiquid || t == LIQUID;
+            }
+            const bool surf = here == AIR || touchAir;
+            // ROCIADA = gota SUELTA: en aire, poca agua en su celda Y ninguna vecina de agua. Sin lo último contaba la PIEL
+            // de cualquier superficie que se mueve (celda de borde con < 1/4 de partículas): 17-11, `ApicFluidCalmFoam`,
+            // una ola de 10 cm que no rompe pintaba espuma en ~30 columnas de 2828 (todas por rociada; por desgarro, 0).
+            const bool spray = here == AIR && !touchLiquid && cellDensity(pc.x, pc.y, pc.z) < 0.25;
+            float gain = 0.0;
+            if (surf) gain += uAeration.y * max(sMag / uAeration.x - 1.0, 0.0);
+            // La gota atrapa gas al caer si va DEPRISA (`aerationSprayV`): las del ruido de una superficie, ≤ 0,4 m/s; las de un
+            // labio que rompe, 5-7 m/s (`ApicFluidCalmFoam`).
+            if (spray) gain += uAeration.w * (uRot.w > 0.0 ? clamp(length(p.v.xyz) / uRot.w - 1.0, 0.0, 1.0) : 1.0);
+            p.v.w = clamp((p.v.w + gain * dt()) * exp(-dt() / uAeration.z), 0.0, 1.0);
+        }
         // FLIP mezclado con APIC (`uDensity`… no: `uFlip`): APIC difumina un poco en cada paso (medido: una
         // ola lineal perdía 3–8 % de altura por periodo); FLIP suma a la partícula solo el CAMBIO de la
         // rejilla y no difumina, a cambio de algo de ruido. La C (afín) sigue siendo la de APIC.
-        if (uFlip > 0.0) {
-            const vec3 vOld = vec3(g2pOld(0, p.x.xyz), g2pOld(1, p.x.xyz), g2pOld(2, p.x.xyz));
-            v = mix(v, p.v.xyz + (v - vOld), uFlip);
-        }
+        if (uFlip > 0.0) v = mix(v, p.v.xyz + (v - vOld), uFlip);   // (vOld: del mismo recorrido, `g2pComponentFlip`)
         // Una partícula SUELTA en el aire (celda de aire y casi sin agua alrededor) cae libre: las caras
         // de aire llevan la velocidad del agua extrapolada y, sin esto, se quedaba flotando.
         {
@@ -796,17 +1529,32 @@ void main() {
                 cu = vec3(0.0); cv = vec3(0.0); cw = vec3(0.0);
             }
         }
+        // CORIOLIS (el marco del planeta gira): −2·Ω×v, explícito (fΔt ~ 1e-6: sin problema de estabilidad).
+        v -= cross(uRot.xyz, v) * dt();
         vec3 x = p.x.xyz + v * dt();
         const float t = uState.x, eps = 0.01 * dx();
         const float xw = wallX(t);
         // BORDE ABIERTO: la que sale del parche se va (su hueco queda libre para la que entre).
+        // Y EN LOS DOS SENTIDOS (20-11, modo 8, el remuestreo que conserva): en la columna del borde, la que queda por ENCIMA de la
+        // superficie del mar de fuera también se va — lo simétrico de `P_EMIT`, que llena hasta ella (sub-celda). (Probado: solo
+        // celdas ENTERAS por encima: el error es de 25-40 mm con celdas de 120: casi no quitaba nada.)
+        // Con el borde solo de meter, lo que el lazo del nivel quitaba por dentro lo reponía el borde: una bomba con corriente
+        // media hacia tierra que crecía la ola (`ApicFluidCalmFoam` 37×1 m, mar de fondo 20 cm: espuma en x 30-35 m). El nivel
+        // del borde es del mar de fuera: un dueño.
         if (openEdges()) {
             const bool outX = !periodicX() && (x.x < 0.0 || x.x > uMisc.z);
             const bool outZ = !periodic() && (x.z < 0.0 || x.z > float(nz()) * dx());
-            if (outX || outZ) {
+            bool above = false;
+            if (int(uInRate.y + 0.5) == 8) {
+                const ivec3 ec = clamp(ivec3(floor(x / dx())), ivec3(0), ivec3(nx() - 1, ny() - 1, nz() - 1));
+                const bool edgeCol = (!periodicX() && (ec.x == 0 || ec.x == nx() - 1)) || (!periodic() && (ec.z == 0 || ec.z == nz() - 1));
+                above = edgeCol && x.y > inflowSurfaceAt((vec2(ec.xz) + 0.5) * dx());
+            }
+            if (outX || outZ || above) {
                 p.x.w = 0.0;
                 uP[id] = p;
                 uFree[atomicAdd(uFreeTop, 1)] = id;
+                atomicAdd(uMass.w, 1);
                 return;
             }
         }
@@ -868,7 +1616,40 @@ void main() {
                 // borde (allí el agua ES la de fuera y la pared no refleja). Con una tasa (como mucho un
                 // 15 % por paso en la pared) la caja resonaba: ×11 la amplitud de la fuente (medido).
                 const float a = (exp(pow(wr, 3.5)) - 1.0) / (exp(1.0) - 1.0);
-                v = mix(v, inflowVelocity(x), a);
+                // La VÁLVULA (`valveSpeed`), solo en la celda de FUERA de la banda: sin ella, la banda (peso 1 en el borde) frenaba
+                // hacia la velocidad de fuera lo que la válvula quería sacar, el integral se cargaba y luego se vaciaba de golpe
+                // (`ApicFluidGameLevel`, como el juego: −2,1 cm a los 160 s); en toda la banda era una corriente media de 5,5 m que
+                // crecía la ola (`CalmFoam` 37×1 m: espuma 5 de 5).
+                // Con el BORDE DE PRESIÓN, la vertical de fuera no se impone: la da el agua que entra y sale por presión; imponerla
+                // también la empujaba dos veces y la ola rompía (`CalmFoam` 37×1 m con mar de fondo: 3 de 3). Hacia 0 (la banda la
+                // ABSORBE, 0 de 3); dejarla libre no bastaba (3 de 3, aireación 0,63).
+                vec3 tgt = inflowVelocity(x) + (d < dx() ? valveSpeed() : 0.0) * inwardNormal(x);
+                if (pressureEdge()) tgt.y = 0.0;
+                v = mix(v, tgt, a);
+            }
+        }
+        // ATADA AL NIVEL DE FUERA EN TODA SU ZONA (`Config::zoneRelaxRate`): hacia la velocidad de la fuente, con la vertical
+        // corregida para llevar la superficie de AQUÍ a la suya (lo que falte de cota, a esa misma tasa); la horizontal, solo con
+        // el peso `uInRate.x` (la reparte la presión: ver `Config::zoneRelaxHorizontal`). Libre donde su propia superficie se
+        // empina: la rotura es de este líquido. Donde fuera está seco (la orilla, el lavado) tampoco se toca.
+        if (uInDims.w == 2 && uAir2.y > 0.0) {
+            const int ci = clamp(int(floor(x.x / dx())), 0, nx() - 1), ck = periodic() ? wrapZ(int(floor(x.z / dx()))) : clamp(int(floor(x.z / dx())), 0, nz() - 1);
+            const float bedC = uBed[ck * nx() + ci], etaT = inflowColSurf(x.xz);
+            if (etaT > bedC + dx()) {
+                const int ip = min(ci + 1, nx() - 1), im = max(ci - 1, 0);
+                const int kp = periodic() ? ck + 1 : min(ck + 1, nz() - 1), km = periodic() ? ck - 1 : max(ck - 1, 0);
+                const vec2 grad = vec2((uSurf[column(ip, ck)] - uSurf[column(im, ck)]) / (float(max(ip - im, 1)) * dx()),
+                                       (uSurf[column(ci, kp)] - uSurf[column(ci, km)]) / (float(max(kp - km, 1)) * dx()));
+                // Solo donde su FONDO ES EL FALSO (lecho 0: el suelo de verdad está más hondo que el parche). Donde el fondo real
+                // entra (la subida a la orilla) su geometría es la de verdad y su física manda (asomeramiento y rotura).
+                const float a = (1.0 - exp(-uAir2.y * dt())) * (1.0 - smoothstep(uAir2.z, uAir2.w, length(grad)))
+                              * (1.0 - smoothstep(0.0, 2.0 * dx(), bedC));
+                if (a > 0.0) {
+                    vec3 tgt = inflowColVel(x);
+                    if (pressureEdge()) tgt.y = 0.0;   // con borde de presión, la vertical solo de la cota (ver la banda de Jacobsen)
+                    tgt.y += (etaT - uSurf[column(ci, ck)]) * uAir2.y * clamp((x.y - bedC) / max(etaT - bedC, 1e-3), 0.0, 1.0);
+                    v = mix(v, tgt, a * vec3(uInRate.x, 1.0, uInRate.x));
+                }
             }
         }
         // LA ESPONJA de los bordes abiertos: el agua de fuera está en reposo, así que lo que llega al

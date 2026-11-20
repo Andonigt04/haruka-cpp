@@ -11,6 +11,7 @@
 // ================================================================================================
 #include "Common/TestCommon.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -40,10 +41,14 @@ void test_weather_wind_climate() {
     std::vector<double> uSum(bands, 0.0), sSum(bands, 0.0);
     std::vector<int> cnt(bands, 0);
     double speedSum = 0.0, gale = 0.0, samples = 0.0;
+    double calm30 = 0.0, n30 = 0.0;   // la franja de las calmas (25-35°): fracción del tiempo con < 2 m/s
     std::vector<glm::dvec3> out(N);
+    double windNs = 0.0;
     for (int t = 0; t < 240; ++t) {
         w.setTime(t * 6.0 * 3600.0);
+        const auto a = std::chrono::steady_clock::now();
         w.windAtMany(dirs.data(), N, out.data());
+        windNs += std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - a).count();
         for (int i = 0; i < N; ++i) {
             const glm::dvec3& d = dirs[i];
             glm::dvec3 east = glm::cross(kNorthAxis, d);
@@ -56,6 +61,7 @@ void test_weather_wind_climate() {
             uSum[b] += glm::dot(out[i], east); sSum[b] += sp; cnt[b]++;
             speedSum += sp; samples += 1.0;
             if (sp > 17.0) gale += 1.0;
+            if (std::abs(lat) > 25.0 && std::abs(lat) < 35.0) { n30 += 1.0; if (sp < 2.0) calm30 += 1.0; }
         }
     }
     std::printf("    latitud   viento zonal medio (+ = poniente)   velocidad media\n");
@@ -69,6 +75,13 @@ void test_weather_wind_climate() {
     CHECK(trades < -3.0, "alisios del este entre 10 y 30 grados");
     CHECK(westerlies > 4.0, "poniente entre 40 y 60 grados");
     CHECK(galePct > 0.3 && galePct < 10.0, "hay temporales, pocos (0,3-10 % del tiempo)");
+    // LAS CALMAS DONDE CAMBIA LA CÉLULA (30°) no son un plato: en la Tierra soplan ~5-6 m/s de media (variables) y la
+    // calma de verdad (< 2 m/s) es una fracción del tiempo. Sin los remolinos sinópticos salía 0,8-1,1 m/s días seguidos.
+    const double s2030 = (sSum[2] + sSum[3]) / (cnt[2] + cnt[3]), calmPct = 100.0 * calm30 / std::max(n30, 1.0);
+    std::printf("    coste: %.0f ns por muestra de viento (las columnas piden 4096 por tesela)\n", windNs / (240.0 * N));
+    std::printf("    franja 20-40°: %.2f m/s de media · a 25-35° en calma (< 2 m/s) el %.1f %% del tiempo\n", s2030, calmPct);
+    CHECK(s2030 > 5.0, "en la franja de 20-40° sopla como en la Tierra (> 5 m/s de media)");
+    CHECK(calmPct < 15.0, "y la calma de 30° es una fraccion del tiempo, no un plato (< 15 %)");
 }
 
 HARUKA_REGISTER_TESTS(

@@ -160,9 +160,11 @@ protected:
 
     /** @brief Cull de frustum (esfera vs 4 planos) + descarte sub-píxel + LOD por RADIO EN PÍXELES.
      *  `lodPx0/lodPx1`: por encima de cuántos px se dibuja a nivel 0 / 1. Dentro de `kNearM`
-     *  siempre nivel 0. Devuelve 0 = visible (y `lod`), 1 = fuera del frustum, 2 = sub-píxel. */
+     *  siempre nivel 0. Devuelve 0 = visible (y `lod`), 1 = fuera del frustum, 2 = sub-píxel, 3 = tapado (Hi-Z). */
     struct Cull {
         World::ViewCull::Pyramid pyr;   ///< la pirámide de la vista del frame (el recorte único)
+        const World::OcclusionMap* occ = nullptr;   ///< lo que tapa la escena (`ViewCull::occ`), o null
+        glm::dvec3 cam{ 0.0 };                      ///< el ojo del frame (las posiciones van relativas a él)
         float pixPerM2 = 1.0f, near2 = 0.0f, lod02 = 1.0f, lod12 = 1.0f;
         int   forceLod = -1;
         uint8_t operator()(const glm::vec3& posF, float radius, int& outLod) const;

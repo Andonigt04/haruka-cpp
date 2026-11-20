@@ -125,6 +125,21 @@ void test_swell_forcing() {
                 put, q.significantHeight(), s0.targetHs, lq, dq * 180.0 / kPi, sq.forced);
     CHECK(std::abs(q.significantHeight() / s0.targetHs - 1.0) < 0.05, "el estado inicial tiene la Hs del mar de fondo (5 %)");
     CHECK(std::abs(dq - dirIn) < 15.0 * kPi / 180.0, "y su direccion");
+
+    // AL DOBLAR EL TROZO, NO SE CUENTA DOS VECES (17-11): `OpenSea::resizeBand` dobla (`doubleDomain` + `seedQuietModes`) y vuelve
+    // a poner lo que llega. La energía de antes queda en 1 de cada 4 modos; comparando modo a modo los otros 3 se llenaban
+    // enteros (+75 % del objetivo por doblez): en el juego, de 7 a 1670 m el estado acababa con ×1,6 de Hs. Tras los dobleces la
+    // Hs del estado sigue en lo que cabe en el trozo (15 %). Dos dobleces: el tercero, a malla fija, ya pierde las olas cortas.
+    for (int d = 1; d <= 2; ++d) {
+        q.doubleDomain();
+        seedQuietModes(q, 1e-6, 0x5EA5EEDull ^ (uint64_t)d);
+        const int putD = initSwellModes(grid, Es.data(), q, 0xABCDull + (uint64_t)d);
+        q.step(1.0);
+        const SwellForcingStats sd = swellRates(grid, Es.data(), q, 30.0, ra, rb);
+        std::printf("    doblez %d (trozo %.0f m): %d olas puestas · Hs %.2f m (cabe %.2f, %+.0f %%)\n",
+                    d, q.length(), putD, q.significantHeight(), sd.targetHs, 100.0 * (q.significantHeight() / sd.targetHs - 1.0));
+        CHECK(std::abs(q.significantHeight() / sd.targetHs - 1.0) < 0.15, "tras doblar el trozo, la Hs sigue en lo que cabe (15 %)");
+    }
 }
 #else
 void test_swell_forcing() { beginTest("swell_forcing"); std::printf("    (sin modulo FLUIDS)\n"); }

@@ -156,7 +156,7 @@ static void gsReadLine(ImGuiContext*, ImGuiSettingsHandler*, void*, const char* 
     else if (!strcmp(key, "BloomStrength"))  g.bloomStrength  = (float)atof(val);
     else if (!strcmp(key, "BloomIterations")) g.bloomIterations = atoi(val);   // radio del halo (σ ∝ √N)
     else if (!strcmp(key, "TerrainShadows")) g.terrainShadows = atoi(val) != 0;
-    else if (!strcmp(key, "WaterQuality"))   g.waterQuality   = (Settings::WaterQuality)atoi(val);
+    else if (!strcmp(key, "WaterQuality"))   g.waterQuality   = (Settings::WaterQuality)std::clamp(atoi(val), 0, 4);
     else if (!strcmp(key, "TerrainQuality")) g.terrainQuality = (Settings::TerrainQuality)atoi(val);
     else if (!strcmp(key, "ChunkMemoryMB"))  g.chunkMemoryMB  = atoi(val);
     else if (!strcmp(key, "MaxFps"))         g.maxFps         = atoi(val);

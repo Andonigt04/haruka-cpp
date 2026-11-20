@@ -1,4 +1,5 @@
 #include "Haruka/World/Props/PropSystem.h"
+#include "Haruka/Settings/QualityBudget.h"   // la calidad como presupuesto de ms
 #include "Haruka/Core/Modules.h"   // HARUKA_MOD_PHYSICS: without it the colliders compiled to nothing
 #include "Haruka/Core/Jobs/JobSystem.h"
 
@@ -379,7 +380,9 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
     // cuando ni 90/25 px alcanza el presupuesto, baja mas (umbrales mas altos) hasta llegar ·
     // `HARUKA_PROP_RING=<m>` techo del radio (<=6000 = bloqueado al piso historico).
     static const bool   s_loadEnv    = [] { const char* e = std::getenv("HARUKA_PROP_LOAD");      return !(e && e[0] == '0'); }();
-    static const double s_budgetMs   = [] { const char* e = std::getenv("HARUKA_PROP_BUDGET_MS"); return e ? std::atof(e) : kPropBudgetMs; }();
+    // El presupuesto: `kPropBudgetMs` por la calidad del follaje (`Settings::foliageBudgetScale`); el entorno manda.
+    static const double s_budgetEnv  = [] { const char* e = std::getenv("HARUKA_PROP_BUDGET_MS"); return e ? std::atof(e) : -1.0; }();
+    const double s_budgetMs = s_budgetEnv > 0.0 ? s_budgetEnv : kPropBudgetMs * Settings::foliageBudgetScale();
     static const double s_loadKi     = [] { const char* e = std::getenv("HARUKA_PROP_BUDGET_KI"); return e ? std::atof(e) : kLoadKi; }();
     static const int    s_loadDetail = [] { const char* e = std::getenv("HARUKA_PROP_DETAIL");    return e ? std::atoi(e) : -1; }();
     static const float  s_detailMin  = [] { const char* e = std::getenv("HARUKA_PROP_DETAIL_MIN"); return e ? (float)std::atoi(e) / 1000.0f : kDetailMin; }();

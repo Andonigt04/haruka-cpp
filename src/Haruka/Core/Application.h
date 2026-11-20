@@ -51,6 +51,7 @@
 #include "Haruka/Core/Window.h"
 #include "Haruka/Core/Camera.h"
 #include "Haruka/Renderer/CloudPass.h"   // el pase volumetrico de nubes (modulo)
+#include "Haruka/Renderer/DepthPyramid.h"   // la oclusión (Hi-Z) del recorte único
 #include "Haruka/Renderer/PostPass.h"    // el post-proceso (modulo)
 #include "Haruka/Renderer/CollisionWire.h"   // alambre de la malla de colision (modulo)
 #include "Haruka/Renderer/SkyPass.h"         // cielo + clima del frame (modulo)
@@ -804,6 +805,9 @@ private:
 #endif
     /// LAS NUBES VOLUMETRICAS (horneado del cielo, marcha reducida, composicion): Renderer/CloudPass.h.
     Haruka::Renderer::CloudPass     m_clouds;
+    /// LO QUE TAPA LA ESCENA (Hi-Z) para el recorte por oclusión de `m_frameView` (Renderer/DepthPyramid.h).
+    Haruka::Renderer::DepthPyramid  m_depthPyramid;
+    bool m_depthPyramidInit = false;
     /// Perspectiva aérea del frame (lib/aerial.glsl): x = 1/L (por metro) · y = día. Sale del clima
     /// en la cámara al montar el cielo y va al terreno, a los props y a las nubes: un solo aire.
 

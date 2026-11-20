@@ -1010,9 +1010,20 @@ namespace Haruka::RHI::Vulkan
                        VK_IMAGE_ASPECT_COLOR_BIT, w, h);
     }
 
-    void VKContext::memoryBarrier(uint32_t /*barriers*/)
+    void VKContext::memoryBarrier(uint32_t barriers)
     {
         if (!m_dev.m_frameCmd) return;
+        // SOLO STORAGE (`Barrier_Storage` y nada más): compute → compute/copia, sin esperar a los gráficos que vayan
+        // delante (la pirámide de oclusión, `Renderer/DepthPyramid`: con la de todos los comandos cada nivel esperaba a
+        // que se vaciara la GPU entera).
+        if (barriers == Barrier_Storage) {
+            VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(m_dev.m_frameCmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+            return;
+        }
         // Conservador (como el glMemoryBarrier(ALL) del GL): serializa reads/writes de compute y
         // de fragment. Correcto siempre, no óptimo.
         VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };

@@ -30,6 +30,9 @@ public:
         /// Bordes x/z ABIERTOS: fuera de la rejilla el campo sigue como en su borde (no hay pared de
         /// superficie). Para un trozo de algo que continúa fuera (el agua de un parche). Cerrado = 0 fuera.
         bool openSides = false;
+        /// Un ATRIBUTO escalar opcional en el MISMO buffer, a partir de este índice (floats; misma rejilla de nodos): se
+        /// muestrea trilineal en cada vértice y llega al material en `n.w` (p. ej. la aireación de un líquido). −1 = ninguno.
+        int attributeOffset = -1;
     };
     struct Vertex { glm::vec4 p, n; };
 
@@ -56,10 +59,17 @@ public:
         glm::vec4 originEye{ 0.0f };         ///< origen del marco local relativo al ojo (m)
         glm::vec4 axisX{ 1, 0, 0, 0 }, axisY{ 0, 1, 0, 0 }, axisZ{ 0, 0, 1, 0 };
         glm::vec4 misc{ 0.0f };              ///< del material (water_surface: x = profundidad)
+        glm::vec4 edge{ 0.0f };              ///< borde suave: x = ancho (m, 0 = sin), y = cota local a la que se funde
+        glm::vec4 edgeRect{ 0.0f };          ///< el rectángulo local (x0, x1, z0, z1) del que se mide el borde
+        /// EL BORDE SE FUNDE CON LO DE FUERA (19-11): si `edgeField.w` > 0, en vez de con la cota fija `edge.y`, con una REJILLA de
+        /// alturas locales (`draw(…, edgeHeights)`, float por nodo, x más rápido): origen local (x0, z0) = `edgeField.xy`, paso
+        /// `edgeField.z`, nodos (nx, nz) = `edgeDims.xy`. Así lo que acaba junto a otra cosa llega a SU altura (sin escalón).
+        glm::vec4 edgeField{ 0.0f };
+        glm::vec4 edgeDims{ 0.0f };
     };
     /// Dibuja lo último extraído con `pipe` (vertex `iso_mesh.vert` + el fragment del material),
-    /// dentro de un render pass. `drawUBO` es del que llama.
-    void draw(RHI::Context* ctx, RHI::PipelineHandle pipe, RHI::BufferHandle drawUBO) const;
+    /// dentro de un render pass. `drawUBO` es del que llama; `edgeHeights`, la rejilla del borde (ver `DrawUBO::edgeField`).
+    void draw(RHI::Context* ctx, RHI::PipelineHandle pipe, RHI::BufferHandle drawUBO, RHI::BufferHandle edgeHeights = {}) const;
 
     /// Diagnóstico sin esperar: copia la cuenta de ESTE frame a un buffer de lectura y devuelve la de
     /// la última copia que ya llegó (unos frames de retraso). −1 si aún no hay ninguna.

@@ -1,5 +1,5 @@
 #include "ShallowWater.h"
-#include "Haruka/World/Water/OceanWave.h"   // oceanWaterDisabled: el interruptor de biseccion
+#include "Haruka/World/Water/SeaState.h"   // oceanWaterDisabled: el interruptor de biseccion
 #include <algorithm>
 #include <cmath>
 #include <queue>      // priority_queue: la siembra de lagos (priority-flood)
@@ -36,7 +36,6 @@ void ShallowWaterSim::init(const glm::dvec3& anchor,
     // numbers stay small/precise.
     double h0 = terrainHeight(anchor);
     m_manning.assign(N, 0.03f);
-    m_fetch.assign(N, 0.0f);
     for (int j = 0; j < m_n; ++j)
         for (int i = 0; i < m_n; ++i) {
             glm::dvec3 wp = worldPosAt(i, j);
@@ -293,42 +292,8 @@ void ShallowWaterSim::step(float dt) {
     int nsub = std::max(1, std::min(8, int(std::ceil(dt / maxStep))));
     float h = dt / float(nsub);
     for (int s = 0; s < nsub; ++s) substep(h);
-    computeFetch();
 }
 
-void ShallowWaterSim::computeFetch() {
-    const int n = m_n, N = n * n;
-    if (N <= 0) return;
-    m_fetch.assign(N, 0.0f);
-    m_fetchLabel.assign(N, -1);
-    // Mojada = con lámina apreciable, el mismo umbral que `hasWaterAt` (2 cm): por debajo el render
-    // no la dibuja y un rizo sobre ella no se vería.
-    const float wet = 0.02f;
-    std::vector<int> queue; queue.reserve(N);
-    const double cellArea = m_dx * m_dx;
-    int label = 0;
-    for (int seed = 0; seed < N; ++seed) {
-        if (m_fetchLabel[seed] >= 0 || m_water[seed] <= wet) continue;
-        queue.clear(); queue.push_back(seed); m_fetchLabel[seed] = label;
-        size_t head = 0;
-        while (head < queue.size()) {
-            const int c = queue[head++];
-            const int i = c % n, j = c / n;
-            const int nb[4] = { (i > 0) ? c - 1 : -1, (i < n - 1) ? c + 1 : -1,
-                                (j > 0) ? c - n : -1, (j < n - 1) ? c + n : -1 };
-            for (int k = 0; k < 4; ++k) {
-                const int d = nb[k];
-                if (d < 0 || m_fetchLabel[d] >= 0 || m_water[d] <= wet) continue;
-                m_fetchLabel[d] = label; queue.push_back(d);
-            }
-        }
-        // Diámetro equivalente del círculo de la misma área: la misma definición que el relleno
-        // global (`WaterFill.h`), así un charco y un lago horneado hablan la misma unidad.
-        const float diam = (float)(2.0 * std::sqrt((double)queue.size() * cellArea / 3.14159265358979));
-        for (int c : queue) m_fetch[c] = diam;
-        ++label;
-    }
-}
 
 void ShallowWaterSim::substep(float dt) {
     const int n = m_n;

@@ -37,6 +37,14 @@ public:
     virtual bool windNear(const glm::dvec3& center, double radius) const = 0;
     /** @brief Aceleración del viento local en `worldPos` (m/s²); cero fuera de toda zona. */
     virtual glm::vec3 windAt(const glm::dvec3& worldPos) const = 0;
+
+    /** @brief LA ROTACIÓN DEL MARCO (rad/s, mundo): la física vive en el marco del planeta, que gira (`SkyEphemeris`).
+     *  Todo lo que se mueve en él siente Coriolis, `coriolis(v)` = −2·Ω×v (15-11, Andoni "pon coriolis"). La centrífuga
+     *  (Ω×(Ω×r), ≤ 0,034 m/s² en el ecuador) no se añade aparte: va dentro de lo que se toma por gravedad. Cero = marco
+     *  quieto (pruebas). */
+    virtual glm::dvec3 frameRotation() const { return glm::dvec3(0.0); }
+    /** @brief Aceleración de Coriolis de algo que se mueve a `v` (m/s, en el marco): −2·Ω×v. */
+    glm::dvec3 coriolis(const glm::dvec3& v) const { return -2.0 * glm::cross(frameRotation(), v); }
 };
 
 } // namespace Haruka::Physics

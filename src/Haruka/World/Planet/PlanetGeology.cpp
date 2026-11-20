@@ -24,8 +24,8 @@ namespace {
     // se ven artificiales al instante. Deformando la dirección ANTES de buscar la placa más cercana,
     // los bordes serpentean como los de verdad — y de paso las cordilleras dejan de ser rectas.
     inline float vhash(const glm::ivec3& p, uint32_t seed) {
-        return h01(hashC(hashC((uint32_t)(p.x * 73856093) ^ (uint32_t)(p.y * 19349663),
-                               (uint32_t)(p.z * 83492791)), seed)) * 2.0f - 1.0f;
+        return h01(hashC(hashC(((uint32_t)p.x * 73856093u) ^ ((uint32_t)p.y * 19349663u),
+                               ((uint32_t)p.z * 83492791u)), seed)) * 2.0f - 1.0f;
     }
     float vnoise(const glm::vec3& x, uint32_t seed) {
         glm::vec3 i = glm::floor(x);

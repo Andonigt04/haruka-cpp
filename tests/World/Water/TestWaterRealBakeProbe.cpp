@@ -2,7 +2,7 @@
 // PROBE ON THE REAL WORLD'S BAKE: where does the water stand at two levels side by side?
 //
 // Andoni (12-10): "desniveles notorios y el agua no se nivela". The drawn lake level is
-// `max(global fill, fine window)`, carried two texels past a rising shore (`lakeWindowGpuRG`). This
+// `max(global fill, fine window)`, carried two texels past a rising shore (`lakeWindowGpu`). This
 // loads the game's own height field (`<bakes>/<key>_height.hfield`, the exact `m_heightCPU`), runs the
 // same two fills the planet runs, at the same place, and counts the steps between neighbouring water
 // texels — and which source each side's level comes from.
@@ -79,7 +79,7 @@ void test_water_real_bake_probe() {
     std::printf("    window fill with %dx%d samples a texel: %.0f ms\n", sub, sub,
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tF0).count());
     std::vector<float> rg;
-    W::lakeWindowGpuRG(win.levelM, win.fetchM, N, N, W::LAKE_WINDOW_SHORE_TEXELS, rg, &win.heightM);
+    W::lakeWindowGpu(win.levelM, N, N, W::LAKE_WINDOW_SHORE_TEXELS, rg, &win.heightM);
 
     // The level each texel DRAWS (`harukaWaterLevelAt` without the dynamic patch): max(sea, coarse, window).
     const double dLon = 2.0 * halfLon / N, dLat = 2.0 * halfLat / N;
@@ -90,7 +90,7 @@ void test_water_real_bake_probe() {
         for (int x = 0; x < N; ++x) {
             const size_t i = (size_t)y * N + x;
             const double lo = lon - halfLon + (x + 0.5) * dLon, la = lat - halfLat + (y + 0.5) * dLat;
-            const float c = coarseAt(lo, la), wv = rg[i * 2];
+            const float c = coarseAt(lo, la), wv = rg[i];
             cLv[i] = c;
             const float lv = std::max({ 0.0f, c, wv });
             const float g = win.heightM[i];
@@ -135,13 +135,13 @@ void test_water_real_bake_probe() {
         for (int y = 0; y < N; ++y)
             for (int x = 0; x < N; ++x) {
                 const size_t i = (size_t)y * N + x;
-                const float L = rg[i * 2];
+                const float L = rg[i];
                 if (L <= W::WATER_FILL_DRY) continue;
                 const int nx4[4] = { x - 1, x + 1, x, x }, ny4[4] = { y, y, y - 1, y + 1 };
                 for (int k = 0; k < 4; ++k) {
                     if (nx4[k] < 0 || ny4[k] < 0 || nx4[k] >= N || ny4[k] >= N) continue;
                     const size_t j = (size_t)ny4[k] * N + nx4[k];
-                    if (rg[j * 2] > W::WATER_FILL_DRY) continue;   // both draw water: not a shore edge
+                    if (rg[j] > W::WATER_FILL_DRY) continue;   // both draw water: not a shore edge
                     ++edges;
                     int under = 0;
                     for (int t = 0; t < 8; ++t) {

@@ -108,6 +108,30 @@ public:
     /// La CPU (Jacobi) y la GPU (Gauss-Seidel por tesela) paran en sitios distintos dentro de ella: para compararlas
     /// a fondo (tests), apretarla.
     void setNhTolerance(double rel) { m_nhTol = rel; }
+    /// EL PESO IMPLÍCITO θ de la presión no hidrostática (θ-esquema): la corrección usa θ·(la de ahora) + (1−θ)·(la del
+    /// subpaso anterior). θ = 1 (Euler implícito, lo que había hasta el 14-11) DISIPA las olas: ~(ω·dt)²·(su parte no
+    /// hidrostática) de energía por paso — medido en el juego, ~90 % del oleaje entre 17 m de fondo y la orilla (flujo de
+    /// energía del transecto) y ~80 % en `ColumnsFineCoast`. θ = ½ (Crank–Nicolson) no disipa; un poco más, por
+    /// estabilidad en los frentes. Ver `kNhTheta`.
+    void setNhTheta(double th) { m_nhTheta = th < 0.5 ? 0.5 : th > 1.0 ? 1.0 : th; }
+    static constexpr double kNhTheta = 1.0;   // 15-11: 0,55 no aportaba (subpasos CFL cortos) y a 40 periodos hacía crecer/decaer la onda del estanque
+    /// LA DISPERSIÓN DE PADÉ [2,2] (15-11). La de una capa a secas, ω² = g·h·k²/(1 + (kh)²/4), tiene la velocidad de
+    /// FASE bien hasta kh ≈ 3 pero la de GRUPO mal: a kh 2,85 va a 3,25 m/s y Airy a 5,44 (−40 %; −64 % a kh 4). La
+    /// energía va a la velocidad de grupo, así que una ola que el mar abierto entrega a kh 2-3 entra con el 60 % del flujo
+    /// y al llegar a lo somero (donde la cg del modelo ya es la buena) sale con ~0,7 de la altura: medido en
+    /// `ColumnsFineCoast` (fondo llano 30 m + playa) y en un modelo 1D aparte con la misma discretización, que converge
+    /// (dx 4,3 → 0,5 m: igual) — es el modelo, no la malla, ni la relajación, ni el rozamiento. Con
+    ///   ω² = g·h·k²·(1 + b·(kh)²)/(1 + c·(kh)²),  b = kNhPadeB, c = kNhPadeC (ajustados a fase Y grupo hasta kh 4:
+    ///   error ≤ 2 % en c y ≤ 3,7 % en cg),
+    /// c sale de la ecuación vertical (∂W/∂t = κ·q/h, κ = 1/(4c)) y b de un término explícito en el momento,
+    /// g·b·∇(h·∇·(h∇η)) — ESA forma con fondo variable (las otras dos probadas no conservan el flujo en la pendiente).
+    /// En el 1D: la ola de kh 2,85 que subía a 10 m con 0,49 m de 0,71 (Airy 0,66) llega con 0,63; estable a dx 0,5 m.
+    static constexpr double kNhPadeB = 0.034, kNhPadeC = 0.318;
+    /// b y κ = 1/(4c) en uso: los de arriba, o la de una capa a secas (b 0, c ¼) con `HARUKA_NH_PADE=0` (para medir).
+    static double nhPadeB();
+    static double nhKappa();
+    /// `kNhTheta`, o `HARUKA_NH_THETA` si está (medir: 1 = el de antes).
+    static double defaultNhTheta();
     /// EL SISTEMA NO HIDROSTÁTICO de un subpaso, para resolverlo FUERA (la GPU): A·x = rhs con A = diag +
     /// las entradas CSR (fila i: `rowCol`/`rowV` en [rowOff[i], rowOff[i+1])), `x` de partida (la del
     /// subpaso anterior) y de salida, hasta |r| ≤ `tol`. Todo en double y en el orden de la CPU.
@@ -130,6 +154,8 @@ public:
     /// kLinksX + j·kTile + i). Las de borde activas se copian con su caudal, que vuelve en `border[j].q`.
     struct ExternalStepView {
         double g = 9.81, dryM = 1e-3;
+        double seaLevel = 0.0, breakEtaH = 0.0;   ///< la rotura por la cresta (`kBreakEtaH`; 0 = no)
+        glm::dvec3 rot2{ 0.0 };                 ///< 2·Ω del marco (Coriolis, ver `setFrameRotation`)
         int tileSlots = 0, scrSlots = 0;
         const int* scr = nullptr;
         /// Sube con cualquier cambio de teselas (nuevas, quitadas, partidas, unidas) o de lecho: si no ha cambiado
@@ -163,6 +189,7 @@ public:
         double time = 0.0;                      ///< la hora al empezar el paso (la del frente que rompe)
         double nhMinDepth = 0.0, breakAlpha = 0.0, breakBeta = 0.0;
         double nhTol = 1e-4;   ///< relativa a |b| (`setNhTolerance`)
+        double nhTheta = 1.0;  ///< peso implícito de la presión no hidrostática (`setNhTheta`)
         const char* tileNh = nullptr;           ///< por hueco de tesela: ¿lleva presión no hidrostática?
         /// Por celda (hueco de tesela): entran y salen (las de las despiertas no hidrostáticas).
         double* W = nullptr; double* qnh = nullptr; double* hNh = nullptr; double* hNhT = nullptr; char* brk = nullptr;
@@ -203,10 +230,24 @@ public:
     /// La ADVECCIÓN (el agua arrastra su propio movimiento: u·∇u). Por defecto encendida; sin ella una
     /// ola no se empina ni hay resalto (la contraprueba de `columns_dam_break`).
     void setAdvection(bool on) { m_advect = on; }
+    /// LA ROTACIÓN DEL MARCO (rad/s, el del planeta: `Physics::IEnvironment::frameRotation`): Coriolis en el momento,
+    /// d(h·u)/dt += −f·(k × h·u), f·k = (2Ω·k)·k con k la vertical de la celda. Va con la advección (en sus teselas: las
+    /// lentas corren menos que una milésima de su ola y ahí no se nota). Cero por defecto (las pruebas con solución exacta).
+    void setFrameRotation(const glm::dvec3& omega) { m_rot2 = 2.0 * omega; }
     /// La advección se calcula en las teselas donde el agua corre frente a su ola: Froude |u|/√(g·h)
     /// por encima de esto en alguna cara. Por debajo cambia menos de una milésima la aceleración (un
     /// mar de 1 m sobre 4 km de fondo da 1e-4); en la costa, donde las olas se empinan, es ~0,1.
     static constexpr double kAdvFroude = 1e-3;
+    /// Dónde la advección va aguas arriba con limitador (CORRIENTE o FRENTE) y dónde sin él (onda suave): la velocidad
+    /// de la celda o un salto entre vecinas mayor que esta fracción de la celeridad √(g·h). Una ola mar adentro da
+    /// Fr ≈ η/h ~0,01-0,05; un resalto o el abanico de una rotura de presa, ~1. Medido (15-11): 0,5 pasa Stoker (+0,7 /
+    /// −4,6 %), `columns_time_scale` y `columns_runup` (−6 / +12 %, cresta 0,97 H); 0,25 y 0,1 remontaban +18 / +19 %.
+    /// `HARUKA_ADV_SHOCK` para medir otro.
+    static constexpr double kAdvShockFr = 0.5;
+    static double advShockFr();
+    /// La aceleración de advección en la cara, en la onda suave: 1/4 = la media de las dos celdas (κ = 1). Ver `advSlope`
+    /// en WaterColumns.cpp. ⚠️ Con 1/12 (tercer orden aguas arriba) `columns_runup` se cuelga en la rotura (15-11).
+    static constexpr double kAdvAccEk = 0.25;
     /// Rugosidad de Manning del lecho (s/m^(1/3)) para todas las celdas, las de ahora y las que
     /// vengan. Por defecto 0,03 (fondo natural). 0 = sin rozamiento (las pruebas con solución exacta).
     void setManning(float n);
@@ -221,7 +262,13 @@ public:
     /// ola larga débilmente dispersiva tiene una corrección pequeña en cada paso que se ACUMULA en el recorrido (medido,
     /// `columns_runup` sin frente: con 1 % la cresta llegaba con 0,74 H en vez de 1,34 H; con 0,3 % 1,27 H; con 0,1 %
     /// 1,34 H y el remonte −0,6 %). Medido a 1 m y 12 m/s: ~33 % de las incógnitas por debajo.
-    static constexpr double kNhSkipRatio = 0.001;
+    /// ⚠️ 15-11: A 0 (apagado). El criterio es POR SUBPASO, y lo que mueve la corrección en un subpaso escala con su
+    /// duración: con los subpasos CFL cortos salían del solve hasta teselas donde el NH importa mucho (kh 1,5-3), y
+    /// cada salida/entrada (W vieja; con Padé, su término que aparece y desaparece) mete o saca energía: medido en
+    /// `columns_dispersion` a 120 periodos, energía del estanque 62 % (kh 0,5, sin Padé) y 156 % (kh 1,5, con Padé);
+    /// sin el salto, 97-102 % en todos. En la costa de `ColumnsFineCoast` no saltaba ninguna (resultados idénticos),
+    /// así que allí no ahorraba nada. Si vuelve, que mida por periodo de ola, no por subpaso. Era 0,001.
+    static constexpr double kNhSkipRatio = 0.0;
     static constexpr int    kNhRecheck = 8;
     static double nhSkipRatio();   ///< `kNhSkipRatio`, o `HARUKA_NH_SKIP` (para medir)
     /// DONDE LA COLUMNA DEJA DE VALER (el frente que rompe). Una columna promediada en la vertical no
@@ -233,10 +280,22 @@ public:
     /// dónde rompe: dice dónde el modelo no vale. Es el "frente hidrostático" de SWASH (Smit, Zijlema y
     /// Stelling 2013: α 0,6, β 0,3) y el de NEOWAVE. Lo que vuelca de verdad lo hace `ApicFluid` cerca.
     static constexpr double kBreakAlpha = 0.6, kBreakBeta = 0.3;
+    /// ROMPE TAMBIÉN POR LA CRESTA (15-11): η > `kBreakEtaH`·d con la cota subiendo (η sobre el nivel del mar en reposo, d la
+    /// profundidad en reposo; solo bajo el nivel del mar). Es el criterio de FUNWAVE-TVD (Shi et al. 2012) y no depende de la
+    /// resolución: el de la subida (`kBreakAlpha`) pide resolver el frente empinado, y con celdas de 4 m no disparaba nunca
+    /// (0 celdas rompiendo en la costa del juego, y sin espuma). `HARUKA_BREAK_ETAH=0` lo apaga.
+    static constexpr double kBreakEtaH = 0.8;
+    static double breakEtaH();
     /// Encendido por defecto; apagarlo es la contraprueba de `columns_runup`.
     void setBreaking(bool on) { m_breakOn = on; }
+    /// LA AIREACIÓN (espuma) del líquido de las columnas, genérica como la de `ApicFluid` (Andoni 14-11): cada celda gana
+    /// gas mientras su frente ROMPE (`kBreakAlpha`) a `gain` (fracción/s) y lo pierde con vida media `life` (s). Son
+    /// propiedades del LÍQUIDO (las pone quien sabe cuál es): gain 0 = sin aireación. Se ve por `renderView` (`aerOut`).
+    void setAeration(float gain, float life) { m_aerGain = gain; m_aerLife = std::max(life, 1e-3f); }
     /// Columnas que estaban rompiendo en el último subpaso.
     int  lastBreakingCells() const { return m_breakCount; }
+    /// La mayor aireación de las despiertas (para el log: ¿hay espuma que dibujar?).
+    float maxAeration() const { float m = 0.0f; for (int t : m_awakeList) for (int c = t * kTile * kTile; c < (t + 1) * kTile * kTile; ++c) m = std::max(m, m_aer[c]); return m; }
     /// EL AIRE SOBRE EL AGUA, COMO PRESIÓN (lo que levanta las olas). Física del aire, ninguna forma
     /// de ola: la presión en la superficie empuja el agua igual que una diferencia de cota (Δp/ρg).
     /// · RÁFAGAS (Phillips): la turbulencia del aire es un campo de presión que viaja con el viento
@@ -386,8 +445,12 @@ public:
     double surfaceAt(const glm::dvec3& dir) const;
     /// Calado (m) en `dir`; 0 si seco o sin tesela.
     double depthAt(const glm::dvec3& dir) const;
+    /// Diagnóstico: el suelo de Manning de la celda (m/s, ver `kTurbU0`) y su velocidad media (`kCurrentT`).
+    double frictionFloorAt(const glm::dvec3& dir, double* meanSpeed = nullptr) const;
     /// El lado de la celda (m) que cubre `dir`, o 0 sin tesela.
     double cellSizeAt(const glm::dvec3& dir) const;
+    /// Las dos de una vez (una sola búsqueda): el lado de la celda (m, 0 sin tesela) y en `depth` su calado (m).
+    double cellSizeAt(const glm::dvec3& dir, double* depth) const;
     /// Cota del lecho que ve el agua en `dir` (NaN sin tesela).
     double bedAt(const glm::dvec3& dir) const;
     /// VELOCIDAD del agua en `dir` (m/s, marco del mundo): la media de la columna en la horizontal
@@ -429,6 +492,8 @@ public:
     /// fuente puede guardar lo que solo depende de la celda (`key` la identifica: su geometría es fija).
     /// ⚠️ Con `setParallel`, `fn` se llama A LA VEZ desde varios hilos (teselas distintas): sin estado compartido
     /// sin proteger.
+    /// (Solo η y Q: la W no hidrostática no hace falta, la restricción de incompresibilidad la rehace con U en cada
+    /// subpaso — probado 15-11 relajarla también hacia ½·∂η/∂t: idéntico a 3 decimales.)
     struct RelaxTarget { double w = 0.0, eta = 0.0; glm::dvec3 Q{ 0.0 }; };
     struct RelaxBatch {
         uint64_t key = 0;                    ///< la tesela (`TileKey::packed`): misma clave, mismas celdas
@@ -472,8 +537,11 @@ public:
     /// costura con el vecino). Seco = `drySentinel`. El nodo puede ser más fino que el agua que lo
     /// cubre (se leen sus celdas gruesas) o más grueso (se muestrea la hoja fina que haya en cada
     /// punto). Devuelve la mayor versión de las hojas que leyó (para saber cuándo rehacerla).
+    /// `cellOut` (opcional, kView²): el lado de la celda de columnas de cada muestra (m; 0 sin columnas): con él el
+    /// reparto entre las columnas y el mar abierto es función del PUNTO, no del nodo (ver `OpenSea::colOwn`).
     static constexpr int kView = kTile + 2;
-    uint64_t renderView(const TileKey& node, float* out, float drySentinel) const;
+    /// `aerOut` (opcional, kView²): la aireación de cada muestra (0..1, ver `setAeration`).
+    uint64_t renderView(const TileKey& node, float* out, float drySentinel, float* cellOut = nullptr, float* aerOut = nullptr) const;
     static glm::dvec3 cellCenterDir(const TileKey& k, double ci, double cj) { return cellDir(k, ci, cj); }
     /// Versión por hoja (clave empaquetada → versión), para ver qué cambió desde la última vez.
     void tileVersions(std::vector<std::pair<uint64_t, uint64_t>>& out) const;
@@ -541,6 +609,8 @@ private:
     /// celda, y si estaba rompiendo.
     HotVec<double>     m_hNh, m_hNhT;
     HotVec<char>       m_break;
+    HotVec<float>      m_aer;     ///< aireación de cada celda (fracción de gas 0..1, ver `setAeration`)
+    float m_aerGain = 0.0f, m_aerLife = 4.0f;
     HotVec<glm::vec3>  m_uBar;    ///< velocidad MEDIA de cada celda (m/s, ventana kCurrentT)
     HotVec<float>      m_uFloor;  ///< suelo de Manning de cada celda (m/s): kTurbU0 en corrientes, ~0 en olas
     // ── ALMACÉN DE SCRATCH (B11) ─────────────────────────────────────────────────────────────────
@@ -611,6 +681,7 @@ private:
     bool   m_breakOn = true;
     int    m_breakCount = 0;
     bool   m_advect = true;
+    glm::dvec3 m_rot2{ 0.0 };   ///< 2·Ω del marco (`setFrameRotation`)
     float  m_manningDefault = 0.03f;
     void   advect(double dt);
     WindBatchFn m_windFn;
@@ -621,6 +692,7 @@ private:
     double m_windRef = 0.0;           ///< el viento más fuerte del campo (m/s): fija la vida de las ráfagas
     double m_time = 0.0, m_airT = -1e300;
     double  m_nhTol = 1e-4;   ///< `setNhTolerance`
+    double  m_nhTheta = defaultNhTheta();   ///< `setNhTheta`
     RelaxFn m_relax;
     double  m_relaxTau = 1.0;
     uint64_t m_geoEpoch = 1;   ///< ver `ExternalStepView::geoEpoch`
@@ -630,7 +702,17 @@ private:
 public:
     static constexpr uint8_t kExtWind = 1, kExtGust = 2, kExtFloor = 4, kExtNh = 8;   ///< kExtNh: la CPU tocó su W/qnh (dormir)
 private:
+    /// La velocidad TANGENTE de la celda `c` de la tesela `t` desde sus caras (mínimos cuadrados: lo de `velocityAt`).
+    /// `fast`: dentro de la tesela, Perot (lo de `advect`; error de lectura 0,28 % frente a 0,15 % del ajuste): para remuestrear.
+    glm::dvec3 cellVelocity(int t, int c, bool fast = false) const;
+    /// AL CAMBIAR DE LUPA (`split`/`merge`): los caudales de las tuberías de las teselas nuevas `nt` desde la velocidad
+    /// remuestreada `u` (por tesela nueva, kCells, en orden de `nt`): q = (u_cara·n)·h_cara·ancho, u_cara = la media de
+    /// las dos celdas (la de una tesela vieja vecina, de sus caras). Antes nacían con q = 0: cada partición o unión en el
+    /// camino de una ola le quitaba su energía cinética (15-11: el lazo de ms parte y une en el borde de la zona fina,
+    /// justo por donde entra el mar).
+    void seedFluxes(const int* nt, int n, const std::vector<glm::dvec3>& u);
     int     m_relaxCells = 0, m_relaxTiles = 0;
+    std::vector<double> m_nhK;   ///< por celda: h·∇·(h∇η) de las incógnitas (el término de Padé, ver `kNhPadeB`)
     std::vector<int> m_relaxN;   ///< celdas relajadas por tesela en el último paso (`applyRelaxation`)
     void    applyRelaxation(double dt);
     void   sampleWind(int t, const glm::dvec3* U = nullptr);   ///< el viento en las celdas de la tesela t (a su hueco de scratch); `U`: ya muestreado
@@ -652,7 +734,7 @@ private:
     /// Una tubería que toca una celda con presión no hidrostática: sus coeficientes del subpaso.
     /// Constructor vacío A PROPÓSITO: `resize` no las pone a cero (se escriben todas justo después); el
     /// relleno con ceros de 48 B por tubería en cada subpaso era el 3 % del paso (perf, `columns_sleep`).
-    struct NhLink { int a, b; double* Q; double ka, kb, ca, cb; NhLink() {} };
+    struct NhLink { int a, b; double* Q; double ka, kb, ca, cb, wd; NhLink() {} };   ///< wd: ancho/distancia (Padé)
     HotVec<NhLink> m_nhLinks;
     HotVec<int>    m_nhCells;     ///< las incógnitas: celdas
     /// Por hueco, lo que cada tesela aporta al solve (se monta repartido y se junta en orden).

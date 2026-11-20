@@ -46,7 +46,7 @@ void SettingsPanel::cancelRebind() {
 static const char* texQualityNames[]   = { "Low", "Medium", "High", "Ultra" };
 static const char* shadowQualNames[]   = { "Off",  "Low",   "Medium", "High" };
 static const char* aaNames[]           = { "None", "FXAA",  "TAA" };
-static const char* waterQualityNames[] = { "Low", "Medium", "High", "Ultra" };
+static const char* waterQualityNames[] = { "Low", "Medium", "High", "Ultra", "Reference" };
 static const char* windowModeNames[]   = { "Windowed", "Borderless", "Fullscreen" };
 static const char* renderBackendNames[] = { "OpenGL", "Vulkan" };
 
@@ -370,7 +370,7 @@ void SettingsPanel::tabGraphics() {
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", TR("gfx.terrainQuality.tip").c_str());
 
     int wq = (int)g.waterQuality;
-    if (ImGui::Combo(TR("gfx.waterQuality").c_str(), &wq, waterQualityNames, 4))
+    if (ImGui::Combo(TR("gfx.waterQuality").c_str(), &wq, waterQualityNames, 5))   // 5: Referencia (no para jugar)
         g.waterQuality = (Settings::WaterQuality)wq;
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", TR("gfx.waterQuality.tip").c_str());
 

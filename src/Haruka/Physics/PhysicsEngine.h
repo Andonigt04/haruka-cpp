@@ -13,7 +13,8 @@
 #include <functional>
 #include "Octree.h"
 #include "WorldProvider.h"   // IWorldProvider — ventana abstracta al mundo (sin GL)
-#include "Environment.h"     // IEnvironment — el mundo que ven TODOS los solvers (rígido, tela, líquido)
+#include "Environment.h"
+#include "Haruka/World/Planet/SkyEphemeris.h"   // planetSpinVector: la rotación del marco     // IEnvironment — el mundo que ven TODOS los solvers (rígido, tela, líquido)
 #include "WindField.h"
 
 namespace Haruka { namespace Physics {
@@ -588,6 +589,9 @@ public:
      *  atmosphere (WorldSystem) provides it; the engine applies it per active body
      *  in integrateForces (O(bodies), inherentemente localizado — sin coste global). */
     void setWind(const glm::dvec3& windVel) { m_wind = windVel; }
+    /// La rotación del marco (IEnvironment::frameRotation): por defecto la del planeta (`Planet::planetSpinVector`).
+    glm::dvec3 frameRotation() const override { return m_frameOmega; }
+    void setFrameRotation(const glm::dvec3& omega) { m_frameOmega = omega; }
     
     // ── EL ENTORNO (IEnvironment): lo que ven las telas y los líquidos, el mismo de los rígidos ──
     glm::dvec3 gravityAt(const glm::dvec3& worldPos) const override;
@@ -683,6 +687,7 @@ private:
     // pequeños para no zarandear al jugador; afecta sobre todo a objetos sueltos.
     std::function<void(const glm::dvec3&, const glm::dvec3&, double)> m_onWaterEntry; // splash al entrar al agua
     glm::dvec3 m_wind{0.0};
+    glm::dvec3 m_frameOmega = World::Planet::planetSpinVector();   ///< el giro del planeta (ver `frameRotation`)
     WindField  m_windZones;        // viento LOCAL por zonas (ver windZones)
     double     m_airDamp  = 0.10;  // amortiguación del aire (1/s) hacia velocidad 0
     double     m_windCoef = 0.010; // acoplamiento cuadrático con la vel. relativa al viento

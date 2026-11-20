@@ -1,5 +1,8 @@
 #include "Haruka/Core/Modules.h"   // HARUKA_MOD_FLUIDS: sin el módulo no hay columnas
+#include "Haruka/Settings/QualityBudget.h"   // la calidad como presupuesto de ms
 #include "Haruka/World/Water/PlanetWater.h"
+#include "Haruka/World/Planet/SkyEphemeris.h"   // planetSpinVector: Coriolis
+#include <glm/gtc/packing.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -56,18 +59,23 @@ bool PlanetWater::gpuEnabled() {
     return on;
 }
 
+int PlanetWater::maxTiles() { return Settings::waterIsReference() ? kMaxTilesReference : kMaxTiles; }
+
 namespace {
-/// `HARUKA_WATER_BUDGET_MS`: para medir otro presupuesto en el juego sin recompilar.
+/// El presupuesto de las columnas: `kBudgetMs` por la calidad del agua (`Settings::waterBudgetScale`: Medio ×1).
+/// `HARUKA_WATER_BUDGET_MS`: para medir otro en el juego sin recompilar (manda sobre el ajuste).
 double waterBudgetMs() {
-    static const double ms = [] { const char* e = std::getenv("HARUKA_WATER_BUDGET_MS"); return e ? std::atof(e) : PlanetWater::kBudgetMs; }();
-    return ms;
+    static const double env = [] { const char* e = std::getenv("HARUKA_WATER_BUDGET_MS"); return e ? std::atof(e) : -1.0; }();
+    return env > 0.0 ? env : PlanetWater::kBudgetMs * Settings::waterColumnsBudgetScale();
 }
 } // namespace
 
 Props::LoadController PlanetWater::makeLod(double now) {
     Props::LoadController l;
     l.budgetMs = waterBudgetMs(); l.stepS = 2.0; l.deadband = 0.2; l.ki = 0.15;
-    l.detailMin = kDetailMin; l.detailMax = kDetailMax; l.detail = 1.0f;
+    // En Referencia el lazo puede llevar el orden por tiempo de viaje (`kPhysTravelS` · detalle) hasta el horizonte: ~5 km a
+    // √(g·5 m) son ~700 s, más que los 480 que deja `kDetailMax`.
+    l.detailMin = kDetailMin; l.detailMax = Settings::waterIsReference() ? 20.0f : kDetailMax; l.detail = 1.0f;
     // Arranca en detalle 1 (los píxeles de siempre) y desde ahí integra. ⚠️ NO con su arranque en
     // equilibrio: la primera medida podía ser la de un frame CON paso (~6× la media por frame) y dejaba
     // el agua gruesa de entrada.
@@ -90,7 +98,7 @@ void PlanetWater::reset() {
     for (auto& j : m_jobs) if (j.geo.valid()) j.geo.wait();
     m_jobs.clear();
     m_baseJob = {};
-    m_views.clear(); m_leafVer.clear(); m_top.clear(); m_mergeRefused.clear();
+    m_views.clear(); m_leafVer.clear(); m_top.clear(); m_mergeRefused.clear(); m_splitAt.clear(); m_physDrop = 0;
     m_cols = Columns{};
     m_ready = false; m_planet = nullptr; m_acc = 0.0;
 }
@@ -129,7 +137,7 @@ void PlanetWater::build(const Frame& f) {
         Core::Jobs::jobs().parallelFor(0, n, fn, Core::Jobs::Priority::Frame);
     });
     // El tope de una vez (más las 4 de una partición en vuelo): que partir no realoje nada.
-    m_cols.reserveTiles(kMaxTiles + 4 * kMaxJobs);
+    m_cols.reserveTiles(maxTiles() + 4 * kMaxJobs);
     // El planeta entero a nivel de base, muestreado en el pool (son ~100 000 lechos).
     const double R = m_R;
     m_baseJob = Core::Jobs::jobs().submit(Core::Jobs::Priority::Streaming, [R, bed]() {
@@ -190,6 +198,13 @@ void PlanetWater::update(const Frame& f) {
         m_cols.setOpenSea(m_sea, kOpenSeaBelowM);
         // `HARUKA_WATER_NH=0`: sin presión no hidrostática (para medir cuánto cuesta).
         if (const char* e = std::getenv("HARUKA_WATER_NH"); e && e[0] == '0') m_cols.setNonHydrostatic(false);
+        if (const char* e = std::getenv("HARUKA_WATER_MANNING")) m_cols.setManning((float)std::atof(e));   // medir: el rozamiento del lecho
+        if (const char* e = std::getenv("HARUKA_WATER_NHTOL")) m_cols.setNhTolerance(std::atof(e));   // medir: ¿el solve NH corto?
+        // Es AGUA: su espuma (la aireación del frente que rompe; ver `WaterColumns::setAeration`). Ganancia por segundo de
+        // rotura y vida media de la espuma de mar (unos segundos: las burbujas suben y revientan).
+        m_cols.setAeration(1.5f, 4.0f);
+        // EL MARCO GIRA con el planeta: Coriolis (la misma Ω que `PhysicsEngine::frameRotation` por defecto).
+        m_cols.setFrameRotation(World::Planet::planetSpinVector());
         // EN REPOSO desde el principio: el mar libre a la marea de AHORA y ningún lago por encima de
         // su borde en el lecho grueso (ver `WaterColumns::settle`).
         const double cut = m_cols.settle();
@@ -243,14 +258,16 @@ void PlanetWater::update(const Frame& f) {
     }
     {
         const auto tc = std::chrono::steady_clock::now();
-        chooseResolution(f);
+        // EN EL ARRANQUE (`f.warmS`) la resolución se congela: los pasos largos cuestan más por frame y el lazo de ms unía
+        // justo la banda donde entra el mar (medido: de 17 a 35 m, y no entraba nada durante todo el arranque).
+        if (!(f.warmS > 0.0)) chooseResolution(f);
         m_winChooseMs = std::max(m_winChooseMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count());
     }
 
     // EL PASO, fijo. Lo dormido no cuesta.
     // Si un paso se come el presupuesto, no se da el siguiente en este frame: el agua va un poco más
     // lenta un rato, pero el frame no entra en espiral.
-    m_acc = std::min(m_acc + std::max(f.dt, 0.0), kStepS * kMaxCatchUp);
+    m_acc = std::min(m_acc + std::max(f.dt, 0.0), kStepS * kMaxCatchUp + std::max(f.warmS, 0.0));
     const auto t0 = Clk::now();
     if (m_gpu) {
         // UN paso por lanzamiento, con todo lo acumulado (en múltiplos de kStepS): los subpasos los pone
@@ -281,9 +298,12 @@ void PlanetWater::update(const Frame& f) {
     m_lodMs += m_stepMs; ++m_lodFrames; m_lodT += std::max(f.dt, 0.0);
     if (m_lodT >= kLodWindowS) {
         // CPU + GPU: los dos son tiempo del frame.
-        m_lod.update(std::max((m_lodMs + m_gpuWinMs) / m_lodFrames, 1e-6), m_clock, m_cols.tileCount() + 3 > kMaxTiles);
-        m_lastGpuMsPerFrame = m_gpuWinMs / m_lodFrames;
-        m_lastGpuNhMsPerFrame = m_gpuNhWinMs / m_lodFrames;
+        m_lod.budgetMs = waterBudgetMs();   // el ajuste de calidad, en caliente
+        if (!(f.warmS > 0.0)) {   // el arranque no cuenta para el lazo (sus pasos largos no son el coste de jugar)
+            m_lod.update(std::max((m_lodMs + m_gpuWinMs) / m_lodFrames, 1e-6), m_clock, m_cols.tileCount() + 3 > maxTiles());
+            m_lastGpuMsPerFrame = m_gpuWinMs / m_lodFrames;
+            m_lastGpuNhMsPerFrame = m_gpuNhWinMs / m_lodFrames;
+        }
         m_lodMs = 0.0; m_lodFrames = 0; m_lodT = 0.0; m_gpuWinMs = 0.0; m_gpuNhWinMs = 0.0;
     }
     if (m_stepMs > m_winStepMs) { m_winStepMs = m_stepMs; m_winSub = m_cols.lastSubsteps(); m_winLinks = m_cols.lastActiveLinks(); m_winProf = m_cols.lastProfile(); m_winRelaxCells = m_cols.lastRelaxCells(); m_winRelaxTiles = m_cols.lastRelaxTiles(); m_winNhIt = m_cols.lastNhIterations(); m_winNhRes = m_cols.lastNhResidual(); }
@@ -294,6 +314,8 @@ void PlanetWater::update(const Frame& f) {
         m_winInvMs = std::max(m_winInvMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti).count());
     }
     m_viewMsLeft = kViewBudgetMs;
+    m_newReserveMs = std::min(kViewBudgetMs, (double)m_newStarved * m_newViewMs);
+    m_newStarved = 0;
     // Lo que el agua dice bajo la cámara, cada 5 s: para poder juzgar una captura con números.
     m_logT += f.dt;
     if (m_logT >= 5.0) {
@@ -311,12 +333,14 @@ void PlanetWater::update(const Frame& f) {
                     "%d teselas (%d despiertas) · %zu vistas · peor paso %.2f ms (%d subpasos, %d tuberias) · "
                     "[enlaces %.1f · relajar %.1f (%d celdas en %d teselas) · activas %.1f · subpasos %.1f · despertar %.1f · dormir %.1f ms] · "
                     "no hidrostatico %d iteraciones (residuo %.1e; montar %.1f · resolver %.1f ms) · particion %.2f ms · elegir %.2f ms · invalidar %.2f ms · mar %.2f m · "
-                    "detalle %.2f (media %.2f ms/frame, presupuesto %.1f)",
+                    "detalle %.2f (media %.2f ms/frame, presupuesto %.1f) · partidas %d · unidas %d · fisica esperando %d teselas",
                     m_cols.renderSurfaceAt(dir), m_cols.bedAt(dir), m_cols.depthAt(dir), lvl,
                     m_cols.tileCount(), m_cols.awakeTiles(), m_views.size(), m_winStepMs, m_winSub, m_winLinks,
                     m_winProf.rebuildMs, m_winProf.relaxMs, m_winRelaxCells, m_winRelaxTiles, m_winProf.collectMs, m_winProf.substepMs, m_winProf.wakeMs, m_winProf.sleepMs,
                     m_winNhIt, m_winNhRes, m_winProf.nhSetupMs, m_winProf.nhSolveMs, m_winApplyMs, m_winChooseMs, m_winInvMs, m_sea,
-                    (double)m_lod.detail, m_lod.msSmooth, waterBudgetMs());
+                    (double)m_lod.detail, m_lod.msSmooth, waterBudgetMs(), m_winSplits, m_winMerges, m_physDrop);
+        m_winSplits = m_winMerges = 0;
+        HARUKA_LOGI("Agua", "  rompiendo: %d celdas · espuma (aireacion) mayor %.2f", m_cols.lastBreakingCells(), m_cols.maxAeration());
         if (m_gpu)
             HARUKA_LOGI("Agua", "  en la GPU: %d lanzados · %d recogidos · %d frames esperando · GPU %.2f ms/frame (no hidrostatico %.2f, %d teselas fuera por no hacer nada) · "
                         "lanzar %.2f ms · recoger %.2f ms · subida %.0f KB (el ultimo) · presupuesto no hidrostatico %d vueltas",
@@ -380,6 +404,32 @@ bool PlanetWater::tileVisible(const Frame& f, const Columns::TileKey& k) {
     return f.view->node(n, m_R, m_center, top, bound) == ViewCull::Hidden::No;
 }
 
+int PlanetWater::physicsLevel(const Columns::TileKey& k, double seaLambdaM) {
+    // Donde las columnas son el DUEÑO del oleaje (kh < 3: donde el mar abierto deja de valer; dueño `OpenSea::colOwn`) tienen que
+    // poder llevarlo: celda ≤ λ_local/8 (una malla lleva lo que tiene 4-8 celdas por largo). λ_local sale de la dispersión
+    // lineal en el fondo de aquí con el periodo del pico del mar abierto: en la costa la ola se acorta y pide celda más fina.
+    // Cinco muestras de la tesela (centro y cuartos); la más exigente manda. 0 = no hace falta (seca, honda o sin mar).
+    if (!(seaLambdaM > 0.0)) return 0;
+    const bool s_reference = Settings::waterIsReference();
+    const double g = 9.81, k0 = 2.0 * 3.141592653589793 / seaLambdaM;
+    double cellReq = 1e30;
+    const double at[5][2] = { { 16, 16 }, { 8, 8 }, { 24, 8 }, { 8, 24 }, { 24, 24 } };
+    for (const auto& a : at) {
+        const double h = m_cols.depthAt(Columns::cellCenterDir(k, a[0], a[1]));
+        if (!(h > 0.05)) continue;
+        double kk = k0;
+        for (int it = 0; it < 12; ++it) kk = k0 / std::tanh(std::max(kk * h, 1e-6));   // ω² = g·k·tanh(k·h), ω² = g·k0
+        if (kk * h >= 3.0) continue;                                                    // honda: la lleva el mar abierto
+        // En REFERENCIA, la más fina que hay (`Settings::waterIsReference`), aunque la ola no la pida.
+        cellReq = std::min(cellReq, s_reference ? 0.0 : 2.0 * 3.141592653589793 / kk / 8.0);
+    }
+    (void)g;
+    if (cellReq > 1e29) return 0;
+    const double base = 1.5707963267948966 * m_R / (double)Columns::kTile;              // la celda del nivel 0
+    if (cellReq <= 0.0) return m_maxLevel;
+    return std::clamp((int)std::ceil(std::log2(base / cellReq)), 0, m_maxLevel);
+}
+
 void PlanetWater::chooseResolution(const Frame& f) {
     if ((int)m_jobs.size() >= kMaxJobs) return;
     const glm::dvec3 cam = f.cameraPos;
@@ -424,16 +474,58 @@ void PlanetWater::chooseResolution(const Frame& f) {
         return true;
     };
     const std::vector<Columns::TileKey> leaves = m_cols.leaves();
-    // PARTIR: la que más píxeles ocupa primero, y solo si SE VE.
     const double detail = std::max((double)m_lod.detail, 1e-3);
     const double splitPx = kSplitPx / detail, mergePx = kMergePx / detail;
-    const Columns::TileKey* best = nullptr; double bestPx = splitPx;
+    // LA PARTICIÓN POR FÍSICA (ver `physicsLevel`): unas pocas hojas por frame, en rueda, y las nuevas primero. Con el
+    // detalle del lazo de ms bajo, se conforma con menos (cada mitad de detalle, un nivel menos): el ms manda.
+    {
+        int done = 0;
+        for (const auto& k : leaves)
+            if (done < kPhysTilesPerFrame && !m_physNeed.count(k.packed())) { m_physNeed[k.packed()] = { physicsLevel(k, f.seaLambdaM), f.seaLambdaM, m_cols.depthAt(Columns::cellCenterDir(k, 16, 16)) }; ++done; }
+        for (; done < kPhysTilesPerFrame && !leaves.empty(); ++done) {
+            const auto& k = leaves[m_physCursor++ % leaves.size()];
+            m_physNeed[k.packed()] = { physicsLevel(k, f.seaLambdaM), f.seaLambdaM, m_cols.depthAt(Columns::cellCenterDir(k, 16, 16)) };
+        }
+        if (m_physNeed.size() > 4 * leaves.size() + 256) {   // las que ya no son hoja
+            std::unordered_map<uint64_t, PhysNeed> keep;
+            for (const auto& k : leaves) if (auto it = m_physNeed.find(k.packed()); it != m_physNeed.end()) keep.emplace(*it);
+            m_physNeed.swap(keep);
+        }
+    }
+    // EL ORDEN DE LA FÍSICA (ver `kPhysTravelS`): lo que tarda la ola desde la tesela hasta la cámara.
+    const double physT = kPhysTravelS * detail;
+    auto travelS = [&](const Columns::TileKey& k, const PhysNeed& pn) {
+        const glm::dvec3 c = m_center + Columns::cellCenterDir(k, 16, 16) * m_R;
+        return glm::length(cam - c) / std::sqrt(9.81 * std::max(pn.depth, 0.5));
+    };
+    static const bool s_physOff = [] { const char* e = std::getenv("HARUKA_WATER_PHYS_SPLIT"); return e && e[0] == '0'; }();   // A/B
+    // El nivel que pide la física para `k` si cae dentro de `tMax` s de viaje (y su tiempo en `tOut`); si no, 0.
+    auto physLevelT = [&](const Columns::TileKey& k, double tMax, double* tOut) {
+        if (s_physOff) return 0;
+        const auto it = m_physNeed.find(k.packed());
+        if (it == m_physNeed.end() || it->second.level <= 0) return 0;
+        const double t = travelS(k, it->second);
+        if (tOut) *tOut = t;
+        return t <= tMax ? it->second.level : 0;
+    };
+    m_physDrop = 0;
+    for (const auto& k : leaves) if (const auto it = m_physNeed.find(k.packed()); it != m_physNeed.end() && it->second.level > (int)k.level && travelS(k, it->second) > physT) ++m_physDrop;   // log: las que esperan
+    // PARTIR: por PÍXELES (la que más ocupa) o por FÍSICA (la que más niveles le faltan para llevar el oleaje), solo si
+    // SE VE. La física NO mira los píxeles de la tesela (15-11, opción A): la banda por donde entra el mar (kh 2-3, a
+    // ~1,6 km) ocupa pocos píxeles pero alimenta la orilla que sí se ve; con el filtro se quedaba en 17 m y apenas
+    // entraba ola (flujo 0,9 frente a 7 con 10 m). Cuáles primero, por tiempo de viaje hasta la cámara; cuántas, el ms
+    // (`kPhysTravelS` · detalle).
+    const Columns::TileKey* best = nullptr; double bestScore = 1.0;
     for (const auto& k : leaves) {
         if (k.level >= m_maxLevel) continue;
         const double px = cellPx(k);
-        if (px > bestPx && !pending(k) && tileVisible(f, k)) { bestPx = px; best = &k; }
+        double score = px / splitPx;
+        double t = 0.0;
+        const int need = physLevelT(k, physT, &t);
+        if (need > (int)k.level) score = std::max(score, 1.0 + (double)(need - (int)k.level) + (1.0 - t / std::max(physT, 1e-6)));
+        if (score > bestScore && !pending(k) && tileVisible(f, k)) { bestScore = score; best = &k; }
     }
-    if (best && m_cols.tileCount() + 3 > kMaxTiles) {
+    if (best && m_cols.tileCount() + 3 > maxTiles()) {
         // SIN SITIO: se une lo oculto más fino (lo que más ocupa y nada aporta a lo que se ve).
         const Columns::TileKey* victim = nullptr;
         for (const auto& k : leaves) {
@@ -473,6 +565,15 @@ void PlanetWater::chooseResolution(const Frame& f) {
         if (k.level <= kBaseLevel || (k.x & 1) || (k.y & 1)) continue;   // una vez por grupo (la de x,y pares)
         Columns::TileKey p; p.face = k.face; p.level = (uint8_t)(k.level - 1); p.x = k.x >> 1; p.y = k.y >> 1;
         if (!fullGroup(p) || pending(p) || cellPx(p) >= mergePx || refused(p)) continue;
+        static const double s_hold = std::getenv("HARUKA_WATER_FINE_HOLD") ? std::atof(std::getenv("HARUKA_WATER_FINE_HOLD")) : kFineHoldS;   // A/B
+        if (const auto it = m_splitAt.find(p.packed()); it != m_splitAt.end() && m_clock - it->second < s_hold) continue;   // histéresis
+        // ...ni la física: si alguna hija lleva oleaje que la madre no podría llevar (sin mirar píxeles: ver PARTIR).
+        bool physKeep = false;
+        for (int q = 0; q < 4 && !physKeep; ++q) {
+            Columns::TileKey s; s.face = p.face; s.level = (uint8_t)(p.level + 1); s.x = p.x * 2 + (q & 1); s.y = p.y * 2 + (q >> 1);
+            physKeep = physLevelT(s, 1.25 * physT, nullptr) > (int)p.level;
+        }
+        if (physKeep) continue;
         submitMerge(p);
         if ((int)m_jobs.size() >= kMaxJobs) return;
     }
@@ -484,10 +585,15 @@ void PlanetWater::applyJobs() {
         if (j.geo.wait_for(std::chrono::seconds(0)) != std::future_status::ready) { ++i; continue; }
         std::vector<Columns::TileGeom> g = j.geo.get();
         // La geometría se calculó contra el árbol de entonces: si ya no encaja, se descarta.
-        if (j.split) { if (g.size() == 4 && m_cols.hasTile(j.key)) m_cols.split(j.key, g.data()); }
-        else if (g.size() == 1 && !m_cols.merge(j.key, g[0])) {
-            const uint64_t v = m_cols.groupVersion(j.key);   // 0: ya no están las cuatro
-            if (v) m_mergeRefused[j.key.packed()] = Refused{ v, std::chrono::steady_clock::now() };
+        if (j.split) {
+            if (g.size() == 4 && m_cols.hasTile(j.key) && m_cols.split(j.key, g.data())) { m_splitAt[j.key.packed()] = m_clock; ++m_winSplits; m_lastResChange = m_clock; }
+        }
+        else if (g.size() == 1) {
+            if (m_cols.merge(j.key, g[0])) { m_splitAt.erase(j.key.packed()); ++m_winMerges; m_lastResChange = m_clock; }
+            else {
+                const uint64_t v = m_cols.groupVersion(j.key);   // 0: ya no están las cuatro
+                if (v) m_mergeRefused[j.key.packed()] = Refused{ v, std::chrono::steady_clock::now() };
+            }
         }
         m_jobs.erase(m_jobs.begin() + (long)i);
     }
@@ -515,28 +621,35 @@ void PlanetWater::invalidateViews() {
 }
 
 const float* PlanetWater::view(uint8_t face, uint8_t level, uint32_t x, uint32_t y, uint64_t* version, bool* wet,
-                               float* maxSurface, float* cellM) {
+                               float* maxSurface, const uint32_t** cellsHalf) {
     if (!m_ready) return nullptr;
     View& v = m_views[viewKey(face, level, x, y)];
     v.usedFrame = m_frame;
     // Rehacer cuesta (hasta ~1 ms en un nodo más grueso que el agua): lo que quepa en el presupuesto
     // del frame. Una vista vieja sigue siendo agua válida —la de hace unos frames— hasta que le toca.
-    if (v.stale && m_viewMsLeft > 0.0) {
+    // Una que FALTA puede gastar todo lo que quede; un refresco, solo lo que pase de la reserva (ver m_newReserveMs).
+    const bool fresh = v.s.empty();
+    if (v.stale && m_viewMsLeft > (fresh ? 0.0 : m_newReserveMs)) {
         const auto t0 = std::chrono::steady_clock::now();
-        v.s.resize((size_t)Columns::kView * Columns::kView);
+        constexpr int kN = Columns::kView * Columns::kView;
+        v.s.resize((size_t)kN);
+        float cm[kN], ae[kN];
         Columns::TileKey k; k.face = face; k.level = level; k.x = x; k.y = y;
-        v.ver = m_cols.renderView(k, v.s.data(), kDry);
+        v.ver = m_cols.renderView(k, v.s.data(), kDry, cm, ae);
+        v.cells.resize((size_t)kViewCellWords);
+        for (int i = 0; i < kN; ++i) v.cells[(size_t)i] = glm::packHalf2x16(glm::vec2(cm[i], ae[i]));
         v.wet = false; v.maxS = kDry;
         for (float s : v.s) if (s > kDry * 0.5f) { v.wet = true; v.maxS = std::max(v.maxS, s); }
-        v.cellM = (float)m_cols.cellSizeAt(Columns::cellCenterDir(k, 0.5 * Columns::kTile, 0.5 * Columns::kTile));
         v.stale = false;
-        m_viewMsLeft -= std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        m_viewMsLeft -= ms;
+        if (fresh) m_newViewMs += 0.1 * (ms - m_newViewMs);
+    } else if (v.stale && fresh) ++m_newStarved;
     if (v.s.empty()) return nullptr;
     if (version) *version = v.ver;
     if (wet) *wet = v.wet;
     if (maxSurface) *maxSurface = v.maxS;
-    if (cellM) *cellM = v.cellM;
+    if (cellsHalf) *cellsHalf = v.cells.data();
     return v.s.data();
 }
 
@@ -548,12 +661,30 @@ double PlanetWater::cellSizeAt(const glm::dvec3& worldPos) const {
     return m_cols.cellSizeAt(rel / l);
 }
 
+double PlanetWater::cellSizeAt(const glm::dvec3& worldPos, double* depth) const {
+    *depth = 0.0;
+    if (!m_ready) return 0.0;
+    const glm::dvec3 rel = worldPos - m_center;
+    const double l = glm::length(rel);
+    if (!(l > 1e-6) || !std::isfinite(l)) return 0.0;
+    return m_cols.cellSizeAt(rel / l, depth);
+}
+
 double PlanetWater::surfaceAt(const glm::dvec3& worldPos) const {
     if (!m_ready) return kNaN;
     const glm::dvec3 rel = worldPos - m_center;
     const double l = glm::length(rel);
     if (!(l > 1e-6) || !std::isfinite(l)) return kNaN;
     return m_cols.renderSurfaceAt(rel / l);
+}
+
+double PlanetWater::frictionFloorAt(const glm::dvec3& worldPos, double* meanSpeed) const {
+    if (meanSpeed) *meanSpeed = 0.0;
+    if (!m_ready) return 0.0;
+    const glm::dvec3 rel = worldPos - m_center;
+    const double l = glm::length(rel);
+    if (!(l > 1e-6) || !std::isfinite(l)) return 0.0;
+    return m_cols.frictionFloorAt(rel / l, meanSpeed);
 }
 
 double PlanetWater::depthAt(const glm::dvec3& worldPos) const {
@@ -600,8 +731,9 @@ void PlanetWater::update(const Frame&) {}
 void PlanetWater::chooseResolution(const Frame&) {}
 void PlanetWater::applyJobs() {}
 void PlanetWater::invalidateViews() {}
-const float* PlanetWater::view(uint8_t, uint8_t, uint32_t, uint32_t, uint64_t*, bool*, float*, float*) { return nullptr; }
+const float* PlanetWater::view(uint8_t, uint8_t, uint32_t, uint32_t, uint64_t*, bool*, float*, const uint32_t**) { return nullptr; }
 double PlanetWater::cellSizeAt(const glm::dvec3&) const { return 0.0; }
+double PlanetWater::cellSizeAt(const glm::dvec3&, double* depth) const { *depth = 0.0; return 0.0; }
 double PlanetWater::surfaceAt(const glm::dvec3&) const { return kNaN; }
 double PlanetWater::depthAt(const glm::dvec3&) const { return 0.0; }
 glm::dvec3 PlanetWater::velocityAt(const glm::dvec3&) const { return glm::dvec3(0.0); }

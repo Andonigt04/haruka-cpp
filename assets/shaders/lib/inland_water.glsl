@@ -26,8 +26,7 @@ layout(std140, binding = 24) uniform InlandParams {
     vec4 uInlandAnchor;   // xyz = ancla del parche relativa al OJO
     vec4 uInlandTanU;     // xyz = eje +X del parche (unitario, en el plano tangente)
     vec4 uInlandTanV;     // xyz = eje +Z del parche
-    vec4 uInlandMisc;     // x = lado del parche (m) · y = celdas por lado · z = 1 si tras la lámina
-                          // viene el bloque de FETCH (n² floats más) · w = 1 si hay campo
+    vec4 uInlandMisc;     // x = lado del parche (m) · y = celdas por lado · z libre · w = 1 si hay campo
 };
 layout(std430, binding = 25) readonly buffer InlandWater { float uInlandSurface[]; };
 
@@ -44,9 +43,7 @@ layout(std430, binding = 25) readonly buffer InlandWater { float uInlandSurface[
 ///
 /// El parche NO desaparece: sigue siendo quien manda donde está, porque es el que lleva lo DINÁMICO
 /// (lluvia, caudal, una presa que revienta). Este campo es el suelo sobre el que se apoya.
-/// R = cota de la lámina · G = FETCH (diámetro equivalente de la masa de agua, m). El fetch va en la
-/// MISMA textura y no en otra porque los dos salen del mismo relleno y se leen en el mismo téxel:
-/// separarlos abriría la puerta a que un punto tuviera el nivel de un lago y el fetch de otro.
+/// R = cota de la lámina (el fetch que iba en G se fue con las olas escritas, 14-11).
 layout(binding = 18) uniform sampler2D uLakeTex;
 /// Gemelo de `Haruka::Planet::WATER_FILL_DRY`. Cualquier cosa por debajo es "aquí no hay lago".
 const float HARUKA_LAKE_DRY = -1.0e30;
@@ -121,24 +118,6 @@ float harukaBakedLakeAt(vec3 dir) {
     return (lv > HARUKA_LAKE_DRY) ? lv : HARUKA_NO_INLAND;
 }
 
-/**
- * @brief FETCH en ese punto: cuánto recorrido de agua abierta hay para que el viento levante ola.
- *
- * En el océano devuelve el centinela de "ilimitado" y el oleaje no se toca. En un lago devuelve su
- * diámetro equivalente, y con él `harukaFetchFactor` baja la ola a lo que ese lago puede sostener —
- * sin esto, un lago de 400 m tiene el swell del Atlántico. Ver `WaterFill.h`.
- */
-float harukaBakedFetchAt(vec3 dir) {
-    ivec2 sz = textureSize(uLakeTex, 0);
-    if (sz.x <= 1 || sz.y <= 1) return HARUKA_FETCH_UNLIMITED;
-    vec2  uv = harukaEquirectUV(dir);
-    ivec2 t  = ivec2(floor(uv * vec2(sz)));
-    t.x = ((t.x % sz.x) + sz.x) % sz.x;
-    t.y = clamp(t.y, 0, sz.y - 1);
-    float f = texelFetch(uLakeTex, t, 0).g;
-    return (f > 0.0) ? f : HARUKA_FETCH_UNLIMITED;
-}
-
 /// ── LA VENTANA FINA DE LAGOS (2026-09-01) ──────────────────────────────────────────────────────
 ///
 /// ⚠️ `uLakeTex` NO PUEDE TENER LAGOS y esta medido: es una equirect de 512, o sea **78,2 km por
@@ -174,56 +153,6 @@ float harukaWindowLakeAt(vec3 dir) {
     ivec2 t = clamp(ivec2(floor(uv * vec2(sz))), ivec2(0), sz - 1);
     float lv = texelFetch(uLakeWinTex, t, 0).r;
     return (lv > HARUKA_LAKE_DRY) ? lv : HARUKA_NO_INLAND;
-}
-
-float harukaWindowFetchAt(vec3 dir) {
-    ivec2 sz = textureSize(uLakeWinTex, 0);
-    if (sz.x <= 1 || sz.y <= 1) return HARUKA_FETCH_UNLIMITED;
-    vec2 uv = harukaLakeWinUV(dir);
-    if (uv.x < 0.0 || uv.x >= 1.0 || uv.y < 0.0 || uv.y >= 1.0) return HARUKA_FETCH_UNLIMITED;
-    ivec2 t = clamp(ivec2(floor(uv * vec2(sz))), ivec2(0), sz - 1);
-    float f = texelFetch(uLakeWinTex, t, 0).g;
-    return (f > 0.0) ? f : HARUKA_FETCH_UNLIMITED;
-}
-
-/**
- * @brief FETCH del PARCHE dinámico en un punto: diámetro de la masa de agua conexa (m), o el
- *        centinela "ilimitado" si aquí el parche no tiene lámina o no publica fetch.
- *
- * ⚠️ ESTO ES LO QUE HACÍA "PALPITAR" AL AGUA DINÁMICA. Un charco de lluvia no está en el lago
- * horneado ni en la ventana, así que `harukaWaterFetchAt` caía al campo global, que fuera de un lago
- * devuelve "ilimitado": el charco recibía el swell del OCÉANO (medido: 30 cm de agua a 4 m/s de
- * viento → 0,33 m de vaivén horizontal sobre celdas de 4,4 m, 40x lo que sostiene una masa de 20 m).
- * NEAREST, como el nivel del lago: el fetch es una propiedad de la masa, no se interpola.
- */
-float harukaInlandFetchAt(vec3 posRelEye) {
-    if (uInlandMisc.w < 0.5 || uInlandMisc.z < 0.5) return HARUKA_FETCH_UNLIMITED;
-    int   n    = int(uInlandMisc.y);
-    float span = uInlandMisc.x;
-    if (n <= 1 || span <= 0.0) return HARUKA_FETCH_UNLIMITED;
-    vec3  rel = posRelEye - uInlandAnchor.xyz;
-    float u   = dot(rel, uInlandTanU.xyz);
-    float v   = dot(rel, uInlandTanV.xyz);
-    float fx = (u + span * 0.5) / span * float(n - 1);
-    float fy = (v + span * 0.5) / span * float(n - 1);
-    if (fx < 0.0 || fy < 0.0 || fx > float(n - 1) || fy > float(n - 1)) return HARUKA_FETCH_UNLIMITED;
-    int x = int(fx + 0.5), y = int(fy + 0.5);
-    float f = uInlandSurface[n * n + y * n + x];
-    return (f > 0.0) ? f : HARUKA_FETCH_UNLIMITED;
-}
-
-/// EL FETCH de un punto, con el parche y la ventana por delante. Gemelo de
-/// `TerrestrialPlanet::lakeFetchAt` (+ el parche, que la física no consulta porque para ella el
-/// parche no es agua): donde el parche tiene lámina, su fetch es el bueno; donde la ventana ve
-/// lamina, el suyo — mide el lago DE VERDAD y no el texel de 78 km que el campo grueso confunde con
-/// un mar interior. Mismo orden que `harukaWaterLevelAt`: quien sabe más, manda.
-float harukaWaterFetchAt(vec3 posRelEye, vec3 dir) {
-    if (harukaInlandWaterDepthAt(posRelEye) > 0.0) {
-        const float f = harukaInlandFetchAt(posRelEye);
-        if (f < HARUKA_FETCH_UNLIMITED) return f;
-    }
-    if (harukaWindowLakeAt(dir) > HARUKA_NO_INLAND) return harukaWindowFetchAt(dir);
-    return harukaBakedFetchAt(dir);
 }
 
 /**

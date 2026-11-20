@@ -65,7 +65,7 @@ void IsoSurface::extract(RHI::Context* ctx, RHI::BufferHandle field, const Grid&
     if (cells == 0) return;
     ensureCells(cells);
     ParamsUBO pu{ glm::ivec4(g.nodes, g.periodicZ ? 1 : 0), glm::vec4(g.cell, g.iso, (float)m_capacity, g.openSides ? 1.0f : 0.0f),
-                  glm::vec4(g.origin, 0.0f) };
+                  glm::vec4(g.origin, (float)g.attributeOffset) };
     m_dev->updateBuffer(m_params, 0, sizeof(pu), &pu);
     ctx->bindPipeline(m_pipe);
     ctx->bindUniformBuffer(0, m_params);
@@ -84,11 +84,12 @@ void IsoSurface::extract(RHI::Context* ctx, RHI::BufferHandle field, const Grid&
     run(kFinish, 1);
 }
 
-void IsoSurface::draw(RHI::Context* ctx, RHI::PipelineHandle pipe, RHI::BufferHandle drawUBO) const {
+void IsoSurface::draw(RHI::Context* ctx, RHI::PipelineHandle pipe, RHI::BufferHandle drawUBO, RHI::BufferHandle edgeHeights) const {
     if (!ctx || !RHI::valid(pipe) || !RHI::valid(m_cmd)) return;
     ctx->bindPipeline(pipe);
     ctx->bindUniformBuffer(0, drawUBO);
     ctx->bindStorageBuffer(4, m_out);
+    ctx->bindStorageBuffer(5, RHI::valid(edgeHeights) ? edgeHeights : m_out);   // sin rejilla, cualquiera válido (no se lee)
     ctx->bindIndexBuffer(m_idx);
     ctx->drawIndexedIndirect(m_cmd, 1, kCommandStride);
 }

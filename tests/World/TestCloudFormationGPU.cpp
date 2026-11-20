@@ -59,7 +59,10 @@ void CloudPassBench::highLayers() {
             Haruka::IO::writePNG(path, w, h, 4, img.data());
             std::printf("      -> %s\n", path.c_str());
         }
-        CHECK(nLitAll > 0, "las capas altas de buen tiempo EXISTEN en alguna direccion (si no, el cielo despejado no tiene cirro nunca)");
+        // ⚠️ 20-11 (Andoni: "el tiempo decide dónde hay nubes o no; no hay altas o bajas"): aquí NO hay campo de capas altas (`hiDummy`,
+        // 1×1 = sin vapor en altura), así que lo esperado es CIELO DESPEJADO. Hasta el 18-10 el pase ponía "parches de buen tiempo"
+        // por su cuenta (quitados: "el clima decide") y este check pedía que existieran.
+        CHECK(nLitAll == 0, "sin vapor en altura del tiempo NO hay capas altas: las nubes las pone el tiempo, no el pase");
         CHECK(nLit == 0 || nIsolated * 200 < nLit, "y NO son motas: menos del 0,5 % de pixeles aislados");
         CHECK(granoH < 3.0, "y no son grano: menos del 3 % de pixeles a mas de 10/255 de su media 3x3");
 
@@ -191,8 +194,20 @@ void CloudPassBench::highLayers() {
         // las "manchas" de buen tiempo (ruido de 33-83 km) caen en UNA celda. Medido: altocumulo
         // 0,0 % en las cuatro vistas por eso, no por la marcha. Latitud 45 y CUATRO rumbos, y se
         // da la media: lo que se mide es el cielo, no una celda.
-        upCur = glm::normalize(glm::dvec3(1.0, 1.0, 0.0));
-        const glm::dvec3 fwdA = glm::normalize(glm::cross(upCur, glm::dvec3(0.0, 0.0, 1.0)));
+        // DONDE EL TIEMPO PONE VAPOR EN ALTURA (20-11, Andoni: "el tiempo decide dónde hay nubes"): el máximo de medio + alto del
+        // horneado (con la misma proyección que `bakeSky`). Antes un punto FIJO, (1,1,0): desde el clima de frentes con vida y
+        // generaciones (14-11) ahí no pasaba ningún frente a t 30 s y medio y cirro salían 0 % aunque el horneado los tuviera.
+        {
+            size_t best = 0; float bestV = -1.0f;
+            for (size_t k = 0; k < (size_t)CW * CH; ++k) { const float v = hi[k * 4] + hi[k * 4 + 1]; if (v > bestV) { bestV = v; best = k; } }
+            const int bx = (int)(best % CW), by = (int)(best / CW);
+            const double lat = (0.5 - ((double)by + 0.5) / CH) * 3.14159265358979, lon = (((double)bx + 0.5) / CW - 0.5) * 2.0 * 3.14159265358979;
+            upCur = glm::normalize(glm::dvec3(std::cos(lat) * std::cos(lon), std::sin(lat), std::cos(lat) * std::sin(lon)));
+            std::printf("    vista bajo el frente: lat %.1f lon %.1f grados · vapor medio %.3f alto %.3f\n", lat * 57.2958, lon * 57.2958,
+                        hi[best * 4 + 1], hi[best * 4]);
+        }
+        const glm::dvec3 refAx = std::abs(upCur.z) < 0.9 ? glm::dvec3(0.0, 0.0, 1.0) : glm::dvec3(1.0, 0.0, 0.0);
+        const glm::dvec3 fwdA = glm::normalize(glm::cross(upCur, refAx));
         const glm::dvec3 fwdB = glm::cross(upCur, fwdA);
         struct Vista { const char* nombre; float alt; double elev; int rumbos; };
         const Vista vistas[] = { { "suelo, cenit",          1030.0f,  90.0, 1 },
@@ -510,10 +525,12 @@ void CloudPassBench::motion() {
         const int CW = 256, CH = 128;
         std::vector<float> tmp((size_t)CW * CH, 18.0f), hum((size_t)CW * CH, 0.55f), wat((size_t)CW * CH, 0.0f);
         Haruka::World::WeatherSystem wsys; wsys.configure(1234u);
+        std::vector<float> firstSky, firstHi;   // el primer horneado: dónde pone nube el tiempo (para apuntar la cámara)
         auto bake = [&](double tWorld, TextureHandle& sk, TextureHandle& hi, float& bMin, float& tMax) {
             std::vector<float> sky((size_t)CW * CH * 4), hiv((size_t)CW * CH * 4);
             wsys.setTime(tWorld);
             wsys.bakeSky(tmp.data(), hum.data(), CW, CH, sky.data(), &bMin, &tMax, wat.data(), hiv.data());
+            if (firstSky.empty()) { firstSky = sky; firstHi = hiv; }
             TextureDesc d; d.width = CW; d.height = CH; d.format = Format::RGBA32F;
             d.filter = Filter::Linear; d.wrap = Wrap::Repeat; d.mipmaps = false;
             d.initialData = sky.data(); sk = g_dev->createTexture(d);
@@ -524,8 +541,20 @@ void CloudPassBench::motion() {
         const TextureHandle hiAnt = hiDummy, covAnt = coverBound;
         const float baseAnt = slabBase, topAnt = slabTop;
         slabBase = bMin; slabTop = std::max(tMax, 13000.0f);
-        upCur = glm::normalize(glm::dvec3(1.0, 1.0, 0.0));
-        const glm::dvec3 fwdM = glm::normalize(glm::cross(upCur, glm::dvec3(0.0, 0.0, 1.0)));
+        // DONDE EL TIEMPO PONE NUBE (20-11, ver el caso 6c'): el máximo de cobertura + vapor en altura del primer horneado. Con el
+        // punto fijo (1,1,0) no había frente y la contraprueba no tenía salto que medir.
+        {
+            size_t best = 0; float bestV = -1.0f;
+            for (size_t k = 0; k < (size_t)CW * CH; ++k) {
+                const float v = firstSky[k * 4] + firstHi[k * 4] + firstHi[k * 4 + 1];
+                if (v > bestV) { bestV = v; best = k; }
+            }
+            const double lat = (0.5 - ((double)(best / CW) + 0.5) / CH) * 3.14159265358979;
+            const double lon = (((double)(best % CW) + 0.5) / CW - 0.5) * 2.0 * 3.14159265358979;
+            upCur = glm::normalize(glm::dvec3(std::cos(lat) * std::cos(lon), std::sin(lat), std::cos(lat) * std::sin(lon)));
+        }
+        const glm::dvec3 refAxM = std::abs(upCur.z) < 0.9 ? glm::dvec3(0.0, 0.0, 1.0) : glm::dvec3(1.0, 0.0, 0.0);
+        const glm::dvec3 fwdM = glm::normalize(glm::cross(upCur, refAxM));
         ojoA = 1030.0f; mira = glm::normalize(fwdM + upCur * 0.36);   // 20 grados sobre el horizonte
         modosCur = 7;
         // Viento de 4,5 m/s a nivel de nube, en unidades del campo por frame.
@@ -740,7 +769,15 @@ void CloudPassBench::convergence() {
             // reparto, 0 agotados a CUALQUIER presupuesto; lo que cambia es el paso, no el alcance.
             // Las bandas altas son fijas en el shader (3,4-5,8 km y 6,8-10 km, 24 pasos): el ojo
             // se pone dentro de cada una; `pasos` solo mueve la losa convectiva.
+            // Medio y cirro con un TIEMPO CON FRENTE (20-11): vapor medio y alto 0,6 en todas partes (2×2: el 1×1 es "sin campo").
+            // Lo que se mide aquí es la marcha (el presupuesto de pasos), no el clima; sin vapor en altura no hay nada que medir
+            // (el tiempo decide: ver arriba).
+            const float hiFront[16] = { 0.6f, 0.6f, 0.5f, 15.0f, 0.6f, 0.6f, 0.5f, 15.0f, 0.6f, 0.6f, 0.5f, 15.0f, 0.6f, 0.6f, 0.5f, 15.0f };
+            TextureDesc hd; hd.width = 2; hd.height = 2; hd.format = Format::RGBA32F; hd.filter = Filter::Nearest;
+            hd.wrap = Wrap::Repeat; hd.mipmaps = false; hd.initialData = hiFront;
+            const TextureHandle hiFrontTex = g_dev->createTexture(hd), hiPrev = hiDummy;
             for (int m = 0; m < 3; ++m) {
+                hiDummy = m == 0 ? hiPrev : hiFrontTex;
                 const float ojos[3] = { 2800.0f, 4600.0f, 8400.0f };
                 ojoA = ojos[m]; slabBase = 2470.0f; slabTop = (m == 0) ? 3116.0f : 13000.0f;   // el vapor en altura vive en la columna entera
                 mira = glm::normalize(fwd + up0 * 0.176);            // 10 grados sobre el horizonte
@@ -764,6 +801,7 @@ void CloudPassBench::convergence() {
                     CHECK(nLitR[1] * 4 > nLitR[0], "y con 1/4 de presupuesto sigue habiendo nube (el reparto no la borra)");
                 }
             }
+            hiDummy = hiPrev; g_dev->destroy(hiFrontTex);
             pasos = 64.0f; modosCur = 0; mira = fwd; ojoA = 1030.0f; slabBase = baseAnt; slabTop = topAnt;
         }
         CHECK(nLit > 500, "hay nube en la vista desde arriba");

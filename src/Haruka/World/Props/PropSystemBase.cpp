@@ -316,6 +316,7 @@ float PropSystemBase::frameTime() {
 PropSystemBase::Cull PropSystemBase::makeCull(const DrawFrame& f, float lodPx0, float lodPx1) {
     Cull c;
     c.pyr = f.view.pyramid();
+    c.occ = f.view.occ; c.cam = f.view.camPos;
     const float vpPx = (float)f.view.viewportH;
     // (sub-pixel (1 px) y LOD) se comparan como dist^2 contra (radio * k)^2: el `sqrt` y la division
     // por instancia eran el grueso del barrido.
@@ -339,6 +340,9 @@ uint8_t PropSystemBase::Cull::operator()(const glm::vec3& posF, float radius, in
     if (pyr.outside(posF, radius)) return 1;          // fuera de la vista (detrás o por los lados)
     const float r2 = radius * radius;
     if (d2 > r2 * pixPerM2) return 2;                 // sub-pixel
+    // TAPADO por lo dibujado (el recorte único: `ViewCull::occ`). Lo cercano no: se ve de cerca y casi nunca lo tapa
+    // nada que no lo tape ya del todo; ahorra la consulta en el grueso de la hierba de alrededor.
+    if (occ && d2 > near2 && occ->sphereOccluded(cam + glm::dvec3(posF), radius)) return 3;
     // PRIORIDAD CERCANA: dentro de `kNearM` se dibuja SIEMPRE a nivel 0, haga lo que haga el
     // controlador de carga. Son pocos y baratos, y se ven de cerca: "lo mas cercano al 100 %" no se
     // negocia ni cuando el pase va sobre presupuesto.

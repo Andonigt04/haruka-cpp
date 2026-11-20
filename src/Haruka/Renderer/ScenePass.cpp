@@ -228,6 +228,7 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
             const glm::dvec3 pos(obj->position);
             if (f.view.sphereOutsideFrustum(pos, r)) continue;
             if (hasPlanet && f.view.sphereBelowHorizon(pos, r, planetC, occluderR)) continue;
+            if (f.view.sphereOccluded(pos, r)) continue;   // tapado por lo dibujado (Hi-Z, `OcclusionMap`)
             if (f.view.px(2.0 * r, glm::length(pos - f.view.camPos)) < kMinPx) continue;
         }
 

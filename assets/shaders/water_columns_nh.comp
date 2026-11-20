@@ -30,7 +30,9 @@ layout(std140, binding = 0) uniform StepParams {
     ivec4 uNhCount; // x = celdas del SOLVE (las de las teselas no hidrostáticas, ver abajo) · (el hueco de std140)
     dvec4 uStep;    // x = dt del subpaso · y = g · z = calado seco · w = (water_columns.comp)
     dvec4 uNh;      // x = calado mínimo no hidrostático · y = α² · z = β² · w = ¿rotura? (1/0)
-    dvec4 uNh2;     // x = tolerancia del solve, relativa a |b| (`WaterColumns::setNhTolerance`)
+    dvec4 uNh2;     // x = tolerancia del solve, relativa a |b| (`WaterColumns::setNhTolerance`) · y = θ (`setNhTheta`)
+                    // · z = κ, w = b: la dispersión de Padé (`WaterColumns::kNhPadeB`)
+    dvec4 uAdvNh;   // (de water_columns.comp: uAdv) · z = nivel del mar en reposo · w = `kBreakEtaH` (0 = sin rotura por cresta)
 };
 layout(std140, binding = 1) uniform StepPass { ivec4 uPass; };   // x = pase · y, z = vectores del producto
 
@@ -61,7 +63,7 @@ layout(std430, binding = 17) buffer NhScal            { double bicgS[]; };
 // no las leen). Detrás de los escalares del solve y no en un buffer propio: GL admite 16 por compute shader.
 const int RATIO_OFF = 17;   // kNhScal
 
-const int N_W = 0, N_Q = 1, N_H = 2, N_T = 3, N_BRK = 4, N_NEW = 5, N_STRIDE = 6;
+const int N_W = 0, N_Q = 1, N_H = 2, N_T = 3, N_BRK = 4, N_NEW = 5, N_K = 6, N_STRIDE = 7;   // N_K: Padé (P_PADE)
 const int V_DIAG = 8;
 // Los acoplamientos DENTRO de la tesela de cada fila (este +1, oeste −1, norte +T, sur −T): los deja P_ROW una vez
 // por subpaso y el producto solo los lee (antes cada producto los rehacía desde las tuberías: ~200 B por celda y
@@ -69,7 +71,7 @@ const int V_DIAG = 8;
 // solve (es contiguo por tesela).
 const int V_OFF = 9;   // 9..12
 const int P_BRK = 0, P_MARK = 1, P_LINK_IN = 2, P_LINK_B = 3, P_ROW = 4, P_TOL = 5, P_ZERO = 6,
-          P_CORR_IN = 7, P_CORR_B = 8, P_CORR_CELL = 9, P_LOG = 10, P_RATIO = 11, P_BICG = 16;
+          P_CORR_IN = 7, P_CORR_B = 8, P_CORR_CELL = 9, P_LOG = 10, P_RATIO = 11, P_PADE = 12, P_BICG = 16;
 
 double nc(int c, int f) { return nCell[N_STRIDE * c + f]; }
 void   setNc(int c, int f, double v) { nCell[N_STRIDE * c + f] = v; }
@@ -141,11 +143,32 @@ dvec4 linkCoeffs(int a, int b, float w, float invD) {
     const double ha = cH[a], hb = cH[b];
     if ((!unknown(a) && !unknown(b)) || ha <= uNh.x || hb <= uNh.x) return dvec4(0.0);
     const double D = 0.5 * (ha + hb);
-    const double c = uStep.x * double(w) * double(invD);
-    const double dS = (2.0 * cStat[b].x + hb) - (2.0 * cStat[a].x + ha);   // Δ(H + B)
+    const double c = uNh2.y * uStep.x * double(w) * double(invD);   // θ·dt: la parte implícita (`setNhTheta`)
+    const double dS = (2.0 * cStat[b].x + hb) - (2.0 * cStat[a].x + ha);   // Δ(H + 2B)
     const double dB = cStat[b].x - cStat[a].x;
     return dvec4(c * (-0.5 * D + 0.25 * dS), c * (0.5 * D + 0.25 * dS),
                  ( ha - dB) * cStat[a].z / D, (-hb - dB) * cStat[b].z / D);
+}
+
+/// ancho/distancia de la tubería `li` (índice en nLink: las interiores por despierta, luego las de borde).
+double linkWd(int li) {
+    if (li >= nIn()) { const int j = li - nIn(); return double(bGeo[3 * j].w) * double(bGeo[3 * j].z); }
+    const int k = li / LIN, l = li % LIN;
+    const vec4 gm = lGeo[2 * (aScr[k] * LIN + l)];
+    return double(gm.w) * double(gm.z);
+}
+bool linkOn(int li) { const dvec4 c = nLink[li]; return c.x != 0.0 || c.y != 0.0 || c.z != 0.0 || c.w != 0.0; }
+/// EL TÉRMINO DE PADÉ de una tubería entre a y b (`WaterColumns::kNhPadeB`): dt·g·b·D·(ancho/dist)·(K_b − K_a), solo
+/// entre dos incógnitas. Se SUMA al caudal (la CPU lo da antes del sistema; aquí entra en P_ROW y en las correcciones).
+double padeKick(int li, int a, int b) {
+    if (uNh2.w == 0.0 || !unknown(a) || !unknown(b)) return 0.0;
+    return uStep.x * uStep.y * uNh2.w * (0.5 * (cH[a] + cH[b])) * linkWd(li) * (nc(b, N_K) - nc(a, N_K));
+}
+/// La q del subpaso anterior (la parte explícita del θ-esquema; la CPU: m_qnh si es incógnita, si no 0).
+double qOld(int c) { return unknown(c) ? nc(c, N_Q) : 0.0; }
+/// Lo que la parte explícita quita al caudal de una tubería: (1−θ)/θ · (ca·q_a + cb·q_b) con la q de antes.
+double kick(dvec4 c, int a, int b) {
+    return uNh2.y < 1.0 ? (1.0 - uNh2.y) / uNh2.y * (c.x * qOld(a) + c.y * qOld(b)) : 0.0;
 }
 
 void main() {
@@ -175,17 +198,21 @@ void main() {
             const int gc = cellOf(t);
             if (unknown(gc)) {
                 const double h = cH[gc];
-                double diag = 2.0 * dt / h, rhs = -2.0 * nc(gc, N_W);
+                // Con el θ-esquema el sistema ve Q y W ya empujados por la presión de antes (ver `kick`).
+                // κ (Padé, `kNhPadeC`) en la ecuación vertical: ∂W/∂t = κ·q/h.
+                double diag = 2.0 * uNh2.z * uNh2.y * dt / h, rhs = -2.0 * (nc(gc, N_W) + (1.0 - uNh2.y) * uNh2.z * dt * nc(gc, N_Q) / h);
                 const Faces F = facesOf(gc);
                 for (int f = 0; f < F.n; ++f) {
                     const dvec4 c = nLink[F.l[f]];
-                    const double q = lQ[F.l[f]];
+                    const int la = F.sideA[f] ? gc : F.nb[f], lb2 = F.sideA[f] ? F.nb[f] : gc;
+                    const double q = lQ[F.l[f]] - kick(c, la, lb2) + padeKick(F.l[f], la, lb2);
                     if (F.sideA[f]) { rhs -= c.z * q; diag -= c.z * c.x; } else { rhs -= c.w * q; diag -= c.w * c.y; }
                 }
                 for (int e = F.b0; e < F.b1; ++e) {
                     const int j = uCellB[e] >> 1;
                     const dvec4 c = nLink[nIn() + j];
-                    if ((uCellB[e] & 1) == 0) { rhs -= c.z * bQ[j]; diag -= c.z * c.x; } else { rhs -= c.w * bQ[j]; diag -= c.w * c.y; }
+                    const double q = bQ[j] - kick(c, bAB[j].x, bAB[j].y) + padeKick(nIn() + j, bAB[j].x, bAB[j].y);
+                    if ((uCellB[e] & 1) == 0) { rhs -= c.z * q; diag -= c.z * c.x; } else { rhs -= c.w * q; diag -= c.w * c.y; }
                 }
                 bicgSet(V_DIAG, t, diag); bicgSet(BICG_V_R, t, rhs); bicgSet(BICG_V_X, t, nc(gc, N_Q));
                 b2 = rhs * rhs; nu = 1.0;
@@ -247,25 +274,30 @@ void main() {
         nLink[nIn() + t] = linkCoeffs(bAB[t].x, bAB[t].y, bGeo[3 * t].w, bGeo[3 * t].z);
         return;
     }
-    if (pass == P_CORR_IN) {                   // Q −= ca·q_a + cb·q_b · y en .zw lo que movió (ver P_RATIO)
-        if (t >= nIn() || zero) return;
+    // Q −= (parte explícita, ver `kick`) + ca·q_a + cb·q_b · en .zw lo que movió el solve (ver P_RATIO). Sin lado
+    // derecho (`zero`) la q nueva es 0 pero la parte explícita sigue (la CPU la aplica antes del sistema).
+    if (pass == P_CORR_IN) {
+        if (t >= nIn()) return;
         const dvec4 c = nLink[t];
-        if (c.x == 0.0 && c.y == 0.0) { nLink[t].zw = dvec2(0.0); return; }
+        if (c.x == 0.0 && c.y == 0.0) { if (!zero) nLink[t].zw = dvec2(0.0); return; }
         const int k = t / LIN, l = t % LIN, base = aScr[k] * CELLS;
         int a, b;
         if (l < LX) { const int j = l / (T - 1), i = l % (T - 1); a = j * T + i; b = a + 1; }
         else { a = l - LX; b = a + T; }
         a += base; b += base;
+        const double q0 = lQ[t] - kick(c, a, b) + padeKick(t, a, b);
+        if (zero) { lQ[t] = q0; return; }
         const double dq = c.x * (unknown(a) ? bicgGet(BICG_V_X, solveOf(a)) : 0.0) + c.y * (unknown(b) ? bicgGet(BICG_V_X, solveOf(b)) : 0.0);
-        nLink[t].zw = dvec2(abs(dq), abs(lQ[t]));
-        lQ[t] -= dq;
+        nLink[t].zw = dvec2(abs(dq), abs(q0));
+        lQ[t] = q0 - dq;
         return;
     }
     if (pass == P_CORR_B) {
-        if (t >= uCount.z || zero) return;
+        if (t >= uCount.z) return;
         const dvec4 c = nLink[nIn() + t];
         const int a = bAB[t].x, b = bAB[t].y;
-        bQ[t] -= c.x * (unknown(a) ? bicgGet(BICG_V_X, solveOf(a)) : 0.0) + c.y * (unknown(b) ? bicgGet(BICG_V_X, solveOf(b)) : 0.0);
+        const double q0 = bQ[t] - kick(c, a, b) + padeKick(nIn() + t, a, b);
+        bQ[t] = zero ? q0 : q0 - (c.x * (unknown(a) ? bicgGet(BICG_V_X, solveOf(a)) : 0.0) + c.y * (unknown(b) ? bicgGet(BICG_V_X, solveOf(b)) : 0.0));
         return;
     }
 
@@ -281,7 +313,9 @@ void main() {
             const double rise = (h - nc(t, N_H)) / el;
             if (rise > 0.0) {
                 const double r2 = rise * rise, gh = uStep.y * h;
+                const double d0 = uAdvNh.z - cStat[t].x, eta = cStat[t].x + h - uAdvNh.z;   // la cresta (`kBreakEtaH`)
                 if (r2 > uNh.y * gh) brk = 1.0;
+                else if (uAdvNh.w > 0.0 && d0 > 0.0 && eta > uAdvNh.w * d0) brk = 1.0;
                 else if (r2 > uNh.z * gh) {
                     const int ci = i % T, cj = i / T;
                     const bool near = nc(t, N_BRK) > 0.5 || (ci > 0 && nc(t - 1, N_BRK) > 0.5) || (ci + 1 < T && nc(t + 1, N_BRK) > 0.5)
@@ -294,14 +328,35 @@ void main() {
     } else if (pass == P_MARK) {               // las incógnitas: columnas mojadas que no rompen
         const double brk = nc(t, N_NEW), h = cH[t];
         setNc(t, N_BRK, brk);
+        // La presión del subpaso anterior (el θ-esquema la usa) solo vale si esta columna estuvo en ese solve.
+        const double elQ = now - nc(t, N_T);
+        if (!(elQ > 0.0) || elQ > 4.0 * dt) setNc(t, N_Q, 0.0);
         setNc(t, N_H, h); setNc(t, N_T, now);
         if (brk > 0.5) { setNc(t, N_Q, 0.0); setNc(t, N_W, 0.0); setNc(t, N_NEW, 0.0); return; }
         setNc(t, N_NEW, h > uNh.x ? 1.0 : 0.0);
     } else if (pass == P_CORR_CELL) {          // q y W de la columna
         if (!unknown(t)) return;
-        if (zero) { setNc(t, N_Q, 0.0); return; }
-        const double x = bicgGet(BICG_V_X, j);
+        const double qo = nc(t, N_Q), x = zero ? 0.0 : bicgGet(BICG_V_X, j);
         setNc(t, N_Q, x);
-        setNc(t, N_W, nc(t, N_W) + dt * x / cH[t]);
+        setNc(t, N_W, nc(t, N_W) + uNh2.z * dt * (uNh2.y * x + (1.0 - uNh2.y) * qo) / cH[t]);
+    } else if (pass == P_PADE) {               // K = h·∇·(h∇η) de la incógnita (con sus tuberías del solve), ver `padeKick`
+        double K = 0.0;
+        if (unknown(t)) {
+            const double et = cH[t] + cStat[t].x;
+            const Faces F = facesOf(t);
+            for (int f = 0; f < F.n; ++f) {
+                if (!linkOn(F.l[f])) continue;
+                const int o = F.nb[f];
+                K += 0.5 * (cH[t] + cH[o]) * linkWd(F.l[f]) * ((cH[o] + cStat[o].x) - et);
+            }
+            for (int e = F.b0; e < F.b1; ++e) {
+                const int jb = uCellB[e] >> 1;
+                if (!linkOn(nIn() + jb)) continue;
+                const int o = (uCellB[e] & 1) == 0 ? bAB[jb].y : bAB[jb].x;
+                K += 0.5 * (cH[t] + cH[o]) * linkWd(nIn() + jb) * ((cH[o] + cStat[o].x) - et);
+            }
+            K *= cH[t] * cStat[t].z;   // h·(1/A)
+        }
+        setNc(t, N_K, K);
     }
 }

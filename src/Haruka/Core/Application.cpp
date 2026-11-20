@@ -331,6 +331,7 @@ void Application::cleanup() {
     _flatShader.reset();
     _cascadeShadowShader.reset();
     m_post.shutdown();    // bloom + present + target de escena (Renderer/PostPass.h)
+    m_depthPyramid.shutdown(); m_depthPyramidInit = false;   // la oclusión (Hi-Z): sus recursos GPU, con el RHI vivo
 
     // Render-pipeline objects with GL resources in their destructors
     _hdr.reset();
@@ -1118,6 +1119,9 @@ void Application::run(const std::string& startScenePath, bool headless) {
         // Frame-rate cap (battery/heat on laptops; 0 = uncapped). With vsync on,
         // swapBuffers already blocks to refresh — this only caps below that.
         int maxFps = Settings::SettingsManager::get().graphics().maxFps;
+        // `HARUKA_MAX_FPS=<n>` (0 = sin tope): para MEDIR el coste de GPU sin el tope de los ajustes (no los toca).
+        static const int s_maxFpsEnv = [] { const char* e = std::getenv("HARUKA_MAX_FPS"); return e ? std::atoi(e) : -1; }();
+        if (s_maxFpsEnv >= 0) maxFps = s_maxFpsEnv;
         if (maxFps > 0) {
             const double targetNs = 1.0e9 / (double)maxFps;
             const double workNs = std::chrono::duration<double, std::nano>(

@@ -90,12 +90,76 @@ WeatherSystem::Front WeatherSystem::liveFront(int i, double time, double leadS) 
     const double u = age / sl.lifeS;
     const double r = kFrontRampFrac;
     f.strength *= (float)(glm::smoothstep(0.0, r, u) * glm::smoothstep(0.0, r, 1.0 - u));
+    // (Probado 20-11: `leadS` como el frente ENTERO de ese momento —fuerza y generación también—, como antes del 14-11: los 11
+    // fallos de nubes de `TestCloudFormationGPU` siguen igual, no era esto.)
     f.center = rotateAround(st, f.axis, f.omega * (age - 0.5 * sl.lifeS + leadS));
     return f;
 }
 
+WeatherSystem::Eddy WeatherSystem::liveEddy(int i, double time) const {
+    // Su hueco: vida y fase propias (otra sal que los frentes), y una generación nueva al acabar cada vida.
+    const uint32_t sseed = m_seed ^ 0xEDD1E5u;
+    const double life = kEddyLifeMinS + kEddyLifeSpanS * (double)hashf(sseed, i, 0);
+    const double tau = time * m_timeScale + life * (double)hashf(sseed, i, 1);
+    const double gen = std::floor(tau / life), age = tau - gen * life;
+    const uint32_t gs = sseed ^ ((uint32_t)(int64_t)gen * 0x9E3779B9u + 0x632BE5ABu);
+    Eddy e;
+    // Repartidos por igual en AREA (sin φ uniforme), hasta ±75°.
+    const double lat = std::asin((2.0 * (double)hashf(gs, i, 2) - 1.0) * std::sin(75.0 * glm::pi<double>() / 180.0));
+    const double lon0 = 2.0 * glm::pi<double>() * (double)hashf(gs, i, 3);
+    // VIAJAN con el viento zonal de su latitud (el de la circulación general, ×0,8: un remolino va algo más despacio
+    // que el aire que lo lleva), hacia el este en los ponientes, hacia el oeste en los alisios.
+    const double alat = std::abs(lat), sl = std::sin(lat), s2 = std::sin(2.0 * lat);
+    const double zonal = -std::sin(6.0 * alat) * (6.0 + 4.0 * s2 * s2) * (1.0 - 0.5 * sl * sl * sl * sl);
+    const double lon = lon0 + 0.8 * zonal * (age - 0.5 * life) / (6371000.0 * std::max(std::cos(lat), 0.2));
+    const double cl = std::cos(lat);
+    e.center = glm::dvec3(cl * std::cos(lon), std::sin(lat), -cl * std::sin(lon));
+    e.radius = 0.12 + 0.18 * (double)hashf(gs, i, 4);
+    const bool low = hashf(gs, i, 5) < 0.5f;
+    const double str = (0.6 + 0.4 * (double)hashf(gs, i, 6)) *
+                       glm::smoothstep(0.0, 0.25, age / life) * glm::smoothstep(0.0, 0.25, 1.0 - age / life);
+    e.spin = (low ? 1.0 : -0.7) * (double)kEddyWindMS * str;
+    e.cosOut = std::cos(e.radius) - 1e-9;
+    return e;
+}
+
+int WeatherSystem::eddyCubeCell(const glm::dvec3& d) {
+    const glm::dvec3 a = glm::abs(d);
+    const int ax = (a.x >= a.y && a.x >= a.z) ? 0 : (a.y >= a.z ? 1 : 2);
+    const double m = a[ax] > 1e-12 ? a[ax] : 1e-12;
+    const int face = ax * 2 + (d[ax] < 0.0 ? 1 : 0);
+    const double u = d[(ax + 1) % 3] / m, v = d[(ax + 2) % 3] / m;
+    const int iu = glm::clamp((int)((u + 1.0) * 0.5 * kEddyCubeN), 0, kEddyCubeN - 1);
+    const int iv = glm::clamp((int)((v + 1.0) * 0.5 * kEddyCubeN), 0, kEddyCubeN - 1);
+    return (face * kEddyCubeN + iv) * kEddyCubeN + iu;
+}
+
 void WeatherSystem::refreshLive() {
     if (!m_configured) return;
+    for (int i = 0; i < kEddies; ++i) m_eddy[i] = liveEddy(i, m_time);
+    // Las listas del cubo: un remolino entra en una celda si su borde alcanza el CÍRCULO que la contiene (semidiagonal
+    // de la celda más grande del cubo de 16: < 0,1 rad). Si una celda se llenara, se marca para mirar todos.
+    for (int c = 0; c < 6 * kEddyCubeN * kEddyCubeN; ++c) {
+        const int face = c / (kEddyCubeN * kEddyCubeN), iv = (c / kEddyCubeN) % kEddyCubeN, iu = c % kEddyCubeN;
+        const int ax = face / 2;
+        glm::dvec3 dc(0.0);
+        dc[ax] = (face % 2) ? -1.0 : 1.0;
+        dc[(ax + 1) % 3] = ((iu + 0.5) / kEddyCubeN) * 2.0 - 1.0;
+        dc[(ax + 2) % 3] = ((iv + 0.5) / kEddyCubeN) * 2.0 - 1.0;
+        dc = glm::normalize(dc);
+        int n = 0;
+        for (int i = 0; i < kEddies && n <= kEddyCellMax; ++i) {
+            if (m_eddy[i].spin == 0.0) continue;
+            if (glm::dot(dc, m_eddy[i].center) < std::cos(std::min(m_eddy[i].radius + 0.1, glm::pi<double>()))) continue;
+            if (n < kEddyCellMax) m_eddyCell[c][n] = (uint8_t)i;
+            ++n;
+        }
+        m_eddyCellN[c] = (uint8_t)std::min(n, kEddyCellMax + 1);   // kEddyCellMax + 1 = desbordada: se miran todos
+    }
+    {
+        const double ph = 2.0 * glm::pi<double>() * m_time * m_timeScale / (12.0 * 86400.0) - (double)(m_seed % 628) * 0.01;
+        m_wobC = std::cos(ph); m_wobS = -std::sin(ph);
+    }
     for (int i = 0; i < kFronts; ++i) {
         m_live[0][i] = liveFront(i, m_time);
         m_live[1][i] = liveFront(i, m_time, +kCirrusLeadS);
@@ -354,7 +418,8 @@ void WeatherSystem::windAtMany(const glm::dvec3* dirs, int n, glm::dvec3* out) c
     // `cosOut`: por debajo de este coseno el punto está FUERA del frente seguro (con margen frente al redondeo de
     // `acos`, que es lo que decide de verdad): sin `acos` para los que no tocan, mismo resultado.
     // (Los frentes de ahora y sus `cosOut` ya están: se calculan al mover el reloj, `refreshLive`.)
-    const float gust = 0.75f + 0.5f * h01((uint32_t)(m_time * 0.35) * 2654435761u + m_seed);
+    // floor + int64: la hora de simulación puede ser NEGATIVA (convertir un double negativo a uint32 es UB).
+    const float gust = 0.75f + 0.5f * h01((uint32_t)(int64_t)std::floor(m_time * 0.35) * 2654435761u + m_seed);
     for (int k = 0; k < n; ++k) out[k] = windAtWith(dirs[k], m_live[0], m_cosOut, gust);
 }
 
@@ -379,7 +444,21 @@ glm::dvec3 WeatherSystem::windAtWith(const glm::dvec3& dir, const Front* fr, con
     //     (b) `2,6·lat` solo llega a 180° a los 69°, así que el poniente no existía: levante de ecuador
     //     a casi el polo. El viento medio del planeta salía 3,4 m/s (la Tierra, ~7) y el mar, liso.
     const double lat  = std::asin(glm::clamp(glm::dot(d, kNorth), -1.0, 1.0));
-    const double alat = std::abs(lat);
+    // LAS FRONTERAS ENTRE CÉLULAS ONDULAN (ondas planetarias, 14-11): la dorsal subtropical y la de 60° se desplazan
+    // ±8° con la longitud y derivan en unos 12 días. Clavadas en 30° exactos, allí el viento de fondo era cero SIEMPRE
+    // (la calma muerta de la costa de 31° N); así un punto fijo pasa días con alisios y días con poniente.
+    // sin(4·lon − φ) sin trigonometría: e^{i·lon} = (x − i·z)/r, a la cuarta, por e^{−iφ} (de `refreshLive`).
+    double wobble = 0.0;
+    {
+        const double r = std::sqrt(d.x * d.x + d.z * d.z);
+        if (r > 1e-9) {
+            const double c1 = d.x / r, s1 = -d.z / r;
+            const double c2 = c1 * c1 - s1 * s1, s2l = 2.0 * c1 * s1;
+            const double c4 = c2 * c2 - s2l * s2l, s4 = 2.0 * c2 * s2l;
+            wobble = (8.0 * glm::pi<double>() / 180.0) * (s4 * m_wobC + c4 * m_wobS);
+        }
+    }
+    const double alat = glm::clamp(std::abs(lat) + wobble * std::cos(lat), 0.0, 0.5 * glm::pi<double>());
     const double s6 = std::sin(6.0 * alat), s2 = std::sin(2.0 * lat), sl = std::sin(lat);
     const double polar = 1.0 - 0.5 * sl * sl * sl * sl;   // las células polares son más flojas
     const double zonal = -s6 * (6.0 + 4.0 * s2 * s2) * polar;                          // + = poniente
@@ -395,7 +474,8 @@ glm::dvec3 WeatherSystem::windAtWith(const glm::dvec3& dir, const Front* fr, con
         const glm::dvec3& c = f.center;
         const double cd = glm::clamp(glm::dot(d, c), -1.0, 1.0);
         if (cd < cosOut[i]) continue;
-        const double ang = std::acos(cd);
+        // El ángulo por la cuerda (como los remolinos): < 0,7 % del ángulo hasta 0,4 rad, el radio máximo de un frente.
+        const double ang = std::sqrt(std::max(0.0, 2.0 * (1.0 - cd)));
         if (ang >= f.radius) continue;
         const double t = 1.0 - ang / f.radius;
         const double wgt = f.strength * t * t * (3.0 - 2.0 * t);
@@ -418,6 +498,26 @@ glm::dvec3 WeatherSystem::windAtWith(const glm::dvec3& dir, const Front* fr, con
             const double hemi = glm::dot(c, kNorth) >= 0.0 ? 1.0 : -1.0;
             wind += (rot / rl) * (hemi * (double)kCycloneWindMS * f.strength * 4.0 * t * (1.0 - t));
         }
+    }
+
+    // (2b) LOS REMOLINOS SINÓPTICOS (ver `kEddies`): giro alrededor de su centro, nulo en el ojo y en el borde.
+    const int cell = eddyCubeCell(d);
+    const int nc = m_eddyCellN[cell];
+    const bool all = nc > kEddyCellMax;
+    for (int q = 0; q < (all ? kEddies : nc); ++q) {
+        const Eddy& e = m_eddy[all ? q : m_eddyCell[cell][q]];
+        if (e.spin == 0.0) continue;
+        const double cd = glm::dot(d, e.center);
+        if (cd < e.cosOut) continue;
+        // El ángulo por la CUERDA, √(2·(1 − cos)) = 2·sin(a/2): a menos de 0,4 % del ángulo hasta 0,3 rad (el radio
+        // máximo), sin `acos` (era casi todo el coste de los remolinos).
+        const double t = 1.0 - std::sqrt(std::max(0.0, 2.0 * (1.0 - cd))) / e.radius;
+        if (t <= 0.0) continue;
+        glm::dvec3 rot = glm::cross(e.center, d);
+        const double rl = glm::length(rot);
+        if (rl < 1e-9) continue;
+        const double hemi = glm::dot(e.center, kNorth) >= 0.0 ? 1.0 : -1.0;
+        wind += (rot / rl) * (hemi * e.spin * 4.0 * t * (1.0 - t));
     }
 
     // (3) Racha: variación lenta y determinista (nada de rand()). ±25 % sobre el vector.

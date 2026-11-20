@@ -60,7 +60,7 @@ public:
                   float x, float y, float) override {
         int n = std::max(1, std::min(64, inputs[0].asInt()));
         float size = std::max(inputs[1].asFloat(), 1e-3f);
-        int se = m_seed + inputs[2].asInt();
+        int se = (int)((uint32_t)m_seed + (uint32_t)inputs[2].asInt());  // suma con vuelta (sin UB)
         outputs[0] = Value::Float(eval(x, y, n, size, se));
     }
 
@@ -127,7 +127,7 @@ public:
                   float x, float y, float) override {
         float w = std::max(inputs[0].asFloat(), 1e-4f);
         int d = std::max(1, std::min(6, inputs[1].asInt()));
-        int se = m_seed + inputs[2].asInt();
+        int se = (int)((uint32_t)m_seed + (uint32_t)inputs[2].asInt());  // suma con vuelta (sin UB)
         outputs[0] = Value::Float(eval(x, y, w, d, se));
     }
 

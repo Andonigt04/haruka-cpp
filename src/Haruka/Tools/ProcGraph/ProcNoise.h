@@ -26,7 +26,7 @@ public:
                   float x, float y, float z) override {
         float s = inputs[0].asFloat();
         float sx = s == 0 ? 1.0f : s;
-        int se = m_seed + inputs[1].asInt();
+        int se = (int)((uint32_t)m_seed + (uint32_t)inputs[1].asInt());  // suma con vuelta (sin UB)
         outputs[0] = Value::Float(perlin(x / sx, y / sx, z / sx, se));
     }
 
@@ -103,7 +103,7 @@ public:
         int oct = std::max(1, inputs[1].asInt());
         float lac = inputs[2].asFloat();
         float gain = inputs[3].asFloat();
-        int se = m_seed + inputs[4].asInt();
+        int se = (int)((uint32_t)m_seed + (uint32_t)inputs[4].asInt());  // suma con vuelta (sin UB)
         float amp = 1.0f, freq = s, result = 0.0f, maxAmp = 0.0f;
         for (int i = 0; i < oct; i++) {
             float n = m_noiseFn(x * freq, y * freq, z * freq, se + i * 137);
@@ -149,7 +149,7 @@ public:
                   float x, float y, float z) override {
         float s = inputs[0].asFloat();
         if (s == 0) s = 1;
-        int se = m_seed + inputs[1].asInt();
+        int se = (int)((uint32_t)m_seed + (uint32_t)inputs[1].asInt());  // suma con vuelta (sin UB)
         outputs[0] = Value::Float(hashFloat((int)std::floor(x / s),
                                             (int)std::floor(y / s),
                                             (int)std::floor(z / s), se));
@@ -173,7 +173,7 @@ inline uint32_t hash32(uint32_t x) {
 }
 
 inline float WhiteNode::hashFloat(int ix, int iy, int iz, int seed) {
-    uint32_t h = hash32((uint32_t)(ix + 1024 * iy + 1024 * 1024 * iz + 1024 * 1024 * 8 * seed));
+    uint32_t h = hash32((uint32_t)ix + 1024u * (uint32_t)iy + 1024u * 1024u * (uint32_t)iz + 1024u * 1024u * 8u * (uint32_t)seed);
     return (float)((double)h / (double)UINT32_MAX);
 }
 
@@ -213,7 +213,7 @@ inline void VoronoiNode::evaluate(const Value* inputs, int, Value* outputs, int,
                                    float x, float y, float z) {
     float s = inputs[0].asFloat();
     if (s == 0) s = 1;
-    int se = m_seed + inputs[1].asInt();
+    int se = (int)((uint32_t)m_seed + (uint32_t)inputs[1].asInt());  // suma con vuelta (sin UB)
     x /= s; y /= s; z /= s;
     int ix = (int)std::floor(x);
     int iy = (int)std::floor(y);
@@ -270,7 +270,7 @@ public:
                   float x, float y, float z) override {
         float s = inputs[0].asFloat();
         if (s == 0) s = 1;
-        int se = m_seed + inputs[1].asInt();
+        int se = (int)((uint32_t)m_seed + (uint32_t)inputs[1].asInt());  // suma con vuelta (sin UB)
         if (se != 0) m_permSeed = se;
 
         float sx = x / s, sy = y / s, sz = z / s;

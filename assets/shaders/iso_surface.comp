@@ -22,7 +22,7 @@ layout(local_size_x = 128) in;
 layout(std140, binding = 0) uniform IsoParams {
     ivec4 uDims;     // nodos x, y, z · z periódico (1/0)
     vec4  uIso;      // x = lado de celda (m) · y = umbral · z = capacidad (vértices) · w = 1: lados x/z abiertos
-    vec4  uOrigin;   // xyz = posición del nodo (0,0,0) en el marco de salida
+    vec4  uOrigin;   // xyz = posición del nodo (0,0,0) en el marco de salida · w = índice del ATRIBUTO en el campo (−1 = ninguno)
 };
 layout(std140, binding = 1) uniform IsoPass { ivec4 uPass; };
 
@@ -48,6 +48,12 @@ float field(int i, int j, int k) {
     if (uIso.w > 0.5) { i = clamp(i, 0, uDims.x - 1); if (!periodic()) k = clamp(k, 0, uDims.z - 1); }
     if (i < 0 || j < 0 || k < 0 || i >= uDims.x || j >= uDims.y || k >= uDims.z) return 0.0;
     return uField[(k * uDims.y + j) * uDims.x + i];
+}
+/// El atributo escalar opcional (`uOrigin.w`): misma rejilla y mismos bordes que `field`, otro trozo del buffer.
+float attrAt(int i, int j, int k) {
+    if (periodic()) k = ((k % uDims.z) + uDims.z) % uDims.z;
+    i = clamp(i, 0, uDims.x - 1); j = clamp(j, 0, uDims.y - 1); if (!periodic()) k = clamp(k, 0, uDims.z - 1);
+    return uField[int(uOrigin.w) + (k * uDims.y + j) * uDims.x + i];
 }
 int cellIndex(int i, int j, int k) {
     if (periodic()) k = ((k % cellsZ()) + cellsZ()) % cellsZ();
@@ -100,7 +106,13 @@ void main() {
         g.z = mix(mix(v[4] - v[0], v[5] - v[1], f.x), mix(v[6] - v[2], v[7] - v[3], f.x), f.y);
         const float gl = length(g);
         o.p = vec4(uOrigin.xyz + (vec3(i, j, k) + local) * h, 1.0);
-        o.n = vec4(gl > 1e-12 ? -g / gl : vec3(0.0, 1.0, 0.0), 0.0);
+        float attr = 0.0;   // el atributo, trilineal en el vértice
+        if (uOrigin.w >= 0.0) {
+            float a[8];
+            for (int c = 0; c < 8; ++c) a[c] = attrAt(i + (c & 1), j + ((c >> 1) & 1), k + (c >> 2));
+            attr = mix(mix(mix(a[0], a[1], f.x), mix(a[2], a[3], f.x), f.y), mix(mix(a[4], a[5], f.x), mix(a[6], a[7], f.x), f.y), f.z);
+        }
+        o.n = vec4(gl > 1e-12 ? -g / gl : vec3(0.0, 1.0, 0.0), attr);
         uCell[id] = o;
         return;
     }

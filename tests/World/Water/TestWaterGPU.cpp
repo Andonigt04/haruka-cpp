@@ -51,727 +51,20 @@
 // Se sube a la GPU el MISMO banco de trenes que usa la CPU (`oceanDefaultState`), asi que cualquier
 // diferencia es de la formula y no de los datos.
 
-/// Gemelo del bloque `OceanParams` de lib/ocean_params.glsl (binding 29).
-// ⚠️ GEMELO A MANO DEL BLOQUE `OceanParams`, Y EL TAMAÑO VA POR `OCEAN_WAVES`, NO POR UN LITERAL.
-// Estaba como `float wave[4][4]`. Al subir el espectro a 8 trenes, rellenarlo escribia 16 floats MAS
-// ALLA del struct: **volcado de nucleo**, el banco entero muerto. Y el sintoma previo, con el bucle
-// aun en 4, fue el contrario y mas silencioso — el agua no dibujaba un pixel porque los trenes
-// vacios daban `k = 2π/0`. Un gemelo a mano con una constante escrita rompe en las dos direcciones.
-struct OceanParamsUBO { float wave[Haruka::World::Water::OCEAN_WAVES][4]; float misc[4];
-                        float phase[2][4]; float anchor[4]; float swell[2][4]; };
-static_assert(sizeof(OceanParamsUBO) == (Haruka::World::Water::OCEAN_WAVES + 6) * 16,
-              "OceanParams del banco descuadrado del bloque GLSL (8 trenes + misc + 2 fases + ancla + 2 swell)");
+/// Gemelo del bloque `OceanParams` de lib/ocean_params.glsl (binding 29): desde el 14-11 solo `misc` (la cota de la
+/// lámina, "hay estado" y el reloj); los trenes se fueron con el Gerstner.
+struct OceanParamsUBO { float misc[4]; };
+static_assert(sizeof(OceanParamsUBO) == 16, "OceanParams del banco descuadrado del bloque GLSL");
 
-/// `anchorRelEye`: el ancla del mar relativa al ojo (0 = el marco plano de las sondas). `clockS`:
-/// el reloj del oleaje (0 = lo pone cada sonda).
-static BufferHandle makeOceanStateUBO(const Haruka::World::Water::OceanState& st,
-                                      const glm::vec3& anchorRelEye = glm::vec3(0.0f), float clockS = 0.0f)
+static BufferHandle makeOceanStateUBO(const Haruka::World::Water::OceanState& st, float clockS = 0.0f)
 {
     OceanParamsUBO u{};
-    // ⚠️ AQUI HABIA UN `4` ESCRITO A MANO Y COSTO EL PASE DE AGUA ENTERO. Al subir el espectro de 4 a
-    // 8 trenes, los cuatro ultimos se quedaban a CERO en el UBO: `lambda = 0` da `k = 2π/0 = inf`, el
-    // vertice sale NaN y **no se dibuja un solo pixel de agua**. El sintoma no fue "el mar se ve
-    // raro", fue "el mar no existe", y en UN backend de los dos. El bucle va con `OCEAN_WAVES`.
-    for (int i = 0; i < Haruka::World::Water::OCEAN_WAVES; ++i)
-        for (int c = 0; c < 4; ++c) u.wave[i][c] = st.wave[i][c];
-    for (int i = 0; i < Haruka::World::Water::OCEAN_WAVES; ++i) u.swell[i / 4][i % 4] = st.swell[i];
     u.misc[0] = st.seaLevelM;
-    u.misc[1] = 1.0f;              // "el bloque trae datos validos": sin esto el shader usaria su
-                                   // tabla de respaldo y el careo no probaria nada del estado subido.
-    // ⚠️ Y LOS OTROS DOS CAMPOS, QUE SE QUEDABAN EN CERO. `misc.w` es la ESCALA DE ESPUMA
-    // (`harukaFoamScale`), asi que un cero ahi apaga la espuma de la GPU ENTERA: el careo de espuma
-    // salia GPU 0,0000 contra CPU 1,0000 a 0,50 m de fondo — el unico fallo que quedaba en Vulkan, y
-    // no era del motor sino de este ayudante, que no copiaba el `misc` que sube `setOceanState`.
-    // `misc.z` es el reloj del oleaje; aqui va a 0 A PROPOSITO (cada sonda pasa su propio tiempo y
-    // el banco tiene que ser determinista), pero se deja escrito para que se vea que es una eleccion.
-    u.misc[2] = clockS;                                  // reloj: lo pone cada sonda
-    u.misc[3] = Haruka::World::Water::oceanFoamScale();        // gemelo de `TerrestrialPlanet::setOceanState`
-    // Desfases del estado (0 salvo que la sonda los ponga) y el ANCLA (por defecto en el origen: las
-    // sondas del banco ya pasan posiciones "relativas" en marco plano, asi que el careo mide la
-    // misma formula que antes). El viento conocido, como lo sube `setOceanState`.
-    for (int i = 0; i < Haruka::World::Water::OCEAN_WAVES; ++i) u.phase[i / 4][i % 4] = st.phase[i];
-    u.anchor[0] = anchorRelEye.x; u.anchor[1] = anchorRelEye.y; u.anchor[2] = anchorRelEye.z;
-    u.anchor[3] = st.windMS;
+    u.misc[1] = 1.0f;     // "el bloque trae datos validos"
+    u.misc[2] = clockS;   // gemelo de `TerrestrialPlanet::setOceanState`
     return g_dev->createBuffer(BufferUsage::Uniform, sizeof(u), &u, BufferMemory::Dynamic);
 }
 
-/**
- * @brief EL PLIEGUE, EN LA GPU: la componente HORIZONTAL careada, y la malla medida con SU aritmetica.
- *
- * ⚠️ EL CAREO DE LA OLA MIRABA LA ALTURA Y LA ESPUMA, Y EL VUELCO NO VIVE EN NINGUNA DE LAS DOS. Lo
- * que vuelca una cresta es el vaiven HORIZONTAL (`harukaHorizAmp` por el refuerzo direccional de
- * rompiente), y ese termino no pasaba por ninguna comparacion CPU<->GPU: las dos implementaciones
- * podian divergir justo en lo que decide si una ola rompe, y el banco daba verde. Es el mismo hueco
- * que tenia la espuma antes de `oceanFoam`.
- *
- * Y hay una segunda mitad que solo se puede hacer aqui: `ocean_mesh_stretch` mide el avance entre
- * vertices vecinos con la aritmetica de la CPU. **Lo que dibuja es la GPU.** Si el fp64 degradado, un
- * `fma` distinto o un builtin con otro redondeo movieran el termino horizontal, la malla se
- * invertiria en sitios distintos de los que la CPU predice — y la CPU seguiria diciendo que todo
- * bien. Aqui el conteo de celdas del reves se hace sobre los valores que ha devuelto la GPU.
- */
-void testOceanFoldParity()
-{
-    BEGIN("mar: el PLIEGUE de la GPU == el de la CPU (la horizontal, no la altura)");
-
-    const std::string base = Haruka::Renderer::Shader::baseDir();
-    const std::string vs = base + "shaders/tests/rhitest_fullscreen.vert";
-    const std::string fs = base + "shaders/tests/rhitest_waveprobe.frag";
-
-    // Mismo tamano y mismo motivo que `testOceanWaveParity`: el viewport de GL es estado GLOBAL.
-    const int W = 256, H = 256;
-    // ⚠️ CERCA DEL ORIGEN. Esto acaba en una diferencia finita entre pixeles vecinos, y a radio
-    // planetario 1 ulp de float32 son ~0,5 m: la resta saldria cuantizada y el pliegue medido seria
-    // el del redondeo. La misma piedra que tumbo la primera version de `ocean_mesh_stretch`.
-    const glm::vec3 up(0.0f, 1.0f, 0.0f);
-    const glm::vec3 origin(1000.0f, 0.0f, -500.0f);
-    // ⚠️ EL PASO ES LA CELDA DE LA MALLA DEL AGUA, no un numero cualquiera: lo que se mide es si dos
-    // vertices VECINOS se cruzan, asi que la separacion tiene que ser la que el pase de agua usa.
-    const float     q = 0.6f;                       // texel x zancada del nodo, a los pies
-    // ⚠️ EL PASO VA A LO LARGO DE `t1`, EL MISMO EJE SOBRE EL QUE SE PROYECTA EL DESPLAZAMIENTO. Mi
-    // primera version avanzaba en X del mundo mientras medía la componente sobre `t1`, y con este
-    // `up` esos dos ejes son PERPENDICULARES: estaba midiendo un termino CRUZADO
-    // (`d(disp·t1)/dt2`), que no es el que pliega. Salian 0 celdas invertidas de 261 120 mientras la
-    // CPU encontraba 87 de 48 000 — y el numero parecia una buena noticia.
-    const float     t0 = 12.75f;
-    const float     depth0 = 1.0f, depthStep = 0.05f;   // 1,0 .. 13,75 m: la barra donde vuelca
-
-    // El marco tangente, EL MISMO que construyen `harukaGerstner` y `oceanDisplacement`.
-    const glm::vec3 t1 = glm::normalize(std::abs(up.y) < 0.99f ? glm::cross(up, glm::vec3(0,1,0))
-                                                               : glm::cross(up, glm::vec3(1,0,0)));
-    const glm::vec3 t2 = glm::cross(up, t1);
-    const glm::vec3 stepX = t1 * q;                 // columnas: a lo largo de t1
-    const glm::vec3 stepY = t2 * (q * 0.37f);       // filas: otra franja de mar, no la misma linea
-    // ⚠️ CON PENDIENTE DEL FONDO. Sin ella no hay refraccion, y sin refraccion la cresta NO vuelca —
-    // el barrido daba 0 celdas plegadas y el careo comparaba 0 contra 0. Es la misma direccion que
-    // usa `ocean_mesh_stretch` en CPU: hacia donde el fondo SUBE, o sea hacia la orilla.
-    const glm::vec3 slope = t1;
-
-    struct ProbeUBO { float origin[4], stepX[4], stepY[4], up[4], depth[4]; } pu{};
-    pu.origin[0]=origin.x; pu.origin[1]=origin.y; pu.origin[2]=origin.z; pu.origin[3]=t0;
-    pu.stepX[0]=stepX.x;   pu.stepX[1]=stepX.y;   pu.stepX[2]=stepX.z;   pu.stepX[3]=slope.x;
-    pu.stepY[0]=stepY.x;   pu.stepY[1]=stepY.y;   pu.stepY[2]=stepY.z;   pu.stepY[3]=slope.y;
-    pu.up[0]=up.x;         pu.up[1]=up.y;         pu.up[2]=up.z;         pu.up[3]=slope.z;
-    pu.depth[0]=depth0;    pu.depth[1]=depthStep; pu.depth[2]=(float)H;
-
-    PipelineDesc pd;
-    pd.vertexPath = vs.c_str(); pd.fragmentPath = fs.c_str();
-    pd.depth.test = false; pd.depth.write = false; pd.blend.enable = false;
-    PipelineHandle pipe = g_dev->createPipeline(pd);
-    const Haruka::World::Water::OceanState st = Haruka::World::Water::oceanDefaultState();
-    BufferHandle ocean = makeOceanStateUBO(st);
-    BufferHandle ub = g_dev->createBuffer(BufferUsage::Uniform, sizeof(pu), &pu, BufferMemory::Dynamic);
-    CHECK(valid(pipe) && valid(ub) && valid(ocean), "pipeline y UBOs de la sonda creados");
-    if (!valid(pipe)) return;
-
-    const bool isVk = (g_dev->backend() == Backend::Vulkan);
-    std::vector<uint8_t> px((size_t)W * H * 4, 0xAA);
-    auto disparar = [&](int modo) {
-        pu.depth[3] = (float)modo;
-        g_dev->updateBuffer(ub, 0, sizeof(pu), &pu);
-        if (Context* c = g_dev->beginFrame()) {
-            ClearValues cv;
-            cv.clearColor = true; cv.color[0]=cv.color[1]=cv.color[2]=0.0f; cv.color[3]=1.0f;
-            cv.clearDepth = true; cv.depth = 0.0f;
-            c->beginRenderPass({}, cv);
-            c->setViewport(0, 0, W, H);
-            c->bindPipeline(pipe);
-            c->bindUniformBuffer(0, ub);
-            c->bindUniformBuffer(29, ocean);
-            c->draw(3);
-            c->endRenderPass();
-            if (!isVk) g_dev->readPixels(0, 0, W, H, Format::RGBA8, px.data());
-            g_dev->endFrame();
-            pumpWindowEvents();
-            if (isVk)  g_dev->readPixels(0, 0, W, H, Format::RGBA8, px.data());
-        }
-    };
-    // 24 bits sobre ±16 m: 1,9 µm de cuantizacion. El mismo desempaquetado del shader, al reves.
-    auto decodeX = [&](int x, int y) {
-        const size_t k = ((size_t)y * W + x) * 4;
-        const float t = (float)(px[k] * 65536u + px[k+1] * 256u + px[k+2]) / 16777215.0f;
-        return (t * 2.0f - 1.0f) * 16.0f;
-    };
-
-    // ── 1) LA HORIZONTAL, CAREADA ───────────────────────────────────────────────────────────────
-    double peor = 0.0, suma = 0.0; int n = 0, peorY = 0;
-    float peorGpu = 0.0f, peorCpu = 0.0f;
-    std::vector<float> gpuX((size_t)W * H, 0.0f);      // guardada para la fase 2
-    for (int modo = 1; modo <= 2; ++modo) {
-        disparar(modo);
-        const glm::vec3 eje = (modo == 1) ? t1 : t2;
-        for (int y = 0; y < H; ++y)
-            for (int x = 0; x < W; ++x) {
-                const glm::vec3 wp = origin + stepX * (float)x + stepY * (float)y;
-                const float depth  = depth0 + depthStep * (float)y;
-                const glm::vec3 d  = Haruka::World::Water::oceanDisplacement(wp, up, t0, depth, 1.0f, st,
-                                                                   Haruka::World::Water::WATER_FETCH_UNLIMITED,
-                                                                   slope);
-                const float cpu = glm::dot(d, eje);
-                const float gpu = decodeX(x, y);
-                if (modo == 1) gpuX[(size_t)y * W + x] = gpu;
-                const double e = std::abs((double)gpu - (double)cpu);
-                suma += e; ++n;
-                if (e > peor) { peor = e; peorY = y; peorGpu = gpu; peorCpu = cpu; }
-            }
-    }
-    std::printf("    %d muestras (dos tangentes) · profundidad de %.2f a %.2f m\n",
-                n, depth0, depth0 + depthStep * (H - 1));
-    std::printf("    vaiven HORIZONTAL, GPU vs CPU: media %.6f m · peor %.6f m\n",
-                n ? suma / n : 0.0, peor);
-    std::printf("      peor a %.2f m de fondo: GPU %+.4f m · CPU %+.4f m\n",
-                depth0 + depthStep * peorY, peorGpu, peorCpu);
-    // La cuantizacion del canal son 1,9 µm; el resto es `sin`/`tanh` de dos implementaciones. Un
-    // milimetro es holgado para eso y estrecho para una divergencia de formula (el termino del
-    // vuelco vale METROS).
-    CHECK(peor < 1e-3, "el vaiven horizontal dibujado y el simulado son el mismo (< 1 mm)");
-
-    // ── 2) EL PLIEGUE, CONTADO CON LOS VALORES DE LA GPU ────────────────────────────────────────
-    //
-    // `avance = q + (dispX[x+1] − dispX[x])`, normalizado por `q`. <= 0 = los dos vertices se han
-    // cruzado: la celda esta del reves. Es la misma cuenta de `ocean_mesh_stretch`, con la diferencia
-    // que da sentido a este test — los numeros los ha producido la GPU.
-    //
-    // ⚠️ VARIOS INSTANTES, NO UNO. El pliegue es el 0,18 % de las celdas y depende de la FASE: con un
-    // solo `t` el barrido daba 0 celdas plegadas en los dos lados y la guarda "atraviesa la zona que
-    // pliega" fallaba — no porque el motor no plegara, sino porque la foto caia entre dos crestas.
-    int invGpu = 0, invCpu = 0, tot = 0;
-    double minGpu = 1e9, maxGpu = -1e9;
-    const float tiempos[] = { t0, 31.4f, 57.9f, 88.2f };
-    for (float tt : tiempos) {
-    pu.origin[3] = tt;
-    disparar(1);
-    for (int y = 0; y < H; ++y)
-        for (int x = 0; x + 1 < W; ++x) {
-            gpuX[(size_t)y * W + x] = decodeX(x, y);
-            gpuX[(size_t)y * W + x + 1] = decodeX(x + 1, y);
-            const float depth = depth0 + depthStep * (float)y;
-            const double avG = 1.0 + ((double)gpuX[(size_t)y * W + x + 1]
-                                    - (double)gpuX[(size_t)y * W + x]) / (double)q;
-            const glm::vec3 a = origin + stepX * (float)x       + stepY * (float)y;
-            const glm::vec3 b = origin + stepX * (float)(x + 1) + stepY * (float)y;
-            const double avC = 1.0 + ((double)glm::dot(Haruka::World::Water::oceanDisplacement(b, up, tt, depth, 1.0f, st, Haruka::World::Water::WATER_FETCH_UNLIMITED, slope), t1)
-                                    - (double)glm::dot(Haruka::World::Water::oceanDisplacement(a, up, tt, depth, 1.0f, st, Haruka::World::Water::WATER_FETCH_UNLIMITED, slope), t1)) / (double)q;
-            if (avG <= 0.0) ++invGpu;
-            if (avC <= 0.0) ++invCpu;
-            minGpu = std::min(minGpu, avG); maxGpu = std::max(maxGpu, avG);
-            ++tot;
-        }
-    }
-    pu.origin[3] = t0;
-    std::printf("    celdas del reves segun la GPU: %d de %d · segun la CPU: %d · "
-                "avance %.3f .. %.3f\n", invGpu, tot, invCpu, minGpu, maxGpu);
-    // ⚠️ NO SE EXIGE CERO: el vuelco es deliberado (ver `ocean_mesh_stretch`). Lo que se exige es que
-    // las DOS implementaciones plieguen LO MISMO. Si la GPU plegara donde la CPU no, la fisica y el
-    // render dejarian de describir la misma ola justo en la rompiente.
-    CHECK(invCpu > 0, "el barrido ATRAVIESA la zona que pliega (si no, se compararia 0 contra 0)");
-    CHECK(std::abs(invGpu - invCpu) <= tot / 1000,
-          "la GPU y la CPU pliegan las MISMAS celdas (±0,1 %)");
-
-    // CONTRAPRUEBA: con el tren dominante un 50 % mas alto la horizontal cambia de verdad. Sin esto,
-    // "coinciden" podria significar que el careo no mide nada.
-    {
-        Haruka::World::Water::OceanState alt = st;
-        alt.wave[0][1] *= 1.5f;
-        double peorAlt = 0.0;
-        for (int y = 0; y < H; y += 4)
-            for (int x = 0; x < W; x += 4) {
-                const glm::vec3 wp = origin + stepX * (float)x + stepY * (float)y;
-                const float depth  = depth0 + depthStep * (float)y;
-                const float cpuAlt = glm::dot(Haruka::World::Water::oceanDisplacement(wp, up, t0, depth, 1.0f, alt,
-                                                                               Haruka::World::Water::WATER_FETCH_UNLIMITED,
-                                                                               slope), t1);
-                peorAlt = std::max(peorAlt, std::abs((double)gpuX[(size_t)y * W + x] - (double)cpuAlt));
-            }
-        std::printf("    CONTRAPRUEBA: con el tren dominante un 50%% mas alto, la peor diferencia "
-                    "sube a %.4f m\n", peorAlt);
-        CHECK(peorAlt > 0.05, "el careo de la horizontal DETECTA un cambio del estado de mar");
-    }
-
-    g_dev->destroy(pipe); g_dev->destroy(ub); g_dev->destroy(ocean);
-}
-
-void testOceanWaveParity()
-{
-    BEGIN("mar: la ola de la GPU == la ola de la CPU (gemelas)");
-
-    const std::string base = Haruka::Renderer::Shader::baseDir();
-    const std::string vs = base + "shaders/tests/rhitest_fullscreen.vert";
-    const std::string fs = base + "shaders/tests/rhitest_waveprobe.frag";
-
-    // Barrido determinista: cada pixel es una muestra. La profundidad recorre de 0,5 m a ~12 m, o
-    // sea toda la franja de rompiente, que es donde el modelo hace mas cosas y donde estaba el bug
-    // del tope por tren. Con solo mar abierto el careo pasaria sin tocar nada de eso.
-    // ⚠️ EL TAMANO ES EL DE LA VENTANA DEL BANCO (256x256) A PROPOSITO. En OpenGL el viewport es
-    // estado GLOBAL: un test que lo deja en 128x128 hace que TODOS los siguientes dibujen en una
-    // esquina mientras leen la ventana entera. Costo 6 fallos en tests que no tienen nada que ver
-    // (cielo, descarte de caras, costuras, luz de props) y solo en GL — en Vulkan el viewport es
-    // estado dinamico del pase y se refija solo, asi que la tanda de Vulkan salia limpia y la de GL
-    // no. Si algun dia hace falta otro tamano, hay que restaurarlo antes de endRenderPass.
-    const int W = 256, H = 256;
-    const glm::vec3 up(0.0f, 1.0f, 0.0f);
-    const glm::vec3 origin(1000.0f, 0.0f, -500.0f);
-    const glm::vec3 stepX(0.7f, 0.0f, 0.11f);
-    const glm::vec3 stepY(0.13f, 0.0f, 0.9f);
-    const float     t0 = 12.75f;
-    const float     depth0 = 0.5f, depthStep = 0.09f;
-
-    struct ProbeUBO {
-        float origin[4], stepX[4], stepY[4], up[4], depth[4];
-    } pu{};
-    pu.origin[0]=origin.x; pu.origin[1]=origin.y; pu.origin[2]=origin.z; pu.origin[3]=t0;
-    pu.stepX[0]=stepX.x;   pu.stepX[1]=stepX.y;   pu.stepX[2]=stepX.z;
-    pu.stepY[0]=stepY.x;   pu.stepY[1]=stepY.y;   pu.stepY[2]=stepY.z;
-    pu.up[0]=up.x;         pu.up[1]=up.y;         pu.up[2]=up.z;
-    pu.depth[0]=depth0;    pu.depth[1]=depthStep; pu.depth[2]=(float)H;
-
-    PipelineDesc pd;
-    pd.vertexPath   = vs.c_str();
-    pd.fragmentPath = fs.c_str();
-    pd.depth.test = false; pd.depth.write = false;
-    pd.blend.enable = false;
-    pd.cull = CullMode::None;
-
-    PipelineHandle pipe = g_dev->createPipeline(pd);
-    BufferHandle   ub   = g_dev->createBuffer(BufferUsage::Uniform, sizeof(pu), &pu, BufferMemory::Dynamic);
-    const Haruka::World::Water::OceanState st = Haruka::World::Water::oceanDefaultState();
-    BufferHandle   ocean = makeOceanStateUBO(st);
-    CHECK(valid(pipe) && valid(ub) && valid(ocean), "pipeline y UBOs de la sonda creados");
-    if (!valid(pipe)) return;
-
-    std::vector<uint8_t> px((size_t)W * H * 4, 0xAA);
-    const bool isVk = (g_dev->backend() == Backend::Vulkan);
-    if (Context* c = g_dev->beginFrame()) {
-        ClearValues cv;
-        cv.clearColor = true; cv.color[0]=cv.color[1]=cv.color[2]=0.0f; cv.color[3]=1.0f;
-        cv.clearDepth = true; cv.depth = 0.0f;
-        c->beginRenderPass({}, cv);
-        c->setViewport(0, 0, W, H);
-        c->bindPipeline(pipe);
-        c->bindUniformBuffer(0, ub);
-        c->bindUniformBuffer(29, ocean);
-        c->draw(3);
-        c->endRenderPass();
-        if (!isVk) g_dev->readPixels(0, 0, W, H, Format::RGBA8, px.data());
-        g_dev->endFrame();
-        pumpWindowEvents();
-        if (isVk)  g_dev->readPixels(0, 0, W, H, Format::RGBA8, px.data());
-    }
-
-    // ⚠️ Si el readback no escribe, el buffer sigue en 0xAA y decodificarlo daria una altura
-    // constante que casaria mal con TODO — y el test acusaria al shader de un fallo del instrumento.
-    bool wrote = false;
-    for (size_t k = 0; k < px.size(); k += 4) if (px[k] != 0xAA || px[k+1] != 0xAA) { wrote = true; break; }
-    CHECK(wrote, "el readback escribio (si no, el careo no significaria nada)");
-    if (!wrote) { std::printf("    SIN LECTURA: no se puede carear\n"); return; }
-
-    const float kRange = 4.0f;   // el mismo que codifica el shader
-    auto decode = [&](int x, int y) {
-        const size_t k = ((size_t)y * W + x) * 4;
-        const float scaled = px[k] * 65536.0f + px[k+1] * 256.0f + px[k+2];
-        return (scaled / 16777215.0f) * 2.0f * kRange - kRange;
-    };
-
-    // La espuma viaja en el ALFA con 8 bits (ver `rhitest_waveprobe.frag`).
-    auto decodeFoam = [&](int x, int y) {
-        return px[((size_t)y * W + x) * 4 + 3] / 255.0f;
-    };
-
-    double worst = 0.0, sum = 0.0; int n = 0, worstX = 0, worstY = 0;
-    float worstGpu = 0.0f, worstCpu = 0.0f;
-    double foamWorst = 0.0; int foamWorstY = 0; float foamGpu = 0.0f, foamCpu = 0.0f;
-    int foamWet = 0;                              // muestras con espuma apreciable, para que no pase
-                                                  // por verde un careo de 0 contra 0
-    for (int y = 0; y < H; ++y)
-        for (int x = 0; x < W; ++x) {
-            const glm::vec3 wp = origin + stepX * (float)x + stepY * (float)y;
-            const float depth  = depth0 + depthStep * (float)y;
-            const float hCpu = Haruka::World::Water::oceanWaveHeight(wp, up, t0, depth, 1.0f, st);
-            const float hGpu = decode(x, y);
-            const double d = std::abs((double)hGpu - (double)hCpu);
-            sum += d; ++n;
-            if (d > worst) { worst = d; worstX = x; worstY = y; worstGpu = hGpu; worstCpu = hCpu; }
-
-            // ⚠️ LA ESPUMA, que hasta ahora no se careaba con nada. Mismo punto, mismo tiempo.
-            const float fCpu = Haruka::World::Water::oceanFoam(wp, up, t0, depth, 1.0f, st);
-            const float fGpu = decodeFoam(x, y);
-            if (fCpu > 0.01f) ++foamWet;
-            const double df = std::abs((double)fGpu - (double)fCpu);
-            if (df > foamWorst) { foamWorst = df; foamWorstY = y; foamGpu = fGpu; foamCpu = fCpu; }
-        }
-
-    const double mean = n ? sum / n : 0.0;
-    std::printf("    %d muestras · profundidad de %.2f a %.2f m (la franja de rompiente entera)\n",
-                n, depth0, depth0 + depthStep * (H - 1));
-    std::printf("    diferencia GPU vs CPU: media %.6f m · peor %.6f m\n", mean, worst);
-    std::printf("      peor punto (%d,%d) a %.2f m de fondo: GPU %+.4f m · CPU %+.4f m\n",
-                worstX, worstY, depth0 + depthStep * worstY, worstGpu, worstCpu);
-
-    // El suelo de ruido no es cero: la altura viaja codificada en 24 bits sobre un rango de +-4 m,
-    // o sea ~0,5 micras de cuantizacion, y las dos partes usan float de 32 bits con `sin` de
-    // implementaciones distintas. Un milimetro es holgado para eso y estrecho para una divergencia
-    // real de formula (el bug del tope por tren daba METROS).
-    CHECK(worst < 1e-3, "la ola dibujada y la ola simulada son la misma (< 1 mm)");
-
-    // ── LA ESPUMA ────────────────────────────────────────────────────────────────────────────────
-    // Era la unica magnitud de la ola sin gemelo en CPU, y por tanto sin careo posible. Ahora
-    // `oceanFoam` existe y se compara en el mismo barrido.
-    std::printf("    espuma: %d de %d muestras con espuma apreciable (>0,01)\n", foamWet, n);
-    std::printf("      diferencia GPU vs CPU: peor %.6f (fila %d, %.2f m de fondo): GPU %.4f · CPU %.4f\n",
-                foamWorst, foamWorstY, depth0 + depthStep * foamWorstY, foamGpu, foamCpu);
-    // ⚠️ SIN ESTA GUARDIA EL CAREO DE ESPUMA SERIA UNA TAUTOLOGIA: si el barrido cayera entero en agua
-    // sin espuma, comparar 0 contra 0 daria "paridad perfecta" sin haber probado una sola rama.
-    CHECK(foamWet > n / 100, "el barrido ATRAVIESA espuma (si no, el careo no probaria nada)");
-    // La tolerancia es la cuantizacion del canal: 1/255 = 0,0039. Se deja el doble por el redondeo de
-    // los dos lados. Una divergencia de FORMULA (un umbral movido en un solo lado) daria decimas.
-    CHECK(foamWorst < 2.0 / 255.0, "la espuma dibujada y la espuma simulada son la misma (< 2/255)");
-
-    // CONTRAPRUEBA: con el estado CAMBIADO la diferencia tiene que dispararse. Sin esto, un careo que
-    // comparase cualquier cosa consigo misma daria 0 y pasaria igual.
-    Haruka::World::Water::OceanState alt = st;
-    alt.wave[0][1] *= 1.5f;                       // el tren dominante, un 50% mas alto
-    double worstAlt = 0.0, foamAlt = 0.0;
-    for (int y = 0; y < H; y += 4)
-        for (int x = 0; x < W; x += 4) {
-            const glm::vec3 wp = origin + stepX * (float)x + stepY * (float)y;
-            const float depth  = depth0 + depthStep * (float)y;
-            const float hAlt = Haruka::World::Water::oceanWaveHeight(wp, up, t0, depth, 1.0f, alt);
-            worstAlt = std::max(worstAlt, std::abs((double)decode(x, y) - (double)hAlt));
-            const float fAlt = Haruka::World::Water::oceanFoam(wp, up, t0, depth, 1.0f, alt);
-            foamAlt = std::max(foamAlt, std::abs((double)decodeFoam(x, y) - (double)fAlt));
-        }
-    std::printf("    CONTRAPRUEBA: con el tren dominante un 50%% mas alto, la peor diferencia sube a %.4f m\n",
-                worstAlt);
-    std::printf("      y la de espuma a %.4f\n", foamAlt);
-    CHECK(worstAlt > 0.05, "el careo detecta un cambio del estado (no compara algo consigo mismo)");
-    // La misma contraprueba para la espuma: si `oceanFoam` ignorase el estado (devolviendo, por
-    // ejemplo, solo la rama de orilla por profundidad) esto seguiria en cero y el careo de arriba
-    // pasaria sin probar que la espuma depende de la OLA.
-    CHECK(foamAlt > 0.05, "el careo de espuma detecta un cambio del estado");
-
-    g_dev->destroy(pipe); g_dev->destroy(ub); g_dev->destroy(ocean);
-}
-
-void testWaterShapes()
-{
-    BEGIN("mar: la ola sobre un anillo y sobre un cubo (no hace falta planeta)");
-
-    const std::string base = Haruka::Renderer::Shader::baseDir();
-    const std::string vs = base + "shaders/tests/rhitest_watershape.vert";
-    const std::string fs = base + "shaders/tests/rhitest_watershape.frag";
-
-    struct V { float px, py, pz, nx, ny, nz; };
-
-    // --- ANILLO CILINDRICO (un TORO): la normal barre TODAS las direcciones — hacia fuera, hacia
-    //     dentro, arriba y abajo — asi que es la prueba dura de que el marco tangente se reconstruye
-    //     bien en cualquier orientacion.
-    //
-    // ⚠️ La primera version era una BANDA cilindrica abierta y no valia: con `cull = None` se veia el
-    // interior por las bocas y la silueta no se leia como un anillo. Un toro es cerrado y solo tiene
-    // una lectura posible, que es lo que un test visual necesita.
-    std::vector<V> ringV; std::vector<uint32_t> ringI;
-    {
-        const int major = 160, minor = 40;      // vueltas larga y corta
-        const float R = 0.52f, r = 0.155f;      // radios mayor y menor
-        for (int i = 0; i <= major; ++i) {
-            const float a = 6.2831853f * (float)i / (float)major;
-            const float ca = std::cos(a), sa = std::sin(a);
-            for (int j = 0; j <= minor; ++j) {
-                const float b = 6.2831853f * (float)j / (float)minor;
-                const float cb = std::cos(b), sb = std::sin(b);
-                // Normal del toro: radial respecto a la CIRCUNFERENCIA GUIA, no al centro.
-                const glm::vec3 n(ca * cb, sb, sa * cb);
-                const glm::vec3 p(ca * (R + r * cb), r * sb, sa * (R + r * cb));
-                ringV.push_back({ p.x, p.y, p.z, n.x, n.y, n.z });
-            }
-        }
-        const int stride = minor + 1;
-        for (int i = 0; i < major; ++i)
-            for (int j = 0; j < minor; ++j) {
-                const uint32_t a = (uint32_t)(i * stride + j);
-                for (uint32_t e : { 0u, 1u, (uint32_t)stride,
-                                    1u, (uint32_t)(stride + 1), (uint32_t)stride })
-                    ringI.push_back(a + e);
-            }
-    }
-
-    // --- CUBO: `up` es la normal de cada cara, constante dentro de la cara y DISCONTINUA en la arista.
-    std::vector<V> cubeV; std::vector<uint32_t> cubeI;
-    {
-        const float h = 0.42f;
-        const glm::vec3 N[6] = {{0,0,1},{0,0,-1},{1,0,0},{-1,0,0},{0,1,0},{0,-1,0}};
-        for (int f = 0; f < 6; ++f) {
-            const glm::vec3 n = N[f];
-            const glm::vec3 u = std::abs(n.y) > 0.9f ? glm::vec3(1,0,0) : glm::vec3(0,1,0);
-            const glm::vec3 t = glm::normalize(glm::cross(u, n)), b = glm::cross(n, t);
-            const uint32_t v0 = (uint32_t)cubeV.size();
-            // Subdividido: sin vertices intermedios la ola no tendria donde desplazar nada.
-            const int S = 24;
-            for (int j = 0; j <= S; ++j)
-                for (int i = 0; i <= S; ++i) {
-                    const float fu = (float)i / S * 2.0f - 1.0f, fv = (float)j / S * 2.0f - 1.0f;
-                    const glm::vec3 p = (n + t * fu + b * fv) * h;
-                    cubeV.push_back({ p.x, p.y, p.z, n.x, n.y, n.z });
-                }
-            for (int j = 0; j < S; ++j)
-                for (int i = 0; i < S; ++i) {
-                    const uint32_t a = v0 + (uint32_t)(j * (S + 1) + i);
-                    for (uint32_t e : { 0u, 1u, (uint32_t)(S+1), 1u, (uint32_t)(S+2), (uint32_t)(S+1) })
-                        cubeI.push_back(a + e);
-                }
-        }
-    }
-
-    PipelineDesc pd;
-    pd.vertexPath   = vs.c_str();
-    pd.fragmentPath = fs.c_str();
-    pd.vertexLayout.strides = { (uint32_t)sizeof(V) };
-    pd.vertexLayout.attributes = {
-        { 0, (uint32_t)offsetof(V, px), Format::RGB32F, 0 },
-        { 1, (uint32_t)offsetof(V, nx), Format::RGB32F, 0 },
-    };
-    pd.depth.test = true; pd.depth.write = true; pd.depth.compare = CompareOp::Less;
-    pd.blend.enable = false;
-    pd.cull = CullMode::None;
-
-    PipelineHandle pipe = g_dev->createPipeline(pd);
-    const Haruka::World::Water::OceanState st = Haruka::World::Water::oceanDefaultState();
-    BufferHandle ocean = makeOceanStateUBO(st);
-    CHECK(valid(pipe) && valid(ocean), "pipeline de formas de agua creado");
-    if (!valid(pipe)) return;
-
-    struct ShapeUBO { float vp[16]; float misc[4]; };
-    // Camara fija mirando las dos piezas de tres cuartos. Ortografica: sin perspectiva la cobertura
-    // en pixeles es comparable entre backends sin depender de la matriz de proyeccion.
-    glm::mat4 proj = glm::ortho(-1.0f, 1.0f, -1.0f, 1.0f, -4.0f, 4.0f);
-    const bool isVk = (g_dev->backend() == Backend::Vulkan);
-    (void)isVk;
-    const glm::mat4 view = glm::lookAt(glm::vec3(1.15f, 0.95f, 1.3f), glm::vec3(0.0f), glm::vec3(0,1,0));
-
-    // MAR EN CALMA: el mismo estado con las cuatro amplitudes a cero. Es la CONTRAPRUEBA del
-    // contraste: sin ella, "la pieza tiene relieve" se cumpliria igual por el propio brillo especular
-    // sobre un toro liso, y el test no estaria midiendo la ola sino la forma.
-    // ⚠️ ESTE `4` ESCRITO A MANO DEJABA LA REFERENCIA "EN CALMA" CON OLA. Al subir el espectro de 4 a
-    // 8 trenes, apagar solo los cuatro primeros deja los otros CUATRO a plena amplitud: el mar de
-    // referencia contra el que se compara "con ola vs sin ola" seguia teniendo ola. Y como la medida
-    // es una DIFERENCIA contra esa referencia, el resultado sale mas pequeño de lo que es — el fallo
-    // no grita, susurra. Es el tercer `4` literal que destapa el mismo cambio (los otros dos, en el
-    // UBO del banco, dieron agua invisible y un volcado de nucleo).
-    Haruka::World::Water::OceanState calmSt = st;
-    for (int i = 0; i < Haruka::World::Water::OCEAN_WAVES; ++i) calmSt.wave[i][1] = 0.0f;
-    BufferHandle calm = makeOceanStateUBO(calmSt);
-
-    struct Shape { const char* name; std::vector<V>* v; std::vector<uint32_t>* i; float depth; bool flat; };
-    Shape shapes[] = {
-        { "anillo, mar abierto (40 m)", &ringV, &ringI, 40.0f, false },
-        { "anillo, rompiendo  (1,5 m)", &ringV, &ringI,  1.5f, false },
-        { "anillo, EN CALMA (amp 0)",   &ringV, &ringI, 40.0f, true  },
-        { "cubo,   mar abierto (40 m)", &cubeV, &cubeI, 40.0f, false },
-        { "cubo,   rompiendo  (1,5 m)", &cubeV, &cubeI,  1.5f, false },
-    };
-
-    const int W = 256, H = 256;   // el de la ventana: ver la nota del viewport en testOceanWaveParity
-    // ⚠️ EL NOMBRE LLEVABA EL CALMA AL MISMO FICHERO QUE EL HONDO. El anillo EN CALMA es tambien
-    // `depth > 10`, asi que su PNG se llamaba igual que el de mar abierto y lo PISABA: quien fuera a
-    // comparar "con ola contra en calma" —que es justo para lo que sirve el volcado— se encontraba la
-    // misma imagen dos veces. Lo destapo el propio volcado, que imprimio `anillo_hondo` dos veces.
-    auto shotBase = [&](const Shape& s2) {
-        return std::string("agua_") + (s2.v == &ringV ? "anillo" : "cubo") +
-               (s2.flat ? "_calma" : (s2.depth > 10.0f ? "_hondo" : "_rompiendo"));
-    };
-    long   cover[5] = { 0, 0, 0, 0, 0 };
-    double contrast[5] = { 0, 0, 0, 0, 0 };
-    double circul[5]   = { 0, 0, 0, 0, 0 };   // 4pi·area/perimetro²: 1,00 circulo · 0,785 cuadrado
-    std::vector<std::vector<uint8_t>> frames(5);
-    int    shapeIdx = 0;
-    for (const Shape& sh : shapes) {
-        BufferHandle vb = g_dev->createBuffer(BufferUsage::Vertex, sh.v->size()*sizeof(V), sh.v->data());
-        BufferHandle ib = g_dev->createBuffer(BufferUsage::Index,  sh.i->size()*sizeof(uint32_t), sh.i->data());
-        ShapeUBO su{};
-        const glm::mat4 vp = proj * view;
-        std::memcpy(su.vp, &vp[0][0], sizeof(su.vp));
-        su.misc[0] = 9.5f;        // tiempo
-        su.misc[1] = sh.depth;    // profundidad del agua
-        // Metros por unidad de forma. Con 47 el toro mide 24,4 m de radio mayor, o sea 153 m de
-        // vuelta: unas 2,5 longitudes de onda del tren dominante (61 m). Con el 22 de antes daba
-        // 1,4 crestas — una sola ondulacion, que no deja ver si la ola recorre la pieza.
-        su.misc[2] = 47.0f;
-        BufferHandle ub = g_dev->createBuffer(BufferUsage::Uniform, sizeof(su), &su, BufferMemory::Dynamic);
-
-        std::vector<uint8_t> px((size_t)W * H * 4, 0xAA);
-        if (Context* c = g_dev->beginFrame()) {
-            ClearValues cv;
-            cv.clearColor = true; cv.color[0]=cv.color[1]=cv.color[2]=0.0f; cv.color[3]=1.0f;
-            cv.clearDepth = true; cv.depth = 1.0f;   // test Less: el lejano es 1
-            c->beginRenderPass({}, cv);
-            c->setViewport(0, 0, W, H);
-            c->bindPipeline(pipe);
-            c->bindUniformBuffer(0, ub);
-            c->bindUniformBuffer(29, sh.flat ? calm : ocean);
-            c->bindVertexBuffer(vb);
-            c->bindIndexBuffer(ib);
-            c->drawIndexed((uint32_t)sh.i->size());
-            c->endRenderPass();
-            if (!isVk) g_dev->readPixels(0, 0, W, H, Format::RGBA8, px.data());
-            g_dev->endFrame();
-            pumpWindowEvents();
-            if (isVk)  g_dev->readPixels(0, 0, W, H, Format::RGBA8, px.data());
-        }
-
-        // CONTRASTE de la pieza: desviacion tipica de la luminancia sobre los pixeles de agua. Es la
-        // medida de "se ve relieve": una superficie lisa da un degradado suave (desviacion baja) y una
-        // rizada enciende y apaga el especular (desviacion alta). Sustituye al conteo de espuma, que
-        // no informaba de nada — a 1,5 m la espuma de ORILLA vale 1,0 en todo el cuadro por definicion.
-        // ⚠️ CONTRASTE **LOCAL**, no la desviacion global. La global no servia y la contraprueba lo
-        // demostro: el toro en calma daba MAS sigma (23,7) que el toro con olas (23,1), porque ese
-        // numero lo domina el degradado suave del cuerpo —lado iluminado contra lado en sombra— y el
-        // rizado, que es de alta frecuencia y poca amplitud, se pierde dentro. La diferencia entre
-        // pixeles VECINOS ignora el degradado por construccion y solo ve el detalle fino.
-        auto lum = [&](int x, int y) {
-            const size_t k = ((size_t)y * W + x) * 4;
-            return 0.2126 * px[k] + 0.7152 * px[k+1] + 0.0722 * px[k+2];
-        };
-        auto isWater = [&](int x, int y) {
-            const size_t k = ((size_t)y * W + x) * 4;
-            return px[k] + px[k+1] + px[k+2] > 24;
-        };
-        long lit = 0; double gradSum = 0.0; long gradN = 0;
-        for (int y = 0; y < H; ++y)
-            for (int x = 0; x < W; ++x) {
-                if (!isWater(x, y)) continue;
-                ++lit;
-                // Solo pares interiores: en la silueta el salto al fondo negro es enorme y no es rizado.
-                if (x + 1 < W && isWater(x + 1, y)) { gradSum += std::abs(lum(x+1,y) - lum(x,y)); ++gradN; }
-                if (y + 1 < H && isWater(x, y + 1)) { gradSum += std::abs(lum(x,y+1) - lum(x,y)); ++gradN; }
-            }
-        const double sd = gradN ? gradSum / gradN : 0.0;
-        // ⚠️ Y LA FORMA, QUE ESTE TEST NO SABIA VER. Andoni reporto que **en OpenGL el anillo se ve
-        // como un cuadrado deformado** mientras en Vulkan sale redondo — y el test pasaba en verde en
-        // los dos. El motivo: solo medía el AREA de la silueta ("18,7 %"), y un cuadrado y un circulo
-        // de la misma area dan el mismo numero. Un test de forma que no mira la forma.
-        //
-        // La medida que si lo ve es la CIRCULARIDAD, `4π·area / perimetro²`: vale 1,00 para un
-        // circulo perfecto, 0,785 para un cuadrado, y baja con cualquier deformacion. El perimetro se
-        // cuenta como pixeles de agua con algun vecino de fondo (contorno de 4 vecinos).
-        long peri = 0;
-        for (int y = 0; y < H; ++y)
-            for (int x = 0; x < W; ++x) {
-                if (!isWater(x, y)) continue;
-                const bool borde = (x == 0 || y == 0 || x == W-1 || y == H-1)
-                                || !isWater(x-1, y) || !isWater(x+1, y)
-                                || !isWater(x, y-1) || !isWater(x, y+1);
-                if (borde) ++peri;
-            }
-        const double circ = (peri > 0) ? (4.0 * 3.14159265358979 * (double)lit / ((double)peri * (double)peri))
-                                       : 0.0;
-        std::printf("    %-28s %6ld px de agua (%.1f%%) · detalle fino (grad. local) %5.2f · "
-                    "circularidad %.3f\n",
-                    sh.name, lit, 100.0 * lit / (double)(W*H), sd, circ);
-        CHECK(lit > (long)(W*H) / 50, "la forma se dibuja con agua encima");
-        circul[shapeIdx] = circ;
-        cover[shapeIdx] = lit; contrast[shapeIdx] = sd; frames[shapeIdx] = px; ++shapeIdx;
-
-        // HARUKA_WATER_PNG=<dir> vuelca las cuatro formas a disco. El test AFIRMA que la silueta se
-        // conserva, pero si la ola se ve bien o no es un juicio visual y hace falta poder mirarla.
-        if (const char* dir = std::getenv("HARUKA_WATER_PNG")) {
-            // readPixels de GL devuelve las filas de abajo arriba y las de Vulkan de arriba abajo:
-            // sin voltear la de GL, los dos PNG saldrian espejados entre si.
-            std::vector<uint8_t> img(px.size());
-            for (int y = 0; y < H; ++y) {
-                const int src = isVk ? y : (H - 1 - y);
-                std::memcpy(&img[(size_t)y * W * 4], &px[(size_t)src * W * 4], (size_t)W * 4);
-            }
-            const std::string path = std::string(dir) + "/" + (isVk ? "vk_" : "gl_") +
-                                     shotBase(sh) + ".png";
-            Haruka::IO::writePNG(path, W, H, 4, img.data());
-            std::printf("      -> %s\n", path.c_str());
-        }
-
-        // La captura entra en el careo GL<->Vulkan que hace compareBackends().
-        recordShot(shotBase(sh).c_str(), W, H, px);
-
-        g_dev->destroy(vb); g_dev->destroy(ib); g_dev->destroy(ub);
-    }
-
-    // ⚠️ La espuma NO demuestra que la cresta se pliegue, y decirlo seria pasarse. A 1,5 m el termino
-    // de ESPUMA DE ORILLA (`shoreFoam`, que solo mira la profundidad) ya vale ~0,9 por si solo, asi
-    // que satura el cuadro entero. Lo que este test demuestra es lo otro: que la ola se aplica sobre
-    // un cilindro y sobre un cubo sin costuras ni huecos, o sea que NO necesita un planeta debajo.
-    // El pliegue de verdad se mide en la CPU, sobre el jacobiano: `test_ocean_break_fold`.
-    // ⚠️ LA SILUETA SE CONSERVA. Es la guardia contra el fallo que tenia la primera version: `disp`
-    // sale en METROS y se sumaba a una posicion en unidades de forma, asi que la ola no rizaba la
-    // pieza — la INFLABA. Medido entonces: el anillo pasaba del 16,6% al 48,0% de cobertura entre
-    // mar abierto y rompiente, o sea que dejaba de ser un anillo. Con las unidades bien, la
-    // profundidad cambia el RIZADO y no el tamano.
-    const int pairs[2][2] = { { 0, 1 }, { 3, 4 } };
-    for (int p = 0; p < 2; ++p) {
-        const double a = (double)cover[pairs[p][0]], b = (double)cover[pairs[p][1]];
-        const double drift = a > 0.0 ? 100.0 * std::abs(b - a) / a : 100.0;
-        // ⚠️ LA FORMA, AFIRMADA. Un anillo cilindrico visto de frente es un disco: su circularidad tiene
-    // que ser alta. Si la ola lo convierte en "un cuadrado deformado" —el reporte visual— esto lo ve,
-    // y el area sola no lo veia.
-    std::printf("    circularidad: anillo mar abierto %.3f · anillo rompiendo %.3f · anillo EN CALMA %.3f\n"
-                "                  (1,00 = circulo · 0,785 = cuadrado · menos = deformado)\n",
-                circul[0], circul[1], circul[2]);
-    // ⚠️ NADA DE UMBRAL ABSOLUTO, Y AQUI ME EQUIVOQUE PRIMERO. Puse `circul > 0.55` esperando "un
-    // disco" y el anillo EN CALMA da **0,472**: es un TORO, su silueta es una corona con agujero, o
-    // sea DOS contornos, y eso hunde la circularidad por construccion. No estaba deformado — mi
-    // referencia estaba mal. La pieza en calma es su propia referencia y es lo unico honesto que
-    // comparar. (El cubo da 1,02, por encima del maximo geometrico de 1: el perimetro contado por
-    // pixeles subestima en las diagonales. Sirve para COMPARAR formas entre si, no como valor absoluto.)
-    CHECK(circul[2] > 0.2, "la pieza en calma tiene una silueta medible (referencia de forma)");
-    // La ola RIZA el borde, asi que baja algo la circularidad — pero no puede convertir el disco en
-    // otra figura. Se compara contra la pieza EN CALMA, que es su propia referencia.
-    CHECK(circul[0] > circul[2] * 0.60,
-          "con ola de MAR ABIERTO la silueta NO cambia de figura respecto a la pieza en calma");
-    CHECK(circul[1] > circul[2] * 0.60,
-          "y ROMPIENDO tampoco (es donde el adelanto de cresta es maximo)");
-    std::printf("    %-6s: silueta %.1f%% -> %.1f%% al pasar de mar abierto a rompiente (deriva %.1f%%)\n",
-                    p == 0 ? "anillo" : "cubo", 100.0 * a / (W*H), 100.0 * b / (W*H), drift);
-        CHECK(drift < 10.0, "la ola riza la forma, no la infla (las unidades del desplazamiento casan)");
-    }
-
-    // ⚠️ LA OLA SOBRE UNA PIEZA DE ESTE TAMANO ES SUTIL, Y CONVIENE DECIRLO CON NUMEROS EN VEZ DE
-    // PROMETER LO CONTRARIO. Se intento afirmar "la ola se VE" por contraste y no se sostiene: con
-    // olas el detalle fino da 1,81 y en calma 1,74 — un 4%. El motivo es geometrico y no un fallo:
-    // la pieza abarca +-31,7 m, o sea UNA longitud de onda del tren dominante (61 m), asi que la ola
-    // no la riza sino que la INCLINA entera, y una inclinacion uniforme no genera detalle local. (El
-    // arco del toro no cuenta: la ola es un plano en 3D, lo que importa es la extension LINEAL.)
-    // Ademas el oleaje real es tendido: con H/lambda ~ 5,6%, cualquier vista que abarque varias
-    // longitudes de onda muestra ondulaciones del 5%. El mar es asi.
-    //
-    // Lo que SI se puede afirmar sin adornos es que la ola hace algo, y se mide comparando el mismo
-    // toro con olas y en calma pixel a pixel. Es mas sensible que cualquier estadistico de contraste
-    // y no es tautologico: calma y oleaje son entradas distintas de verdad.
-    {
-        const std::vector<uint8_t>& A = frames[0];   // anillo con olas
-        const std::vector<uint8_t>& B = frames[2];   // el mismo anillo en calma
-        long diff = 0, both = 0; double sumAbs = 0.0; int worst = 0;
-        for (size_t k = 0; k + 3 < A.size() && k + 3 < B.size(); k += 4) {
-            const bool wa = A[k] + A[k+1] + A[k+2] > 24;
-            const bool wb = B[k] + B[k+1] + B[k+2] > 24;
-            if (!wa && !wb) continue;
-            ++both;
-            int mx = 0;
-            for (int ch = 0; ch < 3; ++ch) {
-                const int d = std::abs((int)A[k+ch] - (int)B[k+ch]);
-                sumAbs += d; mx = std::max(mx, d);
-            }
-            worst = std::max(worst, mx);
-            if (mx > 8) ++diff;
-        }
-        std::printf("    con olas vs EN CALMA (el mismo anillo): %.1f%% de pixeles distintos · |delta| medio %.2f · peor canal %d\n",
-                    both ? 100.0 * diff / both : 0.0, both ? sumAbs / (both * 3) : 0.0, worst);
-        std::printf("      (detalle fino: con olas %.2f · en calma %.2f — la ola INCLINA la pieza mas que rizarla,\n"
-                    "       porque abarca ~1 longitud de onda; para verla rizada hace falta una superficie de varias)\n",
-                    contrast[0], contrast[2]);
-        CHECK(both > 1000, "hay pieza que comparar entre las dos versiones");
-        CHECK(diff > both / 20, "el oleaje cambia la pieza respecto al mar en calma (la ola hace algo)");
-    }
-
-    std::printf("    (la espuma a 1,5 m es la de ORILLA, que solo mira la profundidad: no prueba pliegue)\n");
-    g_dev->destroy(pipe); g_dev->destroy(ocean); g_dev->destroy(calm);
-}
 
 
 // ================================================================================================
@@ -800,8 +93,8 @@ void testWaterShapes()
 // EL CAMPO DE AGUA HORNEADO: ¿lee la GPU el mismo lago que la CPU?
 //
 // ⚠️ TODO ESTE CAMINO SE AÑADIÓ SIN UNA SOLA PRUEBA DE GPU. `bakeWaterMap` rellena las cuencas del
-// planeta, sube el resultado como RG32F (R = cota, G = fetch) y el shader lo lee con
-// `harukaBakedLakeAt` / `harukaBakedFetchAt`; la CPU tiene `lakeLevelAt` / `lakeFetchAt`, declaradas
+// planeta, sube el resultado como R32F (la cota) y el shader lo lee con
+// `harukaBakedLakeAt`; la CPU tiene `lakeLevelAt`, declaradas
 // gemelas y nunca comparadas. Si divergen, el agua que se DIBUJA no está donde la física dice.
 //
 // El campo NO se toma de un planeta: se construye aquí una altura sintética, se pasa por el MISMO
@@ -825,22 +118,17 @@ void testWaterFieldParity()
     const double kProbeRadius = 4000.0;
     const Haruka::World::Water::WaterFillResult fill =
         Haruka::World::Water::waterFillEquirect(land.data(), W, H, 0.0f, kProbeRadius);
-    std::printf("    campo sintetico %dx%d: %zu texeles de mar · %zu de lago · fetch mayor %.0f m\n",
-                W, H, fill.seaCells, fill.lakeCells, fill.biggestFetchM);
+    std::printf("    campo sintetico %dx%d: %zu texeles de mar · %zu de lago\n",
+                W, H, fill.seaCells, fill.lakeCells);
     CHECK(fill.lakeCells > 0, "el campo de prueba TIENE lago (si no, el careo no compara nada)");
 
-    // Intercalado RG, igual que `bakeWaterMap`.
-    std::vector<float> rg((size_t)W * H * 2);
-    for (size_t c = 0; c < (size_t)W * H; ++c) {
-        rg[c * 2 + 0] = fill.levelM[c];
-        rg[c * 2 + 1] = fill.fetchM[c];
-    }
+    // La cota, igual que `bakeWaterMap` (R32F).
     TextureDesc td;
     td.width = (uint32_t)W; td.height = (uint32_t)H;
-    td.format = Format::RG32F; td.filter = Filter::Nearest; td.wrap = Wrap::ClampToEdge;
-    td.mipmaps = false; td.initialData = rg.data();
+    td.format = Format::R32F; td.filter = Filter::Nearest; td.wrap = Wrap::ClampToEdge;
+    td.mipmaps = false; td.initialData = fill.levelM.data();
     TextureHandle lakeTex = g_dev->createTexture(td);
-    CHECK(valid(lakeTex), "textura RG32F del campo de agua creada");
+    CHECK(valid(lakeTex), "textura R32F del campo de agua creada");
     if (!valid(lakeTex)) return;
 
     // ── LAS DIRECCIONES A PROBAR: dentro del lago, en el mar y en tierra ────────────────────────
@@ -859,7 +147,7 @@ void testWaterFieldParity()
                               {  4, 32, "oceano" },          { 40, 10, "tierra seca" },
                               { 120, 50, "tierra, otra cara" }, { 75, 39, "esquina del lago" } };
     const int N = 6;
-    const int kOut = 5;   // gemelo de `PROBE_OUT` en water_field_probe.comp
+    const int kOut = 2;   // gemelo de `PROBE_OUT` en water_field_probe.comp
     std::vector<float> inBuf(1 + (size_t)N * 3);
     inBuf[0] = (float)N;
     for (int k = 0; k < N; ++k) {
@@ -900,15 +188,10 @@ void testWaterFieldParity()
                 win.texelM, win.lakeCells);
     CHECK(win.lakeCells > 0, "la ventana de prueba TIENE lago (si no, su careo no compara nada)");
 
-    std::vector<float> rgw((size_t)win.w * win.h * 2);
-    for (size_t c = 0; c < (size_t)win.w * win.h; ++c) {
-        rgw[c * 2 + 0] = win.levelM[c];
-        rgw[c * 2 + 1] = win.fetchM[c];
-    }
     TextureDesc twd;
     twd.width = (uint32_t)win.w; twd.height = (uint32_t)win.h;
-    twd.format = Format::RG32F; twd.filter = Filter::Nearest; twd.wrap = Wrap::ClampToEdge;
-    twd.mipmaps = false; twd.initialData = rgw.data();
+    twd.format = Format::R32F; twd.filter = Filter::Nearest; twd.wrap = Wrap::ClampToEdge;
+    twd.mipmaps = false; twd.initialData = win.levelM.data();
     TextureHandle winTex = g_dev->createTexture(twd);
     const float rect[4] = { (float)lonW, (float)latW, (float)invLonW, (float)invLatW };
     BufferHandle winUBO = g_dev->createBuffer(BufferUsage::Uniform, sizeof(rect), rect,
@@ -945,176 +228,56 @@ void testWaterFieldParity()
     if (!v) { CHECK(false, "readback"); g_dev->destroy(rb); g_dev->destroy(out);
               g_dev->destroy(in); g_dev->destroy(cp); g_dev->destroy(lakeTex); return; }
 
-    std::printf("    punto                  cota GPU     cota CPU      fetch GPU    fetch CPU   factor\n");
-    double worstLvl = 0.0, worstFetch = 0.0, worstFac = 0.0;
+    // (Sin el FETCH desde el 14-11: solo decidía cuánta ola escrita cabía en un lago, y las olas escritas se fueron.)
+    std::printf("    punto                  cota GPU     cota CPU\n");
+    double worstLvl = 0.0;
     bool sawLake = false, sawDry = false;
     for (int k = 0; k < N; ++k) {
         const size_t c = (size_t)probes[k].y * W + probes[k].x;
         // El gemelo de CPU: el MISMO muestreo NEAREST que `TerrestrialPlanet::lakeLevelAt`.
         const float lvlCpu = fill.levelM[c];
-        const float fchCpu = (fill.fetchM[c] > 0.0f) ? fill.fetchM[c]
-                                                     : Haruka::World::Water::WATER_FETCH_UNLIMITED;
-        const float facCpu = Haruka::World::Water::oceanFetchFactor(st, fchCpu);
         // El shader devuelve su propio centinela donde no hay lago: se comparan como "no hay".
         const bool gpuDry = (v[k * kOut + 0] < -1.0e8f);
         const bool cpuDry = (lvlCpu <= Haruka::World::Water::WATER_FILL_DRY);
         if (!cpuDry) sawLake = true; else sawDry = true;
-        std::printf("    %-20s %11.3f %12.3f %13.0f %12.0f %8.4f\n", probes[k].what,
-                    gpuDry ? 0.0 : (double)v[k * kOut + 0], cpuDry ? 0.0 : (double)lvlCpu,
-                    (double)v[k * kOut + 1], (double)fchCpu, (double)v[k * kOut + 2]);
+        std::printf("    %-20s %11.3f %12.3f\n", probes[k].what,
+                    gpuDry ? 0.0 : (double)v[k * kOut + 0], cpuDry ? 0.0 : (double)lvlCpu);
         CHECK(gpuDry == cpuDry, "GPU y CPU coinciden en SI hay lago en ese punto");
         if (!cpuDry) worstLvl = std::max(worstLvl, std::fabs((double)v[k*kOut+0] - (double)lvlCpu));
-        worstFetch = std::max(worstFetch, std::fabs((double)v[k*kOut+1] - (double)fchCpu)
-                                        / std::max(1.0, (double)fchCpu));
-        worstFac   = std::max(worstFac,   std::fabs((double)v[k*kOut+2] - (double)facCpu));
     }
-    std::printf("    peor diferencia: cota %.6f m · fetch %.3e relativo · factor de ola %.6f\n",
-                worstLvl, worstFetch, worstFac);
-
-    CHECK(sawLake && sawDry,
-          "el careo mira puntos con lago Y sin el (si no, seria tautologico)");
+    std::printf("    peor diferencia: cota %.6f m\n", worstLvl);
+    CHECK(sawLake && sawDry, "el careo mira puntos con lago Y sin el (si no, seria tautologico)");
     CHECK(worstLvl < 1e-3, "la COTA de la lamina es la misma en la GPU que en la CPU");
-    CHECK(worstFetch < 1e-5, "y el FETCH tambien");
-    CHECK(worstFac < 1e-4, "y con el, el factor que decide la ola que se dibuja en ese lago");
-    // ⚠️ Y QUE EL FACTOR NO ESTE SATURADO: con 1,0 en todos los puntos, la linea de arriba compararia
-    // 1,0 contra 1,0. La primera version de este test hacia exactamente eso.
-    double facLake = 1.0;
-    for (int k = 0; k < N; ++k) {
-        const size_t c = (size_t)probes[k].y * W + probes[k].x;
-        if (fill.levelM[c] > Haruka::World::Water::WATER_FILL_DRY)
-            facLake = std::min(facLake, (double)v[k * kOut + 2]);
-    }
-    std::printf("    factor de fetch en el lago: %.4f (si fuera 1,0 el careo del fetch no mediria nada)\n",
-                facLake);
-    CHECK(facLake < 0.9, "CONTRAPRUEBA: el fetch del lago LIMITA la ola de verdad (factor < 1)");
 
     // ── Y LA VENTANA FINA: el otro sitio donde CPU y GPU pueden separarse ───────────────────────
     //
     // Son dos convenciones distintas (equirect global contra recuadro lon/lat con desenvuelto de la
     // longitud), asi que casar el campo global NO dice nada de esta. `waterWindowLevelAt` de
     // `WaterFill.h` es la unica implementacion de CPU y `harukaLakeWinUV` su gemelo declarado.
-    std::printf("    punto                  ventana GPU  ventana CPU   fetch comb GPU  fetch comb CPU\n");
-    double worstWin = 0.0, worstComb = 0.0;
+    std::printf("    punto                  ventana GPU  ventana CPU\n");
+    double worstWin = 0.0;
     int mojados = 0, secos = 0;
     for (int k = 0; k < N; ++k) {
         const glm::dvec3 d = dirOfTexel(probes[k].x, probes[k].y);
         const float winCpu = Haruka::World::Water::waterWindowLevelAt(win, d, lonW, latW, invLonW, invLatW);
         const bool cpuDry = (winCpu <= Haruka::World::Water::WATER_FILL_DRY);
-        const bool gpuDry = (v[k * kOut + 3] < -1.0e8f);
+        const bool gpuDry = (v[k * kOut + 1] < -1.0e8f);
         if (cpuDry) ++secos; else ++mojados;
-        // El fetch COMBINADO: la ventana manda donde ve lamina, el global si no.
-        const size_t c = (size_t)probes[k].y * W + probes[k].x;
-        float combCpu;
-        if (!cpuDry) combCpu = Haruka::World::Water::waterWindowFetchAt(win, d, lonW, latW, invLonW, invLatW);
-        else         combCpu = (fill.fetchM[c] > 0.0f) ? fill.fetchM[c]
-                                                       : Haruka::World::Water::WATER_FETCH_UNLIMITED;
-        std::printf("    %-20s %12.3f %12.3f %15.0f %15.0f\n", probes[k].what,
-                    gpuDry ? 0.0 : (double)v[k * kOut + 3], cpuDry ? 0.0 : (double)winCpu,
-                    (double)v[k * kOut + 4], (double)combCpu);
+        std::printf("    %-20s %12.3f %12.3f\n", probes[k].what,
+                    gpuDry ? 0.0 : (double)v[k * kOut + 1], cpuDry ? 0.0 : (double)winCpu);
         CHECK(gpuDry == cpuDry, "GPU y CPU coinciden en si la VENTANA moja ese punto");
-        if (!cpuDry) worstWin = std::max(worstWin, std::fabs((double)v[k*kOut+3] - (double)winCpu));
-        worstComb = std::max(worstComb, std::fabs((double)v[k*kOut+4] - (double)combCpu)
-                                       / std::max(1.0, (double)combCpu));
+        if (!cpuDry) worstWin = std::max(worstWin, std::fabs((double)v[k*kOut+1] - (double)winCpu));
     }
-    std::printf("    peor diferencia en la ventana: cota %.6f m · fetch combinado %.3e relativo\n",
-                worstWin, worstComb);
+    std::printf("    peor diferencia en la ventana: cota %.6f m\n", worstWin);
     CHECK(mojados > 0 && secos > 0,
           "el careo de la ventana mira puntos DENTRO y FUERA de ella (si no, seria tautologico)");
     CHECK(worstWin < 1e-3, "la cota de la VENTANA es la misma en la GPU que en la CPU");
-    CHECK(worstComb < 1e-5, "y el fetch combinado tambien (es el que entra en la Gerstner)");
 
     g_dev->destroy(rb); g_dev->destroy(out); g_dev->destroy(in);
     g_dev->destroy(cp); g_dev->destroy(lakeTex);
     g_dev->destroy(winTex); g_dev->destroy(winUBO);
 }
 
-
-void testWaveNumberParity()
-{
-    BEGIN("mar: el numero de onda de la GPU == el de la CPU");
-
-    const std::string cs = Haruka::Renderer::Shader::baseDir() + "shaders/tests/wavenumber_probe.comp";
-    PipelineDesc pd; pd.computePath = cs.c_str();
-    PipelineHandle cp = g_dev->createPipeline(pd);
-    CHECK(valid(cp), "pipeline de wavenumber_probe.comp creado");
-    if (!valid(cp)) return;
-
-    const float depths[12] = { 0.05f, 0.1f, 0.3f, 0.5f, 1.0f, 2.0f,
-                               3.0f, 5.18f, 10.0f, 23.45f, 100.0f, 400.0f };
-    const float k0 = 6.2831853f / Haruka::World::Water::OCEAN_WAVE[0][0];
-    // El MISMO punto y tiempo que usa `rhitest_waveprobe` en su peor pixel, para poder carear los dos
-    // caminos: si la altura casa aqui (compute) y no alli (fragmento), el fallo es de aquel camino.
-    const glm::vec3 wpProbe = glm::vec3(1000.0f, 0.0f, -500.0f)
-                            + glm::vec3(0.7f, 0.0f, 0.11f) * 133.0f
-                            + glm::vec3(0.13f, 0.0f, 0.9f) * 52.0f;
-    const glm::vec3 upProbe(0.0f, 1.0f, 0.0f);
-    const float     tProbe = 12.75f;
-    float inputs[20]; inputs[0] = k0;
-    for (int i = 0; i < 12; ++i) inputs[1 + i] = depths[i];
-    inputs[13] = wpProbe.x; inputs[14] = wpProbe.y; inputs[15] = wpProbe.z;
-    inputs[16] = upProbe.x; inputs[17] = upProbe.y; inputs[18] = upProbe.z;
-    inputs[19] = tProbe;
-
-    const size_t N = 28;
-    BufferHandle out = g_dev->createBuffer(BufferUsage::Storage, N * sizeof(float), nullptr,
-                                           BufferMemory::Static);
-    BufferHandle rb  = g_dev->createBuffer(BufferUsage::Storage, N * sizeof(float), nullptr,
-                                           BufferMemory::Readback);
-    BufferHandle in  = g_dev->createBuffer(BufferUsage::Storage, sizeof(inputs), inputs,
-                                           BufferMemory::Static);
-    if (Context* ctx = g_dev->beginFrame()) {
-        ctx->bindPipeline(cp);
-        ctx->bindStorageBuffer(0, out);
-        ctx->bindStorageBuffer(1, in);
-        ctx->dispatch(1, 1, 1);
-        ctx->memoryBarrier();
-        g_dev->endFrame();
-    }
-    copyThenWait(out, rb, 0, N * sizeof(float));
-    const float* v = (const float*)g_dev->mappedData(rb);
-    if (!v) { CHECK(false, "readback"); g_dev->destroy(rb); g_dev->destroy(out);
-              g_dev->destroy(in); g_dev->destroy(cp); return; }
-
-    std::printf("    tren de %.1f m (k0 = %.6f)\n", Haruka::World::Water::OCEAN_WAVE[0][0], k0);
-    std::printf("    prof.      k GPU      k CPU     dif.rel    residuo GPU  residuo CPU\n");
-    double worstRel = 0.0, worstResGpu = 0.0;
-    for (int i = 0; i < 12; ++i) {
-        const float kc = Haruka::World::Water::oceanWaveNumber(k0, depths[i]);
-        const double rel = std::fabs((double)v[i] - (double)kc) / std::max((double)kc, 1e-9);
-        const double resC = ((double)(Haruka::World::Water::OCEAN_G * kc * std::tanh(kc * depths[i]))
-                           - (double)(Haruka::World::Water::OCEAN_G * k0))
-                          / (double)(Haruka::World::Water::OCEAN_G * k0);
-        worstRel = std::max(worstRel, rel);
-        worstResGpu = std::max(worstResGpu, std::fabs((double)v[12 + i]));
-        std::printf("    %7.2f m %10.6f %10.6f  %9.2e  %11.2e %11.2e\n",
-                    depths[i], v[i], kc, rel, (double)v[12 + i], resC);
-    }
-    std::printf("    peor diferencia relativa GPU<->CPU: %.3e · peor residuo de la GPU: %.3e\n",
-                worstRel, worstResGpu);
-
-    // ── LA ALTURA, EN COMPUTE, EN EL PEOR PUNTO DE LA OTRA SONDA ────────────────────────────────
-    const Haruka::World::Water::OceanState stRef = Haruka::World::Water::oceanDefaultState();
-    const float hCpu = Haruka::World::Water::oceanWaveHeight(wpProbe, upProbe, tProbe, depths[7], 1.0f, stRef);
-    const float k0f  = 6.2831853f / stRef.wave[0][0];
-    std::printf("    altura a %.2f m de fondo: GPU %+.6f m · CPU %+.6f m · dif %.6f m\n",
-                depths[7], v[24], hCpu, std::fabs(v[24] - hCpu));
-    std::printf("      piezas   green GPU %.6f / CPU %.6f · breakScale GPU %.6f / CPU %.6f\n",
-                v[25], Haruka::World::Water::oceanGreenGain(depths[7]),
-                v[26], Haruka::World::Water::oceanBreakScale(depths[7], stRef));
-    std::printf("      fade del tren largo: GPU %.6f / CPU %.6f\n",
-                v[27], Haruka::World::Water::oceanShortWaveFade(
-                           Haruka::World::Water::oceanWaveNumber(k0f, depths[7])));
-    CHECK(std::fabs(v[24] - hCpu) < 1e-3f,
-          "la altura de la ola casa GPU<->CPU calculada en COMPUTE (aisla el camino del fragmento)");
-
-    // ⚠️ EL UMBRAL SALE DE LA FASE, NO DE UN GUSTO. La fase es `k · dot(D,wp)`, y en la sonda de la
-    // ola `dot(D,wp)` llega a ~1100 m: una diferencia relativa de 1e-4 en `k` ya son 0,018 rad de
-    // fase, y 1e-2 descorrelaciona las dos olas por completo. Se pide 1e-5.
-    CHECK(worstRel < 1e-5, "la GPU resuelve el MISMO numero de onda que la CPU");
-    // Y el oraculo independiente: la GPU satisface la ecuacion que dice resolver.
-    CHECK(worstResGpu < 1e-4, "y el `k` de la GPU satisface la relacion de dispersion");
-    g_dev->destroy(rb); g_dev->destroy(out); g_dev->destroy(in); g_dev->destroy(cp);
-}
 
 void testNodeWaterDraws()
 {
@@ -1238,89 +401,6 @@ void testNodeWaterDraws()
                 blueSea, 100.0 * (double)blueSea / (double)total, sSea);
     std::printf("    con TIERRA (fondo +5000 m): %zu px de agua (%.1f %%) · centinela %zu\n",
                 blueLand, 100.0 * (double)blueLand / (double)total, sLand);
-
-    // ── ⚠️ LA OLA VIAJA EN EL PASE REAL (2026-09-18) ────────────────────────────────────────────
-    //
-    // La fase `k·(D·x) − ω·t` se evaluaba con `x = dir·R`: `D` tangente, `x` radial, producto CERO.
-    // El mar entero subia en bloque y las "olas" eran ruido de float. Ahora la ola se evalua relativa
-    // al ANCLA del mar (`uOceanAnchor`). CONTRAPRUEBA: con el ancla en el centro del planeta
-    // (`anchorRelEye = −cam`, lo que hacia el vert) el mar no tiene fase espacial.
-    //
-    // ⚠️ HOW IT IS MEASURED (redone 11-10, the old measure had stopped measuring anything): the same
-    // sea drawn at two instants, 1.5 s apart; the mean change of the water's luminance between the
-    // two frames. A wave that travels changes the picture; a sea that only heaves as a block keeps its
-    // normal = the vertical and the picture does not change. The old measure was the deviation of the
-    // luminance over ONE frame from 5 km with the default light (0,1,0): since the water got its own
-    // stride the waves fade at that height (its quads are ~40 m) and the default light is grazing
-    // there, so both variants gave 0.39 — what was measured was the sun's gradient. Now: 200 m over
-    // the sea (every train above two quads survives) and a high sun (30 degrees from the zenith).
-    {
-        auto change = [&](const glm::vec3& anchorRelEye, const char* tag) {
-            const glm::dvec3 cam = pc + up0 * (R + 2000.0 + 200.0);
-            const glm::dvec3 fwd = -up0;
-            const glm::dvec3 vup = glm::normalize(glm::cross(fwd, glm::dvec3(0, 1, 0)));
-            const float aspect = (float)w / (float)h;
-            const float fCot   = 1.0f / std::tan((float)fovY * 0.5f);
-            glm::mat4 proj(0.0f);
-            proj[0][0] = fCot / aspect; proj[1][1] = fCot; proj[2][3] = -1.0f; proj[3][2] = 1.0f;
-            const glm::mat4 mvp = proj * glm::mat4(glm::mat3(glm::lookAt(glm::vec3(0.0f), glm::vec3(fwd), glm::vec3(vup))));
-            Haruka::World::Terrain::TerrainNodeRenderer::Shade sh;
-            sh.lightDir = glm::vec3(glm::normalize(up0 * 0.87 + glm::normalize(glm::cross(up0, glm::dvec3(0, 1, 0))) * 0.5));
-            r.setShade(sh);
-            auto frameAt = [&](float clockS) {
-                Haruka::World::Water::OceanState sw = Haruka::World::Water::oceanDefaultState();
-                sw.seaLevelM = 2000.0f;
-                BufferHandle ubo = makeOceanStateUBO(sw, anchorRelEye, clockS);
-                TextureHandle floorTex = makeFloor(-500.0f);
-                Haruka::World::Terrain::TerrainNodeRenderer::Water wcfg;
-                wcfg.heightTex = floorTex; wcfg.oceanParams = ubo; wcfg.on = true;
-                wcfg.seaMarginM = 2000.0f + 15.0f;   // the sea is at +2000 m here: the renderer has to know (filter, LOD)
-                r.setWater(wcfg);
-                std::vector<uint8_t> px((size_t)w * h * 4, 0xAA);
-                for (int f = 0; f < 12; ++f) {
-                    Context* ctx = g_dev->beginFrame();
-                    if (!ctx) break;
-                    r.prepare(ctx, cam, pc, R, fwd, radPerPx, cone);
-                    ClearValues cv; cv.clearColor = true; cv.clearDepth = true; cv.depth = 0.0f;
-                    ctx->beginRenderPass({}, cv);
-                    r.draw(ctx, cam, pc, R, mvp);
-                    ctx->endRenderPass();
-                    if (!isVk && f == 11) g_dev->readPixels(0, 0, w, h, Format::RGBA8, px.data());
-                    g_dev->endFrame();
-                    pumpWindowEvents();
-                    if (isVk && f == 11) g_dev->readPixels(0, 0, w, h, Format::RGBA8, px.data());
-                }
-                if (const char* dirW = std::getenv("HARUKA_WATER_PNG")) {   // to LOOK at it
-                    const bool flipW = detectRowFlip(px, w, h);
-                    std::vector<uint8_t> img(px.size());
-                    for (int y = 0; y < h; ++y) std::memcpy(&img[(size_t)y * w * 4], &px[(size_t)(flipW ? h - 1 - y : y) * w * 4], (size_t)w * 4);
-                    char name[160]; std::snprintf(name, sizeof(name), "%s/%s_mar_%s_t%.1f.png", dirW, isVk ? "vk" : "gl", std::string(tag).substr(0, 8).c_str(), clockS);
-                    for (char* c = name; *c; ++c) if (*c == ' ') *c = '_';
-                    Haruka::IO::writePNG(name, w, h, 4, img.data());
-                }
-                g_dev->destroy(floorTex); g_dev->destroy(ubo);
-                return px;
-            };
-            const std::vector<uint8_t> a0 = frameAt(5.0f), a1 = frameAt(6.5f);
-            double sum = 0.0, lum = 0.0; size_t n = 0;
-            for (size_t k = 0; k < a0.size(); k += 4) {
-                const bool water = a0[k+2] > a0[k] + 4 && a0[k+2] > 8 && a1[k+2] > a1[k] + 4 && a1[k+2] > 8;
-                if (!water) continue;
-                const double l0 = 0.3 * a0[k] + 0.6 * a0[k+1] + 0.1 * a0[k+2], l1 = 0.3 * a1[k] + 0.6 * a1[k+1] + 0.1 * a1[k+2];
-                sum += std::fabs(l1 - l0); lum += l0; ++n;
-            }
-            const double d = n ? sum / n : 0.0;
-            std::printf("    mar a 200 m (%s): %zu px de agua · luminancia media %.1f · cambio entre t=5 y t=6,5 s %.2f\n",
-                        tag, n, n ? lum / n : 0.0, d);
-            r.setShade(TerrainNodeRenderer::Shade{});
-            return d;
-        };
-        const glm::dvec3 camA = pc + up0 * (R + 2000.0 + 200.0);
-        const double dOK  = change(glm::vec3((pc + up0 * (R + 2000.0)) - camA), "ancla bajo la camara");
-        const double dBug = change(glm::vec3(pc - camA),                       "ancla en el centro del planeta = el bug");
-        CHECK(dOK > 1.0, "en el pase real la ola VIAJA: el mar cambia entre dos instantes");
-        CHECK(dOK > 5.0 * dBug, "CONTRAPRUEBA: con la fase planetocentrica el mar solo sube y baja en bloque (casi no cambia)");
-    }
 
     // ── ⚠️ ANILLOS DE ZANCADA EN EL MAR (19-09) ────────────────────────────────────────────────
     //
@@ -1539,8 +619,12 @@ void testNodeWaterDraws()
                 g_dev->destroy(fl);
             }
         }
-        CHECK(rMax > 0.0, "hay mar con rugosidad que medir");
-        CHECK(jump < 0.25 * std::max(rMax, 1e-6), "el mar NO cambia de rugosidad en un escalon (anillo de zancada): el mayor salto entre filas es menos del 25 % del maximo");
+        // Sin olas escritas (14-11) el agua de este banco es quieta: su "rugosidad" es ruido de cuantización (< 1 nivel
+        // de luz) y el salto no dice nada. Solo se juzga si hay rugosidad de verdad que medir.
+        if (rMax > 1.0)
+            CHECK(jump < 0.25 * rMax, "el mar NO cambia de rugosidad en un escalon (anillo de zancada): el mayor salto entre filas es menos del 25 % del maximo");
+        else
+            std::printf("    ANILLOS: agua quieta (rugosidad < 1 nivel de luz): nada que juzgar\n");
         g_dev->destroy(floorR); g_dev->destroy(oceanR);
     }
 
@@ -1664,7 +748,7 @@ void testNodeWaterDraws()
         std::printf("    COSTE DEL PASE: terreno solo %.3f ms/frame · terreno+agua %.3f ms/frame"
                     "  ->  el agua cuesta %.3f ms (%.1f %% de un frame de 16,7)\n",
                     msOff, msOn, msOn - msOff, 100.0 * (msOn - msOff) / 16.7);
-        std::printf("    (con %d trenes de Gerstner por vertice de agua)\n", Haruka::World::Water::OCEAN_WAVES);
+        // (sin olas escritas por vértice desde el 14-11)
         // ⚠️ Y SI HAY VSYNC, ESTA CIFRA NO VALE. Con FIFO cualquier ms/frame se clava en 16,67 y la
         // diferencia mide el hueco que sobra, no el pase. Es la trampa que ya esta escrita en el
         // TODO ("para medir tiempos, HARUKA_NO_VSYNC=1") y sin este aviso la segunda pasada del banco
@@ -1790,224 +874,7 @@ void testNodeWaterCrater()
     if (valid(oceanUBO)) g_dev->destroy(oceanUBO);
 }
 
-// ================================================================================================
-// LA FRANJA DE ROMPIENTE SE DIBUJA CON MALLA FINA (2026-10-17).
-//
-// Con la ley del mar (16 px por vértice, quad >= 2 m) una ola que rompe —5 m de cara con la mar del
-// juego, `coast_surf_breaks`— cae entre dos o tres vértices: el gemelo la pliega (`coast_surf_curls`)
-// pero la malla no puede dibujar el labio. Los nodos con suelo en la franja usan su propia ley
-// (`Water::surfDepthM`). Se mide el quad que el pase DIBUJA (`waterQuadAt`, el que lee la física)
-// sobre una costa somera (fondo −2 m) mirando a 45° desde 20 m. CONTRAPRUEBA: la misma escena con
-// `surfDepthM = 0` — mismo terreno, mismos nodos; lo único que cambia es la ley.
-void testNodeWaterSurfMesh()
-{
-    BEGIN("agua: la franja de rompiente se dibuja con malla fina (>= 4 vertices por cara de ola)");
 
-    namespace W = Haruka::World::Water;
-    using namespace Haruka::World::Terrain;
-    const double R = 6371000.0;
-    const glm::dvec3 pc(0.0);
-    TerrainNodeRenderer r;
-    if (!r.init(g_dev, Haruka::Renderer::Shader::baseDir() + "shaders/", 512)) {
-        CHECK(false, "init del pase"); return;
-    }
-    uint32_t uw = 0, uh = 0; g_dev->framebufferSize(uw, uh);
-    const int w = (uw > 0) ? (int)uw : 256, h = (uh > 0) ? (int)uh : 256;
-    const double fovY = 60.0 * 3.14159265358979 / 180.0;
-    const double radPerPx = fovY / (double)h;
-    const double cone = nodeFrustumConeHalfAngle(fovY, (double)w / (double)h);
-    const glm::dvec3 up0 = glm::normalize(glm::dvec3(1.0, 0.05, 0.03));
-    const glm::dvec3 t1  = glm::normalize(glm::cross(up0, glm::dvec3(0, 1, 0)));
-
-    // El rango de los nodos sale del muestreador, como en el juego (`Planet.cpp`): sin él todos los
-    // rangos son inválidos y ninguno se puede decir de la franja.
-    r.setHeightSampler([](const glm::dvec3&, void*) { return -2.0f; }, nullptr);
-    std::vector<float> fd(8, -2.0f);
-    TextureDesc td; td.width = 4; td.height = 2; td.format = Format::R32F;
-    td.filter = Filter::Linear; td.wrap = Wrap::ClampToEdge; td.mipmaps = false; td.initialData = fd.data();
-    TextureHandle floorTex = g_dev->createTexture(td);
-    const W::OceanState st = W::oceanAddSwell(W::oceanStateFromWind(3.5f, 1.0f, 0.0f, 0.0f));   // la calma del log
-    BufferHandle oceanUBO = makeOceanStateUBO(st);
-    const float breakD = W::oceanBreakDepth(st);
-    const float faceM  = W::oceanBreakerFaceM(st);   // la cara de la ola al romper (`coast_surf_breaks`)
-    std::printf("    mar de la calma: rompe desde %.2f m de fondo con cara de %.2f m\n", breakD, faceM);
-
-    const glm::dvec3 cam = pc + up0 * (R + 20.0);
-    const glm::dvec3 fwd = glm::normalize(-up0 + t1);
-    const glm::dvec3 vup = glm::normalize(glm::cross(glm::cross(fwd, up0), fwd));
-    const float fCot = 1.0f / std::tan((float)fovY * 0.5f);
-    glm::mat4 proj(0.0f);
-    proj[0][0] = fCot / ((float)w / (float)h); proj[1][1] = fCot; proj[2][3] = -1.0f; proj[3][2] = 1.0f;
-    const glm::mat4 mvp = proj * glm::mat4(glm::mat3(glm::lookAt(glm::vec3(0.0f), glm::vec3(fwd), glm::vec3(vup))));
-
-    const double xs[] = { 20.0, 35.0, 60.0, 100.0, 200.0 };
-    auto quads = [&](float surfDepthM, std::vector<double>& out, size_t& surfNodes) {
-        TerrainNodeRenderer::Water wc;
-        wc.heightTex = floorTex; wc.oceanParams = oceanUBO; wc.on = true;
-        wc.seaLevelM = 0.0f; wc.surfDepthM = surfDepthM; wc.surfUpM = W::oceanSignificantHeight(st);
-        wc.surfQuadM = faceM / 6.0f;   // lo que pone el planeta
-        // Se mide la LEY, no el lazo: en 16 frames el lazo arranca con la medida de los primeros
-        // (compilando pipelines, varios ms) y no tiene tiempo de volver. Presupuesto holgado.
-        wc.surfBudgetMs = 100.0f;
-        r.setWater(wc);
-        for (int f = 0; f < 16; ++f) {
-            Context* ctx = g_dev->beginFrame();
-            if (!ctx) break;
-            r.prepare(ctx, cam, pc, R, fwd, radPerPx, cone);
-            ClearValues cv; cv.clearColor = true; cv.clearDepth = true; cv.depth = 0.0f;
-            ctx->beginRenderPass({}, cv);
-            r.draw(ctx, cam, pc, R, mvp);
-            ctx->endRenderPass();
-            g_dev->endFrame();
-            pumpWindowEvents();
-        }
-        surfNodes = r.stats().waterSurf;
-        double aguaMs = 0.0;
-        for (const auto& sc : g_dev->gpuScopes()) if (sc.name == "v5.agua") aguaMs += sc.ms;
-        std::printf("      (franja %.2f m) v5.agua %.2f ms · %zu nodos de agua · %zu tris de agua\n",
-                    (double)surfDepthM, aguaMs, r.stats().waterNodes, r.stats().waterTris);
-        out.clear();
-        for (double x : xs) out.push_back(r.waterQuadAt(glm::normalize(up0 * R + t1 * x), R));
-    };
-    std::vector<double> qSurf, qSea;
-    size_t nSurf = 0, nSea = 0;
-    quads(breakD, qSurf, nSurf);
-    quads(0.0f, qSea, nSea);
-    std::printf("    nodos con malla de rompiente: %zu (con franja) · %zu (sin) · %.1f px/vertice\n",
-                nSurf, nSea, (double)r.surfVertexPx());
-    bool fine = true, finer = true, drawn = true;
-    for (size_t i = 0; i < std::size(xs); ++i) {
-        const double distM = std::sqrt(xs[i] * xs[i] + 20.0 * 20.0);
-        const double faceNeed = (double)faceM / 4.0;                         // 4 vertices por cara
-        const double pxNeed   = 4.0 * distM * radPerPx;                       // o uno cada 4 px si la cara mide menos de 16
-        std::printf("      a %4.0f m: quad %.2f m con franja · %.2f m sin · pide <= %.2f m\n",
-                    xs[i], qSurf[i], qSea[i], std::max(faceNeed, pxNeed));
-        drawn &= qSurf[i] > 0.0 && qSea[i] > 0.0;
-        fine  &= qSurf[i] <= std::max(faceNeed, pxNeed) + 1e-6;
-        finer &= qSurf[i] < qSea[i] || qSea[i] <= std::max(faceNeed, pxNeed);
-    }
-    CHECK(drawn, "hay nodo de agua bajo cada punto medido (si no, el quad no significa nada)");
-    CHECK(nSurf > 0 && nSea == 0, "la franja la llevan los nodos de costa, y solo con `surfDepthM`");
-    CHECK(fine, "en la franja la cara de la ola que rompe lleva >= 4 vertices (o uno cada 4 px)");
-    CHECK(finer, "CONTRAPRUEBA: sin franja el mismo mar se dibuja mas grueso");
-
-    r.shutdown();
-    g_dev->destroy(floorTex);
-    if (valid(oceanUBO)) g_dev->destroy(oceanUBO);
-}
-
-// ================================================================================================
-// LAS OLAS LEJANAS NO SON UN ESPEJO (2026-10-17).
-//
-// "Las olas lejanas se ven planas": el agua pone un vértice cada 16 px, así que lejos cada tren más
-// corto que dos quads se apaga (Nyquist) y con él se iba su LUZ; lo que quedaba (mar de fondo de
-// 90-140 m, 1 % de pendiente) era un espejo. `harukaWaveSlopeResidual` devuelve por píxel la parte
-// que la malla soltó. Se mide en mar abierto entre 400 y 2000 m (cámara a 30 m, 5° hacia abajo): la
-// variación de luz A LO LARGO de cada fila (un espejo da filas casi uniformes). CONTRAPRUEBA: el mismo
-// cuadro con `pixelWaves = false`.
-void testNodeWaterFarWaves()
-{
-    BEGIN("agua: las olas lejanas se ven (por píxel donde la malla ya no las lleva)");
-    namespace W = Haruka::World::Water;
-    using namespace Haruka::World::Terrain;
-    const double R = 6371000.0;
-    const glm::dvec3 pc(0.0);
-    TerrainNodeRenderer r;
-    if (!r.init(g_dev, Haruka::Renderer::Shader::baseDir() + "shaders/", 512)) { CHECK(false, "init del pase"); return; }
-    uint32_t uw = 0, uh = 0; g_dev->framebufferSize(uw, uh);
-    const int w = (uw > 0) ? (int)uw : 256, h = (uh > 0) ? (int)uh : 256;
-    const double fovY = 60.0 * 3.14159265358979 / 180.0;
-    const double radPerPx = fovY / (double)h;
-    const double cone = nodeFrustumConeHalfAngle(fovY, (double)w / (double)h);
-    const glm::dvec3 up0 = glm::normalize(glm::dvec3(1.0, 0.05, 0.03));
-    const glm::dvec3 east = glm::normalize(glm::cross(up0, glm::dvec3(0, 1, 0)));
-    const bool isVk = (g_dev->backend() == Backend::Vulkan);
-
-    // Mar a +2000 m sobre un fondo de −500 m (hondo, como `testNodeWaterDraws`: el relieve no asoma).
-    std::vector<float> fd(8, -500.0f);
-    TextureDesc td; td.width = 4; td.height = 2; td.format = Format::R32F;
-    td.filter = Filter::Linear; td.wrap = Wrap::ClampToEdge; td.mipmaps = false; td.initialData = fd.data();
-    TextureHandle floorTex = g_dev->createTexture(td);
-    // BRISA (8 m/s), no la calma del log: desde el 18-10 la calma no lleva el escarpado mínimo inventado
-    // (el mar lo decide el clima) y casi no tiene trenes cortos que poner por píxel. Lo que se mide es
-    // el MECANISMO de las olas por píxel, y para eso hace falta un mar con olas.
-    W::OceanState st = W::oceanAddSwell(W::oceanStateFromWind(8.0f, 1.0f, 0.0f, 0.0f));
-    st.seaLevelM = 2000.0f;
-
-    const double camH = 30.0, pitch = glm::radians(5.0);
-    const glm::dvec3 cam = pc + up0 * (R + 2000.0 + camH);
-    const glm::dvec3 fwd = glm::normalize(east * std::cos(pitch) - up0 * std::sin(pitch));
-    const glm::dvec3 vup = glm::normalize(glm::cross(glm::cross(fwd, up0), fwd));
-    const float fCot = 1.0f / std::tan((float)fovY * 0.5f);
-    glm::mat4 proj(0.0f);
-    proj[0][0] = fCot / ((float)w / (float)h); proj[1][1] = fCot; proj[2][3] = -1.0f; proj[3][2] = 1.0f;
-    const glm::mat4 mvp = proj * glm::mat4(glm::mat3(glm::lookAt(glm::vec3(0.0f), glm::vec3(fwd), glm::vec3(vup))));
-    TerrainNodeRenderer::Shade sh;
-    sh.lightDir = glm::vec3(glm::normalize(up0 * 0.5 + east * 0.6 + glm::cross(up0, east) * 0.6));   // sol de cara, bajo
-    r.setShade(sh);
-    // La luz del frame en ESTE escenario (el mismo Sol bajo y de cara, este planeta y este ojo).
-    setTestSkyLight(pc - cam, R, glm::dvec3(sh.lightDir));
-
-    // Las filas que caen en el mar entre 400 y 2000 m: depresión `a` bajo la horizontal, d ≈ camH / tan a.
-    auto rowDist = [&](int row) {   // fila 0 = arriba en la imagen ya enderezada
-        const double a = pitch + ((double)row + 0.5 - 0.5 * h) * radPerPx;
-        return (a > 1e-4) ? camH / std::tan(a) : 1e9;
-    };
-    auto farVariation = [&](bool pixelWaves, int& rowsOut) {
-        BufferHandle ubo = makeOceanStateUBO(st, glm::vec3((pc + up0 * (R + 2000.0)) - cam), 7.0f);
-        TerrainNodeRenderer::Water wc;
-        wc.heightTex = floorTex; wc.oceanParams = ubo; wc.on = true;
-        wc.seaMarginM = 2000.0f + 15.0f; wc.pixelWaves = pixelWaves;
-        r.setWater(wc);
-        std::vector<uint8_t> px((size_t)w * h * 4, 0);
-        for (int f = 0; f < 12; ++f) {
-            Context* ctx = g_dev->beginFrame();
-            if (!ctx) break;
-            r.prepare(ctx, cam, pc, R, fwd, radPerPx, cone);
-            ClearValues cv; cv.clearColor = true; cv.clearDepth = true; cv.depth = 0.0f;
-            ctx->beginRenderPass({}, cv);
-            r.draw(ctx, cam, pc, R, mvp);
-            ctx->endRenderPass();
-            if (!isVk && f == 11) g_dev->readPixels(0, 0, w, h, Format::RGBA8, px.data());
-            g_dev->endFrame(); pumpWindowEvents();
-            if (isVk && f == 11) g_dev->readPixels(0, 0, w, h, Format::RGBA8, px.data());
-        }
-        g_dev->destroy(ubo);
-        if (const char* dumpDir = std::getenv("HARUKA_WATER_PNG")) {   // para MIRARLO
-            std::vector<uint8_t> img(px.size());
-            for (int y = 0; y < h; ++y) std::memcpy(&img[(size_t)y * w * 4], &px[(size_t)(h - 1 - y) * w * 4], (size_t)w * 4);
-            Haruka::IO::writePNG(std::string(dumpDir) + "/" + (isVk ? "vk" : "gl") + "_mar_lejano_" + (pixelWaves ? "con" : "sin") + ".png",
-                                 w, h, 4, img.data());
-        }
-        // Filas por backend, como `testLakeShoreline` (GL de abajo arriba; VK sin el arreglo de clip:
-        // también al revés), así que las dos acaban en el mismo orden.
-        double sum = 0.0; rowsOut = 0;
-        for (int y = 0; y < h; ++y) {
-            const double d = rowDist(y);
-            if (d < 400.0 || d > 2000.0) continue;
-            const int yy = h - 1 - y;
-            double s = 0.0, s2 = 0.0; int n = 0;
-            for (int x = 0; x < w; ++x) {
-                const uint8_t* p = &px[((size_t)yy * w + x) * 4];
-                if (!(p[2] > p[0] + 4)) continue;          // solo agua (el azul manda)
-                const double l = 0.3 * p[0] + 0.6 * p[1] + 0.1 * p[2];
-                s += l; s2 += l * l; ++n;
-            }
-            if (n < w / 2) continue;
-            sum += std::sqrt(std::max(s2 / n - (s / n) * (s / n), 0.0));
-            ++rowsOut;
-        }
-        return rowsOut ? sum / rowsOut : 0.0;
-    };
-    int rOn = 0, rOff = 0;
-    const double vOn = farVariation(true, rOn), vOff = farVariation(false, rOff);
-    std::printf("    mar de 400 a 2000 m (%d filas): variación de luz a lo largo de la fila %.2f con olas por píxel · %.2f sin ellas\n",
-                rOn, vOn, vOff);
-    CHECK(rOn >= 4 && rOff >= 4, "hay filas de mar lejano en el cuadro (si no, la medida no significa nada)");
-    CHECK(vOn > 1.5 * vOff, "lejos, con las olas por píxel el mar tiene luz de olas (no es un espejo)");
-    r.shutdown();
-    g_dev->destroy(floorTex);
-}
 
 // ⚠️ SIN USO desde el commit 5025b4f (nadie la llama). Se conserva al partir RHITestMain.cpp por si un
 // test de agua la recupera; si no, se puede borrar.
@@ -2126,7 +993,7 @@ void testNodeWaterFarWaves()
 // lines. Three causes, each measured here:
 //   1. The shore was where the interpolated DEPTH crossed zero inside each water triangle, against a
 //      dry neighbour that had the SEA's level (0 m): a polygon of the window's 62 m texels. Now the GPU
-//      copy of the window carries the lake level two texels past the shore (`lakeWindowGpuRG`) and
+//      copy of the window carries the lake level two texels past the shore (`lakeWindowGpu`) and
 //      those vertices are a sheet at the lake level that the terrain's depth cuts.
 //   2. The water node filter read the window WITHOUT that band (`lakeLevelAt`): a node on the band
 //      held no lake sample, was not drawn, and the lake ended on the node's edges. The planet now
@@ -2197,10 +1064,7 @@ void testLakeShoreline()
     };
     const glm::vec4 rect((float)lonC, (float)latC, (float)invSpanLon, (float)invSpanLat);
     BufferHandle rectUBO = g_dev->createBuffer(BufferUsage::Uniform, sizeof(rect), &rect, BufferMemory::Dynamic);
-    // A calm sea: with the default trains (Hs 2.8 m) the sheet rises and falls by more than the lake is
-    // deep, and the measure judged the waves, not the shore.
-    Water::OceanState st = Water::oceanDefaultState();
-    for (int i = 0; i < Water::OCEAN_WAVES; ++i) st.wave[i][1] = 0.0f;
+    Water::OceanState st = Water::oceanDefaultState();   // agua quieta (sin olas escritas desde el 14-11)
     BufferHandle oceanUBO = makeOceanStateUBO(st);
     const glm::dvec3 east(-std::sin(lonC), 0.0, std::cos(lonC));
     uint64_t epoch = 1;
@@ -2216,14 +1080,14 @@ void testLakeShoreline()
         const glm::dvec3 eye = glm::normalize(up0 + east * (eastTexels * texelM / R));
         const double h0 = groundAt(eye);
         const float level = (float)(h0 + aboveM);
-        std::vector<float> lv((size_t)WN * WN, Water::WATER_FILL_DRY), fe((size_t)WN * WN, 0.0f), hm((size_t)WN * WN, 0.0f);
+        std::vector<float> lv((size_t)WN * WN, Water::WATER_FILL_DRY), hm((size_t)WN * WN, 0.0f);
         for (int y = 0; y < WN; ++y)
             for (int x = 0; x < WN; ++x) {
                 const size_t i = (size_t)y * WN + x;
-                if (x < WN / 2) { lv[i] = level; fe[i] = 300.0f; hm[i] = level - 1.0f; continue; }
+                if (x < WN / 2) { lv[i] = level; hm[i] = level - 1.0f; continue; }
                 if (upperM > 0.0) {
                     if (x == WN / 2) { hm[i] = level + (float)upperM + 0.1f; continue; }   // the rim between them
-                    lv[i] = level + (float)upperM; fe[i] = 300.0f; hm[i] = level - 1.0f; continue;
+                    lv[i] = level + (float)upperM; hm[i] = level - 1.0f; continue;
                 }
                 if (!outlet) { hm[i] = level + 1.0f; continue; }
                 if (x == WN / 2) { hm[i] = level + 0.1f; continue; }   // the rim
@@ -2275,14 +1139,14 @@ void testLakeShoreline()
         auto measure = [&](int shoreTexels, bool useHeights) {
             Count c;
             std::vector<float> rg;
-            Water::lakeWindowGpuRG(lv, fe, WN, WN, shoreTexels, rg, useHeights ? &hm : nullptr);
-            TextureDesc td; td.width = WN; td.height = WN; td.format = Format::RG32F; td.filter = Filter::Nearest;
+            Water::lakeWindowGpu(lv, WN, WN, shoreTexels, rg, useHeights ? &hm : nullptr);
+            TextureDesc td; td.width = WN; td.height = WN; td.format = Format::R32F; td.filter = Filter::Nearest;
             td.wrap = Wrap::ClampToEdge; td.mipmaps = false; td.initialData = rg.data();
             TextureHandle win = g_dev->createTexture(td);
             // The node filter samples what the GPU draws, as the planet does (`lakeDrawnLevelAt`).
             auto drawn = std::make_shared<Water::WaterWindowResult>();
             drawn->w = drawn->h = WN; drawn->levelM.resize((size_t)WN * WN);
-            for (size_t i = 0; i < drawn->levelM.size(); ++i) drawn->levelM[i] = rg[i * 2];
+            drawn->levelM = rg;
             TerrainNodeRenderer::Water wc; wc.heightTex = bakeTex; wc.oceanParams = oceanUBO; wc.on = true;
             wc.lakeWinTex = win; wc.lakeWinUBO = rectUBO;
             // Terraces: 16 m water quads, what the game draws a few hundred metres away (16 px a

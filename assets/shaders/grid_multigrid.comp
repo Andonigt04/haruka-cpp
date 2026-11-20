@@ -1,0 +1,270 @@
+#version 460 core
+/**
+ * @file grid_multigrid.comp
+ * @brief A·x = b en una REJILLA 3D con esténcil de 7 puntos SIMÉTRICO (una ecuación de Poisson con pesos), por MULTIGRID
+ *        geométrico. Genérico: no sabe de agua; quien lo usa escribe el nivel 0 (coeficientes, lado derecho, arranque) y lee x.
+ *
+ * Por celda y nivel (estructura de arrays, `uOff` = principio del nivel, n = celdas del nivel):
+ *   x · b · d (diagonal; 0 = celda FUERA del sistema) · wx · wy · wz (acoplamiento con la vecina +x/+y/+z: A_ij = −w)
+ * Fila i:  d_i·x_i − Σ_j w_ij·x_j = b_i.   Las condiciones de Dirichlet de quien lo usa van en d y en b; Neumann = w 0.
+ *
+ * NIVELES GRUESOS por GALERKIN con agregados 2×2×2 (P constante a trozos, R = Pᵀ): A_c = Pᵀ·A·P. Con eso la frontera que
+ * tenga el nivel 0 (una superficie libre con su θ, sólidos, celdas sueltas) pasa sola a los gruesos, sin reglas de etiquetar
+ * celdas gruesas como aire o agua; A_c sigue simétrica y definida positiva.
+ *   SETUP     (l → l+1) A_c: d_C = Σ d_c − 2·Σ w internas; w_C = Σ w de las caras que cruzan a la vecina gruesa
+ *   SMOOTH    (l, color) Gauss-Seidel rojo-negro
+ *   RESTRICT  (l → l+1) b_C = Σ residuos de sus hijas; x_C = 0
+ *   PROLONG   (l+1 → l) x_c += α·x_C (α: sobrecorrección, la P constante a trozos corrige de menos)
+ *   TAIL      LA COLA del V-ciclo en UN grupo: desde el primer nivel pequeño hasta el más grueso (muchas vueltas allí) y
+ *             de vuelta, con barreras en vez de dispatches. ⚠️ Medido 18-11: cada dispatch cuesta latencia (~6-17 µs), y los
+ *             niveles gruesos (cientos de celdas) no pagaban más que eso; con un dispatch por operación y nivel, un V-ciclo
+ *             de 7 niveles eran ~61 dispatches y costaba lo que 11 vueltas de Gauss-Seidel.
+ *
+ * GRADIENTE CONJUGADO PRECONDICIONADO CON EL V-CICLO (MGPCG, McAdams et al. 2010): el V-ciclo solo, con la P constante a
+ * trozos, necesita sobrecorregir (α) y la α buena depende del agua (medido: 1,8 iba bien en un mar periódico y en la franja
+ * hacía saltar la capa de bajo la superficie al romper; 1,4 al revés). CG elige el paso óptimo en cada vuelta: la α deja de
+ * importar y converge siempre. Vectores del nivel 0 aparte (bloque `uPcg.x`: sol · r · p · q, luego sumas parciales y
+ * escalares); el V-ciclo trabaja en x/b del nivel 0 como z = M⁻¹·r. Los productos escalares: cada grupo deja su suma
+ * parcial y un pase de UN grupo (PCG_RED) las suma en el escalar. ⚠️ Medido: que cada hilo del pase siguiente sumara todas
+ * las parciales (~400 por hilo, decenas de miles de hilos) costaba más que el dispatch de más.
+ *   PCG_INIT1  sol = x (el arranque)          PCG_INIT2  r = b − A·sol; b = r; x = 0
+ *   PCG_DOT    parcial de r·z                  PCG_P      p = z + β·p (β = rz/rz_anterior; 0 la primera)
+ *   PCG_Q      q = A·p, parcial de p·q         PCG_X      sol += α·p, r −= α·q (α = rz/pq); b = r; x = 0
+ *   PCG_FINAL  x = sol
+ */
+
+layout(local_size_x = 128) in;
+
+layout(std140, binding = 0) uniform MgPass {
+    ivec4 uOp;      // x = operación · y = color (SMOOTH) o vueltas de suavizado (TAIL) · z = vueltas en el más grueso · w = nivel donde empieza la cola
+    ivec4 uDimF;    // nivel l: nx, ny, nz, desplazamiento
+    ivec4 uDimC;    // nivel l+1 (SETUP/RESTRICT/PROLONG): nx, ny, nz, desplazamiento
+    ivec4 uPer;     // periódico en x, y, z · w = número de niveles
+    vec4  uMisc;    // x = α de la prolongación · y = ω del suavizado
+    ivec4 uLv[16];  // TAIL: cada nivel (nx, ny, nz, desplazamiento)
+    ivec4 uPcg;     // x = principio del bloque del gradiente conjugado · y = grupos del nivel 0 (sumas parciales)
+};
+layout(std430, binding = 2) coherent buffer Mg { float uM[]; };
+
+const int OP_SETUP = 0, OP_SMOOTH = 1, OP_RESTRICT = 2, OP_PROLONG = 3, OP_TAIL = 4,
+          OP_PCG_INIT1 = 5, OP_PCG_INIT2 = 6, OP_PCG_DOT = 7, OP_PCG_P = 8, OP_PCG_Q = 9, OP_PCG_X = 10, OP_PCG_FINAL = 11, OP_PCG_RED = 12;
+const int V_SOL = 0, V_R = 1, V_P = 2, V_Q = 3;
+shared float sRed[128];
+const int F_X = 0, F_B = 1, F_D = 2, F_WX = 3, F_WY = 4, F_WZ = 5;
+
+int  cells(ivec4 dm) { return dm.x * dm.y * dm.z; }
+int  at(ivec4 dm, int f, int c) { return dm.w + f * cells(dm) + c; }
+int  idx(ivec4 dm, ivec3 p) { return (p.z * dm.y + p.y) * dm.x + p.x; }
+ivec3 coords(ivec4 dm, int c) { return ivec3(c % dm.x, (c / dm.x) % dm.y, c / (dm.x * dm.y)); }
+/// La vecina en el eje `a` (0 x, 1 y, 2 z), paso ±1; −1 si cae fuera (sin periodicidad en ese eje).
+int nb(ivec4 dm, ivec3 p, int a, int s) {
+    p[a] += s;
+    const int n = dm[a];
+    if (p[a] < 0 || p[a] >= n) {
+        if (uPer[a] == 0) return -1;
+        p[a] = (p[a] + n) % n;
+    }
+    return idx(dm, p);
+}
+/// Σ w·x de las seis vecinas (las −: el peso lo guarda la vecina).
+float neighbourSum(ivec4 dm, int c) {
+    const ivec3 p = coords(dm, c);
+    float s = 0.0;
+    for (int a = 0; a < 3; ++a) {
+        const int up = nb(dm, p, a, 1), dn = nb(dm, p, a, -1);
+        if (up >= 0) s += uM[at(dm, F_WX + a, c)] * uM[at(dm, F_X, up)];
+        if (dn >= 0) s += uM[at(dm, F_WX + a, dn)] * uM[at(dm, F_X, dn)];
+    }
+    return s;
+}
+/// Σ w·v de las seis vecinas para un vector `v` del nivel 0 que empieza en `base`.
+float neighbourSumV(ivec4 dm, int c, int base) {
+    const ivec3 p = coords(dm, c);
+    float s = 0.0;
+    for (int a = 0; a < 3; ++a) {
+        const int up = nb(dm, p, a, 1), dn = nb(dm, p, a, -1);
+        if (up >= 0) s += uM[at(dm, F_WX + a, c)] * uM[base + up];
+        if (dn >= 0) s += uM[at(dm, F_WX + a, dn)] * uM[base + dn];
+    }
+    return s;
+}
+int vec(int v, int c) { return uPcg.x + v * cells(uLv[0]) + c; }
+int partRZ(int g) { return uPcg.x + 4 * cells(uLv[0]) + g; }
+int partPQ(int g) { return uPcg.x + 4 * cells(uLv[0]) + uPcg.y + g; }
+int scal(int q) { return uPcg.x + 4 * cells(uLv[0]) + 2 * uPcg.y + q; }
+/// La suma del grupo (todos los hilos llegan; el pase es uniforme).
+void groupPartial(float v, int slot) {
+    const uint l = gl_LocalInvocationID.x;
+    sRed[l] = v;
+    barrier();
+    for (uint w = 64u; w > 0u; w >>= 1) { if (l < w) sRed[l] += sRed[l + w]; barrier(); }
+    if (l == 0u) uM[slot] = sRed[0];
+}
+
+void smoothCell(ivec4 dm, int c, int color) {
+    const ivec3 p = coords(dm, c);
+    if (((p.x + p.y + p.z) & 1) != color) return;
+    const float d = uM[at(dm, F_D, c)];
+    if (d <= 0.0) return;
+    const float xn = (uM[at(dm, F_B, c)] + neighbourSum(dm, c)) / d;
+    uM[at(dm, F_X, c)] = mix(uM[at(dm, F_X, c)], xn, uMisc.y);
+}
+/// Las hijas (en el nivel fino `f`) de la celda gruesa C: 2×2×2 menos las que caen fuera (tamaño impar o eje de 1).
+int child(ivec4 f, ivec3 C, int q) {
+    const ivec3 p = 2 * C + ivec3(q & 1, (q >> 1) & 1, (q >> 2) & 1);
+    if (p.x >= f.x || p.y >= f.y || p.z >= f.z) return -1;
+    return idx(f, p);
+}
+/// La celda gruesa C toma la suma de los residuos de sus hijas y arranca su corrección en 0.
+void restrictCell(ivec4 f, ivec4 cd, int id) {
+    const ivec3 C = coords(cd, id);
+    float r = 0.0;
+    for (int q = 0; q < 8; ++q) {
+        const int c = child(f, C, q);
+        if (c < 0) continue;
+        const float d = uM[at(f, F_D, c)];
+        if (d <= 0.0) continue;
+        r += uM[at(f, F_B, c)] + neighbourSum(f, c) - d * uM[at(f, F_X, c)];
+    }
+    uM[at(cd, F_B, id)] = r;
+    uM[at(cd, F_X, id)] = 0.0;
+}
+void prolongCell(ivec4 f, ivec4 cd, int id) {
+    if (uM[at(f, F_D, id)] <= 0.0) return;
+    uM[at(f, F_X, id)] += uMisc.x * uM[at(cd, F_X, idx(cd, coords(f, id) / 2))];
+}
+void sync() { memoryBarrierBuffer(); barrier(); }
+
+void main() {
+    const int id = int(gl_GlobalInvocationID.x);
+    const int op = uOp.x;
+    // ── EL GRADIENTE CONJUGADO (nivel 0) ──
+    if (op >= OP_PCG_INIT1) {
+        const ivec4 f = uLv[0];
+        const int n = cells(f);
+        const bool act = id < n && uM[at(f, F_D, min(id, n - 1))] > 0.0;
+        if (op == OP_PCG_INIT1) { if (id < n) uM[vec(V_SOL, id)] = act ? uM[at(f, F_X, id)] : 0.0; return; }
+        if (op == OP_PCG_FINAL) { if (id < n) uM[at(f, F_X, id)] = uM[vec(V_SOL, id)]; return; }
+        if (op == OP_PCG_INIT2) {
+            if (id >= n) return;
+            const float r = act ? uM[at(f, F_B, id)] + neighbourSumV(f, id, vec(V_SOL, 0)) - uM[at(f, F_D, id)] * uM[vec(V_SOL, id)] : 0.0;
+            uM[vec(V_R, id)] = r; uM[at(f, F_B, id)] = r; uM[at(f, F_X, id)] = 0.0;
+            uM[vec(V_P, id)] = 0.0;
+            return;
+        }
+        if (op == OP_PCG_DOT) {   // z está en x del nivel 0 (el V-ciclo)
+            groupPartial(act ? uM[vec(V_R, id)] * uM[at(f, F_X, id)] : 0.0, partRZ(int(gl_WorkGroupID.x)));
+            return;
+        }
+        if (op == OP_PCG_RED) {   // un grupo: las parciales (y = 0 de r·z → scal 1 · y = 1 de p·q → scal 2)
+            float v = 0.0;
+            for (int g = int(gl_LocalInvocationID.x); g < uPcg.y; g += 128) v += uM[uOp.y != 0 ? partPQ(g) : partRZ(g)];
+            groupPartial(v, scal(1 + uOp.y));
+            return;
+        }
+        if (op == OP_PCG_P) {
+            if (id >= n) return;
+            const float rz = uM[scal(1)], rzOld = uM[scal(0)];
+            const float beta = (uOp.y != 0 || rzOld == 0.0) ? 0.0 : rz / rzOld;
+            uM[vec(V_P, id)] = act ? uM[at(f, F_X, id)] + beta * uM[vec(V_P, id)] : 0.0;
+            return;
+        }
+        if (op == OP_PCG_Q) {
+            float q = 0.0, pq = 0.0;
+            if (act) {
+                q = uM[at(f, F_D, id)] * uM[vec(V_P, id)] - neighbourSumV(f, id, vec(V_P, 0));
+                pq = q * uM[vec(V_P, id)];
+            }
+            if (id < n) uM[vec(V_Q, id)] = q;
+            groupPartial(pq, partPQ(int(gl_WorkGroupID.x)));
+            return;
+        }
+        if (op == OP_PCG_X) {
+            if (id >= n) return;
+            const float rz = uM[scal(1)], pq = uM[scal(2)];
+            const float alpha = pq > 0.0 ? rz / pq : 0.0;
+            if (act) {
+                uM[vec(V_SOL, id)] += alpha * uM[vec(V_P, id)];
+                const float r = uM[vec(V_R, id)] - alpha * uM[vec(V_Q, id)];
+                uM[vec(V_R, id)] = r; uM[at(f, F_B, id)] = r;
+            }
+            uM[at(f, F_X, id)] = 0.0;
+            if (id == 0) uM[scal(0)] = rz;   // para la β de la vuelta siguiente
+            return;
+        }
+        return;
+    }
+    if (op == OP_SMOOTH) {
+        if (id >= cells(uDimF)) return;
+        smoothCell(uDimF, id, uOp.y);
+        return;
+    }
+    if (op == OP_TAIL) {
+        // UN grupo hace el resto del V-ciclo: bajar (suavizar, restringir), el más grueso, subir (prolongar, suavizar).
+        const int t = uOp.w, L = uPer.w, nu = uOp.y, lid = int(gl_LocalInvocationID.x);
+        for (int l = t; l < L - 1; ++l) {
+            const ivec4 f = uLv[l], cd = uLv[l + 1];
+            for (int s = 0; s < nu; ++s) for (int color = 0; color < 2; ++color) {
+                for (int c = lid; c < cells(f); c += 128) smoothCell(f, c, color);
+                sync();
+            }
+            for (int c = lid; c < cells(cd); c += 128) restrictCell(f, cd, c);
+            sync();
+        }
+        const ivec4 g = uLv[L - 1];
+        for (int it = 0; it < uOp.z; ++it) for (int color = 0; color < 2; ++color) {
+            for (int c = lid; c < cells(g); c += 128) smoothCell(g, c, color);
+            sync();
+        }
+        for (int l = L - 2; l >= t; --l) {
+            const ivec4 f = uLv[l], cd = uLv[l + 1];
+            for (int c = lid; c < cells(f); c += 128) prolongCell(f, cd, c);
+            sync();
+            for (int s = 0; s < nu; ++s) for (int color = 1; color >= 0; --color) {
+                for (int c = lid; c < cells(f); c += 128) smoothCell(f, c, color);
+                sync();
+            }
+        }
+        return;
+    }
+    if (op == OP_PROLONG) {
+        if (id >= cells(uDimF)) return;
+        prolongCell(uDimF, uDimC, id);
+        return;
+    }
+    // SETUP y RESTRICT: un hilo por celda GRUESA, que recorre sus hijas.
+    if (id >= cells(uDimC)) return;
+    const ivec3 C = coords(uDimC, id);
+    if (op == OP_RESTRICT) {
+        restrictCell(uDimF, uDimC, id);
+        return;
+    }
+    if (op == OP_SETUP) {
+        float d = 0.0, dSum = 0.0;
+        vec3 w = vec3(0.0);
+        for (int q = 0; q < 8; ++q) {
+            const int c = child(uDimF, C, q);
+            if (c < 0) continue;
+            d += uM[at(uDimF, F_D, c)];
+            dSum += uM[at(uDimF, F_D, c)];
+            const ivec3 p = coords(uDimF, c);
+            for (int a = 0; a < 3; ++a) {
+                const float wf = uM[at(uDimF, F_WX + a, c)];
+                if (wf == 0.0) continue;
+                const int o = nb(uDimF, p, a, 1);
+                if (o < 0) continue;
+                // ¿La vecina +a es hermana (misma gruesa) o de la gruesa de al lado?
+                if (coords(uDimF, o) / 2 == C) d -= 2.0 * wf;
+                else w[a] += wf;
+            }
+        }
+        // Un agregado sin salida (todo rodeado de sí mismo y de sólido) tendría d ≈ 0 — lo que quede es redondeo — y el
+        // sistema singular, como su trozo fino: fuera (relativo a lo que sumó, no un valor fijo).
+        uM[at(uDimC, F_D, id)] = d > 1e-5 * dSum ? d : 0.0;
+        uM[at(uDimC, F_WX, id)] = w.x;
+        uM[at(uDimC, F_WY, id)] = w.y;
+        uM[at(uDimC, F_WZ, id)] = w.z;
+        uM[at(uDimC, F_X, id)] = 0.0;
+        return;
+    }
+}

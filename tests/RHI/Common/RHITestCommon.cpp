@@ -6,6 +6,7 @@ int g_xfail = 0;
 int g_fail = 0;
 int g_pass = 0;
 const char * g_cur = "";
+std::vector<std::string> g_begun;
 DriverDefect g_driverDefects[16] = {
     // AMD sobre OpenGL: los siete de la sonda de aritmética...
     { Backend::OpenGL, "AMD", "DOUBLE, o la degrada a float", "(3) `normalize(dvec3)*R`",

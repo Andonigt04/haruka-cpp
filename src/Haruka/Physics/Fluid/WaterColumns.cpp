@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <queue>
@@ -22,15 +23,82 @@ constexpr int kLX = WaterColumns::kLinksX, kLIn = WaterColumns::kLinksIn;
 /// Media pendiente limitada (van Leer, por componente) entre dos saltos seguidos `a` (detrás → aquí) y `b`
 /// (aquí → delante): 0 en un extremo o un frente, la media armónica donde la onda es suave. Para la advección de
 /// segundo orden (MUSCL). ⚠️ Igual, en float y en el mismo orden, que `vanLeer` en water_columns.comp.
-inline glm::vec3 vanLeerHalf(const glm::vec3& a, const glm::vec3& b) {
-    glm::vec3 s(0.0f);
-    for (int k = 0; k < 3; ++k) {
-        const float p = a[k] * b[k];
-        if (p > 0.0f) s[k] = (2.0f * p) / (a[k] + b[k]);
-        else if (p < 0.0f && std::abs(a[k]) <= 2.0f * std::abs(b[k]) && std::abs(b[k]) <= 2.0f * std::abs(a[k]))
-            s[k] = 0.5f * (a[k] + b[k]);   // un extremo SUAVE (saltos parecidos a cada lado): la pendiente central
+/// Un componente. Sin saltos, para que el bucle de `tileSlopes` se vectorice: las dos ramas se calculan siempre y se
+/// elige con máscaras de bits (con `?:` GCC no lo vectoriza: -ftrapping-math no le deja juntar las ramas). Mismas
+/// operaciones y misma elección que con ramas: los mismos bits.
+/// (15-11) TVD PURO: solo en los FRENTES (ver `advSlope`). La rama de "extremo suave" (pendiente central donde los dos
+/// saltos se parecen) no era TVD y colgaba `columns_runup` caso 3 (|u| ~1e5 m/s en el frente que rompe).
+inline float vanLeerHalf(float a, float b) {
+    const float p = a * b, t = a + b;
+    const float hm = (2.0f * p) / t;   // la media armónica: los dos saltos del mismo signo
+    const uint32_t mHm = 0u - (uint32_t)(p > 0.0f);
+    const uint32_t s = std::bit_cast<uint32_t>(hm) & mHm;   // si no: +0
+    return 0.5f * std::bit_cast<float>(s);
+}
+/// LA RECONSTRUCCIÓN DE LA ADVECCIÓN EN UNA CARA (15-11), un componente, con los saltos `a` (detrás → aquí) y `b`
+/// (aquí → delante) a lo largo de un eje: cara +eje = v + C + E, cara −eje = v − C + E.
+/// - Onda SUAVE: κ = 1/3 sin limitar (tercer orden aguas arriba: cara = v + a/6 + b/3): C = (a+b)/4 impar, E = (b−a)/12
+///   par (`ek` = 1/12). Para la ACELERACIÓN de advección en la cara (la segunda pasada, `flux`) `ek` = 1/4: la media de
+///   las dos celdas (κ = 1, centrada): cogerla de la celda de aguas arriba se comía la ola en celdas gruesas (la media
+///   sin limitar ya se midió 13-11: la ola llegaba entera, 0,58 = sin advección; sin sensor rompía Stoker).
+///   ⚠️ El limitador TVD recorta en CADA extremo, y en una ola (la corriente va y viene) todo son extremos: a
+///   ~7 celdas por largo dejaba ν ≈ |u|·dx/2 y se comía la ola camino de la costa (`ColumnsFineCoast` llano 20 m,
+///   celda 8,6 m: Hs 0,67 → 0,48 en 1 km; sin advección 0,67 → 0,58).
+/// - CORRIENTE o FRENTE (la velocidad `uc` de la celda o un salto `au`/`bu` que es una fracción de la celeridad:
+///   max(uc², au², bu²) > `thr2` = kAdvShockFr²·g·h): aguas arriba con van Leer TVD, E = 0. Ahí sí hace falta: con la
+///   media centrada la rotura de presa salía −24 % (Stoker) y el remonte +48 % (el abanico es suave pero CORRE, Fr ~1;
+///   una ola solo va y viene, Fr ≈ η/h ~0,01-0,05 mar adentro).
+/// `au`/`bu`: los saltos de la VELOCIDAD (el sensor; en la primera pasada son los mismos `a`/`b`). Sin saltos (máscaras):
+/// se vectoriza. ⚠️ Mismas operaciones, en el mismo orden y en float, que `advFace` en water_columns.comp.
+inline void advSlope(float a, float b, float uc, float au, float bu, float thr2, float ek, float& C, float& E) {
+    const float vl = vanLeerHalf(a, b);
+    const float ce = (a + b) * 0.25f;
+    const float ev = (b - a) * ek;
+    const float a2 = au * au, b2 = bu * bu, c2 = uc * uc;
+    const float m2 = a2 > b2 ? a2 : b2;
+    const uint32_t rough = 0u - (uint32_t)((m2 > c2 ? m2 : c2) > thr2);
+    C = std::bit_cast<float>((std::bit_cast<uint32_t>(vl) & rough) | (std::bit_cast<uint32_t>(ce) & ~rough));
+    E = std::bit_cast<float>(std::bit_cast<uint32_t>(ev) & ~rough);
+}
+/// La reconstrucción de la advección (`advSlope`) de un campo de vec3 en UNA tesela, por eje: la cara +x de la celda c
+/// lleva v[c] + sx[c] + ex[c] y la −x v[c] − sx[c] + ex[c] (`sx` impar, `ex` par); `sy`/`ey` igual en y. `s`: el campo
+/// del SENSOR de frentes (la velocidad; en la primera pasada el mismo `v`), `thr2[c]` = kAdvShockFr²·g·h de la celda.
+/// 0 donde falta la celda de detrás o la de delante dentro de la tesela o alguna de las tres está seca: ahí la cara
+/// lleva la de la celda tal cual (primer orden).
+/// Una vez por tesela en vez de una por cara, y en un bucle plano sobre los floats (los tres componentes se tratan
+/// igual) que se vectoriza. Mismos bits que `advFace` cara a cara en la GPU (salvo el signo de un cero, que no cambia
+/// ningún caudal): la parte impar de la cara de enfrente es exactamente la opuesta.
+template <int kT>
+void tileSlopes(const glm::vec3* __restrict v, const glm::vec3* __restrict s, const double* __restrict h,
+                const float* __restrict thr2, float ek, double dry,
+                glm::vec3* __restrict sx, glm::vec3* __restrict sy, glm::vec3* __restrict ex, glm::vec3* __restrict ey) {
+    constexpr int kC = kT * kT, kN = 3 * kC, kRow = 3 * kT;
+    alignas(32) float pad[kN + 2 * kRow];   // la tesela con una fila de relleno a cada lado: sin casos en el bucle
+    alignas(32) float spad[kN + 2 * kRow];
+    alignas(32) float th[kN];
+    std::memset(pad, 0, sizeof(float) * kRow);
+    std::memcpy(pad + kRow, v, sizeof(float) * kN);
+    std::memset(pad + kRow + kN, 0, sizeof(float) * kRow);
+    std::memset(spad, 0, sizeof(float) * kRow);
+    std::memcpy(spad + kRow, s, sizeof(float) * kN);
+    std::memset(spad + kRow + kN, 0, sizeof(float) * kRow);
+    for (int c = 0; c < kC; ++c) th[3 * c] = th[3 * c + 1] = th[3 * c + 2] = thr2[c];
+    const float* __restrict P = pad + kRow;
+    const float* __restrict Q = spad + kRow;
+    float* __restrict X = &sx[0].x;
+    float* __restrict Y = &sy[0].x;
+    float* __restrict EX = &ex[0].x;
+    float* __restrict EY = &ey[0].x;
+    for (int k = 0; k < kN; ++k) advSlope(P[k] - P[k - 3], P[k + 3] - P[k], Q[k], Q[k] - Q[k - 3], Q[k + 3] - Q[k], th[k], ek, X[k], EX[k]);
+    for (int k = 0; k < kN; ++k) advSlope(P[k] - P[k - kRow], P[k + kRow] - P[k], Q[k], Q[k] - Q[k - kRow], Q[k + kRow] - Q[k], th[k], ek, Y[k], EY[k]);
+    // Dónde no vale (fuera de la tesela o seca): 0.
+    bool wet[kC];
+    for (int c = 0; c < kC; ++c) wet[c] = h[c] > dry;
+    for (int j = 0; j < kT; ++j) for (int i = 0; i < kT; ++i) {
+        const int c = j * kT + i;
+        if (!(i >= 1 && i + 1 < kT && wet[c - 1] && wet[c] && wet[c + 1]))   { sx[c] = glm::vec3(0.0f); ex[c] = glm::vec3(0.0f); }
+        if (!(j >= 1 && j + 1 < kT && wet[c - kT] && wet[c] && wet[c + kT])) { sy[c] = glm::vec3(0.0f); ey[c] = glm::vec3(0.0f); }
     }
-    return 0.5f * s;
 }
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 /// x^(−1/3) para x > 0: semilla por bits y tres pasos de Newton sin divisiones (error < 3e-10, medido
@@ -56,6 +124,27 @@ glm::dvec3 WaterColumns::cellDir(const TileKey& k, double ci, double cj) {
 double WaterColumns::cellSizeM(const TileKey& k) const {
     // Lado medio de una celda: el arco de la cara (π/2·R) entre las celdas que caben en él.
     return 1.5707963267948966 * m_R / (double)(kTile * (1u << k.level));
+}
+
+static bool nhPadeOn() { static const bool on = !(std::getenv("HARUKA_NH_PADE") && std::atoi(std::getenv("HARUKA_NH_PADE")) == 0); return on; }
+double WaterColumns::advShockFr() {
+    static const double v = std::getenv("HARUKA_ADV_SHOCK") ? std::atof(std::getenv("HARUKA_ADV_SHOCK")) : kAdvShockFr;
+    return v;
+}
+double WaterColumns::breakEtaH() {
+    static const double v = std::getenv("HARUKA_BREAK_ETAH") ? std::atof(std::getenv("HARUKA_BREAK_ETAH")) : kBreakEtaH;
+    return v;
+}
+double WaterColumns::nhPadeB() { return nhPadeOn() ? kNhPadeB : 0.0; }
+double WaterColumns::nhKappa() { return nhPadeOn() ? 1.0 / (4.0 * kNhPadeC) : 1.0; }
+
+double WaterColumns::defaultNhTheta() {
+    static const double th = [] {
+        const char* e = std::getenv("HARUKA_NH_THETA");
+        const double v = e ? std::atof(e) : kNhTheta;
+        return v < 0.5 ? 0.5 : v > 1.0 ? 1.0 : v;
+    }();
+    return th;
 }
 
 void WaterColumns::init(double radiusM, BedFn bed, LevelFn initialLevel, double gravity) {
@@ -163,7 +252,7 @@ void WaterColumns::reserveTiles(int n) {
     m_h.reserve(nc); m_bed.reserve(nc); m_area.reserve(nc); m_cellM.reserve(nc); m_dir.reserve(nc);
     m_manning.reserve(nc); m_ocean.reserve(nc); m_invA.reserve(nc);
     m_W.reserve(nc); m_qnh.reserve(nc); m_nhIdx.reserve(nc);
-    m_hNh.reserve(nc); m_hNhT.reserve(nc); m_break.reserve(nc);
+    m_hNh.reserve(nc); m_hNhT.reserve(nc); m_break.reserve(nc); m_aer.reserve(nc);
     m_iq.reserve(nl); m_iw.reserve(nl); m_iwd.reserve(nl); m_iinvW.reserve(nl); m_iinvD.reserve(nl); m_in.reserve(nl); m_ihalfD.reserve(nl);
     m_uBar.reserve(nc); m_uFloor.reserve(nc);
     // El scratch NO: solo lo llevan las teselas que se calculan (ver `assignScratch`).
@@ -181,7 +270,7 @@ int WaterColumns::appendTile(const TileGeom& g) {
         m_dir.resize(n); m_manning.resize(n, m_manningDefault); m_ocean.resize(n, 0);
         m_invA.resize(n, 0.0);
         m_W.resize(n, 0.0); m_qnh.resize(n, 0.0); m_nhIdx.resize(n, -1);
-        m_hNh.resize(n, 0.0); m_hNhT.resize(n, -1e300); m_break.resize(n, 0);
+        m_hNh.resize(n, 0.0); m_hNhT.resize(n, -1e300); m_break.resize(n, 0); m_aer.resize(n, 0.0f);
         const size_t nl = m_tiles.size() * kLIn;
         m_iq.resize(nl, 0.0); m_iw.resize(nl, 0.0f); m_iwd.resize(nl, 0.0f); m_iinvW.resize(nl, 0.0f); m_iinvD.resize(nl, 0.0f);
         m_in.resize(nl, glm::vec3(0.0f)); m_ihalfD.resize(nl, 0.0f);
@@ -199,6 +288,7 @@ int WaterColumns::appendTile(const TileGeom& g) {
     std::fill(m_qnh.begin() + first, m_qnh.begin() + first + kCells, 0.0);
     std::fill(m_hNhT.begin() + first, m_hNhT.begin() + first + kCells, -1e300);
     std::fill(m_break.begin() + first, m_break.begin() + first + kCells, 0);
+    std::fill(m_aer.begin() + first, m_aer.begin() + first + kCells, 0.0f);
     std::fill(m_manning.begin() + first, m_manning.begin() + first + kCells, m_manningDefault);
     std::fill(m_uBar.begin() + first, m_uBar.begin() + first + kCells, glm::vec3(0.0f));
     std::fill(m_uFloor.begin() + first, m_uFloor.begin() + first + kCells, 0.0f);
@@ -370,10 +460,23 @@ bool WaterColumns::split(const TileKey& k, const TileGeom* geo) {
         matchOceanMean(child, 4, m_tiles[parent].oceanAH, m_tiles[parent].oceanA);
     }
     const bool parentAwake = m_tiles[parent].awake;
+    // LA VELOCIDAD, remuestreada como la cota: cada hija la de la celda gruesa que la contiene (ver `seedFluxes`).
+    std::vector<glm::dvec3> uNew((size_t)4 * kCells, glm::dvec3(0.0));
+    if (parentAwake) {
+        std::vector<glm::dvec3> up(kCells);
+        // Por filas, repartido (solo lee): 1024 ajustes de 3×3 son ~0,3 ms en serie.
+        auto row = [&](size_t j) { for (int i = 0; i < kTile; ++i) up[j * kTile + i] = cellVelocity(parent, pf + (int)j * kTile + i, true); };
+        if (m_parallel) m_parallel((size_t)kTile, row); else for (int j = 0; j < kTile; ++j) row((size_t)j);
+        for (int gj = 0; gj < n2; ++gj) for (int gi = 0; gi < n2; ++gi) {
+            const int q = (gi / kTile) | ((gj / kTile) << 1);
+            uNew[(size_t)q * kCells + (gj % kTile) * kTile + (gi % kTile)] = up[(gj / 2) * kTile + gi / 2];
+        }
+    }
     removeTile(parent);
     // HIJAS EN REPOSO, DORMIDAS: si su madre dormía y al remuestrear no queda desnivel con nadie, no
     // hay nada que calcular (antes cada partición despertaba 4 teselas 10 s, aunque fuera mar en calma).
     relink();
+    if (parentAwake) seedFluxes(child, 4, uNew);
     for (int q = 0; q < 4; ++q) {
         Tile& C = m_tiles[child[q]];
         if (!parentAwake && tileQuiet(child[q])) { C.awake = false; C.quietS = 0.0; }
@@ -445,6 +548,24 @@ bool WaterColumns::merge(const TileKey& parent, const TileGeom& geo) {
         tol = std::max(kMergeDH, 2.0 * fine);
     }
     if (!mergeAtRest(parent, geo, hc, spread, tol)) return false;
+    // LA VELOCIDAD de la gruesa: el momento de sus 2×2 finas entre su volumen (ver `seedFluxes`).
+    std::vector<glm::dvec3> uNew(anyAwake ? (size_t)kCells : 0, glm::dvec3(0.0));
+    auto mrow = [&](size_t jj) {
+        const int j = (int)jj;
+        for (int i = 0; i < kTile; ++i) {
+            glm::dvec3 mom(0.0); double V = 0.0;
+            for (int s = 0; s < 4; ++s) {
+                const int gi = 2 * i + (s & 1), gj = 2 * j + (s >> 1);
+                const int q = (gi / kTile) | ((gj / kTile) << 1);
+                const int fc = m_tiles[cs[q]].first + (gj % kTile) * kTile + (gi % kTile);
+                const double v = m_h[fc] * m_area[fc];
+                if (!(v > 0.0)) continue;
+                mom += cellVelocity(cs[q], fc, true) * v; V += v;
+            }
+            uNew[j * kTile + i] = V > 0.0 ? mom / V : glm::dvec3(0.0);
+        }
+    };
+    if (anyAwake) { if (m_parallel) m_parallel((size_t)kTile, mrow); else for (int j = 0; j < kTile; ++j) mrow((size_t)j); }
     const int pt = appendTile(geo);
     const int pf = m_tiles[pt].first;
     std::copy(hc.begin(), hc.end(), m_h.begin() + pf);
@@ -455,6 +576,7 @@ bool WaterColumns::merge(const TileKey& parent, const TileGeom& geo) {
     }
     for (int q = 0; q < 4; ++q) removeTile(cs[q]);
     relink();
+    if (anyAwake) seedFluxes(&pt, 1, uNew);
     if (!anyAwake && tileQuiet(pt)) { m_tiles[pt].awake = false; m_tiles[pt].quietS = 0.0; }
     return true;
 }
@@ -961,6 +1083,9 @@ void WaterColumns::advect(double dt) {
     const double* h = m_h.data();
     glm::vec3* u = m_u.data();
     glm::vec3* acc = m_acc.data();
+    const double shock2g = advShockFr() * advShockFr() * m_g;   // el sensor de frentes (`advSlope`)
+    const glm::vec3 rot2f(m_rot2);
+    const bool rotOn = m_rot2 != glm::dvec3(0.0);
     const double* iq = m_iq.data();
     // Las caras interiores de la celda (i,j) de la tesela que empieza en f / lb: `fn(q, l, vecina, signo)`
     // con signo +1 si la celda es el lado a (la cara apunta hacia fuera) y −1 si es el b.
@@ -1002,33 +1127,43 @@ void WaterColumns::advect(double dt) {
     // cae fuera de la tesela o alguna de las tres está seca, la de aguas arriba tal cual (primer orden: frentes
     // mojado/seco y fronteras de tesela). Las dos celdas de la cara llegan al MISMO valor: el momento se conserva.
     // ⚠️ El mismo cálculo, en el mismo orden y en float, que `P_ACC` en water_columns.comp.
-    auto faceU = [&](const glm::vec3* uo, int f, int i, int j, int d, bool outflow) -> glm::vec3 {
-        const int c = f + j * kT + i;
-        const int di = d == 1 ? 1 : (d == -1 ? -1 : 0), dj = d == kT ? 1 : (d == -kT ? -1 : 0);
-        const int up = outflow ? c : c + d, dn = outflow ? c + d : c;
-        const int bi = outflow ? i - di : i + 2 * di, bj = outflow ? j - dj : j + 2 * dj;   // la de detrás, en la tesela
-        const glm::vec3 uu = uo[up];
-        if (bi < 0 || bi >= kT || bj < 0 || bj >= kT) return uu;
-        const int bk = f + bj * kT + bi;
-        if (!(h[bk] > kDryM) || !(h[up] > kDryM) || !(h[dn] > kDryM)) return uu;
-        return uu + vanLeerHalf(uu - uo[bk], uo[dn] - uu);
-    };
+    // (Las pendientes, una vez por tesela: `tileSlopes`. Antes `faceU` las sacaba cara a cara, dos veces cada una.)
     // 2. Flujo de momento por celda: lo que cruza cada cara lleva la velocidad de AGUAS ARRIBA, reconstruida en la
-    //    cara con su pendiente limitada (MUSCL, van Leer: `advFaceU`). ⚠️ Con la de la celda tal cual (primer orden)
+    //    cara con su pendiente limitada (MUSCL, van Leer: `tileSlopes`). ⚠️ Con la de la celda tal cual (primer orden)
     //    la viscosidad numérica ν ≈ |u|·dx/2 se comía la ola camino de la costa: de 0,68 m a 0,28 m en 1 km de
     //    fondo 14 → 1 m (`ColumnsFineCoast`, 2026-11-12). Dentro de la tesela; en sus bordes, primer orden.
     forAwake([&](int t, size_t) {
         const int f = t * kCells, lb = t * kLIn, o = scOff(t);
         if (!m_tileAdv[t]) { std::fill(acc + f + o, acc + f + o + kCells, glm::vec3(0.0f)); return; }
+        const glm::vec3* U = u + f + o;   // por celda de la tesela
+        alignas(32) glm::vec3 sx[kCells], sy[kCells], ex[kCells], ey[kCells];
+        alignas(32) float thr2[kCells];
+        for (int c = 0; c < kCells; ++c) thr2[c] = (float)(shock2g * h[f + c]);   // = float(uAdv.x · cH) en la GPU
+        tileSlopes<kT>(U, U, h + f, thr2, 1.0f / 12.0f, kDryM, sx, sy, ex, ey);
         for (int j = 0; j < kT; ++j) for (int i = 0; i < kT; ++i) {
-            const int c = f + j * kT + i;
+            const int lc = j * kT + i, c = f + lc;
             if (!(h[c] > kDryM)) { acc[c + o] = glm::vec3(0.0f); continue; }
             glm::vec3 m(0.0f);
-            faces(f, lb, i, j, [&](int l, int nb, float sgn) {
-                const float qo = (float)iq[l] * sgn;   // caudal que SALE de c por esa cara
-                m += -qo * faceU(u + o, f, i, j, nb - c, qo > 0.0f);
-            });
+            // Cada cara: el caudal que SALE de c; si sale, la de c reconstruida hacia esa cara, si entra la de la
+            // vecina hacia c. En el orden de `faces` (+x, −x, +y, −y): las sumas salen igual.
+            if (i + 1 < kT) { const float qo = (float)iq[lb + j * (kT - 1) + i] * 1.0f;
+                              m += -qo * (qo > 0.0f ? (U[lc] + sx[lc]) + ex[lc] : (U[lc + 1] - sx[lc + 1]) + ex[lc + 1]); }
+            if (i > 0)      { const float qo = (float)iq[lb + j * (kT - 1) + i - 1] * -1.0f;
+                              m += -qo * (qo > 0.0f ? (U[lc] - sx[lc]) + ex[lc] : (U[lc - 1] + sx[lc - 1]) + ex[lc - 1]); }
+            if (j + 1 < kT) { const float qo = (float)iq[lb + kLX + j * kT + i] * 1.0f;
+                              m += -qo * (qo > 0.0f ? (U[lc] + sy[lc]) + ey[lc] : (U[lc + kT] - sy[lc + kT]) + ey[lc + kT]); }
+            if (j > 0)      { const float qo = (float)iq[lb + kLX + (j - 1) * kT + i] * -1.0f;
+                              m += -qo * (qo > 0.0f ? (U[lc] - sy[lc]) + ey[lc] : (U[lc - kT] + sy[lc - kT]) + ey[lc - kT]); }
             acc[c + o] = m * (float)m_invA[c];
+            if (rotOn) {
+                // CORIOLIS (`setFrameRotation`): −f·(k × h·u), f·k = (2Ω·K)·K/|K|² con K = n_x × n_y (la vertical de la
+                // celda sin saber hacia dónde mira la cara del cubo: el signo se va). ⚠️ Igual, en float, que P_ACC.
+                const glm::vec3 nx = m_in[i + 1 < kT ? lb + j * (kT - 1) + i : lb + j * (kT - 1) + i - 1];
+                const glm::vec3 ny = m_in[j + 1 < kT ? lb + kLX + j * kT + i : lb + kLX + (j - 1) * kT + i];
+                const glm::vec3 K = glm::cross(nx, ny);
+                const glm::vec3 fk = K * (glm::dot(rot2f, K) / glm::dot(K, K));
+                acc[c + o] -= glm::cross(fk, U[lc]) * (float)h[c];
+            }
         }
     });
     for (int l : m_bActive) {
@@ -1324,25 +1459,24 @@ void WaterColumns::substep(double dt, double* nextDt) {
     //    (el de la celda más alta: es el agua que hay para empujar) y la fricción de Manning implícita.
     //    De paso, lo que pide el CFL: g·h/d² y u/d.
     const bool adv = m_advect;
+    const double shock2g = advShockFr() * advShockFr() * m_g;   // el sensor de frentes de la advección (`advSlope`)
+    // La aceleración en la cara, en la onda suave: la media de las dos celdas (`kAdvAccEk`).
+    const float kAccEk = (float)kAdvAccEk;
     const glm::vec3* macc = m_acc.data();
     const double* air = m_windOn ? m_air.data() : nullptr;   // la presión del aire, en m de agua
     const glm::vec3* tau = m_tau.data();
     // a, b: celdas; sa, sb: sus huecos de scratch.
-    auto flux = [dt, g, h, bed, fric, adv, macc, air, tau, this](int a, int b, int sa, int sb, float wd, float invW, float invD, float w, const glm::vec3& n, double& q, size_t ch, bool in) {
+    auto flux = [dt, g, h, bed, fric, adv, macc, air, tau, this](int a, int b, int sa, int sb, float wd, float invW, float invD, float w, const glm::vec3& n, double& q, size_t ch, const glm::vec3* slA, const glm::vec3* slB, const glm::vec3* elA, const glm::vec3* elB) {
         // La advección (ver `advect`): el flujo de momento de la celda aguas arriba, en esta cara.
         // La de aguas arriba con media pendiente limitada hacia la de aguas abajo (MUSCL, como la velocidad en
         // `advect`): solo en las interiores con la celda de detrás en la tesela y las tres mojadas; si no, tal cual.
         // ⚠️ La media sin limitar de las dos celdas se acercaba más en una ola suave, pero rompía Stoker (−17 %) y
         // los pasos de 5 s (`columns_time_scale`).
+        // `slA`/`slB`: la media pendiente de a y de b a lo largo de la tubería (`tileSlopes`); nullptr en las de borde.
         if (adv && q != 0.0) {
             const bool fwd = q > 0.0;
             glm::vec3 ma = macc[fwd ? sa : sb];
-            if (in) {
-                const int d = b - a, la = a % kCells, pos = d == 1 ? la % kT : la / kT;   // posición de a a lo largo de la tubería
-                const int up = fwd ? a : b, dn = fwd ? b : a, bk = fwd ? a - d : b + d, o = sa - a;
-                if ((fwd ? pos >= 1 : pos + 2 < kT) && h[bk] > kDryM && h[up] > kDryM && h[dn] > kDryM)
-                    ma += vanLeerHalf(ma - macc[bk + o], macc[dn + o] - ma);
-            }
+            if (slA) ma = fwd ? (ma + *slA) + *elA : (ma - *slB) + *elB;
             q += dt * (double)w * (double)glm::dot(ma, n);
         }
         double dH = (bed[a] + h[a]) - (bed[b] + h[b]);
@@ -1362,14 +1496,17 @@ void WaterColumns::substep(double dt, double* nextDt) {
         m_chunkGh[ch] = std::max(m_chunkGh[ch], hm * (double)invD * (double)invD);
         m_chunkUd[ch] = std::max(m_chunkUd[ch], uRaw * (double)invD);
     };
-    // Las interiores de una tesela, en orden de memoria: x y luego y. `fn(a, b, l)`.
+    // Las interiores de una tesela, en orden de memoria: x y luego y. `fn(a, b, l, y, i, j)`: y = ¿en y?; (i, j) la de a.
     auto interior = [&](int t, auto&& fn) {
         const int f = t * kCells, lb = t * kLIn;
         for (int j = 0; j < kT; ++j) {
             const int a0 = f + j * kT, l0 = lb + j * (kT - 1);
-            for (int i = 0; i + 1 < kT; ++i) fn(a0 + i, a0 + i + 1, l0 + i);
+            for (int i = 0; i + 1 < kT; ++i) fn(a0 + i, a0 + i + 1, l0 + i, false, i, j);
         }
-        for (int m = 0; m < kLX; ++m) fn(f + m, f + m + kT, lb + kLX + m);
+        for (int j = 0; j + 1 < kT; ++j) {
+            const int m0 = j * kT;
+            for (int i = 0; i < kT; ++i) fn(f + m0 + i, f + m0 + i + kT, lb + kLX + m0 + i, true, i, j);
+        }
     };
     const float* iwd = m_iwd.data(); const float* iinvW = m_iinvW.data(); const float* iinvD = m_iinvD.data();
     double* iq = m_iq.data();
@@ -1383,10 +1520,29 @@ void WaterColumns::substep(double dt, double* nextDt) {
     });
     for (int l : m_bActive) { cellPrep(m_blinks[l].a, m_blinks[l].sa); cellPrep(m_blinks[l].b, m_blinks[l].sb); }
     forAwake([&](int t, size_t ch) {
-        const int o = scOff(t);
-        interior(t, [&](int a, int b, int l) { flux(a, b, a + o, b + o, iwd[l], iinvW[l], iinvD[l], m_iw[l], m_in[l], iq[l], ch, true); });
+        const int o = scOff(t), f = t * kCells;
+        if (!adv) {
+            interior(t, [&](int a, int b, int l, bool, int, int) { flux(a, b, a + o, b + o, iwd[l], iinvW[l], iinvD[l], m_iw[l], m_in[l], iq[l], ch, nullptr, nullptr, nullptr, nullptr); });
+        } else if (m_tileAdv[t]) {
+            // El sensor de frentes es la VELOCIDAD de la celda (`advect` la dejó en m_u), no lo que se reconstruye.
+            alignas(32) glm::vec3 sx[kCells], sy[kCells], ex[kCells], ey[kCells];
+            alignas(32) float thr2[kCells];
+            for (int c = 0; c < kCells; ++c) thr2[c] = (float)(shock2g * h[f + c]);
+            tileSlopes<kT>(macc + f + o, m_u.data() + f + o, h + f, thr2, kAccEk, kDryM, sx, sy, ex, ey);
+            const glm::vec3* sxf = sx - f; const glm::vec3* syf = sy - f;   // por celda global
+            const glm::vec3* exf = ex - f; const glm::vec3* eyf = ey - f;
+            interior(t, [&](int a, int b, int l, bool y, int, int) {
+                const glm::vec3* S = y ? syf : sxf;
+                const glm::vec3* E = y ? eyf : exf;
+                flux(a, b, a + o, b + o, iwd[l], iinvW[l], iinvD[l], m_iw[l], m_in[l], iq[l], ch, S + a, S + b, E + a, E + b);
+            });
+        } else {
+            // Teselas LENTAS (kAdvFroude): su aceleración de advección es 0 salvo en el anillo; sin reconstrucción
+            // (con κ = 1/3 la pendiente junto al anillo no sería 0 y no merece la pena: Froude < 1e-3).
+            interior(t, [&](int a, int b, int l, bool, int, int) { flux(a, b, a + o, b + o, iwd[l], iinvW[l], iinvD[l], m_iw[l], m_in[l], iq[l], ch, nullptr, nullptr, nullptr, nullptr); });
+        }
     });
-    for (int l : m_bActive) { Link& L = m_blinks[l]; flux(L.a, L.b, L.sa, L.sb, L.wOverD, L.invW, L.invD, L.width, L.n, L.q, serial, false); }
+    for (int l : m_bActive) { Link& L = m_blinks[l]; flux(L.a, L.b, L.sa, L.sb, L.wOverD, L.invW, L.invD, L.width, L.n, L.q, serial, nullptr, nullptr, nullptr, nullptr); }
     double gh = 0.0, ud = 0.0;
     for (size_t c = 0; c <= chunks; ++c) { gh = std::max(gh, m_chunkGh[c]); ud = std::max(ud, m_chunkUd[c]); }
     const double rate = std::sqrt(g * gh) + ud;
@@ -1402,7 +1558,7 @@ void WaterColumns::substep(double dt, double* nextDt) {
     forAwake([&](int t, size_t) {
         const int o = scOff(t);
         std::fill(out + t * kCells + o, out + (t + 1) * kCells + o, 0.0);
-        interior(t, [&](int a, int b, int l) { acc(a + o, b + o, iq[l]); });
+        interior(t, [&](int a, int b, int l, bool, int, int) { acc(a + o, b + o, iq[l]); });
     });
     // Los extremos de borde que caen en una DORMIDA no los ha puesto a cero nadie.
     for (int l : m_bActive) {
@@ -1430,7 +1586,7 @@ void WaterColumns::substep(double dt, double* nextDt) {
     };
     forAwake([&](int t, size_t) {
         const int o = scOff(t);
-        interior(t, [&](int a, int b, int l) { move(a, b, a + o, b + o, iq[l]); });
+        interior(t, [&](int a, int b, int l, bool, int, int) { move(a, b, a + o, b + o, iq[l]); });
     });
     for (int l : m_bActive) { Link& L = m_blinks[l]; move(L.a, L.b, L.sa, L.sb, L.q); }
 
@@ -1504,6 +1660,7 @@ void WaterColumns::nhProject(double dt) {
         // EL FRENTE QUE ROMPE (ver kBreakAlpha): ∂η/∂t desde el último solve que vio la celda (el lecho
         // no se mueve en el paso: ∂η/∂t = ∂h/∂t). Primero quién rompe, con lo de la vez anterior
         // (empezar: α; seguir: β si ella o una vecina de la tesela rompía); luego las incógnitas.
+        const double etaH = std::isfinite(m_seaLevel) ? breakEtaH() : 0.0;   // la rotura por la cresta (`kBreakEtaH`)
         char brk[kCells];
         for (int c = f; c < f + kCells; ++c) {
             const double el = m_time - m_hNhT[c];
@@ -1513,6 +1670,10 @@ void WaterColumns::nhProject(double dt) {
             if (!(rise > 0.0)) continue;
             const double r2 = rise * rise, gh = m_g * m_h[c];
             if (r2 > kBreakAlpha * kBreakAlpha * gh) { brk[c - f] = 1; continue; }
+            if (etaH > 0.0) {   // por la cresta (`kBreakEtaH`), bajo el nivel del mar
+                const double d0 = m_seaLevel - m_bed[c], eta = m_bed[c] + m_h[c] - m_seaLevel;
+                if (d0 > 0.0 && eta > etaH * d0) { brk[c - f] = 1; continue; }
+            }
             if (!(r2 > kBreakBeta * kBreakBeta * gh)) continue;
             const int i = (c - f) % kT, j = (c - f) / kT;
             brk[c - f] = m_break[c] || (i > 0 && m_break[c - 1]) || (i + 1 < kT && m_break[c + 1])
@@ -1521,6 +1682,8 @@ void WaterColumns::nhProject(double dt) {
         int nb = 0;
         for (int c = f; c < f + kCells; ++c) {
             m_break[c] = brk[c - f];
+            // La presión del subpaso anterior (el θ-esquema la usa) solo vale si esta columna estuvo en ese solve.
+            if (const double el = m_time - m_hNhT[c]; !(el > 0.0) || el > 4.0 * dt) m_qnh[c] = 0.0;
             m_hNh[c] = m_h[c]; m_hNhT[c] = m_time;
             if (m_break[c]) { ++nb; m_qnh[c] = 0.0; m_W[c] = 0.0; continue; }
             if (m_h[c] > kNhMinDepth) cells.push_back(c);
@@ -1545,19 +1708,21 @@ void WaterColumns::nhProject(double dt) {
     // Corrección del caudal (Yamazaki et al. 2009, en forma de flujo por la cara):
     //   Q ← Q − dt·ancho/dist · [ (D/2)·(q_b − q_a) + (q_a + q_b)·Δ(H + B)/4 ]
     // y la columna, D·∇·U + 2W − 2·U·∇B, con U·ancho = Q/D en cada cara.
+    const double theta = m_nhTheta, dtI = theta * dt;
     auto makeLink = [&](int a, int b, float w, float invD, double* Q, NhLink& L) {
         if (m_nhIdx[a] < 0 && m_nhIdx[b] < 0) return false;
         const double ha = m_h[a], hb = m_h[b];
         if (ha <= kNhMinDepth || hb <= kNhMinDepth) return false;   // la orilla: hidrostática
         const double D = 0.5 * (ha + hb);
-        const double c = dt * (double)w * (double)invD;
-        const double dS = (2.0 * m_bed[b] + hb) - (2.0 * m_bed[a] + ha);   // Δ(H + B)
+        const double c = dtI * (double)w * (double)invD;   // θ·dt: la parte implícita (ver `setNhTheta`)
+        const double dS = (2.0 * m_bed[b] + hb) - (2.0 * m_bed[a] + ha);   // Δ(H + 2B)
         const double dB = m_bed[b] - m_bed[a];
         L.a = a; L.b = b; L.Q = Q;
         L.ca = c * (-0.5 * D + 0.25 * dS);
         L.cb = c * ( 0.5 * D + 0.25 * dS);
         L.ka = ( ha - dB) * m_invA[a] / D;
         L.kb = (-hb - dB) * m_invA[b] / D;
+        L.wd = (double)w * (double)invD;
         return true;
     };
     // Cada tesela: primero CUÁNTAS (para saber su tramo), luego se escriben en su sitio de m_nhLinks.
@@ -1589,6 +1754,34 @@ void WaterColumns::nhProject(double dt) {
     });
     for (int l : m_bActive) { Link& BL = m_blinks[l]; NhLink L; if (makeLink(BL.a, BL.b, BL.width, BL.invD, &BL.q, L)) m_nhLinks.push_back(L); }
 
+    // ── LA PARTE EXPLÍCITA DEL θ-ESQUEMA: la presión del subpaso anterior, con peso (1 − θ), antes del sistema ──
+    // (sus coeficientes llevan θ·dt: la parte explícita es (1−θ)/θ de lo mismo con la q de antes). Con θ = 1, nada.
+    if (theta < 1.0) {
+        const double rr = (1.0 - theta) / theta;
+        for (const NhLink& L : m_nhLinks) {
+            const double qa = m_nhIdx[L.a] >= 0 ? m_qnh[L.a] : 0.0, qb = m_nhIdx[L.b] >= 0 ? m_qnh[L.b] : 0.0;
+            *L.Q -= rr * (L.ca * qa + L.cb * qb);
+        }
+        for (int c : m_nhCells) m_W[c] += (1.0 - theta) * nhKappa() * dt * m_qnh[c] / m_h[c];
+    }
+    // ── EL TÉRMINO DE PADÉ (ver `kNhPadeB`): Q += dt·g·b·D·(ancho/dist)·(K_b − K_a), K = h·∇·(h∇η) en cada incógnita
+    // (con sus tuberías del solve: hacia la orilla, sin gradiente). Solo entre dos incógnitas.
+    if (nhPadeB() != 0.0) {
+        if (m_nhK.size() < m_h.size()) m_nhK.resize(m_h.size(), 0.0);
+        for (int c : m_nhCells) m_nhK[c] = 0.0;
+        for (const NhLink& L : m_nhLinks) {
+            const double D = 0.5 * (m_h[L.a] + m_h[L.b]);
+            const double f = D * L.wd * ((m_bed[L.b] + m_h[L.b]) - (m_bed[L.a] + m_h[L.a]));   // D·(ancho/dist)·(η_b − η_a)
+            if (m_nhIdx[L.a] >= 0) m_nhK[L.a] += f;
+            if (m_nhIdx[L.b] >= 0) m_nhK[L.b] -= f;
+        }
+        for (int c : m_nhCells) m_nhK[c] *= m_h[c] * m_invA[c];
+        const double gb = dt * m_g * nhPadeB();
+        for (const NhLink& L : m_nhLinks) {
+            if (m_nhIdx[L.a] < 0 || m_nhIdx[L.b] < 0) continue;
+            *L.Q += gb * 0.5 * (m_h[L.a] + m_h[L.b]) * L.wd * (m_nhK[L.b] - m_nhK[L.a]);
+        }
+    }
     // ── EL SISTEMA: A·q = −R(Q*, W*) ─────────────────────────────────────────────────────────────
     for (auto* v : { &m_nhDiag, &m_nhRhs, &m_nhX, &m_nhR, &m_nhP, &m_nhV, &m_nhT, &m_nhY, &m_nhSh })
         v->assign(n, 0.0);
@@ -1613,7 +1806,7 @@ void WaterColumns::nhProject(double dt) {
     forNhChunks(n, [&](size_t b, size_t e, size_t) {
         for (size_t k = b; k < e; ++k) {
             const int c = m_nhCells[k];
-            m_nhDiag[k] = 2.0 * dt / m_h[c];
+            m_nhDiag[k] = 2.0 * nhKappa() * dtI / m_h[c];
             m_nhRhs[k] = -2.0 * m_W[c];
             m_nhX[k] = m_qnh[c];   // lo del subpaso anterior: arranca cerca
         }
@@ -1715,7 +1908,7 @@ void WaterColumns::nhProject(double dt) {
             for (size_t k = lo; k < hi; ++k) {
                 const int c = m_nhCells[k];
                 m_qnh[c] = m_nhX[k];
-                m_W[c] += dt * m_nhX[k] / m_h[c];
+                m_W[c] += nhKappa() * dtI * m_nhX[k] / m_h[c];
             }
         });
     };
@@ -1933,7 +2126,9 @@ void WaterColumns::step(double dt) {
         const int k = (int)std::max(1.0, std::ceil(m_extCflMargin * dt / next - 1e-9));
         ExternalStepView& v = m_extView;
         v = ExternalStepView{};
-        v.g = m_g; v.dryM = kDryM;
+        v.g = m_g; v.dryM = kDryM; v.rot2 = m_rot2;
+        v.seaLevel = std::isfinite(m_seaLevel) ? m_seaLevel : 0.0;
+        v.breakEtaH = std::isfinite(m_seaLevel) ? breakEtaH() : 0.0;
         v.tileSlots = (int)m_tiles.size(); v.scrSlots = m_scrSlots; v.scr = m_scr.data(); v.geoEpoch = m_geoEpoch; v.cpuSteps = m_cpuSteps;
         if (m_extDirty.size() < m_tiles.size()) m_extDirty.resize(m_tiles.size(), 0xFF);
         v.extDirty = m_extDirty.data();
@@ -1958,7 +2153,7 @@ void WaterColumns::step(double dt) {
         for (size_t t = 0; t < m_tiles.size(); ++t) v.tileWindy[t] = m_tiles[t].alive && m_tiles[t].windy;
         v.windS = m_wind.data(); v.tauS = m_tau.data(); v.gustS = m_airP.data();
         v.nonHydro = m_nonHydro; v.breakOn = m_breakOn; v.time = m_time;
-        v.nhMinDepth = kNhMinDepth; v.breakAlpha = kBreakAlpha; v.breakBeta = kBreakBeta; v.nhTol = m_nhTol;
+        v.nhMinDepth = kNhMinDepth; v.breakAlpha = kBreakAlpha; v.breakBeta = kBreakBeta; v.nhTol = m_nhTol; v.nhTheta = m_nhTheta;
         v.tileNh = m_tileNh.data();
         v.nhDq = m_nhDqT.data(); v.nhQ = m_nhQT.data();
         v.W = m_W.data(); v.qnh = m_qnh.data(); v.hNh = m_hNh.data(); v.hNhT = m_hNhT.data(); v.brk = m_break.data();
@@ -2100,6 +2295,14 @@ void WaterColumns::applyExternal(ExternalStepView& v, double dt, int k) {
 }
 
 void WaterColumns::endStep(double dt) {
+    // LA AIREACIÓN (ver `setAeration`): gana donde el frente rompe, se pierde con su vida media. Las despiertas (una
+    // dormida está quieta: su espuma ya se fue).
+    if (m_aerGain > 0.0f) {
+        const float keep = (float)std::exp(-dt / (double)m_aerLife), add = m_aerGain * (float)dt;
+        for (int t : m_awakeList)
+            for (int c = t * kCells; c < (t + 1) * kCells; ++c)
+                m_aer[c] = std::min(1.0f, m_aer[c] + (m_break[c] ? add : 0.0f)) * keep;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     m_lastLinks = (int)m_awakeList.size() * kLIn + (int)m_bActive.size();
     updateSleep(dt);
@@ -2310,9 +2513,23 @@ double WaterColumns::depthAt(const glm::dvec3& dir) const {
     return m_h[c];
 }
 
+double WaterColumns::frictionFloorAt(const glm::dvec3& dir, double* meanSpeed) const {
+    int c = -1;
+    if (locate(dir, &c) < 0) { if (meanSpeed) *meanSpeed = 0.0; return 0.0; }
+    if (meanSpeed) *meanSpeed = glm::length(m_uBar[c]);
+    return m_uFloor[c];
+}
+
 double WaterColumns::cellSizeAt(const glm::dvec3& dir) const {
     int c = -1;
     if (locate(dir, &c) < 0) return 0.0;
+    return m_cellM[c];
+}
+
+double WaterColumns::cellSizeAt(const glm::dvec3& dir, double* depth) const {
+    int c = -1;
+    if (locate(dir, &c) < 0) { *depth = 0.0; return 0.0; }
+    *depth = m_h[c];
     return m_cellM[c];
 }
 
@@ -2340,7 +2557,27 @@ glm::dvec3 WaterColumns::velocityAt(const glm::dvec3& dir) const {
     int c = -1;
     const int t = locate(dir, &c);
     if (t < 0 || !(m_h[c] > kDryM)) return glm::dvec3(0.0);
+    return cellVelocity(t, c) + m_dir[c] * m_W[c];
+}
+
+glm::dvec3 WaterColumns::cellVelocity(int t, int c, bool fast) const {
+    if (!(m_h[c] > kDryM)) return glm::dvec3(0.0);
     const Tile& T = m_tiles[t];
+    {
+        // `fast` (el remuestreo de `split`/`merge`): DENTRO de la tesela (sin caras de borde) y con las cuatro vecinas mojadas: Perot, u = Σ n·q·(d/2) / (A·h) (lo
+        // de `advect`), que es lo mismo que el ajuste salvo por el calado de cara; ~10× más barato (`split`/`merge`).
+        const int li0 = c - T.first, i0 = li0 % kT, j0 = li0 / kT;
+        if (fast && i0 > 0 && j0 > 0 && i0 + 1 < kT && j0 + 1 < kT && m_h[c - 1] > kDryM && m_h[c + 1] > kDryM
+            && m_h[c - kT] > kDryM && m_h[c + kT] > kDryM) {
+            const int lb0 = t * kLIn;
+            glm::dvec3 m(0.0);
+            auto f = [&](int l) { m += glm::dvec3(m_in[l]) * (m_iq[l] * (double)m_ihalfD[l]); };
+            f(lb0 + j0 * (kT - 1) + i0); f(lb0 + j0 * (kT - 1) + i0 - 1);
+            f(lb0 + kLX + j0 * kT + i0); f(lb0 + kLX + (j0 - 1) * kT + i0);
+            m *= m_invA[c] / m_h[c];
+            return m - m_dir[c] * glm::dot(m, m_dir[c]);
+        }
+    }
     const int lb = t * kLIn, li = c - T.first, i = li % kT, j = li / kT;
     glm::dvec3 b(0.0);
     glm::dmat3 M(0.0);
@@ -2356,20 +2593,61 @@ glm::dvec3 WaterColumns::velocityAt(const glm::dvec3& dir) const {
     if (j > 0)      face(lb + kLX + (j - 1) * kT + i, c - kT);
     for (int l : T.border) {
         const Link& L = m_blinks[l];
+        if (!std::isfinite(L.q)) continue;   // por poner (`seedFluxes`): no cuenta
         if (L.a == c || L.b == c) add(glm::dvec3(L.n), L.q, (double)L.width, perotArm(L, c), L.a == c ? L.b : L.a);
     }
     // M solo vive en el plano tangente: la radial se fija a 0 (y sin caras mojadas, nada).
     const glm::dvec3 up = m_dir[c];
     const double tr = M[0][0] + M[1][1] + M[2][2];
-    if (!(tr > 0.0)) return up * m_W[c];
+    if (!(tr > 0.0)) return glm::dvec3(0.0);
     M += glm::outerProduct(up, up) * tr;
-    return glm::inverse(M) * b + up * m_W[c];
+    return glm::inverse(M) * b;
+}
+
+void WaterColumns::seedFluxes(const int* nt, int n, const std::vector<glm::dvec3>& u) {
+    // La velocidad de una celda: de las nuevas, la remuestreada; de una vieja vecina, la de sus caras (ya enlazada:
+    // su tubería con la nueva aún va a 0, así que esa cara no cuenta en su ajuste más que con peso; basta).
+    auto velOf = [&](int cell) -> glm::dvec3 {
+        const int t = cell / kCells;
+        for (int k = 0; k < n; ++k) if (nt[k] == t) return u[(size_t)k * kCells + (cell - m_tiles[t].first)];
+        return cellVelocity(t, cell);
+    };
+    auto qOf = [&](int a, int b, const glm::dvec3& ua, const glm::dvec3& ub, const glm::dvec3& nrm, double w) {
+        const bool wa = m_h[a] > kDryM, wb = m_h[b] > kDryM;
+        if (!wa || !wb) return 0.0;   // el frente mojado/seco arranca quieto
+        return glm::dot(0.5 * (ua + ub), nrm) * 0.5 * (m_h[a] + m_h[b]) * w;
+    };
+    for (int k = 0; k < n; ++k) {
+        const int t = nt[k], f = m_tiles[t].first, lb = t * kLIn;
+        const glm::dvec3* U = u.data() + (size_t)k * kCells;
+        for (int j = 0; j < kT; ++j) for (int i = 0; i + 1 < kT; ++i) {
+            const int l = lb + j * (kT - 1) + i, ca = j * kT + i;
+            m_iq[l] = qOf(f + ca, f + ca + 1, U[ca], U[ca + 1], glm::dvec3(m_in[l]), (double)m_iw[l]);
+        }
+        for (int m = 0; m < kLX; ++m) {
+            const int l = lb + kLX + m;
+            m_iq[l] = qOf(f + m, f + m + kT, U[m], U[m + kT], glm::dvec3(m_in[l]), (double)m_iw[l]);
+        }
+    }
+    // Las de borde: primero todas "por poner" (NaN: `cellVelocity` no las cuenta, o la vecina vieja saldría sesgada
+    // hacia 0 a lo largo de ellas), luego se calculan todas y se escriben.
+    std::vector<int> bl;
+    for (int k = 0; k < n; ++k) for (int l : m_tiles[nt[k]].border) bl.push_back(l);
+    std::sort(bl.begin(), bl.end());
+    bl.erase(std::unique(bl.begin(), bl.end()), bl.end());
+    for (int l : bl) m_blinks[l].q = kNaN;
+    std::vector<double> qb(bl.size());
+    for (size_t i = 0; i < bl.size(); ++i) {
+        const Link& L = m_blinks[bl[i]];
+        qb[i] = qOf(L.a, L.b, velOf(L.a), velOf(L.b), glm::dvec3(L.n), (double)L.width);
+    }
+    for (size_t i = 0; i < bl.size(); ++i) m_blinks[bl[i]].q = qb[i];
 }
 
 WaterColumns::Memory WaterColumns::memoryBytes() const {
     auto b = [](const auto& v) { return v.capacity() * sizeof(v[0]); };
     Memory m;
-    m.state    = b(m_h) + b(m_iq) + b(m_W) + b(m_qnh) + b(m_hNh) + b(m_hNhT) + b(m_break) + b(m_uBar) + b(m_uFloor);
+    m.state    = b(m_h) + b(m_iq) + b(m_W) + b(m_qnh) + b(m_hNh) + b(m_hNhT) + b(m_break) + b(m_aer) + b(m_uBar) + b(m_uFloor);
     m.geometry = b(m_bed) + b(m_area) + b(m_cellM) + b(m_dir) + b(m_manning) + b(m_ocean) + b(m_invA)
                + b(m_iw) + b(m_iwd) + b(m_iinvW) + b(m_iinvD) + b(m_in) + b(m_ihalfD);
     m.scratch  = b(m_out) + b(m_fac) + b(m_fric) + b(m_u) + b(m_acc) + b(m_grad) + b(m_air) + b(m_nhIdx);
@@ -2481,12 +2759,12 @@ int WaterColumns::coverLeaf(const TileKey& k) const {
     return -1;
 }
 
-uint64_t WaterColumns::renderView(const TileKey& node, float* out, float drySentinel) const {
+uint64_t WaterColumns::renderView(const TileKey& node, float* out, float drySentinel, float* cellOut, float* aerOut) const {
     uint64_t ver = 0;
     const int lt = coverLeaf(node);
     for (int jj = 0; jj < kView; ++jj) for (int ii = 0; ii < kView; ++ii) {
         const int i = ii - 1, j = jj - 1;      // celda del nodo (−1 y kTile: el anillo de fuera)
-        double s = kNaN;
+        double s = kNaN, cm = 0.0; float ae = 0.0f;
         if (lt >= 0 && i >= 0 && j >= 0 && i < kTile && j < kTile) {
             // RÁPIDO: una hoja cubre el nodo entero → su celda sale de los índices, sin buscar.
             const TileKey& lk = m_tiles[lt].key;
@@ -2494,6 +2772,8 @@ uint64_t WaterColumns::renderView(const TileKey& node, float* out, float drySent
             const int gi = (int)((((uint64_t)node.x * kTile + (uint64_t)i) >> sh) - (uint64_t)lk.x * kTile);
             const int gj = (int)((((uint64_t)node.y * kTile + (uint64_t)j) >> sh) - (uint64_t)lk.y * kTile);
             s = cellRenderSurface(lt, gi, gj);
+            cm = m_cellM[m_tiles[lt].first + gj * kTile + gi];
+            ae = m_aer[m_tiles[lt].first + gj * kTile + gi];
             ver = std::max(ver, m_tiles[lt].version);
         } else {
             // El anillo (puede caer en otra tesela u otra cara) o un nodo más grueso que el agua.
@@ -2503,10 +2783,13 @@ uint64_t WaterColumns::renderView(const TileKey& node, float* out, float drySent
             if (t >= 0) {
                 const int li = c - m_tiles[t].first;
                 s = cellRenderSurface(t, li % kTile, li / kTile);
+                cm = m_cellM[c]; ae = m_aer[c];
                 ver = std::max(ver, m_tiles[t].version);
             }
         }
         out[jj * kView + ii] = std::isfinite(s) ? (float)s : drySentinel;
+        if (cellOut) cellOut[jj * kView + ii] = (float)cm;
+        if (aerOut) aerOut[jj * kView + ii] = ae;
     }
     return ver;
 }

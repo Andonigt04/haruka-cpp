@@ -30,7 +30,7 @@
 #include "Haruka/RHI/RHIGPUScope.h"          // HARUKA_PROFILE: sub-scopes de simple_planet.draw (base/clipmap/agua)
 #include "Haruka/Core/Logger.h"
 #include "Haruka/Core/ProgressHook.h"
-#include "Haruka/World/Water/OceanWave.h"  // oceanClockSeconds: EL reloj del oleaje, compartido con la física
+#include "Haruka/World/Water/SeaState.h"  // oceanClockSeconds: EL reloj del oleaje, compartido con la física
 
 #include <atomic>
 #include "Haruka/IO/ImageWriter.h"
@@ -277,10 +277,7 @@ void TerrestrialPlanet::setInlandWater(const std::vector<float>* surfaceM, int n
     m_inlandSpanM = spanM;
     ip.tanU   = glm::vec4(tan, 0.0f);
     ip.tanV   = glm::vec4(bit, 0.0f);
-    // z = 1 si detrás de la lámina viene el bloque de FETCH (2·n² floats, ver `FluidHost`): con
-    // él, `harukaWaterFetchAt` deja de dar "ilimitado" sobre el parche y un charco recibe su rizo.
-    const bool hasFetch = (int)surfaceM->size() >= 2 * n * n;
-    ip.misc   = glm::vec4(spanM, (float)n, hasFetch ? 1.0f : 0.0f, 1.0f);   // w = 1 → hay campo
+    ip.misc   = glm::vec4(spanM, (float)n, 0.0f, 1.0f);   // z libre (era "viene fetch", 14-11) · w = 1 → hay campo
     if (!RHI::valid(m_inlandWaterUBO))
         m_inlandWaterUBO = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(ip), &ip,
                                              RHI::BufferMemory::Dynamic);
@@ -290,49 +287,16 @@ void TerrestrialPlanet::setInlandWater(const std::vector<float>* surfaceM, int n
     (void)up;   // el marco lo fijan tan/bit; `up` queda por si el parche deja de ser tangente
 }
 
-void TerrestrialPlanet::setOceanState(const Water::OceanState& st, const glm::vec3& anchorRelEye) {
-    m_oceanStateCPU = st;   // ver el log de `[Mar]`: cuantos trenes caben en la celda del agua
-    // La franja de rompiente para la malla fina del agua (`Water::surfDepthM`). Llega cada frame y la
-    // mar se interpola con el clima, así que los trenes cambian en cada llamada (comparándolos exactos
-    // se rebarría siempre: medido, el log salía cada frame). Se rebarre cuando la Hs se mueve un 2 %.
-    const float hsNow = Water::oceanSignificantHeight(st);
-    if (!(std::abs(hsNow - m_surfHs) <= 0.02f * m_surfHs)) {
-        m_surfHs = hsNow;
-        m_surfDepthM = Water::oceanBreakDepth(st);
-        m_surfQuadM  = Water::oceanBreakerFaceM(st) / 6.0f;   // 6 vertices por cara de ola rota
-        m_surfUpM    = Water::oceanSignificantHeight(st);   // la trepada no pasa de Hs (medido 1,1 m con Hs 1,6)
-        HARUKA_LOGI("Mar", "franja de rompiente: rompe desde %.2f m de fondo, trepa hasta %.2f m -> malla fina "
-                       "del agua en ese suelo (quad %.2f m o %.0f px/vertice con holgura)",
-                       m_surfDepthM, m_surfUpM, m_surfQuadM, (double)Terrain::TerrainNodeRenderer::Water{}.surfVertexPxMin);
-    }
+void TerrestrialPlanet::setOceanState(const Water::OceanState& st) {
+    m_oceanStateCPU = st;
     RHI::Device* dev = RHI::device();
     if (!dev) { m_oceanParamsValid = false; return; }
-    // Gemelo EXACTO del bloque `OceanParams` de `lib/ocean_params.glsl`: 8 vec4 de trenes + misc +
-    // 2 vec4 de desfase + ancla. std140 alinea cada elemento de un array a 16 bytes, y un vec4 ya
-    // los ocupa — sin relleno.
-    struct OceanParamsUBO { glm::vec4 wave[Water::OCEAN_WAVES]; glm::vec4 misc;
-                            glm::vec4 phase[2]; glm::vec4 anchor; glm::vec4 swell[2]; } up{};
-    static_assert(sizeof(OceanParamsUBO) == (Water::OCEAN_WAVES + 6) * 16, "OceanParams descuadrado");
-    for (int i = 0; i < Water::OCEAN_WAVES; ++i)
-        up.wave[i] = glm::vec4(st.wave[i][0], st.wave[i][1], st.wave[i][2], st.wave[i][3]);
-    for (int i = 0; i < Water::OCEAN_WAVES; ++i) up.phase[i / 4][i % 4] = st.phase[i];
-    // La parte de MAR DE FONDO de cada tren: el agua cerrada no la recibe (`harukaAmpAt`).
-    for (int i = 0; i < Water::OCEAN_WAVES; ++i) up.swell[i / 4][i % 4] = st.swell[i];
-    // El ANCLA del mar relativa al ojo: la fase de cada vertice se mide desde ella (ver
-    // `OceanState::phase`). Y el viento filtrado, para que el fetch y los borreguillos de la GPU
-    // usen el mismo que la CPU en vez de deducirlo de una Hs que ya no invierte PM.
-    up.anchor = glm::vec4(anchorRelEye, st.windMS);
-    // ⚠️ `z` = EL RELOJ DEL OLEAJE, y viaja aquí a propósito. El mar del clipmap lo sacaba de
-    // `uDebug.y` (el UBO del planeta), y el pase de agua del quadtree no tiene ese bloque: metí por
-    // error `uShade.y` —que es el índice de capa de orilla— y el agua habría salido CONGELADA. El
-    // reloj es estado del mar, así que su sitio es éste, junto a los trenes que anima.
-    // `oceanClockSeconds()` es la ÚNICA fuente de tiempo del oleaje en todo el motor (ver su nota:
-    // hubo dos y el desfase eran 9,7 m de cresta).
-    // ⚠️ `w` = ESCALA DE ESPUMA, y existe para poder BISECAR en el juego. `HARUKA_OCEAN_FOAM=0` apaga
-    // la espuma sin recompilar ni tocar la geometria de la ola, que es la unica forma de contestar
-    // "¿lo blanco es la espuma?" mirando la pantalla. Por defecto 1. Se lee una vez.
-    up.misc = glm::vec4(st.seaLevelM, 1.0f, Water::oceanClockSeconds(),
-                        Water::oceanFoamScale());
+    // Gemelo EXACTO del bloque `OceanParams` de `lib/ocean_params.glsl`: x = la cota de la lámina (con la marea),
+    // y = 1 (hay estado), z = el reloj del mar. Los trenes, su fase, su ancla y su mar de fondo se fueron con el
+    // Gerstner (14-11).
+    struct OceanParamsUBO { glm::vec4 misc; } up{};
+    static_assert(sizeof(OceanParamsUBO) == 16, "OceanParams descuadrado");
+    up.misc = glm::vec4(st.seaLevelM, 1.0f, Water::oceanClockSeconds(), 0.0f);
     if (!RHI::valid(m_oceanParamsUBO))
         m_oceanParamsUBO = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(up), &up,
                                              RHI::BufferMemory::Dynamic);
@@ -2554,7 +2518,6 @@ void TerrestrialPlanet::rebuildWithEdits(const std::function<float(const glm::dv
  */
 void TerrestrialPlanet::bakeWaterMap() {
     m_waterCPU.clear();
-    m_fetchCPU.clear();
     m_hasWater = false;
     m_deepestLakeM = 0.0f;
     if (m_heightCPU.empty() || m_heightW <= 0 || m_heightH <= 0) return;
@@ -2569,7 +2532,6 @@ void TerrestrialPlanet::bakeWaterMap() {
         std::chrono::high_resolution_clock::now() - t0).count();
 
     m_waterCPU     = std::move(r.levelM);
-    m_fetchCPU     = std::move(r.fetchM);
     m_waterCPUsh.reset();                    // el snapshot de la ventana quedó viejo: que recopie
     m_hasWater     = r.hasWater;
     ++m_lakeEpoch;   // el campo global que muestrea `lakeLevelFn` acaba de cambiar: vaciar la caché del agua
@@ -2589,25 +2551,17 @@ void TerrestrialPlanet::bakeWaterMap() {
         if (RHI::valid(m_lakeTex)) { dev->destroy(m_lakeTex); m_lakeTex = {}; }
         RHI::TextureDesc td;
         td.width = (uint32_t)m_heightW; td.height = (uint32_t)m_heightH;
-        td.format  = RHI::Format::RG32F;   // R = cota de la lámina · G = fetch
+        td.format  = RHI::Format::R32F;   // la cota de la lámina (el fetch que iba en G se fue con las olas escritas)
         td.filter  = RHI::Filter::Nearest;
         td.wrap    = RHI::Wrap::ClampToEdge;
         td.mipmaps = false;
-        // Intercalado, no dos texturas: los dos salen del mismo relleno y se leen en el mismo téxel.
-        // Separarlos abriría la puerta a que un punto tuviera el nivel de un lago y el fetch de otro.
-        std::vector<float> rg(m_waterCPU.size() * 2);
-        for (size_t i = 0; i < m_waterCPU.size(); ++i) {
-            rg[i * 2 + 0] = m_waterCPU[i];
-            rg[i * 2 + 1] = (i < m_fetchCPU.size()) ? m_fetchCPU[i] : 0.0f;
-        }
-        td.initialData = rg.data();
+        td.initialData = m_waterCPU.data();
         m_lakeTex = dev->createTexture(td);
         // El 1x1 seco, para atar SIEMPRE algo al binding 18 aunque este cuerpo no tenga lagos.
         if (!RHI::valid(m_lakeDummy)) {
-            const float dry[2] = { Water::WATER_FILL_DRY,
-                                   Water::WATER_FETCH_UNLIMITED };
+            const float dry[1] = { Water::WATER_FILL_DRY };
             RHI::TextureDesc dd;
-            dd.width = 1; dd.height = 1; dd.format = RHI::Format::RG32F;
+            dd.width = 1; dd.height = 1; dd.format = RHI::Format::R32F;
             dd.filter = RHI::Filter::Nearest; dd.wrap = RHI::Wrap::ClampToEdge;
             dd.mipmaps = false; dd.initialData = dry;
             m_lakeDummy = dev->createTexture(dd);
@@ -2615,11 +2569,11 @@ void TerrestrialPlanet::bakeWaterMap() {
     }
     const size_t n = (size_t)m_heightW * (size_t)m_heightH;
     HARUKA_LOGI("SimplePlanet", "'%s': agua %s — %zu texeles de mar (%.1f%%), %zu de lago (%.2f%%), "
-                "el mas hondo %.1f m · %zu masas, fetch mayor %.0f m · %.0f ms",
+                "el mas hondo %.1f m · %zu masas · %.0f ms",
                 m_config.name.c_str(), m_hasWater ? "SI" : "NO (cuerpo seco)",
                 r.seaCells, n ? 100.0 * (double)r.seaCells / (double)n : 0.0,
                 r.lakeCells, n ? 100.0 * (double)r.lakeCells / (double)n : 0.0,
-                r.deepestM, r.bodies, r.biggestFetchM, ms);
+                r.deepestM, r.bodies, ms);
 }
 
 // ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -2685,14 +2639,13 @@ void TerrestrialPlanet::updateLakeWindow(const glm::dvec3& observerDir) {
         snap->invSpanLon = 1.0 / (2.0 * halfLon);
         snap->invSpanLat = 1.0 / (2.0 * halfLat);
         const bool ok = (snap->r.w > 0 && snap->r.h > 0);
-        // With the lake level carried a little past the shore (see `lakeWindowGpuRG`): the shoreline
+        // With the lake level carried a little past the shore (see `lakeWindowGpu`): the shoreline
         // is cut by the terrain per pixel, not drawn by texels and triangles. The CPU keeps the same
         // levels for the water node filter (`lakeDrawnLevelAt`).
-        const std::vector<float>& rg = snap->r.drawnRG;   // made in the job (`lakeWindowGpuRG`)
-        if (ok && rg.size() == (size_t)snap->r.w * snap->r.h * 2) {
+        const std::vector<float>& drawnLv = snap->r.drawn;   // made in the job (`lakeWindowGpu`)
+        if (ok && drawnLv.size() == (size_t)snap->r.w * snap->r.h) {
             snap->drawn.w = snap->r.w; snap->drawn.h = snap->r.h;
-            snap->drawn.levelM.resize((size_t)snap->r.w * snap->r.h);
-            for (size_t i = 0; i < snap->drawn.levelM.size(); ++i) snap->drawn.levelM[i] = rg[i * 2];
+            snap->drawn.levelM = drawnLv;
         }
         // ⚠️ SE PUBLICA ENTERA O NADA. Escribir datos y recuadro por separado deja una rendija en la
         // que un lector ve la ventana NUEVA con el centro VIEJO — o sea un lago desplazado.
@@ -2700,15 +2653,14 @@ void TerrestrialPlanet::updateLakeWindow(const glm::dvec3& observerDir) {
                            : std::shared_ptr<const LakeWindow>());
         ++m_lakeEpoch;   // invalida la caché del 9x9 del agua: la misma huella ahora mira otra ventana
 
-        // ── A LA GPU. Mismo formato, mismo NEAREST y mismo intercalado que `m_lakeTex`: el nivel y
-        // el fetch salen del mismo relleno y se leen en el mismo texel.
+        // ── A LA GPU. Mismo formato y mismo NEAREST que `m_lakeTex`.
         if (RHI::Device* dev = RHI::device()) {
             if (ok) {
                 if (RHI::valid(m_lakeWinTex)) { dev->destroy(m_lakeWinTex); m_lakeWinTex = {}; }
                 RHI::TextureDesc td;
                 td.width = (uint32_t)snap->r.w; td.height = (uint32_t)snap->r.h;
-                td.format = RHI::Format::RG32F; td.filter = RHI::Filter::Nearest;
-                td.wrap = RHI::Wrap::ClampToEdge; td.mipmaps = false; td.initialData = rg.data();
+                td.format = RHI::Format::R32F; td.filter = RHI::Filter::Nearest;
+                td.wrap = RHI::Wrap::ClampToEdge; td.mipmaps = false; td.initialData = drawnLv.data();
                 m_lakeWinTex = dev->createTexture(td);
             }
             // El recuadro, para que el shader sepa DONDE esta esta textura en el planeta. Gemelo del
@@ -2722,10 +2674,9 @@ void TerrestrialPlanet::updateLakeWindow(const glm::dvec3& observerDir) {
                 dev->updateBuffer(m_lakeWinUBO, 0, sizeof(rect), &rect);
             // El 1x1 seco: en Vulkan un sampler sin atar es INDEFINIDO, no ceros.
             if (!RHI::valid(m_lakeWinDummy)) {
-                const float dry[2] = { Water::WATER_FILL_DRY,
-                                       Water::WATER_FETCH_UNLIMITED };
+                const float dry[1] = { Water::WATER_FILL_DRY };
                 RHI::TextureDesc dd;
-                dd.width = 1; dd.height = 1; dd.format = RHI::Format::RG32F;
+                dd.width = 1; dd.height = 1; dd.format = RHI::Format::R32F;
                 dd.filter = RHI::Filter::Nearest; dd.wrap = RHI::Wrap::ClampToEdge;
                 dd.mipmaps = false; dd.initialData = dry;
                 m_lakeWinDummy = dev->createTexture(dd);
@@ -2813,7 +2764,7 @@ void TerrestrialPlanet::updateLakeWindow(const glm::dvec3& observerDir) {
                                                               R, terrenoMin, contorno, 0.0f);
         // The GPU copy here too, off the main thread.
         static const int s_shore = [] { const char* e = std::getenv("HARUKA_LAKE_SHORE"); return e ? std::atoi(e) : Water::LAKE_WINDOW_SHORE_TEXELS; }();
-        if (res.w > 0) Water::lakeWindowGpuRG(res.levelM, res.fetchM, res.w, res.h, s_shore, res.drawnRG, &res.heightM);
+        if (res.w > 0) Water::lakeWindowGpu(res.levelM, res.w, res.h, s_shore, res.drawn, &res.heightM);
         return res;
     });
     m_lakeWinJobLive = true;
@@ -2828,58 +2779,7 @@ float TerrestrialPlanet::lakeWindowLevelAt(const glm::dvec3& dir) const {
     return Water::waterWindowLevelAt(w->r, dir, w->lonC, w->latC, w->invSpanLon, w->invSpanLat);
 }
 
-float TerrestrialPlanet::lakeWindowFetchAt(const glm::dvec3& dir) const {
-    const auto w = lakeWindow();
-    if (!w) return Water::WATER_FETCH_UNLIMITED;
-    return Water::waterWindowFetchAt(w->r, dir, w->lonC, w->latC, w->invSpanLon, w->invSpanLat);
-}
 
-/// Fetch en esa dirección: el diámetro equivalente de la masa de agua que hay ahí, o
-/// `WATER_FETCH_UNLIMITED` si es océano. Mismo muestreo NEAREST y por la misma razón que la cota.
-/// La pendiente del fondo, para la REFRACCION de la ola. Gemelo del bloque `slope` de
-/// `terrain_node_water.vert`.
-///
-/// ⚠️ EL PASO ES UN TEXEL DEL BAKE Y ESO ES LO CORRECTO AQUI. La profundidad que ve la ola es
-/// `nivel - baseH`, o sea el campo BASE sin `terrainDetail`; medir la pendiente mas fina seria
-/// medir un relieve que la ola no usa, y las crestas girarian por un fondo invisible.
-glm::vec3 TerrestrialPlanet::baseSlopeAt(const glm::dvec3& dirIn) const {
-    if (m_heightCPU.empty() || m_heightW <= 2 || m_heightH <= 0) return glm::vec3(0.0f);
-    const glm::vec3 dir = glm::vec3(glm::normalize(dirIn));
-    const glm::vec3 s1 = glm::normalize(std::abs(dir.y) < 0.99f ? glm::cross(dir, glm::vec3(0,1,0))
-                                                                : glm::cross(dir, glm::vec3(1,0,0)));
-    const glm::vec3 s2 = glm::cross(dir, s1);
-    const float e = 6.2831853f / (float)m_heightW;          // un texel de longitud, en radianes
-    auto H = [&](const glm::vec3& d) {
-        return Terrain::sampleHeightField(Terrain::equirectUV(glm::normalize(d)),
-                                                 m_heightW, m_heightH, m_heightCPU.data());
-    };
-    const glm::vec3 g = s1 * (H(dir + s1 * e) - H(dir - s1 * e))
-                      + s2 * (H(dir + s2 * e) - H(dir - s2 * e));
-    const float gl = glm::length(g);
-    return (gl > 1.0e-6f) ? (g / gl) : glm::vec3(0.0f);
-}
-
-float TerrestrialPlanet::lakeFetchAt(const glm::dvec3& dir) const {
-    // LA VENTANA FINA MANDA donde existe: es el mismo relleno pero a 62 m/texel en vez de 78 km, asi
-    // que sabe MAS del mismo sitio. Fuera de ella, el campo global. Mismo orden que en el shader.
-    if (const auto w = lakeWindow()) {
-        // UN solo snapshot para las dos consultas: con dos, una ventana nueva entre medias daria el
-        // nivel de un recuadro y el fetch de otro.
-        if (Water::waterWindowLevelAt(w->r, dir, w->lonC, w->latC,
-                                               w->invSpanLon, w->invSpanLat) > Water::WATER_FILL_DRY)
-            return Water::waterWindowFetchAt(w->r, dir, w->lonC, w->latC,
-                                                      w->invSpanLon, w->invSpanLat);
-    }
-    if (m_fetchCPU.empty() || m_heightW <= 0 || m_heightH <= 0)
-        return Water::WATER_FETCH_UNLIMITED;
-    const glm::vec2 uv = Terrain::equirectUV(glm::vec3(dir));
-    int x = (int)std::floor((double)uv.x * m_heightW);
-    int y = (int)std::floor((double)uv.y * m_heightH);
-    x = ((x % m_heightW) + m_heightW) % m_heightW;
-    y = glm::clamp(y, 0, m_heightH - 1);
-    const float f = m_fetchCPU[(size_t)y * m_heightW + x];
-    return (f > 0.0f) ? f : Water::WATER_FETCH_UNLIMITED;
-}
 
 /// Cota de la lámina del lago en esa dirección. Muestreo NEAREST y no bilineal a propósito: la
 /// lámina de un lago es PLANA y su borde es un escalón contra la orilla; interpolar entre "hay lago
@@ -3174,6 +3074,7 @@ void TerrestrialPlanet::prepare(const glm::dvec3& cameraPos, const glm::dvec3& v
 
 void TerrestrialPlanet::prepare(const ViewCull& view) {
     m_frameView = view;   // la vista del frame, para los recortes del dibujo (vox) de este mismo frame
+    m_nodeRenderer.setOcclusion(view.occ);   // lo tapado por lo dibujado no se dibuja (Hi-Z, `ViewCull::occ`)
     const glm::dvec3& cameraPos = view.camPos;
     const glm::dvec3& viewDir   = view.viewDir;
     // LA VENTANA FINA DE LAGOS. Va aqui y no en el bake porque SIGUE AL OBSERVADOR: el bake se hace
@@ -3190,12 +3091,48 @@ void TerrestrialPlanet::prepare(const ViewCull& view) {
     RHI::Device* dev = RHI::device();
     RHI::Context* ctx = nullptr;
     if (dev) { HARUKA_PROFILE("planet.beginFrame"); ctx = dev->beginFrame(); }
+    // EL ARRANQUE DEL AGUA (ver `kWaterWarmS`): cuando las columnas y el mar abierto están listos, el reloj del agua corre
+    // deprisa hasta sumar el arranque. Lo de más va a las dos (la misma hora): `m_waterWarmExtra`.
+    m_waterWarmExtra = 0.0;
+    // Empieza con el mar abierto AL DÍA y la resolución de las columnas quieta 3 s (la banda donde entra el mar ya fina):
+    // antes no entra nada (medido: arrancando al estar listas, 360 s de agua y la costa seguía en calma).
+    // Y con el MAR DE FONDO ya en el mar abierto (2 s tras llegar): antes el mar abierto aún es pequeño y las columnas se
+    // ponían al día con un mar casi en calma (medido: el oleaje fuerte entraba justo después del arranque).
+    if (m_swellReadyAt < 0.0 && m_openSea.ready() && m_openSea.swellReady()) m_swellReadyAt = m_openSeaClock;
+    if (Water::PlanetWater::enabled() && m_hasWater && m_planetWater.ready() && m_openSea.live()
+        && (m_waterWarmLeft >= 0.0 || (m_planetWater.resolutionSettled(3.0) && m_swellReadyAt >= 0.0 && m_openSeaClock - m_swellReadyAt > 2.0))) {
+        if (m_waterWarmLeft < 0.0) {
+            static const double s_warm = [] { const char* e = std::getenv("HARUKA_WATER_WARM_S"); return e ? std::atof(e) : kWaterWarmS; }();
+            m_waterWarmLeft = s_warm;
+            if (s_warm > 0.0) { m_warmFollow = true; m_colsWorldT = m_openSeaClock; }
+            if (s_warm > 0.0) HARUKA_LOGI("Agua", "arranque: el agua corre %.0f s de mas (x%.0f) para que el oleaje llegue a la costa", s_warm, kWaterWarmRate);
+        }
+        if (m_waterWarmLeft > 0.0) {
+            m_waterWarmExtra = std::min(m_waterWarmLeft, (kWaterWarmRate - 1.0) * m_frameDt);
+            m_waterWarmLeft -= m_waterWarmExtra;
+            m_waterWarmWall += m_frameDt;
+            if (m_waterWarmLeft <= 0.0) HARUKA_LOGI("Agua", "arranque: el reloj ya sumo lo suyo (%.1f s de juego); falta que la fisica lo alcance", m_waterWarmWall);
+        }
+    }
     if (Water::PlanetWater::enabled() && m_hasWater) {
         HARUKA_PROFILE("planet.agua.columnas");
         Water::PlanetWater::Frame pf;
         pf.planet = this; pf.planetCenter = m_config.position; pf.planetRadius = m_config.radius;
         pf.cameraPos = cameraPos; pf.radPerPx = view.radPerPx; pf.view = &view;
-        pf.dt = m_frameDt; pf.seaLevelM = m_oceanStateCPU.seaLevelM;
+        // En el arranque, las columnas avanzan lo que avanzó la FÍSICA del mar (la hora que mostró: `shownWorldTime`), no el
+        // reloj: así toman un mar de verdad a su misma hora. Al alcanzar el reloj, vuelven al paso del frame.
+        double colDt = m_frameDt;
+        if (m_warmFollow) {
+            colDt = std::max(0.0, m_openSea.shownWorldTime() - m_colsWorldT);
+            m_colsWorldT += colDt;
+            if (m_waterWarmLeft <= 0.0) m_waterWarmWall += m_frameDt;
+            if (m_waterWarmLeft <= 0.0 && m_colsWorldT >= m_openSeaClock - 0.5) {
+                m_warmFollow = false;
+                HARUKA_LOGI("Agua", "arranque: columnas y mar al dia (%.1f s de juego)", m_waterWarmWall);
+            }
+        }
+        pf.dt = colDt; pf.warmS = m_warmFollow ? std::max(colDt, m_frameDt) : 0.0; pf.seaLevelM = m_oceanStateCPU.seaLevelM;
+        if (const Water::OpenSea::State st = m_openSea.stateAt(cameraPos); st.valid) pf.seaLambdaM = st.lambdaP;
         pf.weather = m_weatherSource;
         pf.ctx = ctx;
         m_planetWater.update(pf);
@@ -3203,7 +3140,8 @@ void TerrestrialPlanet::prepare(const ViewCull& view) {
     // EL MAR ABIERTO (HOS) sobre las columnas: su física a goteo y la cota del frame, en el mismo frame.
     if (Water::OpenSea::enabled() && Water::PlanetWater::enabled() && m_hasWater && ctx) {
         HARUKA_PROFILE("planet.agua.marAbierto"); HARUKA_GPU_SCOPE("agua.marAbierto");
-        m_openSeaClock += m_frameDt;
+        m_openSeaClock += m_frameDt + m_waterWarmExtra;   // con el arranque (su física se pone al día sola: `behind`)
+        m_openSea.setFollowPhysics(m_warmFollow);
         Water::OpenSea::Frame sf;
         sf.ctx = ctx; sf.time = m_openSeaClock; sf.dt = m_frameDt; sf.cameraPos = cameraPos;
         sf.planetCenter = m_config.position; sf.planetRadius = m_config.radius;
@@ -3234,6 +3172,12 @@ void TerrestrialPlanet::prepare(const ViewCull& view) {
                 static constexpr double kDist[kN] = { 0, 25, 50, 100, 150, 200, 300, 400, 600, 800, 1200, 1600, 2400, 3200, 4800, 6400 };
                 struct Stat { double n = 0, m = 0, q = 0; void add(double v) { if (!std::isfinite(v)) return; n += 1; const double d = v - m; m += d / n; q += d * (v - m); } double std() const { return n > 1 ? std::sqrt(q / n) : 0.0; } };
                 static glm::dvec3 s_pos[kN]; static bool s_ready = false; static double s_next = 0.0; static Stat s_col[kN], s_sea[kN], s_raw[kN];
+                // EL FLUJO DE ENERGÍA hacia la orilla (14-11, "¿dónde se pierde la ola?"): cov(η, h·u·n̂) por punto, n̂ hacia tierra.
+                // ρg·cov es la energía que cruza cada metro de costa por segundo: si se conserva entre dos puntos, la física no
+                // pierde la ola ahí (si la cota baja igual, se reparte); si cae, la está perdiendo.
+                struct Flux { double n = 0, e = 0, q = 0, eq = 0; void add(double a, double b) { if (!std::isfinite(a) || !std::isfinite(b)) return; n += 1; e += a; q += b; eq += a * b; }
+                              double cov() const { return n > 1 ? eq / n - (e / n) * (q / n) : 0.0; } };
+                static Flux s_flux[kN]; static glm::dvec3 s_shore{ 0.0 };
                 // Solo con la cámara ya sobre agua de celdas finas: en los primeros frames aún no está en su sitio.
                 if (!s_ready && m_planetWater.depthAt(cameraPos) > 0.0 && m_planetWater.cellSizeAt(cameraPos) < 64.0) {
                     const glm::dvec3 up = glm::normalize(cameraPos - c);
@@ -3247,24 +3191,37 @@ void TerrestrialPlanet::prepare(const ViewCull& view) {
                         if (h < deepest) { deepest = h; best = d; }
                     }
                     for (int i = 0; i < kN; ++i) s_pos[i] = c + glm::normalize(up * R + best * kDist[i]) * R;
+                    s_shore = -best;   // hacia tierra
+                    {   // hacia dónde mira el transecto (mar adentro), en grados desde el este hacia el norte: para compararlo
+                        // con el rumbo del oleaje que imprime `[MarAbierto]` (¿va el mar hacia esta playa o paralelo a ella?)
+                        glm::dvec3 east = glm::cross(glm::dvec3(0, 1, 0), up);
+                        east = glm::length(east) > 1e-9 ? glm::normalize(east) : glm::dvec3(1, 0, 0);
+                        const glm::dvec3 north = glm::cross(up, east);
+                        HARUKA_LOGI("Transecto", "mar adentro hacia %.0f grados desde el este (la orilla mira hacia ahi)",
+                                    glm::degrees(std::atan2(glm::dot(best, north), glm::dot(best, east))));
+                    }
                     s_ready = true; s_next = m_openSeaClock + s_transect;
                 }
                 if (s_ready) for (int i = 0; i < kN; ++i) {
-                    const double cell = m_planetWater.cellSizeAt(s_pos[i]);
+                    double depth = 0.0;
+                    const double cell = m_planetWater.cellSizeAt(s_pos[i], &depth);
                     s_col[i].add(m_planetWater.surfaceAt(s_pos[i]));
-                    s_sea[i].add(m_openSea.elevationAt(s_pos[i], cell));
+                    {   const double hh = m_planetWater.depthAt(s_pos[i]);
+                        s_flux[i].add(m_planetWater.surfaceAt(s_pos[i]), hh * glm::dot(m_planetWater.velocityAt(s_pos[i]), s_shore)); }
+                    s_sea[i].add(m_openSea.elevationAt(s_pos[i], cell, depth));
                     s_raw[i].add(m_openSea.stateAt(s_pos[i]).eta);
                 }
                 if (s_ready && m_openSeaClock >= s_next) {
                     s_next = m_openSeaClock + s_transect;
-                    HARUKA_LOGI("Transecto", "t %.0f s · dist m | fondo m | celda m | peso mar | relax | sd columnas | sd suma mar | sd mar abierto | |v| columnas ahora", m_openSeaClock);
+                    HARUKA_LOGI("Transecto", "t %.0f s · dist m | fondo m | celda m | peso mar | relax | sd columnas | sd suma mar | sd mar abierto | |v| columnas ahora | flujo de energia hacia tierra g·cov(eta, h·u) (m^4/s^3) | corriente media m/s | suelo de Manning m/s", m_openSeaClock);
                     for (int i = 0; i < kN; ++i) {
                         const double cell = m_planetWater.cellSizeAt(s_pos[i]), depth = m_planetWater.depthAt(s_pos[i]);
                         const Water::OpenSea::State st = m_openSea.stateAt(s_pos[i]);
-                        HARUKA_LOGI("Transecto", "%6.0f | %7.2f | %5.1f | %.2f | %.2f | %.3f | %.3f | %.3f | %.4f", kDist[i], depth, cell,
-                                    st.valid ? Water::OpenSea::drawWeight(cell, st.lambdaP) : 0.0, m_openSea.relaxTarget(s_pos[i], cell, depth).w,
-                                    s_col[i].std(), s_sea[i].std(), s_raw[i].std(), glm::length(m_planetWater.velocityAt(s_pos[i])));
-                        s_col[i] = {}; s_sea[i] = {}; s_raw[i] = {};
+                        double ubar = 0.0; const double flo = m_planetWater.frictionFloorAt(s_pos[i], &ubar);
+                        HARUKA_LOGI("Transecto", "%6.0f | %7.2f | %5.1f | %.2f | %.2f | %.3f | %.3f | %.3f | %.4f | %.4f | %.3f | %.2f", kDist[i], depth, cell,
+                                    st.valid ? Water::OpenSea::drawWeight(cell, depth, st.lambdaP) : 0.0, m_openSea.relaxTarget(s_pos[i], cell, depth).w,
+                                    s_col[i].std(), s_sea[i].std(), s_raw[i].std(), glm::length(m_planetWater.velocityAt(s_pos[i])), 9.81 * s_flux[i].cov(), ubar, flo);
+                        s_col[i] = {}; s_sea[i] = {}; s_raw[i] = {}; s_flux[i] = {};
                     }
                 }
             }
@@ -4161,9 +4118,7 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
                 w.inlandRelEye  = m_inlandWaterValid ? m_inlandCenterRelEye : glm::vec3(0.0f);
                 w.inlandRadiusM = m_inlandWaterValid ? m_inlandSpanM * 0.75f : 0.0f;
                 w.seaLevelM  = m_oceanStateCPU.seaLevelM;
-                w.surfDepthM = m_oceanParamsValid ? m_surfDepthM : 0.0f;
-                w.surfUpM    = m_surfUpM;
-                w.surfQuadM  = m_surfQuadM;
+                // (sin franja de rompiente: la medían las olas escritas, que se fueron el 14-11)
                 // El agua de columnas, si es ella la que manda y ya está hecha.
                 w.columns = (Water::PlanetWater::enabled() && m_planetWater.ready()) ? &m_planetWater : nullptr;
                 if (w.columns && m_openSea.ready()) {
@@ -4174,7 +4129,9 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
                     // ¿El ojo bajo el agua? Con la cota que se nada aquí (columnas + mar abierto).
                     const double lv = m_planetWater.surfaceAt(cameraPos);
                     if (std::isfinite(lv)) {
-                        const double sea = lv + m_openSea.elevationAt(cameraPos, m_planetWater.cellSizeAt(cameraPos));
+                        double depth = 0.0;
+                        const double cell = m_planetWater.cellSizeAt(cameraPos, &depth);
+                        const double sea = lv + m_openSea.elevationAt(cameraPos, cell, depth);
                         const double eyeH = glm::length(cameraPos - m_config.position) - m_config.radius;
                         w.eyeInWater = eyeH < sea ? 1 : 0;
                     } else w.eyeInWater = 0;
@@ -4365,54 +4322,13 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
                 s_peakAnc = 0; s_peakLive = 0; s_peakRate = 0.0;
                 s_peakDeep = 0; s_peakDepth = 0; s_peakCovers = 0; s_peakBudget = 0;
             }
-            // ── LO QUE EL MAR PUEDE DIBUJAR A ESTA RESOLUCION ───────────────────────────────
-            //
-            // ⚠️ "NO VEO OLAS" NO SE PUEDE CONTESTAR SIN ESTE NUMERO. El agua reusa la rejilla del
-            // nodo, asi que su celda es `texel x zancada`; y `harukaShortWaveFade` apaga por NYQUIST
-            // todo tren cuya longitud no llegue a DOS celdas. A 3,5 km de altitud el selector da
-            // nivel 13 con zancada 4, o sea celdas de 38 m: de los ocho trenes (137 a 8,7 m)
-            // sobreviven dos. A nivel 11, celdas de 153 m: **ninguno, y el mar sale plano** — no por
-            // un fallo, sino porque una ola de 12 m sobre un quad de 153 m es alias, no ola.
-            //
-            // Sin esta linea, "el mar esta plano" y "el mar no se dibuja" se ven igual desde fuera.
+            // LOS NODOS DE AGUA SIN VISTA (14-11): con las columnas mandando, cuántos no se dibujan este frame porque su
+            // vista aún no está (no hay agua de reserva) o el atlas está lleno. Cada ~5 s.
             {
-                const double texelFino = Terrain::nodeTexelM(
-                    Terrain::NodeId{ Tools::PlanetFace::FRONT, st.levelMax, 0, 0 },
-                    m_config.radius);
-                // `strideMin` YA es la zancada (1,2,4…), no su logaritmo: el log imprime "stride 4..4"
-                // con este mismo campo. Elevarlo a potencia daria celdas 4x mayores y un diagnostico
-                // que asusta sin motivo.
-                const double quadFino = texelFino * (double)st.strideMin;
-                // El apagado lo decide `oceanShortWaveFade` — se LLAMA, no se reescribe aqui: una
-                // copia de la formula en el diagnostico se desincroniza y miente justo cuando importa.
-                int vivos = 0;
-                double ampViva = 0.0;
-                for (int i = 0; i < Water::OCEAN_WAVES; ++i) {
-                    const float lam = m_oceanStateCPU.wave[i][0];
-                    if (lam <= 0.0f) continue;
-                    const float f = Water::oceanShortWaveFade(6.2831853f / lam,
-                                                                      (float)quadFino);
-                    if (f > 0.01f) ++vivos;
-                    ampViva += (double)m_oceanStateCPU.wave[i][1] * (double)f;
-                }
-                static int s_vivos = -1;
-                if (vivos != s_vivos) {
-                    s_vivos = vivos;
-                    HARUKA_LOGDIAG("Mar", "celda del agua %.1f m (texel %.2f x zancada %u) -> %d de %d "
-                                "trenes sobreviven a Nyquist · Sigma amp %.2f m%s",
-                                quadFino, texelFino, st.strideMin, vivos,
-                                Water::OCEAN_WAVES, ampViva,
-                                vivos == 0 ? "  <- MAR PLANO: la celda es mas grande que la ola"
-                                           : "");
-                }
-            }
-            // La franja de rompiente, cada ~10 s: cuántos nodos la llevan, qué paga y a qué ley va.
-            {
-                static int s_surfLog = 0;
-                if (st.waterSurf > 0 && (s_surfLog++ % 600) == 0)
-                    HARUKA_LOGI("Mar", "franja: %zu nodos de agua de %zu · %zu tris de %zu · %.1f px/vertice",
-                                st.waterSurf, st.waterNodes, st.waterSurfTris, st.waterTris,
-                                (double)m_nodeRenderer.surfVertexPx());
+                static int s_oldLog = 0;
+                if (Water::PlanetWater::enabled() && (s_oldLog++ % 300) == 0)
+                    HARUKA_LOGI("Agua", "nodos de agua: %zu · con columnas %zu · sin dibujar: sin vista aun %zu, atlas lleno %zu",
+                                st.waterNodes, st.waterColumnViews, st.waterNoView, st.waterSlotFull);
             }
             v5Drew = st.drawn > 0;
         }
@@ -4504,4 +4420,11 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
     m_lastRenderStats.drawCalls = 1;
 }
 
-}} // namespace Haruka::World
+}
+
+bool Planet::TerrestrialPlanet::waterAtPace() const {
+    if (!Water::PlanetWater::enabled() || !m_hasWater) return true;
+    return m_waterWarmLeft == 0.0 && !m_warmFollow;   // empezó, sumó lo suyo y las columnas lo alcanzaron
+}
+
+} // namespace Haruka::World

@@ -30,16 +30,14 @@
  * Por eso es un shader aparte y no un modo del otro: compartir el fichero habria significado meter
  * un `if` en el shader mas delicado del motor para no usar el 80 % de lo que hace.
  *
- * ⚠️ T-JUNCTIONS: no se cose. Dos nodos vecinos con stride distinto dejan una grieta del orden de la
- * sagita de la ola sobre un vano — milimetros sobre una superficie suave y continua en el mundo (la
- * fase de Gerstner depende solo de la posicion, asi que los dos lados evaluan LO MISMO donde
- * coinciden). En el terreno eso valia metros y por eso alli si se cose.
+ * ⚠️ T-JUNCTIONS: SÍ se cose (14-11). Se daba por hecho que la grieta era la sagita de la ola sobre un vano,
+ * milímetros; con el mar abierto de verdad (Hs ~1 m) se veía el fondo por ella. La cota sigue siendo función
+ * solo del punto, así que basta con pegar los vértices que el vecino grueso no tiene (ver `I.edge` en main).
  */
 #include "lib/backend.glsl"          // INSTANCE_INDEX: gl_InstanceID en GL, gl_InstanceIndex en Vulkan
 #include "lib/cube_face.glsl"        // harukaCubeFaceToDir
 #include "lib/terrain_detail.glsl"   // harukaSampleHeightField / harukaEquirectUV
-#include "lib/ocean_params.glsl"     // harukaSeaLevelM, harukaWaveAt
-#include "lib/ocean_wave.glsl"       // harukaGerstner
+#include "lib/ocean_params.glsl"     // harukaSeaLevelM
 #include "lib/inland_water.glsl"     // harukaWaterLevelAt (mar + lago horneado + parche)
 #include "lib/node_surface_view.glsl" // harukaNodeViewAt: la cota del agua de columnas por nodo
 #include "lib/vox_cut.glsl"           // harukaVoxCutLookup
@@ -74,27 +72,45 @@ layout(location = 6) out float vSheet;   // 1 = lake sheet (cut by the terrain's
 layout(location = 0) out vec3  vNormal;
 layout(location = 1) out vec3  vFragPos;
 layout(location = 2) out float vDepth;    // profundidad del agua: < 0 = tierra, el fragmento descarta
-layout(location = 3) out float vFoam;
+layout(location = 3) out float vFoam;     // la AIREACIÓN de las columnas aquí (espuma donde rompe, 0..1)
 layout(location = 4) flat out int vWStride;   // vista 4 (HARUKA_TERRAIN_V5_DEBUG): color por zancada, tambien el agua
 layout(location = 5) flat out int vWLevel;
-// Para las olas que la malla no lleva, por píxel (`harukaWaveSlopeResidual`): el quad del nodo y el fetch.
-layout(location = 7) flat out float vQuadM;
-layout(location = 8) out float vFetch;
 layout(location = 11) out vec3  vSeaG;
-layout(location = 12) flat out float vColCell;   // la celda de las columnas del nodo (m)   // pendiente del mar abierto en el vértice (el fragmento la cambia por la suya)
+layout(location = 12) out float vColCell;   // la celda de las columnas del nodo (m)   // pendiente del mar abierto en el vértice (el fragmento la cambia por la suya)
 layout(location = 10) flat out float vFromState;   // 1 = la superficie es la del estado (columnas): sin olas escritas
-layout(location = 9) out float vBed;      // fondo SUAVE bajo el agua en reposo: lleva la fase (`harukaTrainPhase`)
+
+const float HARUKA_SKIRT_FLAG = 4096.0;   // = TerrainNodeRenderer::kSkirtFlag
 
 void main() {
     const NodeInst I = uInst[INSTANCE_INDEX];
     const int   stride = 1 << I.slot.z;
     const int   cells  = uGrid.y;
 
-    // ── EL TEXEL, CON LA ZANCADA DEL NODO ───────────────────────────────────────────────────────
-    // El grid de vertices es el mismo que el del terreno; la zancada lo diezma. Se recorta al rango
-    // para que el borde caiga EXACTAMENTE en la arista del nodo y no se pase.
-    const ivec2 t = ivec2(min(int(aTexel.x) * stride, cells),
-                          min(int(aTexel.y) * stride, cells));
+    // ── EL TEXEL ────────────────────────────────────────────────────────────────────────────────
+    // El grid de vertices es el mismo que el del terreno y la zancada ya la pone el INDEX BUFFER (`m_ibs[kW]`
+    // solo toca los téxeles múltiplos de 2^kW): el téxel va TAL CUAL, como en `terrain_node.vert`.
+    // ⚠️ AQUÍ SE MULTIPLICABA OTRA VEZ POR LA ZANCADA (desde el 01-09): con zancada s ≥ 2 los vértices quedaban a s²
+    // téxeles (y media malla aplastada contra el borde) mientras la física (`waterQuadAt`) contaba s: el agua se
+    // dibujaba s veces más gruesa de lo que se nadaba. Parte de la "poca definición" (Andoni 14-11).
+    // Un vértice de FALDÓN (`TerrainNodeRenderer::kSkirtFlag`): la copia de uno del borde, que al final baja.
+    const bool skirt = aTexel.x >= HARUKA_SKIRT_FLAG;
+    const vec2 tex   = skirt ? vec2(aTexel.x - HARUKA_SKIRT_FLAG, aTexel.y) : aTexel;
+    ivec2 t = ivec2(min(int(tex.x), cells), min(int(tex.y), cells));
+    // ── EL COSIDO CON EL VECINO DE AGUA MÁS GRUESO (`I.edge`, su zancada en mis téxeles; 0 = nada) ──────────
+    // Los vértices de la arista que el grueso no tiene se PEGAN a su par anterior: la arista queda hecha de los
+    // mismos tramos rectos que la suya (unos triángulos degenerados, que no se ven) y no se abre grieta. Una sola
+    // evaluación por vértice (el terreno interpola entre dos; aquí la cota es una función del punto y basta).
+    // ⚠️ Antes no se cosía ("milímetros de sagita"): con el mar abierto de verdad se veía el fondo por la grieta.
+    {
+        int se = 0;
+        if      (t.x == 0)     se = I.edge.x;
+        else if (t.x == cells) se = I.edge.y;
+        if (se > 1) t.y = (t.y / se) * se;
+        se = 0;
+        if      (t.y == 0)     se = I.edge.z;
+        else if (t.y == cells) se = I.edge.w;
+        if (se > 1) t.x = (t.x / se) * se;
+    }
 
     // ── COORDENADA DE CARA DESDE ENTEROS, gemelo de `nodeTexelFaceCoord` ────────────────────────
     // Numerador entero, UNA division, sin float por el camino: es lo que hace que dos nodos vecinos
@@ -262,43 +278,19 @@ void main() {
                                   : harukaWaterLevelAt(posRelEye, dir, harukaSeaLevelM(), groundH);
 
     const float depthRest0 = level - groundH;
-    // El FONDO SUAVE (`HARUKA_PHASE_BED_M`, sin el rizo fino), el que lleva la FASE de la ola: con el
-    // fondo del vertice la fase saltaba de uno a otro. Mismo orden que `groundH` y que la fisica
-    // (`TerrestrialPlanet::sampleHeight(dir, OCEAN_PHASE_BED_M)`); sin crateres ni cuevas, y medido
-    // desde el agua EN REPOSO (si siguiera a la trepada, la fase latiria con ella).
-    float bedM = HARUKA_NO_BED;
-    if (hSize.x > 2) {
-        float detP = harukaTerrainDetailFrom(detN, HARUKA_PHASE_BED_M) * harukaSeaLevelAttenuation(baseH);
-        if (baseH > 0.0 && detP < -baseH) detP = -baseH;
-        bedM = level - (baseH + detP);
-    }
-    vBed = bedM;
-    const float fetchHere  = harukaWaterFetchAt(posRelEye, dir);
-
-    // ── LA TREPADA (swash): la lamina sube y baja por la arena ──────────────────────────────────
-    // ⚠️ ESTO FALTABA DESDE QUE EL AGUA PASO A LOS NODOS, y por eso la orilla que se VE estaba quieta
-    // con cualquier viento. La fisica (`PlanetarySystem::sampleWaterSurface`) si la aplicaba —su nota
-    // dice "MISMO ORDEN QUE ocean.tese"—, pero `ocean.tese` se borro con el clipmap y la llamada no se
-    // llevo al pase de nodos: se nadaba una orilla que no se dibujaba. Mismo orden que la fisica:
-    // primero trepa la lamina (solo donde hay agua en reposo) y la ola se evalua sobre la profundidad
-    // ya trepada. Fase desde el ANCLA del mar, en double como el resto del vertice.
-    float swash = 0.0;
-    if (!fromState && depthRest0 > 0.0) {
-        precise dvec3 pLv = dirD * (double(R) + double(level)) + dvec3(uCenter.xyz);
-        const vec3 wpRest = vec3(pLv) + uCenterLo.xyz - uOceanAnchor.xyz;
-        swash = harukaSwash(depthRest0, wpRest, dir, harukaOceanTime(), fetchHere, bedM);
-    }
-    // EL MAR ABIERTO (HOS, `World/Water/OpenSea`): el mismo agua, la parte que las columnas de este nodo no pueden
-    // contener (su celda, `I.misc.z`), encima de ellas. Lo que sí pueden ya lo llevan (relajadas hacia él en su
-    // frontera, H5). Lo mismo que suma la colisión (`OpenSea::elevationAt`).
+    // EL MAR ABIERTO (HOS, `World/Water/OpenSea`): el mismo agua, la parte que las columnas de AQUÍ no llevan
+    // (`harukaOpenSeaColOwn`: solo la que reciben, por fondo y celda), encima de ellas. Celda y fondo del PUNTO, no
+    // del nodo: con la celda del nodo (`I.misc.z`) dos nodos vecinos desplazaban distinto su borde común → zigzag
+    // y grietas (Andoni 14-11). Lo mismo que suma la colisión (`OpenSea::elevationAt`).
     float seaEta = 0.0;
     vec3  seaG   = vec3(0.0);
+    const float colCellHere = fromState ? harukaNodeViewCellAt(colSlot, vec2(t) / float(cells)) : 0.0;
     if (fromState && depthRest0 > 0.0 && harukaOpenSeaOn()) {
         precise dvec3 pLs = dirD * (double(R) + double(level)) + dvec3(uCenter.xyz);
         const vec3 wpSea = vec3(pLs) + uCenterLo.xyz - uSeaAnchor.xyz;
-        seaEta = harukaOpenSeaAt(wpSea, dir, I.misc.z, 1e6, seaG);   // la malla no lleva lo de la escalera: el píxel sí
+        seaEta = harukaOpenSeaAt(wpSea, dir, colCellHere, depthRest0, 1e6, seaG);   // la malla no lleva lo de la escalera: el píxel sí
     }
-    const float levelSw   = level + swash + seaEta;
+    const float levelSw   = level + seaEta;   // (la trepada escrita se fue con el Gerstner, 14-11)
     const float depthRest = levelSw - groundH;
     vDepth = depthRest;
 
@@ -332,49 +324,13 @@ void main() {
     vSheet = sheet ? 1.0 : 0.0;
     const float drawLevel = sheet ? level : max(levelSw, groundH);
 
-    // ── LA PENDIENTE DEL FONDO, para que la ola REFRACTE ────────────────────────────────────────
-    //
-    // Unitario en el plano tangente hacia agua MENOS profunda. Sale del MISMO campo del que sale la
-    // profundidad (`uHeightTex`, bilineal), asi que la ola gira por el fondo que de verdad tiene
-    // debajo y no por otro. Cuatro muestras, diferencias centradas en las dos tangentes.
-    //
-    // ⚠️ EL PASO ES UN TEXEL DEL BAKE, y sigue siendo lo correcto AQUI aunque la PROFUNDIDAD ya lleve
-    // relieve (ver arriba). Lo que refracta una ola es la forma del fondo a la escala de su longitud
-    // de onda —decenas de metros—, no el rizado del relieve fino: el campo base es justo esa escala.
-    // Un paso mas fino giraria las crestas con detalle que la ola no puede sentir.
-    vec3 slope = vec3(0.0);
-    if (!fromState && hSize.x > 2) {
-        vec3 s1 = normalize(abs(dir.y) < 0.99 ? cross(dir, vec3(0,1,0)) : cross(dir, vec3(1,0,0)));
-        vec3 s2 = cross(dir, s1);
-        float e = 6.2831853 / float(hSize.x);          // un texel de longitud, en radianes
-        float h1p = harukaSampleHeightField(uHeightTex, hSize, harukaEquirectUV(normalize(dir + s1*e)));
-        float h1m = harukaSampleHeightField(uHeightTex, hSize, harukaEquirectUV(normalize(dir - s1*e)));
-        float h2p = harukaSampleHeightField(uHeightTex, hSize, harukaEquirectUV(normalize(dir + s2*e)));
-        float h2m = harukaSampleHeightField(uHeightTex, hSize, harukaEquirectUV(normalize(dir - s2*e)));
-        vec3 g = s1 * (h1p - h1m) + s2 * (h2p - h2m);  // hacia el fondo que SUBE = hacia la orilla
-        float gl = length(g);
-        slope = (gl > 1.0e-6) ? (g / gl) : vec3(0.0);  // nulo = fondo llano = sin refraccion
-    }
-
-    // ── LA OLA ──────────────────────────────────────────────────────────────────────────────────
-    //
-    // ⚠️ EL `quad` SALE DEL NODO, y ese es medio motivo de esta migracion. `harukaGerstner` apaga
-    // cada tren cuando su longitud baja de dos quads (Nyquist); con la rejilla del clipmap ese dato
-    // habia que reconstruirlo replicando su ley, y aqui es sencillamente el paso del nodo.
-    // ⚠️ LA POSICION EN DOUBLE Y CON `uCenter` PARTIDO, igual que el terreno y por lo mismo: en float
-    // el ulp a radio terrestre son 0,5 m, o sea que el agua temblaria al mover la camara. Ver la nota
-    // larga de `terrain_node.vert`.
+    // ── LA POSICIÓN ─────────────────────────────────────────────────────────────────────────────
+    // ⚠️ EN DOUBLE Y CON `uCenter` PARTIDO, igual que el terreno y por lo mismo: en float el ulp a radio
+    // terrestre son 0,5 m, o sea que el agua temblaria al mover la camara. Ver `terrain_node.vert`.
     precise dvec3 pRel = dirD * (double(R) + double(drawLevel)) + dvec3(uCenter.xyz);
     const vec3 posRel = vec3(pRel) + uCenterLo.xyz;   // relativa al OJO, exacta al milimetro
 
-    // ⚠️ LA OLA SE EVALUA EN LA POSICION RELATIVA AL ANCLA DEL MAR, NO EN `dir * R`. La fase es
-    // `k * dot(D, x) - w * t` con `D` en el plano tangente de `dir`; con `x = dir * R` ese producto
-    // es CERO en todo el mar y la fase valia `-w*t` en todas partes: el oceano entero subia y bajaba
-    // en bloque y "las olas" eran el ruido de float de un producto escalar a 6,4e6 m (medido: sigma
-    // espacial de la cota 1 cm contra 62 cm en marco plano). Ver `OceanState::phase`.
-    const vec3 wp = posRel - uOceanAnchor.xyz;
     vec3  n  = dir;
-    float foam = 0.0;
     vec3  disp = vec3(0.0);
     if (fromState && depthRest > 0.0) {
         // LA NORMAL DE LA PROPIA SUPERFICIE: diferencias centradas a una celda de columna en cada eje
@@ -396,20 +352,18 @@ void main() {
         const vec3 nn = cross(tx, ty);
         n = (dot(nn, nn) > 1e-12) ? normalize(nn) * sign(dot(nn, dir)) : dir;
         n = normalize(n - seaG);   // + la pendiente del mar abierto (0 sin él)
-    } else if (depthRest > 0.0) {
-        disp = harukaGerstner(wp, dir, harukaOceanTime(), depthRest, fetchHere, quadM, 1.0,
-                              slope, bedM, n, foam);
-    }
+    }   // sin vista (agua quieta: lago, parche): plana, sin olas escritas
     vNormal = n;
     vFromState = fromState ? 1.0 : 0.0;
     vSeaG = seaG;
-    vColCell = I.misc.z;
-    vFoam   = foam;
-    vQuadM  = quadM;
-    vFetch  = fetchHere;
+    vColCell = colCellHere;
+    vFoam    = fromState ? harukaNodeViewAerationAt(colSlot, vec2(t) / float(cells)) : 0.0;
     vWStride = I.slot.z;
     vWLevel  = I.node.y;
 
     vFragPos = posRel + disp;
+    // EL FALDÓN: baja lo bastante para tapar la rendija con el vecino (sus cotas salen de otra vista: cm-dm) y
+    // la sagita de la ola sobre un vano; por encima no se ve (es vertical, bajo la lámina).
+    if (skirt) vFragPos -= dir * (0.25 + 0.05 * quadM);
     gl_Position = uMVP * vec4(vFragPos, 1.0);
 }

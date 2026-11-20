@@ -1,4 +1,5 @@
 #include "Haruka/Core/Modules.h"   // HARUKA_MOD_FLUIDS: sin el módulo no hay HOS
+#include "Haruka/Settings/QualityBudget.h"   // la calidad como presupuesto de ms
 #include "Haruka/World/Water/OpenSea.h"
 
 #include <algorithm>
@@ -72,8 +73,10 @@ struct OpenSea::Band {
     int resizeTo = 0;                 ///< la malla a la que pasa (0 = ninguna); `asked` = estado pedido a la GPU
     bool asked = false;
     /// El trozo tiene que doblarse (`needsDoublingOf` sobre el estado que vuelve de la GPU, con un subpaso a medias):
-    /// se hace con el siguiente estado, como un cambio de malla.
+    /// se hace con el siguiente estado, como un cambio de malla. `doubleTimes`: cuántas veces de una (A/B 17-11,
+    /// `HARUKA_SEA_DOUBLE_AT_ONCE=1`; ver `updateSwell`).
     bool doubling = false;
+    int  doubleTimes = 1;
     double stateSeaT = -1e300, stateSeaT0 = 0.0;   ///< la hora del mar del último estado pedido · la del arranque
 #ifdef HARUKA_MOD_FLUIDS
     // LA ESCALERA (ver la cabecera): el espejo del grueso, la escalera sobre él, y lo que se dibuja de cada nivel.
@@ -305,12 +308,22 @@ void OpenSea::reanchor(const Frame& f) {
     m_anchored = true;
 }
 
-double OpenSea::drawWeight(double colCellM, double lambdaM) {
-    if (!(colCellM > 0.0)) return 1.0;   // sin columnas aquí: todo es del mar abierto
-    return smoothstep(0.125, 0.25, colCellM / std::max(lambdaM, 1e-3));
+bool OpenSea::swellReady() const { return !m_swell || m_swell->ready(); }
+
+double OpenSea::colOwn(double colCellM, double depthM, double lambdaM) {
+    if (!(colCellM > 0.0) || !(depthM > 0.0)) return 0.0;   // sin columnas (o seco) aquí: todo es del mar abierto
+    const double lam = std::max(lambdaM, 1e-3);
+    return 1.0 - smoothstep(0.125, 0.25, colCellM / lam);
 }
 
-double OpenSea::elevationAt(const glm::dvec3& worldPos, double colCellM) const {
+double OpenSea::relaxWeight(double colCellM, double depthM, double lambdaM) {
+    if (!(colCellM > 0.0) || !(depthM > 0.0)) return 0.0;
+    const double lam = std::max(lambdaM, 1e-3);
+    const double kh = 2.0 * kPi / lam * depthM;
+    return smoothstep(2.0, 3.0, kh) * colOwn(colCellM, depthM, lambdaM);
+}
+
+double OpenSea::elevationAt(const glm::dvec3& worldPos, double colCellM, double depthM) const {
     if (!m_ready || !m_anchored || !m_live) return 0.0;   // poniéndose al día: aún no hay mar que nadar
     const glm::dvec2 a(glm::dot(worldPos - m_anchor, m_t1), glm::dot(worldPos - m_anchor, m_t2));
     const glm::dvec2 ra(m_rotC * a.x - m_rotS * a.y, m_rotS * a.x + m_rotC * a.y);
@@ -322,9 +335,9 @@ double OpenSea::elevationAt(const glm::dvec3& worldPos, double colCellM) const {
     auto at = [&](long x, long y) { x = ((x % np) + np) % np; y = ((y % np) + np) % np; return (double)e[(size_t)y * np + x]; };
     const long x0 = (long)ix, y0 = (long)iy;
     const double coarse = (at(x0, y0) * (1 - u) + at(x0 + 1, y0) * u) * (1 - v) + (at(x0, y0 + 1) * (1 - u) + at(x0 + 1, y0 + 1) * u) * v;
-    if (oneState()) return drawWeight(colCellM, B.lambdaP) >= 0.5 ? coarse : 0.0;
+    if (oneState()) return drawWeight(colCellM, depthM, B.lambdaP) >= 0.5 ? coarse : 0.0;
     // Los niveles de la escalera, enteros (la colisión; el dibujo los deja donde el píxel no los resuelve).
-    return drawWeight(colCellM, B.lambdaP) * coarse + levelsEta(0, ra + B.off, 0.0);
+    return drawWeight(colCellM, depthM, B.lambdaP) * coarse + levelsEta(0, ra + B.off, 0.0);
 }
 
 OpenSea::State OpenSea::stateAt(const glm::dvec3& worldPos) const {
@@ -362,8 +375,7 @@ OpenSea::Relax OpenSea::relaxTarget(const glm::dvec3& worldPos, double colCellM,
     if (!m_ready || !m_anchored) return r;
     const State st = stateAt(worldPos);
     if (!st.valid || !(st.lambdaP > 0.0)) return r;
-    const double kh = 2.0 * kPi / st.lambdaP * depthM;
-    r.w = smoothstep(2.0, 3.0, kh) * (1.0 - drawWeight(colCellM, st.lambdaP));
+    r.w = relaxWeight(colCellM, depthM, st.lambdaP);
     r.eta = st.eta; r.Q = st.Q;
     return r;
 }
@@ -427,14 +439,25 @@ void OpenSea::update(const Frame& f) {
                 B.asked = false;
                 B.mirrorT = f.time;
                 // ¿Ha crecido el mar más que su trozo? (la regla del arranque; amainando no pasa nunca).
-                const bool grow = !B.resizeTo && Physics::Fluid::HosOcean::needsDoublingOf(eh, g.n(), B.L, g.n() / kDoublePeakDiv, kKhLimit);
+                // ⚠️ Si el estado es sobre todo MAR DE FONDO (ya puesto, ver `initSwellModes`), mandan sus reglas: le bastan
+                // `kSwellHoldWaves` olas y el trozo no pasa de `kSwellMaxL` (`updateSwell`). Con la del viento (N/16 olas: 16 en
+                // malla 256) el trozo seguía doblándose tras ponerlo, hasta 4,5-6,7 km (17-11, `OpenSeaStartup`).
+                // Por VARIANZA, no por pico: el modo más alto de la malla cae a ola más larga que λp del espectro (E(kx,ky) =
+                // E(k,θ)/k, y con ruido): 155-232 m para λp 107 m (19-11), así que comparar picos nunca acertaba.
+                double var = 0.0;
+                for (size_t c = 1; c < eh.size(); ++c) var += std::norm(eh[c]);
+                const double swellVar = (m_swellHs / 4.0) * (m_swellHs / 4.0);
+                const bool swellPeak = b == 0 && m_swellHs > kSwellMinHs && m_swellLp > 0.0 && swellVar >= 0.5 * var;
+                const bool tooFine = kPi * g.n() / B.L * 4.0 * std::sqrt(var) > kKhLimit;   // la validez de la serie manda siempre
+                const bool grow = !B.resizeTo && (!swellPeak || tooFine) &&
+                                  Physics::Fluid::HosOcean::needsDoublingOf(eh, g.n(), B.L, g.n() / kDoublePeakDiv, kKhLimit);
                 if ((rebuild || grow) && !g.inSubstep()) {
                     const int n0 = g.n(); const double L0 = B.L;
                     const bool twice = B.doubling || grow;
-                    resizeBand(B, eh, ph, ts, B.resizeTo ? B.resizeTo : g.n(), twice);
+                    resizeBand(B, eh, ph, ts, B.resizeTo ? B.resizeTo : g.n(), twice ? (B.doubling ? std::max(1, B.doubleTimes) : 1) : 0);
                     if (twice) HARUKA_LOGI("MarAbierto", "el mar ha crecido: trozo %.0f -> %.0f m (malla %d -> %d) · ola de pico %.1f m · viento %.1f m/s%s",
                                            L0, B.L, n0, g.n(), B.lambdaP, B.U, behind ? " (en el pasado)" : "");
-                    B.doubling = false;
+                    B.doubling = false; B.doubleTimes = 1;
                 } else {
                     if (grow) B.doubling = true;   // con un subpaso a medias: con el siguiente estado
                     if (m_live) { B.pendEh = std::move(eh); B.pendPh = std::move(ph); B.pendTs = ts; B.pendState = true; }   // al espejo
@@ -469,9 +492,14 @@ void OpenSea::update(const Frame& f) {
                 g.recordPasses(f.ctx, (g.passesLeft() + framesLeft - 1) / framesLeft);
             }
         }
-        g.display(f.ctx, t, m_surface, (size_t)b * bandBytes);
+        // EN EL ARRANQUE DEL AGUA (`setFollowPhysics`): lo que se ve (y lo que toman las columnas) es el mar a la hora de SU
+        // física, no a la hora objetivo que aún no ha alcanzado (lo de entonces no era el mar: la banda recibía 0,02-0,05 m
+        // en vez de 0,1-0,15).
+        const double tShow = (m_followPhysics && behind) ? g.time() : t;
+        if (b == 0) m_physicsWorldT = (m_followPhysics && behind) ? g.time() - B.clock : f.time;
+        g.display(f.ctx, tShow, m_surface, (size_t)b * bandBytes);
         const auto c0 = std::chrono::steady_clock::now();
-        if (m_live) { driveLadder(B, b, t); bakeLevels(B, t); }
+        if (m_live) { driveLadder(B, b, tShow); bakeLevels(B, tShow); }
         ladderS += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
     }
     m_ladderMs = 1e3 * ladderS;   // lo que paga el frame (el trabajo de fondo, aparte)
@@ -566,6 +594,9 @@ void OpenSea::lodLoop(const Frame& f) {
     for (int b = 0; b < kBands; ++b) if (m_band[b]->resizeTo || m_band[b]->doubling) return;   // uno a la vez
     // La banda más cara es la de menos viento (trozo pequeño: su ola más corta va deprisa y pide subpasos
     // cortos); la que más se ve, la de más viento.
+    // El presupuesto: el de siempre por la calidad del agua (`Settings::waterBudgetScale`); `HARUKA_HOS_BUDGET_MS` manda.
+    static const bool s_budgetEnv = std::getenv("HARUKA_HOS_BUDGET_MS") != nullptr;
+    if (!s_budgetEnv) m_budgetMs = kHosBudgetMs * Settings::waterBudgetScale();
     if (avg > 1.15 * m_budgetMs) {
         for (int b = 0; b < kBands; ++b) {
             const int n = m_band[b]->gpu->n();
@@ -586,7 +617,8 @@ void OpenSea::lodLoop(const Frame& f) {
 }
 
 void OpenSea::resizeBand(Band& B, std::vector<std::complex<double>>& eh, std::vector<std::complex<double>>& ph, double t, int n,
-                         bool twice) {
+                         int doublings) {
+    const bool twice = doublings > 0;
     // El mar rehecho con su propio estado (de la GPU), sobre el ESPEJO (ver `rebuildBand`): engrosado o afinado EXACTO
     // en los modos que quedan, y si `twice`, con el trozo doblado (el campo de L es periódico en 2L: no se mueve).
     if (B.job.valid()) B.job.wait();
@@ -598,7 +630,7 @@ void OpenSea::resizeBand(Band& B, std::vector<std::complex<double>>& eh, std::ve
     h.setWind(B.windDir * B.U, Physics::Fluid::AirOnWater::kShelter, Physics::Fluid::AirOnWater::kPhillips);
     while (h.n() > n) h.coarsen();
     while (h.n() < n) h.refine();
-    if (twice) {
+    for (int d = 0; d < doublings; ++d) {
         h.doubleDomain();
         // Los modos nuevos (el campo de L es periódico en 2L) son CERO exacto: una tasa no los mueve. La semilla de un
         // mar que nunca es un espejo, para que el mar de fondo (o el viento) los pueda levantar.
@@ -607,11 +639,17 @@ void OpenSea::resizeBand(Band& B, std::vector<std::complex<double>>& eh, std::ve
     // EL MAR DE FONDO QUE YA HABÍA LLEGADO (ver `initSwellModes`): cada vez que la banda se rehace (al doblarse para
     // que quepa, o la primera vez que el oleaje está listo), las olas con menos energía que la que llega la toman.
     if (m_swell && m_swell->ready() && !m_swellE.empty() && m_swellHs > kSwellMinHs) {
+        std::vector<double> dA, dB;
+        const auto pre = Physics::Fluid::swellRates(m_swell->grid(), m_swellE.data(), h, kSwellTauMinS, dA, dB);
+        double var0 = 0.0;
+        for (size_t c = 1; c < h.etaHat().size(); ++c) var0 += std::norm(h.etaHat()[c]);
         const int put = Physics::Fluid::initSwellModes(m_swell->grid(), m_swellE.data(), h, 0x5E11ull ^ (uint64_t)m_frameNo);
+        const auto post = Physics::Fluid::swellRates(m_swell->grid(), m_swellE.data(), h, kSwellTauMinS, dA, dB);
         double var = 0.0;
         for (size_t c = 1; c < h.etaHat().size(); ++c) var += std::norm(h.etaHat()[c]);
-        if (put) HARUKA_LOGI("MarAbierto", "mar de fondo en el estado: %d olas puestas a lo que llega (trozo %.0f m, Hs ahora %.2f m)",
-                             put, h.length(), 4.0 * std::sqrt(var));
+        HARUKA_LOGI("MarAbierto", "mar de fondo en el estado: %d olas puestas (trozo %.0f m, malla %d) · Hs %.2f -> %.2f m · "
+                    "en la banda: cabe %.2f, tenia %.2f, tiene %.2f · llega %.2f",
+                    put, h.length(), h.n(), 4.0 * std::sqrt(var0), 4.0 * std::sqrt(var), pre.targetHs, pre.stateHs, post.stateHs, m_swellHs);
         m_swellKicked = true;
     }
     // LA VALIDEZ: ninguna malla con k_máx·Hs > kKhLimit (la serie de orden 3 diverge en la escala de la malla:
@@ -740,9 +778,18 @@ void OpenSea::updateSwell(const Frame& f) {
     Band& B = *m_band[0];
     if (m_swellHs > kSwellMinHs && m_swellLp > 0.0 && B.L < kSwellHoldWaves * m_swellLp && B.L * 2.0 <= kSwellMaxL &&
         !B.doubling && !B.resizeTo) {
-        B.doubling = true;
-        HARUKA_LOGI("MarAbierto", "mar de fondo Hs %.2f m, ola de %.0f m (T %.1f s): el trozo de %.0f m se dobla para que quepa",
-                    m_swellHs, m_swellLp, m_swellTp, B.L);
+        // DE UNA (17-11, de serie): todas las veces que hagan falta en el mismo rehecho (en el juego, de 7 a
+        // 1670 m eran 8 rehechos de uno en uno, ~21 s de arranque; hubo un cuelgue de GPU con esto: `OpenSeaStartup` lo mide).
+        // DE SERIE (17-11). Se apagó un rato porque en la costa salía la mitad de ola que de uno en uno: era al revés, de uno en
+        // uno el estado acababa con ×1,6 de mar de fondo (cada doblez lo volvía a meter encima; arreglado en `initSwellModes`,
+        // por casillas del espectro). De una: estado/cabe 1,06 (`OpenSeaStartup`); de uno en uno aún 1,46 (los cambios de malla
+        // del lazo de ms lo vuelven a meter con mallas gruesas). `HARUKA_SEA_DOUBLE_AT_ONCE=0` = de uno en uno.
+        static const bool s_atOnce = !(std::getenv("HARUKA_SEA_DOUBLE_AT_ONCE") && std::getenv("HARUKA_SEA_DOUBLE_AT_ONCE")[0] == '0');
+        int times = 1; double L = 2.0 * B.L;
+        while (s_atOnce && L < kSwellHoldWaves * m_swellLp && L * 2.0 <= kSwellMaxL) { L *= 2.0; ++times; }
+        B.doubling = true; B.doubleTimes = times;
+        HARUKA_LOGI("MarAbierto", "mar de fondo Hs %.2f m, ola de %.0f m (T %.1f s): el trozo de %.0f m se dobla %d vez/veces para que quepa",
+                    m_swellHs, m_swellLp, m_swellTp, B.L, times);
     }
 }
 
@@ -905,10 +952,12 @@ bool OpenSea::oneState() { return false; }
 void OpenSea::shutdown() {}
 void OpenSea::update(const Frame&) {}
 void OpenSea::updateSwell(const Frame&) {}
-double OpenSea::elevationAt(const glm::dvec3&, double) const { return 0.0; }
+double OpenSea::elevationAt(const glm::dvec3&, double, double) const { return 0.0; }
 double OpenSea::seaWind() const { return 0.0; }
 OpenSea::State OpenSea::stateAt(const glm::dvec3&) const { return {}; }
-double OpenSea::drawWeight(double, double) { return 0.0; }
+bool OpenSea::swellReady() const { return true; }
+double OpenSea::colOwn(double, double, double) { return 1.0; }
+double OpenSea::relaxWeight(double, double, double) { return 0.0; }
 OpenSea::Relax OpenSea::relaxTarget(const glm::dvec3&, double, double) const { return {}; }
 void OpenSea::relaxTargets(uint64_t, int n, const int*, const glm::dvec3*, const double*, const double*, const glm::dvec3&,
                            double, Relax* out) { for (int i = 0; i < n; ++i) out[i] = Relax{}; }

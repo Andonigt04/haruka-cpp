@@ -43,8 +43,8 @@ namespace {
     inline uint32_t hC(uint32_t a, uint32_t b) { return hU(a ^ (b + 0x9e3779b9U + (a << 6) + (a >> 2))); }
     inline float h01(uint32_t h) { return (float)(h & 0xFFFFFF) / (float)0xFFFFFF; }
     float vh(const glm::ivec3& p, uint32_t s) {
-        return h01(hC(hC((uint32_t)(p.x * 73856093) ^ (uint32_t)(p.y * 19349663),
-                         (uint32_t)(p.z * 83492791)), s)) * 2.0f - 1.0f;
+        return h01(hC(hC(((uint32_t)p.x * 73856093u) ^ ((uint32_t)p.y * 19349663u),
+                         ((uint32_t)p.z * 83492791u)), s)) * 2.0f - 1.0f;
     }
     float vnoise(const glm::vec3& x, uint32_t s) {
         glm::vec3 i = glm::floor(x), f = x - i;

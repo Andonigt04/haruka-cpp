@@ -20,16 +20,16 @@ constexpr int LIN = Physics::Fluid::WaterColumns::kLinksIn;
 enum Pass { P_PREP = 0, P_FLUX_IN, P_FLUX_B, P_FAC, P_SCALE_IN, P_SCALE_B, P_MOVE, P_U, P_ACC, P_GRAD, P_AIR };
 // Los de `water_columns_nh.comp` (mismo orden). Los del solve van a partir de 16 (`lib/bicgstab.glsl`).
 enum NhPass { N_BRK = 0, N_MARK, N_LINK_IN, N_LINK_B, N_ROW, N_TOL, N_ZERO, N_CORR_IN, N_CORR_B, N_CORR_CELL, N_LOG,
-              N_RATIO, N_BICG = 16 };
+              N_RATIO, N_PADE, N_BICG = 16 };
 enum Bicg { B_SPMV = 0, B_INIT_R, B_INIT_S, B_A, B_B, B_C, B_D, B_E, B_FINAL };   // los de `lib/bicgstab.glsl`
 constexpr int kBicgPartSlots = 3;   // BICG_PART_SLOTS
 enum BicgVec { BV_X = 0, BV_R, BV_R0, BV_P, BV_V, BV_PH, BV_SH, BV_Y, kNhVecs = 13 };   // + la diagonal + 4 acoplamientos
 // Los huecos de UBO de NH: 0..11 los pases propios; luego los del solve.
-enum NhSlot { S_SPMV_X_Y = 12, S_INIT_R, S_INIT_S, S_A, S_B, S_C, S_D, S_E, S_FINAL };
-constexpr int kNhCell = 6, kNhScal = 17;
+enum NhSlot { S_SPMV_X_Y = 12, S_INIT_R, S_INIT_S, S_A, S_B, S_C, S_D, S_E, S_FINAL, S_PADE };
+constexpr int kNhCell = 7, kNhScal = 17;   // por celda: W, q, h, t, rompe, nueva, K (Padé)
 // std140: los dvec4 van a 32. `water_columns.comp` solo declara hasta uStep (lo de después es de NH).
-struct ParamsUBO { int32_t count[4]; int32_t pad[4]; double step[4]; double nh[4]; double nh2[4]; };   // nh2.x = tolerancia
-static_assert(sizeof(ParamsUBO) == 128, "StepParams descuadrado (std140)");
+struct ParamsUBO { int32_t count[4]; int32_t pad[4]; double step[4]; double nh[4]; double nh2[4]; double adv[4]; double rot[4]; };   // nh2.x = tolerancia · adv.x = kAdvShockFr²·g · rot = 2Ω, ¿hay?
+static_assert(sizeof(ParamsUBO) == 192, "StepParams descuadrado (std140)");
 }
 
 bool GpuWaterColumns::init(RHI::Device* dev) {
@@ -52,7 +52,7 @@ bool GpuWaterColumns::init(RHI::Device* dev) {
         { N_LOG, 0, 0, 0 }, { N_RATIO, 0, 0, 0 },
         { N_BICG + B_SPMV, BV_X, BV_Y, 0 }, { N_BICG + B_INIT_R, 0, 0, 0 }, { N_BICG + B_INIT_S, 0, 0, 0 },
         { N_BICG + B_A, 0, 0, 0 }, { N_BICG + B_B, 0, 0, 0 }, { N_BICG + B_C, 0, 0, 0 }, { N_BICG + B_D, 0, 0, 0 },
-        { N_BICG + B_E, 0, 0, 0 }, { N_BICG + B_FINAL, 0, 0, 0 } };
+        { N_BICG + B_E, 0, 0, 0 }, { N_BICG + B_FINAL, 0, 0, 0 }, { N_PADE, 0, 0, 0 } };
     for (int k = 0; k < kNhSlots; ++k)
         m_nhUbo[k] = m_dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(nhSlots[k]), nhSlots[k], RHI::BufferMemory::Static);
     return true;
@@ -430,7 +430,11 @@ bool GpuWaterColumns::launch(RHI::Context* c, Columns::ExternalStepView& v, doub
     pu.step[0] = h; pu.step[1] = v.g; pu.step[2] = v.dryM; pu.step[3] = v.jeffreys;
     pu.nh[0] = v.nhMinDepth; pu.nh[1] = v.breakAlpha * v.breakAlpha; pu.nh[2] = v.breakBeta * v.breakBeta;
     pu.nh[3] = v.breakOn ? 1.0 : 0.0;
-    pu.nh2[0] = v.nhTol;
+    pu.nh2[0] = v.nhTol; pu.nh2[1] = v.nhTheta;
+    pu.nh2[2] = Physics::Fluid::WaterColumns::nhKappa(); pu.nh2[3] = Physics::Fluid::WaterColumns::nhPadeB();   // la dispersión de Padé (`WaterColumns::kNhPadeB`)
+    { const double fr = Physics::Fluid::WaterColumns::advShockFr(); pu.adv[0] = fr * fr * v.g; pu.adv[1] = Physics::Fluid::WaterColumns::kAdvAccEk; }
+    pu.adv[2] = v.seaLevel; pu.adv[3] = v.breakEtaH;   // la rotura por la cresta (`WaterColumns::kBreakEtaH`)
+    pu.rot[0] = v.rot2.x; pu.rot[1] = v.rot2.y; pu.rot[2] = v.rot2.z; pu.rot[3] = v.rot2 != glm::dvec3(0.0) ? 1.0 : 0.0;   // Coriolis   // = `WaterColumns::advect` (el sensor de frentes)
     m_dev->updateBuffer(m_params, 0, sizeof(pu), &pu);
 
     // ── LOS SUBPASOS, grabados en el frame de `c` ──────────────────────────────────────────────
@@ -452,6 +456,7 @@ bool GpuWaterColumns::launch(RHI::Context* c, Columns::ExternalStepView& v, doub
                 bindNh(c);
                 N(N_BRK, nhCells); N(N_MARK, nhCells);
                 N(N_LINK_IN, nl); N(N_LINK_B, nb);
+                N(S_PADE, nhCells);   // K de cada incógnita (Padé): lo leen P_ROW y las correcciones
                 N(N_ROW, nhCells); N(N_TOL, 1);
                 N(S_SPMV_X_Y, nhCells); N(S_INIT_R, nhCells); N(S_INIT_S, 1); N(N_ZERO, 1);
                 for (int it = 0; it < m_nhBudget; ++it) {

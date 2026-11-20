@@ -166,6 +166,12 @@ target_include_directories(haruka_rules PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/external/dgs"
     "${GLM_INCLUDE_DIR}" "${NLOHMANN_JSON_INCLUDE_DIR}")
 target_link_libraries(haruka_rules PRIVATE haruka_simbase HarukaPhysics)
+# Solo se exportan las entradas del ABI (`HARUKA_RULES_API` en DefaultRules.cpp); lo demás —también lo de las libs
+# estáticas, Jolt incluido— queda dentro del módulo: si no, con el motor en el mismo proceso, dos Jolt se mezclaban.
+set_target_properties(haruka_rules PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+if(NOT MSVC)
+    target_link_options(haruka_rules PRIVATE "LINKER:--exclude-libs,ALL")
+endif()
 
 # --- 4. Main Target ---
 add_library(HarukaEngine SHARED

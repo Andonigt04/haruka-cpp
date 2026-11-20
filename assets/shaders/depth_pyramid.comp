@@ -1,0 +1,64 @@
+#version 450
+// ================================================================================================
+// LA PIRÁMIDE DE DISTANCIAS de una profundidad (Hi-Z), genérica: por casilla, la distancia PLANA (a lo largo de la vista)
+// de lo MÁS LEJANO que hay en ella. La usa `Renderer/DepthPyramid` para el recorte por oclusión de `World/ViewCull.h`
+// (`OcclusionMap`), pero no sabe de quién es la profundidad.
+//
+// Casillas en los ejes de la vista, no en los de la imagen: x de −1 a +1 por `uRight`, y de −1 a +1 por `uUp`, fila 0
+// ABAJO. La casilla base proyecta sus cuatro esquinas con la proyección·vista REAL del frame (solo giro) y recorre los
+// texels de profundidad que caen dentro: así da igual hacia dónde vaya la imagen en cada backend (GL abajo, Vulkan arriba).
+// Profundidad reversed-Z de proyección INFINITA: distancia plana = near / z (z = 0 es el cielo: +∞, no tapa nada).
+// ================================================================================================
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std140, binding = 0) uniform PyramidParams {
+    mat4  uViewProjRot;   // la proyección·vista del frame, solo giro (la geometría va cámara-relativa)
+    vec4  uRight;         // xyz = derecha de la vista · w = tan del medio campo horizontal
+    vec4  uUp;            // xyz = arriba de la pantalla · w = tan del medio campo vertical
+    vec4  uFwd;           // xyz = adelante · w = plano cercano (m)
+    ivec4 uSrc;           // x, y = tamaño de la profundidad · z = pase (0 base, 1 reducir) · w = -
+    ivec4 uLvl;           // x, y = tamaño del DESTINO · z = su desplazamiento en uPyr · w = desplazamiento del ORIGEN
+    ivec4 uLvlSrc;        // x, y = tamaño del ORIGEN (reducir) · z, w = -
+};
+layout(binding = 1) uniform sampler2D uDepth;
+layout(std430, binding = 2) buffer Pyramid { float uPyr[]; };
+
+const float kSky = 3.0e38;   // "nada": no tapa (la CPU lo ve como un número enorme)
+const int   kMaxSide = 48;   // texels de profundidad como mucho por lado de una casilla base (más: se muestrea)
+
+vec2 uvOf(vec2 ndc) {   // un punto de la pantalla de la VISTA (ejes uRight/uUp) → uv de la profundidad
+    const vec3 dir = uFwd.xyz + ndc.x * uRight.w * uRight.xyz + ndc.y * uUp.w * uUp.xyz;
+    const vec4 clip = uViewProjRot * vec4(dir, 1.0);
+    return (clip.xy / clip.w) * 0.5 + 0.5;
+}
+
+void main() {
+    const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (o.x >= uLvl.x || o.y >= uLvl.y) return;
+    float far = 0.0;
+    if (uSrc.z == 0) {
+        // LA BASE: las cuatro esquinas de la casilla, a la profundidad; lo más lejano de lo que cae dentro.
+        const vec2 a = vec2(o) / vec2(uLvl.xy) * 2.0 - 1.0, b = vec2(o + 1) / vec2(uLvl.xy) * 2.0 - 1.0;
+        const vec2 u0 = uvOf(a), u1 = uvOf(vec2(b.x, a.y)), u2 = uvOf(vec2(a.x, b.y)), u3 = uvOf(b);
+        const vec2 lo = min(min(u0, u1), min(u2, u3)), hi = max(max(u0, u1), max(u2, u3));
+        const ivec2 src = uSrc.xy;
+        const ivec2 t0 = clamp(ivec2(floor(lo * vec2(src))), ivec2(0), src - 1);
+        const ivec2 t1 = clamp(ivec2(ceil(hi * vec2(src))) - 1, t0, src - 1);
+        // Si la casilla cubre más de kMaxSide texels por lado, se salta con paso: en una casilla tan grande lo que
+        // importa es su borde de cielo, y el muestreo lo ve igual salvo en un hueco de menos de un paso.
+        const ivec2 stp = max((t1 - t0 + kMaxSide) / kMaxSide, ivec2(1));
+        for (int y = t0.y; y <= t1.y; y += stp.y)
+            for (int x = t0.x; x <= t1.x; x += stp.x) {
+                const float z = texelFetch(uDepth, ivec2(x, y), 0).r;
+                far = max(far, z > 0.0 ? uFwd.w / z : kSky);
+            }
+    } else {
+        // REDUCIR: lo más lejano de las 2×2 del nivel de abajo (las del borde impar, solas).
+        const ivec2 s = uLvlSrc.xy;
+        for (int q = 0; q < 4; ++q) {
+            const ivec2 c = min(o * 2 + ivec2(q & 1, q >> 1), s - 1);
+            far = max(far, uPyr[uLvl.w + c.y * s.x + c.x]);
+        }
+    }
+    uPyr[uLvl.z + o.y * uLvl.x + o.x] = far;
+}

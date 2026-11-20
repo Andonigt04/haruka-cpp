@@ -125,6 +125,60 @@ void test_columns_velocity() {
     CHECK(worst < 0.03, "se lee la corriente que hay (3 %)");
     CHECK(back < 0.03, "y al reves, al reves");
     CHECK(rest == 0.0, "CONTRAPRUEBA: el lago en reposo no corre");
+    // AL CAMBIAR DE LUPA LA CORRIENTE SIGUE (15-11): unir la tesela partida y volver a partirla no puede pararla.
+    // Antes las teselas nuevas nacían con todos sus caudales a 0: en el juego el lazo de ms parte y une en el borde de
+    // la zona fina, justo por donde entra el mar, y cada vez le quitaba a la ola su energía cinética.
+    {
+        WaterColumns w;
+        w.init(kR, bowl, [](const glm::dvec3&) { return 0.0; });
+        centreTiles(w);
+        CHECK(w.split(key(0, 3, 3, 4)), "se parte una tesela");
+        w.setFlow([=](const glm::dvec3& d) { return east(d) * U; });
+        const glm::dvec3 in = dirAt(-15, 15);   // en la tesela que se une y se vuelve a partir
+        const bool merged = w.merge(key(0, 3, 3, 4));
+        const double eMerge = glm::length(w.velocityAt(in) - east(in) * U) / U;
+        const bool split = w.split(key(0, 3, 3, 4));
+        double eSplit = 0.0;
+        for (const glm::dvec3& d : pts) eSplit = std::max(eSplit, glm::length(w.velocityAt(d) - east(d) * U) / U);
+        if (std::getenv("COLUMNS_VEL_DUMP")) for (const glm::dvec3& d : pts) std::printf("      (%.0f, %.0f): error %.2f %%\n", local(d).x, local(d).y, 100.0 * glm::length(w.velocityAt(d) - east(d) * U) / U);
+        std::printf("    al unir y volver a partir: error %.2f %% tras unir · %.2f %% tras partir (max en los 5 puntos)\n", 100.0 * eMerge, 100.0 * eSplit);
+        CHECK(merged && split, "se une y se vuelve a partir con la corriente");
+        CHECK(eMerge < 0.05, "la corriente sigue tras unir (5 %; antes 100 %: nacía quieta)");
+        CHECK(eSplit < 0.05, "y tras partir");
+    }
+}
+void test_columns_coriolis() {
+    beginTest("columns_coriolis");
+    // CORIOLIS (15-11, Andoni "pon coriolis"): el marco del planeta gira, y una corriente libre gira con él a la
+    // FRECUENCIA INERCIAL f = 2Ω·arriba (oscilación inercial: a la derecha si f > 0). Exacto para una corriente uniforme
+    // lejos de las orillas: el ángulo tras t es −f·t y la rapidez no cambia. Ω grande (el eje por la vertical del lago,
+    // f = 0,04 1/s) para verlo en 10 s; en el juego Ω = 7,3e-5 y una vuelta tarda ~17 h a 45°. Contraprueba: sin giro, nada.
+    auto bowl = [](const glm::dvec3& d, double) { const glm::dvec2 p = local(d); return 2e-5 * glm::dot(p, p) - 20.0; };
+    auto east = [](const glm::dvec3& d) { const glm::dvec3 e(0.0, 0.0, -1.0); return glm::normalize(e - d * glm::dot(e, d)); };
+    const double U = 0.3, T = 10.0, dt = 0.1;
+    const glm::dvec3 omega(0.02, 0.0, 0.0);
+    const glm::dvec3 at = dirAt(-15, 15);
+    double ang[2] = { 0, 0 }, spd[2] = { 0, 0 };
+    for (int run = 0; run < 2; ++run) {
+        WaterColumns w;
+        w.init(kR, bowl, [](const glm::dvec3&) { return 0.0; });
+        centreTiles(w);
+        w.setManning(0.0f);
+        if (run == 0) w.setFrameRotation(omega);
+        w.setFlow([=](const glm::dvec3& d) { return east(d) * U; });
+        const glm::dvec3 v0 = w.velocityAt(at);
+        for (int i = 0; i < (int)std::lround(T / dt); ++i) w.step(dt);
+        glm::dvec3 v = w.velocityAt(at);
+        v -= at * glm::dot(v, at);   // la tangente (sin la W del no hidrostático)
+        ang[run] = std::atan2(glm::dot(glm::cross(v0, v), at), glm::dot(v0, v));
+        spd[run] = glm::length(v) / glm::length(v0);
+    }
+    const double f = 2.0 * glm::dot(omega, at), want = -f * T;
+    std::printf("    corriente 0,3 m/s, f %.4f 1/s, %.0f s: giro %.4f rad (teoria %.4f, error %+.1f %%) · rapidez x%.3f · sin giro %.1e rad\n",
+                f, T, ang[0], want, 100.0 * (ang[0] - want) / want, spd[0], ang[1]);
+    CHECK(std::abs(ang[0] - want) < 0.03 * std::abs(want), "la corriente gira a la frecuencia inercial (3 %)");
+    CHECK(std::abs(spd[0] - 1.0) < 0.03, "sin perder rapidez (3 %)");
+    CHECK(std::abs(ang[1]) < 0.01 * std::abs(want), "CONTRAPRUEBA: sin giro del marco no gira");
 }
 void test_columns_lod_loop() {
     beginTest("columns_lod_loop");
@@ -826,27 +880,42 @@ void test_columns_dispersion() {
             w.init(R, [](const glm::dvec3&, double) { return -s_depth; },
                       [](const glm::dvec3& d) { return s_amp * std::cos(s_k * glm::dot(d - s_c0, s_ex) * s_R); });
             w.setNonHydrostatic(nh != 0);
+            if (std::getenv("COLUMNS_DISP_NOADV")) w.setAdvection(false);   // diagnóstico
             w.addTile(tk);
             const glm::dvec3 probe = WaterColumns::cellCenterDir(tk, 0.5, 16.5);
             const double Tairy = 2.0 * 3.141592653589793 / std::sqrt(9.81 * k * std::tanh(kh));
             const double dt = Tairy / 400.0;
             // Periodo por los cruces de cero (de arriba abajo) de la cota en la pared, en 4 periodos.
             double prev = w.surfaceAt(probe), tPrev = 0.0, first = -1.0, last = -1.0, peak0 = std::abs(prev), peakN = 0.0;
+            double eFirst = 0.0, eLast = 0.0; int nFirst = 0, nLast = 0;
             int crossings = 0;
-            for (int i = 1; i <= 1800; ++i) {
+            // `COLUMNS_DISP_PERIODS=<n>`: diagnóstico, más periodos (¿crece o decae la onda a la larga?); la amplitud, del último.
+            static const double s_per = std::getenv("COLUMNS_DISP_PERIODS") ? std::atof(std::getenv("COLUMNS_DISP_PERIODS")) : 4.5;
+            const int nSteps = (int)std::lround(400.0 * s_per);
+            for (int i = 1; i <= nSteps; ++i) {
                 w.step(dt);
                 const double s = w.surfaceAt(probe), t = i * dt;
                 if (prev > 0.0 && s <= 0.0) {
                     const double tc = tPrev + dt * prev / (prev - s);
                     if (first < 0.0) first = tc; else { last = tc; ++crossings; }
                 }
-                if (t > 3.5 * Tairy) peakN = std::max(peakN, std::abs(s));
+                if (t > (s_per - 1.0) * Tairy) peakN = std::max(peakN, std::abs(s));
+                // La energía de TODO el estanque (Σ η², media del primer y del último periodo): una sola sonda ve
+                // los batidos entre modos; esto dice si de verdad crece.
+                if (s_per > 4.5 && (t <= Tairy || t > (s_per - 1.0) * Tairy)) {
+                    double e2 = 0.0;
+                    for (int cj = 0; cj < 32; ++cj) for (int ci = 0; ci < 32; ++ci) {
+                        const double v = w.surfaceAt(WaterColumns::cellCenterDir(tk, ci + 0.5, cj + 0.5)); e2 += v * v;
+                    }
+                    if (t <= Tairy) { eFirst += e2; ++nFirst; } else { eLast += e2; ++nLast; }
+                }
                 prev = s; tPrev = t;
             }
             const double T = crossings > 0 ? (last - first) / crossings : 0.0;
             const double err = (T - Tairy) / Tairy;
             std::printf("    kh %.1f · %s · T %.3f s (Airy %.3f) · error %+.1f %% · amplitud %.0f %% tras 4 periodos\n",
                         kh, nh ? "no hidrostatico" : "aguas someras  ", T, Tairy, 100.0 * err, 100.0 * peakN / peak0);
+            if (nFirst > 0 && nLast > 0) std::printf("      energia del estanque (Σ η²) al final / al principio: %.1f %%\n", 100.0 * (eLast / nLast) / (eFirst / nFirst));
             if (nh) {
                 CHECK(crossings >= 2, "la onda oscila");
                 // El modelo de una capa: < 1 % en kh 0,5; < 3 % hasta kh 3 (su relación de dispersión
@@ -1387,6 +1456,7 @@ void test_columns_runup() {
 #else
 void test_columns_lake_at_rest()   { beginTest("columns_lake_at_rest");   std::printf("    (sin modulo FLUIDS)\n"); }
 void test_columns_lod_loop()       { beginTest("columns_lod_loop");       std::printf("    (sin modulo FLUIDS)\n"); }
+void test_columns_coriolis()       { beginTest("columns_coriolis");       std::printf("    (sin modulo FLUIDS)\n"); }
 void test_columns_velocity()       { beginTest("columns_velocity");       std::printf("    (sin modulo FLUIDS)\n"); }
 void test_columns_cube_edge()      { beginTest("columns_cube_edge");      std::printf("    (sin modulo FLUIDS)\n"); }
 void test_columns_split_coast()    { beginTest("columns_split_coast");    std::printf("    (sin modulo FLUIDS)\n"); }
@@ -1568,6 +1638,7 @@ HARUKA_REGISTER_TESTS(
     { "columns_relax_coast",      test_columns_relax_coast },
     { "columns_lake_at_rest",     test_columns_lake_at_rest },
     { "columns_velocity",         test_columns_velocity },
+    { "columns_coriolis",         test_columns_coriolis },
     { "columns_lod_loop",         test_columns_lod_loop },
     { "columns_split_coast",      test_columns_split_coast },
     { "columns_cube_edge",        test_columns_cube_edge },

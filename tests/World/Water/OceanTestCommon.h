@@ -7,16 +7,13 @@
 #include <memory>
 #include <vector>
 #include <glm/glm.hpp>
-#include "Haruka/World/Water/OceanWave.h"
+#include "Haruka/World/Water/SeaState.h"
 #include "Haruka/World/Water/WaterFill.h"
 #include "Haruka/Physics/PhysicsEngine.h"
 
 
-using Haruka::World::Water::oceanWaveHeight;
 
-using Haruka::World::Water::oceanWaveVelocity;
 
-using Haruka::World::Water::oceanShoalAmp;
 
 
 namespace {
@@ -81,22 +78,12 @@ namespace {
     }
 }
 
-// --- Tests definidos en los otros archivos (los registra el principal) ---
-void test_ocean_shoaling();
-void test_ocean_break_limit();
-void test_ocean_break_fold();
-void test_ocean_whitecaps();
-void test_ocean_foam();
-void test_ocean_finite_depth();
-void test_ocean_refraction_and_break();
-void test_ocean_swash();
+// --- Tests definidos en los otros archivos (los registra TestOcean.cpp) ---
 void test_ocean_tide();
-void test_ocean_stokes_transport();
 void test_ocean_buoyancy_drift();
 void test_ocean_whitewater_drag();
 void test_ocean_no_water_no_float();
 void test_water_fill_global();
-void test_ocean_fetch();
 void test_water_bake_resolution_limit();
 void test_water_fill_window();
 void test_water_window_policy();

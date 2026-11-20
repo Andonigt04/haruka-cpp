@@ -14,11 +14,16 @@
  * Parche local: x a lo largo, y arriba, z de través (periódico). Coordenadas en metros, locales.
  */
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
+#include <algorithm>
+#include <memory>
 #include <glm/glm.hpp>
 #include "Haruka/Physics/Fluid/AirOnWater.h"
 
 #include "Haruka/RHI/RHIResources.h"
+#include "Haruka/Renderer/GpuGridMultigrid.h"
+#include "Haruka/Renderer/GpuCellSort.h"
 
 namespace Haruka { namespace RHI { class Context; class Device; } }
 
@@ -31,6 +36,9 @@ public:
         float dx = 0.05f;                 ///< lado de celda (m)
         float dt = 0.005f;                ///< paso (s)
         float gravity = 9.81f;
+        /// LA ROTACIÓN DEL MARCO en los ejes del parche (rad/s; `Physics::IEnvironment::frameRotation`): Coriolis
+        /// −2·Ω×v en cada partícula al recoger su velocidad (G2P). Cero = marco quieto.
+        glm::vec3 frameRotation{ 0.0f };
         int   perCell = 8;                ///< partículas por celda al sembrar: 8 (2×2×2) o 27 (3×3×3)
         /// Corrección de la DERIVA DE VOLUMEN (el agua se comprime despacio sin ella): como divergencia
         /// objetivo (fracción del exceso por paso, con `densityBand` de banda muerta), y/o por POSICIÓN
@@ -53,6 +61,25 @@ public:
         float flip = 0.9f;
         float sor = 1.7f;                 ///< ω del Gauss-Seidel rojo-negro
         int   pressureIters = 60;
+        /// Mide el RESIDUO de la presión en cada paso (`readPressureResidual`): un pase más.
+        bool  measureResidual = false;
+        /// LAS ITERACIONES EN LAZO CERRADO (18-11): > 0 = las que hagan falta para que la presión deje como mucho esta
+        /// fracción del VOLUMEN por SEGUNDO sin corregir (residuo medio · pasos por segundo; se lee de la GPU unos frames
+        /// después, sin esperarla), entre `pressureItersMin` y `pressureItersMax`; `pressureIters` es el arranque.
+        /// 0 = `pressureIters` fijas. Medido (`ApicFluidPressureResidual`): con 40 fijas la franja con una solitaria de
+        /// 0,8 m deja 1e-6 en calma y 4e-5 mientras la ola entra (el modo largo es el que peor converge).
+        float pressureTolPerS = 0.0f;
+        int   pressureItersMin = 8, pressureItersMax = 120;
+        /// LA PRESIÓN POR MULTIGRID (18-11): > 0 = tantos V-ciclos de `Renderer::GpuGridMultigrid` por paso (y después las
+        /// `pressureIters` de Gauss-Seidel de siempre, que pueden ser 0). 0 = solo Gauss-Seidel.
+        int   pressureMgCycles = 0;
+        int   pressureMgPre = 2, pressureMgPost = 2;   ///< vueltas de suavizado por nivel
+        float pressureMgAlpha = 1.8f;                  ///< sobrecorrección de la prolongación
+        /// ORDENAR las partículas por celda cada tantos pasos (0 = nunca): los pases por partícula van por caché, y barajadas
+        /// (lo que deja el tiempo) el paso costaba +50 % (`ApicFluidCost` con `APIC_SHUFFLE`, 18-11).
+        int   sortEvery = 30;
+        /// Los `pressureMgCycles` como vueltas de GRADIENTE CONJUGADO precondicionado con el V-ciclo (MGPCG), no V-ciclos solos.
+        bool  pressureMgPcg = true;
         /// Pared móvil en x: x(t) = stroke/2·(1 + tanh((t − t0)/tau)). stroke 0 = pared quieta en 0.
         float wallStroke = 0.0f, wallT0 = 1.0f, wallTau = 0.3f;
         /// Cota del lecho por columna (nx·nz, índice k·nx + i), en m desde el fondo del parche.
@@ -66,13 +93,78 @@ public:
         /// Esponja de los bordes ABIERTOS (x siempre; z si no es periódico): el agua de fuera está en
         /// reposo y lo que llega se frena en vez de rebotar contra la pared del parche. 0 = sin esponja.
         float spongeWidth = 0.0f, spongeRate = 0.0f;
+        /// LA AIREACIÓN (espuma, agua blanca) de CUALQUIER líquido (Andoni 14-11: "generalizada como líquido, no solo
+        /// agua"): el gas que el líquido atrapa donde se desgarra. Cada partícula lleva su fracción (0..1); la gana por el
+        /// exceso de deformación cerca de la superficie libre (|S| de la parte simétrica de su gradiente C, donde el
+        /// labio cae y atrapa aire) y suelta en el aire (la rociada), y la pierde con su vida media (el gas sale).
+        /// Son propiedades del LÍQUIDO (las pone quien sabe qué líquido es): 0 en `aerationShear` = sin aireación.
+        float aerationShear = 0.0f;   ///< deformación (1/s) a partir de la que se atrapa gas
+        float aerationGain  = 0.0f;   ///< fracción por segundo con el doble de esa deformación
+        float aerationSpray = 0.0f;   ///< fracción por segundo de una partícula suelta en el aire, a 2× `aerationSprayV` o más
+        /// La gota solo atrapa gas si va DEPRISA (al caer al agua): como el desgarro, ganancia × min(|v|/v − 1, 1). 0 = a
+        /// cualquier velocidad. 17-11 `ApicFluidCalmFoam`: las gotas sueltas del ruido de una ola que no rompe van a ≤ 0,4 m/s;
+        /// las de una rompiente a 5-7 m/s.
+        float aerationSprayV = 0.0f;
+        float aerationLife  = 3.0f;   ///< vida media del gas atrapado (s)
+        /// ATADO AL NIVEL DE FUERA EN TODA SU ZONA (16-11, Andoni "relajar a columnas"), solo con `setInflowColumns`: además
+        /// de la franja del borde, cada partícula se relaja a la tasa `zoneRelaxRate` (1/s) hacia la velocidad de la fuente,
+        /// con la vertical corregida para llevar SU superficie a la de la fuente. Así un trozo con fondo falso (más somero que
+        /// el agua de verdad) o más estrecho que el mar que lo alimenta no se desfasa por dentro. LIBRE donde su propia
+        /// superficie se empina (pendiente de `zoneFreeSlope0` a `zoneFreeSlope1`): ahí lo que haga al romper es suyo. Y solo
+        /// donde su FONDO ES EL FALSO (lecho 0 = suelo de verdad más hondo que el parche): donde el fondo real entra (la subida
+        /// a la orilla) su geometría es la de verdad y asomera y rompe por su cuenta (medido: atada también ahí, el vuelco
+        /// llegaba un 19 % de playa tarde en `ApicFluidRollo`).
+        /// 0 = sin relajación de zona (solo la franja del borde).
+        /// MEDIDO (`ApicFluidFollowsSea`, mar de 2 m sobre tanque de 0,5 m, rms de la diferencia con la ola de fuera; sin
+        /// relajación 142 %): la VERTICAL es la que lleva la cota; relajar la horizontal entera hacia la velocidad de
+        /// superficie de fuera deja la ola baja (0,72 a, 35 % con 40/s: esa velocidad repartida por un fondo falso no mueve
+        /// el agua que hace falta), y sin nada de horizontal se dispara (80/s). Con `zoneRelaxHorizontal` 0,15: 22 % con 80
+        /// por periodo, 18 % con 120; diverge con 0,72 de relajación por paso (estable con 0,48): ver `kZoneRelaxMaxPerStep`.
+        float zoneRelaxRate = 0.0f, zoneRelaxHorizontal = 0.15f, zoneFreeSlope0 = 0.25f, zoneFreeSlope1 = 0.45f;
+        /// EL REMUESTREO (16-11, Andoni: "una burbuja se genera cuando el agua baja ... en línea"): donde el agua se estira las
+        /// partículas se separan y una celda DENTRO del agua bajaba de densidad 0,5: `P_MARK` la hacía aire (presión 0), una
+        /// burbuja que no existe, y se dibujaba (medido en `ApicFluidMatchesSea`: hasta 7 celdas y 86 nodos del dibujo en una
+        /// ola que no rompe). SIMÉTRICO, para no meter ni quitar agua: una celda de agua que no toca el aire con menos de 5/8 de
+        /// sus partículas recibe hasta 3/4 (velocidad y C de la rejilla); con más de 10/8 se quitan las que pasan de ahí.
+        /// Solo añadir sube el volumen sin control (+21 % de partículas).
+        /// Ni se quita junto al aire ni junto a un SÓLIDO (paredes, lecho): allí se amontonan por geometría y quitarlas movía el
+        /// agua quieta (`ApicFluidBody` sin esfera 0,06 → 1,19 m/s). Así, medido 16-11: burbujas 0 (física y dibujo) en
+        /// `MatchesSea`, `Body` 0,062 m/s, `SeaTile` sin energía de la nada. Vigilar: partículas +8 % en 2 min (sin él +4,9 %) y
+        /// cresta 1,24 a. `APIC_RESAMPLE=0|1|a|m` para A/B (manda sobre esto).
+        bool resample = true;
+        /// EL REMUESTREO QUE CONSERVA EL AGUA (19-11, punto 8): las partículas llevan su MASA (`x.w`); donde el muestreo se estira,
+        /// una se PARTE en dos mitades (no se crea agua) y donde se apiña, una se JUNTA con otra (no se destruye). Ver
+        /// `ApicFluidMassConserved`. `APIC_RESAMPLE=c` lo enciende (A/B).
+        bool resampleConserve = false;
+        /// LA MASA ADAPTATIVA (20-11, con `resampleConserve`): en lo hondo y tranquilo (a más de 3 celdas de la superficie, sin
+        /// cizalla ni aireación) las partículas se juntan hasta 2 por celda (masa hasta 4); arriba y en la rompiente, masa 1.
+        /// Por física, no por distancia. A/B `APIC_ADAPTIVE=0|1`.
+        bool adaptiveMass = false;
+        /// EL REMUESTREO SIN PERDER AGUA (19-11, `ApicFluidGameLevel`): con esto, `P_THIN` solo quita lo que `P_EMIT` añadió
+        /// desde que se encendió. Quitar donde se apiña también quita agua COMPRIMIDA (masa perdida): la franja del juego se
+        /// hundía 2,5-5 cm y el lazo del nivel se saturaba. Pero quitar sin tope es lo que borra el relieve congelado
+        /// (`SeaTile`) y las burbujas (`CalmFoam`), así que no va siempre: lo enciende `LevelLoop` cuando el nivel BAJA.
+        /// `APIC_THIN_BUDGET=0|1` manda (A/B).
+        bool thinBudget = false;
+        /// EL MANDO DE MASA (19-11, `ApicFluidGameLevel`: la franja con olas quedaba con −1,8 % de partículas = −2 cm): metros de
+        /// NIVEL por segundo que se añaden (> 0: rellena las celdas de dentro por debajo de 7/8) o se dejan quitar de más (< 0). Con
+        /// `thinBudget`. Lo pone `LevelLoop`, proporcional al error (un todo-o-nada oscilaba ±6 % de partículas).
+        float massRate = 0.0f;
     };
+    /// Tope de la relajación de zona por PASO (rate·dt): medido estable 0,48, diverge 0,72; con margen.
+    static constexpr float kZoneRelaxMaxPerStep = 0.3f;
+    /// El campo de AIREACIÓN por nodo (fracción 0..1, ponderada por la presencia) vive en `field()` a partir de este
+    /// índice (en floats): la superficie lo muestrea como atributo (`IsoSurface::Grid::attributeOffset`).
+    int aerationOffset() const { return m_numNodes; }
+    /// Con la aireación parada no se gana gas (el que hay se va con su vida media): para el ASENTAMIENTO de un líquido
+    /// recién sembrado, cuyo movimiento no es un desgarro de verdad (14-11: la franja salía blanca entera al nacer).
+    void setAerationActive(bool on) { m_aerationOn = on; }
 
     /// Un sólido que se mueve y empuja el agua (un cuerpo, el jugador): esfera en coordenadas locales.
     struct Sphere { glm::vec3 center; float radius; glm::vec3 velocity; };
     static constexpr int kMaxSpheres = 16;
 
-    struct ParticleState { glm::vec3 x; glm::vec3 v; };
+    struct ParticleState { glm::vec3 x; glm::vec3 v; float m = 1.0f; };   ///< m = masa (1 = la nominal)
 
     ApicFluid() = default;
     ~ApicFluid() { shutdown(); }
@@ -115,7 +207,15 @@ public:
     /// Graba `steps` pasos en `ctx` (fuera de un render pass). Cada paso son ~10 + 2·iteraciones
     /// dispatches: quien llama reparte los pasos entre frames (`dispatchesPerStep`).
     void step(RHI::Context* ctx, int steps = 1);
-    int  dispatchesPerStep() const { return 19 + 2 * m_cfg.pressureIters; }
+    int  dispatchesPerStep() const {
+        const bool lazo = m_cfg.pressureTolPerS > 0.0f;
+        const int mg = !m_mg ? 0 : 2 + (m_cfg.pressureMgPcg ? m_mg->dispatchesPcg(m_cfg.pressureMgCycles) : m_mg->dispatchesPer(m_cfg.pressureMgCycles));
+        return 19 + ((lazo || m_cfg.measureResidual) ? 1 : 0) + mg + 2 * (lazo ? m_cfg.pressureItersMax : m_cfg.pressureIters);
+    }
+    struct PressureResidual { float worst = 0, mean = 0, rhsWorst = 0; uint32_t cells = 0; int worstCell = -1; };   ///< ver `readPressureResidual`
+    /// Las iteraciones de presión del próximo paso (las del lazo cerrado, o las fijas) y el último residuo que llegó.
+    int  pressureIterations() const { return m_cfg.pressureTolPerS > 0.0f ? m_iters : m_cfg.pressureIters; }
+    const PressureResidual& lastPressureResidual() const { return m_lastResid; }
 
     /// Campo de DENSIDAD en los nodos (≈ 1 dentro, 0 fuera) para dibujar la superficie: nodos
     /// `fieldDims()` (x más rápido, z periódico), separados `dx`. Fuera del paso: se llama al dibujar.
@@ -126,9 +226,22 @@ public:
     /// lo que la física de cuerpos y los tests leen del agua.
     RHI::BufferHandle surface() const { return m_surface; }
     bool readSurface(std::vector<float>& eta);
+    /// EL RESIDUO de la presión del último paso (con `Config::measureResidual`), en fracción de VOLUMEN por paso: lo que
+    /// cada celda de agua gana o pierde porque las iteraciones no llegaron. `worst`/`mean` frente a `rhsWorst` (el de antes
+    /// de iterar) dicen cuánto quitó la presión.
+    bool readPressureResidual(PressureResidual& out);
+    /// LA MASA, POR FUENTE (19-11): partículas acumuladas desde el arranque que mete el borde abierto, añade y quita el remuestreo, y
+    /// salen por el borde; y el presupuesto del remuestreo (`Config::thinBudget`). Para los tests (espera a la GPU).
+    struct MassCounters { int64_t edgeIn = 0, resampleAdd = 0, resampleRemove = 0, edgeOut = 0, budget = 0; };
+    bool readMassCounters(MassCounters& out);
+    /// Para TESTS: la pila de huecos libres (cima y entradas), para ver si casa con las partículas muertas.
+    bool readFreeList(int& top, std::vector<int32_t>& entries);
     /// Para el BANCO DE VERIFICACIÓN: las caras de velocidad (u | v | w, tras la proyección) y los tipos
     /// de celda (0 aire · 1 líquido · 2 sólido). Con eso la CPU mide la divergencia que dejó la presión.
     bool readGrid(std::vector<float>& faces, std::vector<uint32_t>& cellTypes);
+    /// Para los tests: el campo de densidad que se DIBUJA (`buildField` + copia; `fieldDims()`, x más rápido). Con
+    /// `withAeration`, detrás va la aireación de cada nodo (la que pinta la espuma; desde `aerationOffset()`).
+    bool readField(std::vector<float>& field, bool withAeration = false);
 
     /// Copia las partículas a la CPU (dos frames: copia + espera). Para tests y muestreo.
     bool readParticles(std::vector<ParticleState>& out);
@@ -136,6 +249,78 @@ public:
     int particleCount() const { return m_numParticles; }
     double simTime() const { return m_time; }
     const Config& config() const { return m_cfg; }
+    /// La corrección de la deriva de volumen (`Config::densityGain`) en caliente: la pone `LevelLoop`.
+    void setDensityGain(float g) { if (g == m_cfg.densityGain) return; m_cfg.densityGain = g; if (m_dev && RHI::valid(m_params)) uploadParams(); }
+    /// El presupuesto del remuestreo (`Config::thinBudget`) en caliente: lo pone `LevelLoop`.
+    void setThinBudget(bool on) { if (on == m_cfg.thinBudget) return; m_cfg.thinBudget = on; if (m_dev && RHI::valid(m_params)) uploadParams(); }
+    /// ¿Remuestreo que conserva el agua? (`Config::resampleConserve`, o `APIC_RESAMPLE=c`).
+    bool conservesMass() const {
+        static const char e = std::getenv("APIC_RESAMPLE") ? std::getenv("APIC_RESAMPLE")[0] : '-';
+        return e == 'c' || (e == '-' && m_cfg.resampleConserve);
+    }
+    void setMassRate(float mps) { if (mps == m_cfg.massRate) return; m_cfg.massRate = mps; if (m_dev && RHI::valid(m_params)) uploadParams(); }
+
+    /// EL NIVEL MEDIO EN LAZO CERRADO (15-11): un líquido de partículas se COMPRIME despacio (medido en `ApicFluidMatchesSea`:
+    /// −9,7 cm de superficie en 2 min con las partículas vivas subiendo un 6,7 %: no se pierde agua, se apiña). Una
+    /// `densityGain` fija no tiene punto bueno (0: −9,7 cm; 0,003: +1,8 cm; 0,02: +3,7 cm y crestas de más): lo que se comprime
+    /// depende del oleaje. Así que se mide el error del nivel medio (superficie − el de fuera) y la ganancia se mueve para
+    /// llevarlo a 0 (PI, acotada). Lo usan la franja del juego y su test: el MISMO lazo.
+    struct LevelLoop {
+        double kp = 0.25, ki = 0.02;          ///< ganancia por m de error, y su integral (por m·s)
+        float  gainMax = 0.02f;
+        double integ = 0.0;
+        /// EL SEGUNDO MANDO, LA MASA (19-11, medido por fuente en `ApicFluidGameLevel` con `readMassCounters`): la franja con olas
+        /// no se comprime más, le FALTAN partículas (−1,8 % = −2 cm): el borde mete ~+1 000 netas cada 10 s y el remuestreo libre se
+        /// come 4 000-6 000 en cuanto el error salta por encima de 0. DE SERIE: por debajo de `budgetBelowM` el remuestreo solo
+        /// quita lo que añadió (`Config::thinBudget`), suelto al volver a 0. RELLENO PROPORCIONAL (`massGain` > 0, A/B
+        /// `APIC_MASS_GAIN`): `Config::massRate` = −massGain · (error filtrado, τ `massTauS`) / τ. Con el presupuesto siempre puesto
+        /// deja `GameLevel` 6/6 (peor 1,9 cm), pero `CalmFoam` 37×1 m con mar de fondo de 20 cm pinta espuma (17 columnas, una gota
+        /// a 2,5 m/s): quitar donde se apiña es lo que evita los tirones de presión, y retener/añadir los da. Abierto.
+        double budgetBelowM = 0.005, massTauS = 5.0, massGain = 0.0;
+        double errSmooth = 0.0;
+        bool   thinBudget = false;
+        float  massRate = 0.0f;
+        /// `levelErrM` = nivel medio − el que debería (m; < 0 = bajo); `dt` en s. Devuelve la `densityGain` a poner.
+        float update(double levelErrM, double dt) {
+            const double e = -levelErrM;                       // bajo → más corrección
+            integ = std::clamp(integ + e * dt, 0.0, (double)gainMax / std::max(ki, 1e-9));
+            errSmooth += (levelErrM - errSmooth) * std::clamp(dt / massTauS, 0.0, 1.0);
+            static const double s_massGain = std::getenv("APIC_MASS_GAIN") ? std::atof(std::getenv("APIC_MASS_GAIN")) : -1.0;
+            const double mg = s_massGain >= 0.0 ? s_massGain : massGain;
+            massRate = (float)(-mg * errSmooth / massTauS);
+            if (mg > 0.0) thinBudget = true;   // el relleno va con el presupuesto siempre puesto (lo medido)
+            else if (levelErrM < -budgetBelowM) thinBudget = true; else if (levelErrM > 0.0) thinBudget = false;
+            return (float)std::clamp(kp * e + ki * integ, 0.0, (double)gainMax);
+        }
+        /// Los dos mandos al líquido: la compresión (`densityGain`) y la masa (`thinBudget`, `massRate`). Con el remuestreo que
+        /// CONSERVA el agua (`conservesMass`), la masa la pone SIEMPRE este lazo, proporcional y en los dos sentidos: rellena si
+        /// falta y quita si sobra (el borde abierto mete donde falta y no saca lo que sobra: `MatchesSea` subía 2,8 cm en 2 min).
+        /// En el modo que conserva, la compresión va con su PROPIA medida (la media de las celdas hondas, en la GPU, ver `P_DIV`):
+        /// `densityGain` fija (fracción de la compresión media por paso; A/B `APIC_COMP_GAIN`), no el PI del nivel. Los dos mandos
+        /// sobre el nivel se pisaban: la masa (τ 5 s) cerraba el error antes que la compresión y el agua acababa +2 % y +3,9 %
+        /// comprimida (`ApicFluidMassConserved`, 20-11).
+        double compressionGain = 0.01;
+        /// Y la masa por la VÁLVULA DEL BORDE (20-11, ver `valveSpeed` en el shader): el ritmo de nivel que falta, PI, que el borde
+        /// abierto da como velocidad media normal (entra o sale agua por él; dentro no se crea ni se quita). `valveTauS` con integral
+        /// `valveTiS` (A/B `APIC_VALVE_TAU`, `APIC_VALVE_TI`): medido en `CalmFoam` 37×1 m mar de fondo, 20/80 s llegaba tarde (el
+        /// transporte de Stokes de la ola subía el nivel +31 mm antes); 5/20 s lo deja en ±5 mm sin oscilar (el seiche de 37 m es de
+        /// ~25 s). Integral acotada (`massIntegMaxM` m·s). (Antes, el mismo PI quitando partículas dentro: el borde, solo de meter,
+        /// reponía lo quitado — una bomba con corriente media que crecía la ola.)
+        double valveTauS = 5.0, valveTiS = 20.0, massInteg = 0.0, massIntegMaxM = 0.05 * 20.0;
+        float drive(ApicFluid& f, double levelErrM, double dt) {
+            float g = update(levelErrM, dt);
+            if (f.conservesMass()) {
+                static const double s_cg = std::getenv("APIC_COMP_GAIN") ? std::atof(std::getenv("APIC_COMP_GAIN")) : -1.0;
+                g = (float)(s_cg >= 0.0 ? s_cg : compressionGain);
+                static const double s_vt = std::getenv("APIC_VALVE_TAU") ? std::atof(std::getenv("APIC_VALVE_TAU")) : valveTauS;
+                massInteg = std::clamp(massInteg + errSmooth * dt, -massIntegMaxM, massIntegMaxM);
+                static const double s_vi = std::getenv("APIC_VALVE_TI") ? std::atof(std::getenv("APIC_VALVE_TI")) : valveTiS;
+                massRate = (float)(-(errSmooth + massInteg / s_vi) / s_vt);
+            }
+            f.setDensityGain(g); f.setThinBudget(thinBudget); f.setMassRate(massRate);
+            return g;
+        }
+    };
 
 private:
     void dispatchPass(RHI::Context* ctx, int pass, int color, uint32_t threads);
@@ -149,11 +334,14 @@ private:
     void bindAll(RHI::Context* ctx);
     void uploadParams();
 
-    // Un UBO por pase (0..18) + el segundo color de la presión + la segunda capa de la extrapolación.
-    static constexpr int kPassUbos = 21;
+    // Un UBO por pase + el segundo color del remuestreo (quitar), el de la presión y la segunda capa de la extrapolación.
+    // Un UBO por pase (25) + los colores de más: presión 1, extrapolación 1, quitar/juntar 1, 2 y 3.
+    static constexpr int kPassUbos = 30;
     RHI::BufferHandle m_params{}, m_passUbo[kPassUbos]{}, m_particles{}, m_accum{}, m_faces{},
                       m_count{} /* [cuentas | tipo] */, m_pressure{} /* [presión | lado derecho | φ] */,
                       m_bed{}, m_state{}, m_nodeAcc{}, m_field{}, m_solids{}, m_surface{}, m_free{}, m_sdfAcc{};
+    int m_numNodes = 0;   ///< nodos del campo (la aireación va detrás, ver `aerationOffset`)
+    bool m_aerationOn = true;
     int m_seeded = 0;             ///< partículas vivas al sembrar (el resto del buffer son huecos libres)
     glm::vec2 m_wind{ 0.0f };
     glm::vec4 m_air{ 0.0f };
@@ -163,6 +351,20 @@ private:
     float m_inColWidth = 0.0f;
     Inflow m_in;
     int m_numSpheres = 0;
+    std::unique_ptr<Renderer::GpuGridMultigrid> m_mg;   ///< la presión por multigrid (`Config::pressureMgCycles`)
+    std::unique_ptr<Renderer::GpuCellSort> m_sort;      ///< el orden por celda (`Config::sortEvery`)
+    RHI::BufferHandle m_particlesAlt{};                 ///< el otro buffer de partículas (se intercambian al ordenar)
+    int m_sinceSort = 0;
+    // EL LAZO DE LAS ITERACIONES: el residuo de cada `step` se copia a un hueco del anillo y se lee cuando su fence salta.
+    struct ResidSlot { RHI::BufferHandle buf{}; RHI::FenceHandle fence{}; bool pending = false; int iters = 0; };
+    static constexpr int kResidRing = 4;
+    ResidSlot m_resid[kResidRing];
+    int m_residNext = 0;
+    int m_iters = 40;
+    PressureResidual m_lastResid;
+    bool m_fieldFresh = false;   ///< el campo suave (`uNodeAcc`) está al día con las partículas (ver `step`)
+    void pollResidual(RHI::Context* ctx);
+    void queueResidual(RHI::Context* ctx, int iters);
 };
 
 } // namespace Haruka::Physics::Fluid

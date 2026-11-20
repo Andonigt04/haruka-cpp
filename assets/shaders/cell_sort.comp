@@ -1,0 +1,70 @@
+#version 460 core
+/**
+ * @file cell_sort.comp
+ * @brief ORDENA REGISTROS POR LA CELDA DE SU POSICIÓN (counting sort en la GPU). Genérico: un registro son `stride` vec4 y su
+ *        posición es el xyz del primero; vivo si su .w > 0 (su masa). Las celdas, una rejilla nx·ny·nz de lado dx (periódica por eje si
+ *        se pide); los MUERTOS van al final (cubo nx·ny·nz). Salida en otro buffer; quien lo usa intercambia los dos.
+ *
+ * Para qué: los pases por partícula (P2G, splat, G2P) leen y escriben la rejilla alrededor de cada una. Con las partículas en
+ * orden de celda, hilos vecinos tocan memoria vecina; barajadas (lo que deja el tiempo: se mueven, y el emisor las mete en
+ * huecos sueltos), cada hilo va a una línea de caché distinta. Medido 18-11 (`ApicFluidCost`, `APIC_SHUFFLE`): el paso de la
+ * franja del juego 3,25 → 4,86 ms barajada (P2G 0,58 → 1,64).
+ *   CLEAR    cuentas a 0           COUNT   cuenta por cubo
+ *   SCAN     prefijo exclusivo (UN grupo: cada hilo un tramo seguido, luego el prefijo de los tramos)
+ *   SCATTER  cada registro a su sitio (atomicAdd en el cursor de su cubo)
+ */
+
+layout(local_size_x = 256) in;
+
+layout(std140, binding = 0) uniform SortParams {
+    ivec4 uOp;      // x = operación · y = registros · z = vec4 por registro · w = cubos (celdas + 1)
+    ivec4 uDims;    // nx, ny, nz · w = periódico (bit 0 x, bit 1 y, bit 2 z)
+    vec4  uGrid;    // x = dx
+};
+layout(std430, binding = 1) readonly buffer In  { vec4 uIn[]; };
+layout(std430, binding = 2) writeonly buffer Out { vec4 uOut[]; };
+layout(std430, binding = 3) buffer Bins { uint uBin[]; };   // [cuentas → cursores (cubos)] · [sumas de tramo (256)]
+
+const int OP_CLEAR = 0, OP_COUNT = 1, OP_SCAN = 2, OP_SCATTER = 3;
+shared uint sPart[256];
+
+int axisCell(float x, int n, bool per) {
+    int c = int(floor(x / uGrid.x));
+    if (per) c = ((c % n) + n) % n; else c = clamp(c, 0, n - 1);
+    return c;
+}
+uint binOf(int r) {
+    const vec4 p = uIn[r * uOp.z];
+    if (p.w <= 0.0) return uint(uOp.w - 1);   // (la masa: 0 = muerto)   // muerto: al final
+    const int i = axisCell(p.x, uDims.x, (uDims.w & 1) != 0);
+    const int j = axisCell(p.y, uDims.y, (uDims.w & 2) != 0);
+    const int k = axisCell(p.z, uDims.z, (uDims.w & 4) != 0);
+    return uint((k * uDims.y + j) * uDims.x + i);
+}
+
+void main() {
+    const int id = int(gl_GlobalInvocationID.x);
+    const int op = uOp.x, n = uOp.y, bins = uOp.w;
+    if (op == OP_CLEAR) { if (id < bins) uBin[id] = 0u; return; }
+    if (op == OP_COUNT) { if (id < n) atomicAdd(uBin[binOf(id)], 1u); return; }
+    if (op == OP_SCAN) {
+        // Un grupo de 256: cada hilo suma su tramo, prefijo de los 256 en memoria compartida, y cada hilo reescribe su tramo.
+        const uint l = gl_LocalInvocationID.x;
+        const int per = (bins + 255) / 256, a = int(l) * per, b = min(a + per, bins);
+        uint s = 0u;
+        for (int q = a; q < b; ++q) s += uBin[q];
+        sPart[l] = s;
+        barrier();
+        if (l == 0u) { uint acc = 0u; for (int q = 0; q < 256; ++q) { const uint v = sPart[q]; sPart[q] = acc; acc += v; } }
+        barrier();
+        uint acc = sPart[l];
+        for (int q = a; q < b; ++q) { const uint v = uBin[q]; uBin[q] = acc; acc += v; }
+        return;
+    }
+    if (op == OP_SCATTER) {
+        if (id >= n) return;
+        const uint dst = atomicAdd(uBin[binOf(id)], 1u);
+        for (int v = 0; v < uOp.z; ++v) uOut[int(dst) * uOp.z + v] = uIn[id * uOp.z + v];
+        return;
+    }
+}

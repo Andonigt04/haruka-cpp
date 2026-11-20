@@ -133,19 +133,6 @@ public:
     /// Escala de velocidad SUB-CELDA a la que se evalúa la ley de Manning como mínimo (m/s): la
     /// velocidad media de una celda de 4,4 m no ve los remolinos que disipan. Ver `substep`.
     static constexpr float kTurbU0 = 2.0f;
-    /**
-     * @brief FETCH de la celda: diámetro equivalente (m) de la masa de agua conexa a la que
-     *        pertenece, 0 en seco. Es lo que le dice al oleaje cuánta ola puede sostener ESTE charco.
-     *
-     * ⚠️ Sin esto el parche recibía el swell del océano entero: fuera del lago horneado y de la
-     * ventana, el fetch del punto era "ilimitado" (`harukaWaterFetchAt`), y un charco de lluvia de
-     * 30 cm oscilaba 0,33 m en horizontal sobre celdas de 4,4 m — 40 veces lo que le toca a una
-     * masa de 20 m (medido con `oceanDisplacement`, viento 4 m/s). Eso era "el agua dinámica
-     * palpita". Se recalcula en cada `step` (BFS sobre 96², ~9 k celdas: microsegundos).
-     */
-    float fetchAt(int i, int j) const { return m_fetch.empty() ? 0.0f : m_fetch[idx(i,j)]; }
-    /** @brief Recalcula `fetchAt` para el estado actual (lo llama `step`; expuesto para los tests). */
-    void computeFetch();
     glm::dvec3 worldPosAt(int i, int j) const;
     bool  hasWaterAt(int i, int j, float eps = 0.02f) const { return m_water[idx(i,j)] > eps; }
 
@@ -190,8 +177,6 @@ private:
     // water depth (m)
     std::vector<float> m_baseWater;   ///< lámina HORNEADA por celda (mar/lagos del mundo): el suelo del ciclo
     std::vector<float> m_manning;     ///< `n` de Manning del lecho por celda (ver `init`)
-    std::vector<float> m_fetch;       ///< diámetro de la masa conexa por celda (m), 0 en seco
-    std::vector<int>   m_fetchLabel;  ///< scratch del BFS de `computeFetch`
     // Outgoing flux per cell to L,R,B,T neighbours (m³/s-ish, pipe model units).
     std::vector<float> m_fL, m_fR, m_fB, m_fT;
 };

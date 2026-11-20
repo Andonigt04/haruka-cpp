@@ -70,18 +70,24 @@ float harukaOpenSeaLevels(int b, vec2 q, float footM, float wk, inout vec2 gq) {
     return eta;
 }
 
-/// Cuánto de un fluido de escala `lambda` NO cabe en columnas de celda `cellM` (como `OpenSea::drawWeight`):
-/// resolución, no forma de ola. Sin columnas (cellM 0), todo.
-float harukaOpenSeaDrawWeight(float cellM, float lambda) {
-    return cellM > 0.0 ? smoothstep(0.125, 0.25, cellM / max(lambda, 1e-3)) : 1.0;
+/// De quién es la escala `lambda` aquí (= `OpenSea::colOwn`): de las columnas donde su celda la RESUELVE (≤ λ/8), en
+/// hondo y en somero (en somero el mar abierto no vale: ni se asomera ni rompe). Solo del punto. Sin columnas, 0.
+float harukaOpenSeaColOwn(float cellM, float depthM, float lambda) {
+    if (!(cellM > 0.0) || !(depthM > 0.0)) return 0.0;
+    const float lam = max(lambda, 1e-3);
+    return 1.0 - smoothstep(0.125, 0.25, cellM / lam);
+}
+/// Cuánto de esa escala se dibuja encima de las columnas (= `OpenSea::drawWeight`).
+float harukaOpenSeaDrawWeight(float cellM, float depthM, float lambda) {
+    return 1.0 - harukaOpenSeaColOwn(cellM, depthM, lambda);
 }
 
 /// EL MAR ABIERTO en un punto, lo que se dibuja ENCIMA de las columnas: `wp` = el punto relativo al ancla
-/// (`posRelEye − uSeaAnchor.xyz`), `dir` su dirección desde el centro, `cellM` la celda de las columnas ahí
-/// (lo que ellas ya llevan no se suma), `footM` lo que mide el píxel (m: los niveles de la escalera solo donde
+/// (`posRelEye − uSeaAnchor.xyz`), `dir` su dirección desde el centro, `cellM` y `depthM` la celda de las columnas
+/// ahí y su fondo (lo que ellas ya llevan no se suma), `footM` lo que mide el píxel (m: los niveles de la escalera solo donde
 /// lo resuelve; la colisión los toma enteros). Devuelve η (m) y en `grad` su pendiente en el plano tangente (marco
 /// del mundo): la normal es normalize(arriba − grad).
-float harukaOpenSeaAt(vec3 wp, vec3 dir, float cellM, float footM, out vec3 grad) {
+float harukaOpenSeaAt(vec3 wp, vec3 dir, float cellM, float depthM, float footM, out vec3 grad) {
     grad = vec3(0.0);
     if (!harukaOpenSeaOn()) return 0.0;
     // El punto en el trozo.
@@ -91,7 +97,7 @@ float harukaOpenSeaAt(vec3 wp, vec3 dir, float cellM, float footM, out vec3 grad
     const vec2 q = ra + uSeaBand[0].yz;
     const bool oneState = uSeaRange.x > 0.5;
     float eta = oneState ? 0.0 : harukaOpenSeaLevels(0, q, footM, 1.0, gq);   // lo corto: nunca cabe en columnas
-    float tp = harukaOpenSeaDrawWeight(cellM, uSeaBandK[0].x);
+    float tp = harukaOpenSeaDrawWeight(cellM, depthM, uSeaBandK[0].x);
     if (oneState) tp = step(0.5, tp);
     if (tp > 0.0) {
         eta += tp * harukaOpenSeaEta(0, q);

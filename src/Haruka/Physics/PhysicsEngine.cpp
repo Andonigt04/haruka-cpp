@@ -1799,6 +1799,11 @@ struct PhysicsEngine::JoltImpl {
             // reglas distintas, y ninguna de las dos usaba la masa del cuerpo.
             const glm::dvec3 gAcc = gravityAtPoint(w, sp->position);
             glm::dvec3 F = gAcc * sp->mass;
+            // CORIOLIS (el marco del planeta gira, ver IEnvironment::frameRotation): −2·m·Ω×v.
+            {
+                const JPH::Vec3 lv = bi.GetLinearVelocity(it->second);
+                F += eng->coriolis(glm::dvec3(lv.GetX(), lv.GetY(), lv.GetZ())) * sp->mass;
+            }
             // ── Y EL AGUA, QUE AQUÍ NO EXISTÍA ──────────────────────────────────────────────────
             //
             // ⚠️ ESTE CAMINO SOLO APLICABA GRAVEDAD. Toda la flotación del motor vivía en
@@ -2418,7 +2423,7 @@ void PhysicsEngine::integrateForces(double dt) {
         // hacia el suelo" en cualquier punto del planeta.
         glm::dvec3 gDir;
         double gMag = calculateGravityAtPosition(body->position, gDir);
-        body->acceleration = gDir * gMag;
+        body->acceleration = gDir * gMag + coriolis(body->velocity);   // + Coriolis (IEnvironment::frameRotation)
 
         // Velocity Verlet
         body->velocity += body->acceleration * dt;

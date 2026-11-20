@@ -157,6 +157,34 @@ namespace {
         return (b->position - offset).y;                          // altura sobre la malla (Y=0 local)
     }
 }
+// ---------------------------------------------- TEST: CORIOLIS en los cuerpos (15-11, Andoni "pon coriolis")
+// La física vive en el marco del planeta, que gira (`IEnvironment::frameRotation`): un cuerpo que vuela en horizontal
+// gira su velocidad a 2|Ω| alrededor del eje (a la derecha si Ω va hacia arriba). Ω grande y paralela a la gravedad
+// (la caída no se desvía) para verlo en 2 s: el ángulo es −2|Ω|·t y la rapidez horizontal no cambia. Contraprueba sin giro.
+void test_physics_coriolis() {
+    beginTest("physics_coriolis");
+    const double T = 2.0, om = 0.05;
+    double ang[2], spd[2];
+    for (int run = 0; run < 2; ++run) {
+        Haruka::Physics::PhysicsEngine eng; FlatMeshWorld w; eng.setWorldProvider(&w);
+        eng.setFrameRotation(glm::dvec3(0.0, run == 0 ? om : 0.0, 0.0));
+        auto b = std::make_shared<Haruka::Physics::RigidBody>();
+        b->position = glm::dvec3(0.0, 500.0, 0.0); b->radius = 0.5; b->mass = 20.0; b->name = "probe";
+        b->velocity = glm::dvec3(10.0, 0.0, 0.0); b->velocityDirty = true;
+        eng.addBody(b);
+        for (int i = 0; i < (int)std::lround(T * 60.0); ++i) eng.advance(1.0 / 60.0);
+        const glm::dvec2 vh(b->velocity.x, b->velocity.z);
+        ang[run] = std::atan2(-vh.y, vh.x);   // giro alrededor de +Y (mano derecha: +X hacia −Z)
+        spd[run] = glm::length(vh) / 10.0;
+    }
+    const double want = -2.0 * om * T;
+    std::printf("    10 m/s en horizontal, Ω %.2f rad/s, %.0f s: giro %.4f rad (teoria %.4f, error %+.1f %%) · rapidez x%.4f · sin giro %.1e rad\n",
+                om, T, ang[0], want, 100.0 * (ang[0] - want) / want, spd[0], ang[1]);
+    CHECK(std::abs(ang[0] - want) < 0.03 * std::abs(want), "la velocidad gira a 2|Ω| (3 %)");
+    CHECK(std::abs(spd[0] - spd[1]) < 0.01, "Coriolis no cambia la rapidez (1 %)");
+    CHECK(std::abs(ang[1]) < 0.01 * std::abs(want), "CONTRAPRUEBA: sin giro del marco va recto");
+}
+
 void test_physics_mesh_ground() {
     beginTest("physics_mesh_ground");
     const double y = meshSettleY(glm::dvec3(0.0));
@@ -1249,6 +1277,7 @@ void test_physics_fine_pick_character() {
 // Registro: el grupo sale de la carpeta de este archivo (ver Common/TestCommon.h).
 HARUKA_REGISTER_TESTS(
     { "physics_radial_fall", test_physics_radial_fall },
+    { "physics_coriolis", test_physics_coriolis },
     { "physics_mesh_ground", test_physics_mesh_ground },
     { "physics_static_wall", test_physics_static_wall },
     { "physics_transient_wall", test_physics_transient_wall },

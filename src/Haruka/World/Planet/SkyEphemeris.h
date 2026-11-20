@@ -52,6 +52,13 @@ struct SkyClock {
 /// solar es un poco mas largo (el planeta tiene que girar algo mas para volver a tener el Sol encima).
 inline double siderealDayS(const SkyClock& c) { return c.dayS * c.yearDays / (c.yearDays + 1.0); }
 
+/// LA VELOCIDAD ANGULAR DEL PLANETA en su propio marco (el del juego, rad/s): eje +Y, una vuelta por día SIDÉREO,
+/// prograda. La física vive en ese marco, que gira: lo que se mueve en él siente Coriolis −2·Ω×v (ver
+/// `Physics::IEnvironment::frameRotation`). Ω = 7,29e-5 rad/s con el día de 24 h.
+inline glm::dvec3 planetSpinVector(const SkyClock& c = SkyClock{}) {
+    return glm::dvec3(0.0, 2.0 * 3.14159265358979323846 / siderealDayS(c), 0.0);
+}
+
 /// Giro del planeta (rad) en `t`.
 inline double planetSpinAt(const SkyClock& c, double t) {
     return c.spin0 + 2.0 * 3.14159265358979323846 * t / siderealDayS(c);

@@ -59,7 +59,7 @@ namespace Haruka::World::Terrain { namespace BakeUtil {
         const int ix = (int)std::floor(x), iy = (int)std::floor(y);
         const float fx = x - (float)ix, fy = y - (float)iy;
         const float sx = fx * fx * (3.0f - 2.0f * fx), sy = fy * fy * (3.0f - 2.0f * fy);
-        auto h = [&](int a, int b) { return hash01((uint32_t)(a * 73856093) ^ (uint32_t)(b * 19349663), seed); };
+        auto h = [&](int a, int b) { return hash01((uint32_t)a * 73856093u ^ (uint32_t)b * 19349663u, seed); };
         const float a = h(ix, iy),     b = h(ix + 1, iy);
         const float c = h(ix, iy + 1), d = h(ix + 1, iy + 1);
         return (a + (b - a) * sx) + ((c + (d - c) * sx) - (a + (b - a) * sx)) * sy;

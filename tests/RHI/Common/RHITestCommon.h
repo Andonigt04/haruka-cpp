@@ -28,7 +28,7 @@
 #include "Haruka/World/WeatherSystem.h"   // kFieldScale: la escala del campo de nube, no un literal
 #include "Haruka/World/CloudColumn.h"
 #include "Haruka/World/CloudMotion.h"
-#include "Haruka/World/Water/OceanWave.h"   // gemelo CPU de la ola (paridad con lib/ocean_wave.glsl)
+#include "Haruka/World/Water/SeaState.h"   // OceanState: la cota de la lámina que se sube
 #include "Haruka/IO/ImageWriter.h"          // HARUKA_WATER_PNG: volcar las formas para MIRARLAS
 #include "Haruka/World/Water/WaterFill.h"   // el relleno de cuencas: gemelo del campo que lee la GPU
 #include "Haruka/World/Terrain/TerrainNodeRenderer.h"   // Shader::baseDir() para los shaders del banco
@@ -52,7 +52,9 @@
     } \
     else { ++g_fail; std::printf("  [FAIL] [%s] %s\n", g_cur, msg); } \
 } while (0)
-#define BEGIN(name) do { g_cur = name; std::printf("== %s ==\n", name); } while (0)
+/// Los tests que han EMPEZADO en esta tanda (`BEGIN`): la lista de defectos de driver solo se revisa para ellos (ver RHITestMain).
+extern std::vector<std::string> g_begun;
+#define BEGIN(name) do { g_cur = name; g_begun.push_back(name); std::printf("== %s ==\n", name); } while (0)
 
 
 extern int g_xfail;
@@ -333,15 +335,9 @@ void testNodeVoxCutFine();
 void testVoxFineBricks();
 void testVoxNoCrack();
 void testWaterFieldParity();
-void testWaveNumberParity();
 void testNodeWaterDraws();
 void testNodeWaterCrater();
-void testNodeWaterSurfMesh();
-void testNodeWaterFarWaves();
 void testLakeShoreline();
-void testOceanWaveParity();
-void testOceanFoldParity();
-void testWaterShapes();
 void testApicFluidStill();
 void testColumnsGpuSolve();
 void testColumnsGpuStep();
@@ -349,6 +345,20 @@ void testColumnsFineCoast();
 void testHosGpuStep();
 void testApicFluidBreaker();
 void testApicFluidColumnInflow();
+void testApicFluidMatchesSea();
+void testApicFluidFollowsSea();
+void testApicFluidCalmFoam();
+void testApicFluidGameSolitary();
+void testApicFluidGameLevel();
+void testApicFluidBodyInStrip();
+void testApicFluidEdgeCover();
+void testApicFluidEdgeDraw();
+void testApicFluidMassConserved();
+void testApicFluidCost();
+void testApicFluidPressureResidual();
+void testApicFluidSortIntegrity();
+void testApicFluidP2GExact();
+void testOpenSeaStartup();
 void testApicFluidRollo();
 void testApicFluidChannel();
 void testApicFluidSurface();
@@ -377,3 +387,5 @@ void testCloudNoiseParity();
 void testSkyLayersHaveDepth();
 void testAtmosphereLimb();
 void testSkyAtmosphereParity();
+void testDepthPyramid();
+void testGridMultigrid();

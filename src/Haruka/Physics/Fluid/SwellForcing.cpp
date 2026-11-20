@@ -116,6 +116,57 @@ int initSwellModes(const SpectralGrid& g, const float* E, HosOcean& h, uint64_t 
     const double grav = h.params().gravity;
     const double dkx = std::abs(h.modeKx(1)), dky = std::abs(h.modeKy((size_t)n));
     const cplx I(0.0, 1.0);
+    // LO QUE YA HAY, POR CASILLA DEL ESPECTRO (f, θ) (17-11): al doblar el trozo, la energía de cada modo viejo queda en UNO de
+    // cada 4 (con 4× la densidad que le toca) y los otros 3 a cero. Comparando modo a modo, los 3 vacíos se llenaban enteros: +75 %
+    // del objetivo en cada doblez, y de 7 a 1670 m el estado acababa con ×1,6 de Hs (`OpenSeaStartup`; en la costa, columnas
+    // llenadas con ×2,3 de energía). Por bloques de 2×2 solo se arreglaba un doblez. Ahora, en cada casilla de la rejilla del
+    // mar de fondo (tamaño físico fijo, no depende de cuántas veces se dobló): se pone LO QUE FALTA (lo que llega − lo que ya
+    // hay), repartido entre sus modos por debajo de su objetivo. En un mar vacío, todo, como antes.
+    const size_t N2 = (size_t)n * n;
+    std::vector<double> eA(N2, 0.0), eB(N2, 0.0), tA(N2, 0.0), tB(N2, 0.0);
+    for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i) {
+            if (i == n / 2 || j == n / 2 || (i == 0 && j == 0)) continue;
+            const size_t c = (size_t)j * n + i;
+            const double k = h.modeK(c), w = h.modeOmega(c);
+            if (!(k > 0.0) || !(w > 0.0)) continue;
+            const double f = w / (2.0 * kPi), thA = std::atan2(h.modeKy(c), h.modeKx(c));
+            const double psiFac = w / (4.0 * kPi * k * k) * dkx * dky * 0.5;
+            tA[c] = sampleE(g, E, f, thA) * psiFac; tB[c] = sampleE(g, E, f, thA + kPi) * psiFac;
+            eA[c] = std::norm(0.5 * (eh[c] + I * (w / grav) * ph[c]));
+            eB[c] = std::norm(0.5 * (eh[c] - I * (w / grav) * ph[c]));
+        }
+    // La casilla de cada componente (A va hacia +k, B hacia −k), y por casilla: lo que llega, lo que hay, y el objetivo de los
+    // modos por debajo del suyo. Fracción de su objetivo que recibe cada uno de esos: (llega − hay) / objetivo de ellos.
+    const int nb = g.bins();
+    auto binOf = [&](size_t c, bool fwd) -> int {
+        const double w = h.modeOmega(c);
+        if (!(w > 0.0)) return -1;
+        const double fi = std::log(w / (2.0 * kPi) / g.f0) / std::log(g.fr);
+        if (fi < -0.5 || fi > g.nf - 0.5) return -1;
+        double th = std::atan2(h.modeKy(c), h.modeKx(c)) + (fwd ? 0.0 : kPi);
+        double dj = th / g.dtheta(); dj -= std::floor(dj / g.nd) * g.nd;
+        return std::clamp((int)std::lround(fi), 0, g.nf - 1) * g.nd + ((int)std::lround(dj) % g.nd);
+    };
+    std::vector<double> bT(nb, 0.0), bE(nb, 0.0), bTc(nb, 0.0);
+    for (size_t c = 0; c < N2; ++c)
+        for (int s2 = 0; s2 < 2; ++s2) {
+            const int b = binOf(c, s2 == 0);
+            if (b < 0) continue;
+            const double t = s2 == 0 ? tA[c] : tB[c], e = s2 == 0 ? eA[c] : eB[c];
+            bT[b] += t; bE[b] += e; if (t > e) bTc[b] += t;
+        }
+    // ⚠️ Y EN TOTAL (19-11, como `swellRates`): un modo de una malla GRUESA (trozo pequeño) representa más espectro que una casilla;
+    // al doblar, su energía queda en UNA casilla y las vecinas parecen vacías. Llenándolas casilla a casilla el estado acababa con
+    // ×1,46 de lo que cabe al doblar de uno en uno (log por rehecho: tenía 1,11 m, cabe 1,02, tras llenar 1,41). Lo que se pone
+    // en total no pasa de lo que FALTA en total; dentro de eso, el reparto sigue por casillas.
+    double sumT = 0.0, sumE = 0.0, sumD = 0.0;
+    for (int b = 0; b < nb; ++b) { sumT += bT[b]; sumE += bE[b]; sumD += std::max(0.0, bT[b] - bE[b]); }
+    const double total = sumD > 0.0 ? std::clamp((sumT - sumE) / sumD, 0.0, 1.0) : 0.0;
+    auto fillFrac = [&](size_t c, bool fwd) {
+        const int b = binOf(c, fwd);
+        return (b >= 0 && bTc[b] > 0.0) ? std::clamp((bT[b] - bE[b]) * total / bTc[b], 0.0, 1.0) : 0.0;
+    };
     int put = 0;
     for (int j = 0; j < n; ++j)
         for (int i = 0; i < n; ++i) {
@@ -123,14 +174,12 @@ int initSwellModes(const SpectralGrid& g, const float* E, HosOcean& h, uint64_t 
             const size_t c = (size_t)j * n + i;
             const size_t mc = (size_t)((n - j) % n) * n + (size_t)((n - i) % n);
             if (mc < c) continue;                              // la pareja (c, −c) una vez: el campo es real
-            const double k = h.modeK(c), w = h.modeOmega(c);
-            if (!(k > 0.0) || !(w > 0.0)) continue;
-            const double f = w / (2.0 * kPi), thA = std::atan2(h.modeKy(c), h.modeKx(c));
-            const double psiFac = w / (4.0 * kPi * k * k) * dkx * dky * 0.5;
-            const double TA = sampleE(g, E, f, thA) * psiFac, TB = sampleE(g, E, f, thA + kPi) * psiFac;
+            const double w = h.modeOmega(c);
+            if (!(w > 0.0) || !(h.modeK(c) > 0.0)) continue;
             cplx A = 0.5 * (eh[c] + I * (w / grav) * ph[c]), B = 0.5 * (eh[c] - I * (w / grav) * ph[c]);
             bool changed = false;
             auto phase = [&](uint64_t salt) { return 2.0 * kPi * (double)(mix(seed ^ (c * 2 + salt)) >> 11) * (1.0 / 9007199254740992.0); };
+            const double TA = tA[c] * fillFrac(c, true), TB = tB[c] * fillFrac(c, false);
             if (TA > std::norm(A)) { A = std::polar(std::sqrt(TA), phase(0)); changed = true; ++put; }
             if (TB > std::norm(B)) { B = std::polar(std::sqrt(TB), phase(1)); changed = true; ++put; }
             if (!changed) continue;

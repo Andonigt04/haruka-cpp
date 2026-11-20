@@ -120,6 +120,59 @@ void test_view_cull_horizon() {
     CHECK(falseHide == 0, "y nunca tapa algo que se ve");
 }
 
+void test_view_cull_occlusion() {
+    beginTest("view_cull_occlusion");
+    // LA OCLUSIÓN POR LO DIBUJADO (`OcclusionMap`, Hi-Z, 15-11): un MURO a 60 m de distancia plana que tapa un
+    // rectángulo de la pantalla; el resto, cielo. El mapa se llena como lo haría la GPU (por casilla, lo más lejano:
+    // una casilla con algo de cielo es cielo). Lo que fija: (1) NUNCA da por tapada una esfera con un punto que se vea
+    // (en la imagen y fuera del muro, o por delante de él); (2) tapa de verdad lo que queda detrás del muro;
+    // (3) CONTRAPRUEBA: lo que está delante del muro nunca sale tapado.
+    using Haruka::World::OcclusionMap;
+    const ViewCull v = makeView();
+    const double D = 60.0, wx0 = -0.5, wx1 = 0.3, wy0 = -0.6, wy1 = 0.4;   // el muro en la pantalla (ndc de la vista)
+    OcclusionMap m;
+    m.w = 120; m.h = 68;
+    m.camPos = v.camPos; m.viewDir = v.viewDir; m.right = v.right; m.up = v.up; m.tanH = v.tanH; m.tanV = v.tanV;
+    m.far.assign((size_t)m.w * m.h, 3.0e38f);
+    for (int j = 0; j < m.h; ++j) for (int i = 0; i < m.w; ++i) {
+        const double x0 = -1.0 + 2.0 * i / m.w, x1 = -1.0 + 2.0 * (i + 1) / m.w, y0 = -1.0 + 2.0 * j / m.h, y1 = -1.0 + 2.0 * (j + 1) / m.h;
+        if (x0 >= wx0 && x1 <= wx1 && y0 >= wy0 && y1 <= wy1) m.far[(size_t)j * m.w + i] = (float)D;
+    }
+    auto ndcOf = [&](const glm::dvec3& rel, double& nx, double& ny, double& f) {
+        f = glm::dot(rel, v.viewDir); nx = glm::dot(rel, v.right) / (f * v.tanH); ny = glm::dot(rel, v.up) / (f * v.tanV);
+    };
+    auto visible = [&](const glm::dvec3& q) {
+        const glm::dvec3 rel = q - v.camPos;
+        if (!inImage(v, rel)) return false;
+        double nx, ny, f; ndcOf(rel, nx, ny, f);
+        const bool behindWall = nx >= wx0 && nx <= wx1 && ny >= wy0 && ny <= wy1 && f > D;
+        return !behindWall;
+    };
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<double> sx(-1.0, 1.0), sd(5.0, 400.0), sr(0.1, 30.0);
+    int occluded = 0, falseOcc = 0, frontOcc = 0, behindCentre = 0;
+    const int N = 20000;
+    for (int i = 0; i < N; ++i) {
+        const double nx = sx(rng), ny = sx(rng), f = sd(rng), r = sr(rng);
+        const glm::dvec3 c = v.camPos + v.viewDir * f + v.right * (nx * f * v.tanH) + v.up * (ny * f * v.tanV);
+        const bool centreBehind = nx > wx0 && nx < wx1 && ny > wy0 && ny < wy1 && f - r > D;
+        behindCentre += centreBehind;
+        if (!m.sphereOccluded(c, r)) continue;
+        ++occluded;
+        if (f + r < D) ++frontOcc;
+        if (anyPoint(c, r * 0.999, visible)) ++falseOcc;
+    }
+    std::printf("    %d esferas · %d con el centro detras del muro · %d tapadas · tapadas viendose %d · tapadas por delante %d\n",
+                N, behindCentre, occluded, falseOcc, frontOcc);
+    CHECK(falseOcc == 0, "nunca da por tapado algo que se ve");
+    CHECK(occluded > behindCentre / 3, "tapa de verdad lo que hay detras del muro");
+    CHECK(frontOcc == 0, "CONTRAPRUEBA: lo de delante del muro nunca sale tapado");
+    // Sin mapa (o vacío) no tapa nada.
+    OcclusionMap empty;
+    CHECK(!empty.sphereOccluded(v.camPos + v.viewDir * 200.0, 1.0), "sin mapa no tapa");
+}
+
 HARUKA_REGISTER_TESTS(
     { "view_cull_pyramid", test_view_cull_pyramid },
-    { "view_cull_horizon", test_view_cull_horizon });
+    { "view_cull_horizon", test_view_cull_horizon },
+    { "view_cull_occlusion", test_view_cull_occlusion });

@@ -1,4 +1,4 @@
-// El agua interior: relleno de cuencas (global y por ventana), fetch y el limite de resolucion del horneado.
+// El agua interior: relleno de cuencas (global y por ventana) y el limite de resolucion del horneado.
 // (Partido de TestOcean.cpp; el registro de todos sigue allí, en el orden de siempre.)
 #include "World/Water/OceanTestCommon.h"
 
@@ -88,77 +88,6 @@ void test_water_fill_global() {
     CHECK(identical, "el relleno es DETERMINISTA bit a bit (dos clientes tienen que ver los mismos lagos)");
 }
 
-/**
- * @brief EL FETCH: un lago de montaña deja de tener olas de mar abierto.
- *
- * Era la limitación 2 del agua, medida: un lago de 3,21 m de fondo recibía **3,46 m de ola**, más
- * alta que profundo era el lago, porque el oleaje sale de UN estado global (el viento sobre el
- * océano) y el bajío lo AMPLIFICA en agua somera. Ni la dispersión de profundidad finita lo arregla
- * —cambia la longitud de onda, no la altura— porque la altura la fijan Green y el tope de rompiente.
- *
- * ⚠️ EL ORÁCULO ES JONSWAP, no un número elegido: `Hs = 0,0016·U·sqrt(F/g)` contra el
- * `Hs = 0,21·U²/g` de Pierson-Moskowitz. Lo que se comprueba es que el factor los relaciona.
- */
-void test_ocean_fetch() {
-    beginTest("ocean_fetch");
-    using namespace Haruka::World::Terrain;
-    using namespace Haruka::World::Water;
-    const Haruka::World::Water::OceanState st = Haruka::World::Water::oceanDefaultState();
-
-    // El viento que el estado de referencia representa, deducido de su propia Hs (ver la función).
-    float sum2 = 0.0f;
-    for (int i = 0; i < Haruka::World::Water::OCEAN_WAVES; ++i) sum2 += st.wave[i][1] * st.wave[i][1];
-    const float Hs = 4.0f * std::sqrt(sum2 * 0.5f);
-    const float U  = std::sqrt(Hs * Haruka::World::Water::OCEAN_G / 0.21f);
-    std::printf("    estado de referencia: Hs %.2f m -> viento deducido %.1f m/s (el declarado es %.1f)\n",
-                Hs, U, Haruka::World::Water::OCEAN_REF_WIND);
-
-    std::printf("    fetch        factor    Hs resultante   (Hs de mar abierto %.2f m)\n", Hs);
-    for (float F : { 100.0f, 400.0f, 2000.0f, 20000.0f, 200000.0f, Haruka::World::Water::WATER_FETCH_UNLIMITED }) {
-        const float f = Haruka::World::Water::oceanFetchFactor(st, F);
-        std::printf("    %9.0f m  %8.4f   %8.3f m\n", F, f, f * Hs);
-    }
-
-    // La ola de verdad en el lago que se medía: 3,21 m de fondo, 400 m de diámetro.
-    const glm::vec3 up(0, 1, 0), wp(1234.0f, 0.0f, -567.0f);
-    float pkOpen = 0.0f, pkLake = 0.0f;
-    float loOpen = 1e9f, loLake = 1e9f;
-    for (int k = 0; k < 240; ++k) {
-        const float t = 0.05f * (float)k;
-        const float hO = oceanWaveHeight(wp, up, t, 40.0f, 1.0f, st, Haruka::World::Water::WATER_FETCH_UNLIMITED);
-        const float hL = oceanWaveHeight(wp, up, t, 3.21f, 1.0f, st, 400.0f);
-        pkOpen = std::max(pkOpen, hO); loOpen = std::min(loOpen, hO);
-        pkLake = std::max(pkLake, hL); loLake = std::min(loLake, hL);
-    }
-    const float ptpOpen = pkOpen - loOpen, ptpLake = pkLake - loLake;
-    std::printf("    ola pico a pico: mar abierto (40 m) %.3f m · lago de montana (3,21 m fondo, "
-                "400 m de diametro) %.3f m\n", ptpOpen, ptpLake);
-    std::printf("    razon lago/mar: %.3f  (antes del fetch era 1,08 — el lago tenia MAS ola)\n",
-                ptpOpen > 1e-6f ? ptpLake / ptpOpen : 0.0f);
-
-    // ── LO QUE SE AFIRMA ────────────────────────────────────────────────────────────────────────
-    CHECK(std::fabs(Haruka::World::Water::oceanFetchFactor(st, Haruka::World::Water::WATER_FETCH_UNLIMITED) - 1.0f) < 1e-6f,
-          "el OCEANO no se limita: factor 1 exacto");
-    CHECK(ptpLake < ptpOpen * 0.25f,
-          "el lago de montana ya NO hereda el swell del oceano: menos de un cuarto de su ola");
-    CHECK(ptpLake < 3.21f * 0.5f,
-          "y la ola cabe holgada en el lago (antes era MAS alta que profundo era el lago)");
-    // CONTRAPRUEBA: sin el fetch, la MISMA llamada da la ola grande. Si no, este test no estaria
-    // midiendo el fetch sino la profundidad.
-    float pkNo = 0.0f, loNo = 1e9f;
-    for (int k = 0; k < 240; ++k) {
-        const float h = oceanWaveHeight(wp, up, 0.05f * (float)k, 3.21f, 1.0f, st,
-                                        Haruka::World::Water::WATER_FETCH_UNLIMITED);
-        pkNo = std::max(pkNo, h); loNo = std::min(loNo, h);
-    }
-    std::printf("    CONTRAPRUEBA: el MISMO lago sin limitar el fetch da %.3f m (x%.1f)\n",
-                pkNo - loNo, ptpLake > 1e-6f ? (pkNo - loNo) / ptpLake : 0.0f);
-    CHECK((pkNo - loNo) > ptpLake * 4.0f,
-          "CONTRAPRUEBA: sin fetch el MISMO punto da mas de cuatro veces la ola (es el fetch, no el fondo)");
-    // Un mar interior grande SI tiene oleaje: el fetch no es un interruptor de "lago = sin olas".
-    CHECK(Haruka::World::Water::oceanFetchFactor(st, 200000.0f) > 0.5f,
-          "un mar interior de 200 km si levanta ola: el fetch gradua, no apaga");
-}
 
 /**
  * @brief ¿QUÉ LAGO MÁS PEQUEÑO CABE EN EL BAKE? El límite de resolución del campo de agua.
@@ -190,16 +119,15 @@ void test_water_bake_resolution_limit() {
         std::printf("      %5d x %-5d %13.0f m %20.0f m\n", w, w / 2, texel, texel * 2.0);
     }
 
-    // Y comprobado sobre el relleno REAL: una cuenca de un solo texel da un fetch del orden del
-    // texel, no del lago que uno se imagina.
+    // Y comprobado sobre el relleno REAL: una cuenca de un solo texel da un lago de un texel, no el que uno se imagina.
     const int W = 128, H = 64;
     std::vector<float> land((size_t)W * H, 100.0f);
     for (int y = 0; y < H; ++y) for (int x = 0; x < 8; ++x) land[(size_t)y * W + x] = -500.0f;
     land[(size_t)32 * W + 64] = 10.0f;                       // UNA sola celda hundida
     const Haruka::World::Water::WaterFillResult one = Haruka::World::Water::waterFillEquirect(land.data(), W, H, 0.0f, R);
     const double texel128 = 2.0 * kPi * R / (double)W;
-    std::printf("    cuenca de UN texel a %.0f km/texel: %zu texeles de lago · fetch %.0f m\n",
-                texel128 / 1000.0, one.lakeCells, one.biggestFetchM);
+    std::printf("    cuenca de UN texel a %.0f km/texel: %zu texeles de lago\n",
+                texel128 / 1000.0, one.lakeCells);
 
     // ── LO QUE SE AFIRMA ────────────────────────────────────────────────────────────────────────
     //
@@ -208,7 +136,7 @@ void test_water_bake_resolution_limit() {
     CHECK(texel512 > 50000.0,
           "a 512 de resolucion el texel del bake pasa de 50 km: el campo horneado da MARES "
           "INTERIORES, no lagos — los lagos siguen siendo del parche dinamico");
-    CHECK(one.lakeCells > 0 && one.biggestFetchM > texel128 * 0.5,
+    CHECK(one.lakeCells == 1,
           "y el lago mas pequeno posible es del tamano de un texel, no menor");
     // CONTRAPRUEBA: subiendo la resolucion el limite baja proporcionalmente. Si no lo hiciera, el
     // problema no seria de resolucion y la salida propuesta (rejilla del quadtree) seria la equivocada.
@@ -289,10 +217,9 @@ void test_water_fill_window() {
     const double medio = 8000.0 / R;    // ventana de ±8 km alrededor del lago
     const Haruka::World::Water::WaterWindowResult win = Haruka::World::Water::waterFillWindow(256, 256, lonL, latL, medio, medio, R,
                                                  terreno, nivelGrueso, 0.0f);
-    std::printf("    VENTANA 256x256 (%.0f m/texel): %zu texeles de lago · %zu masas · hondo %.1f m\n"
-                "    fetch %.0f m · masas cortadas por el borde %zu\n",
-                win.texelM, win.lakeCells, win.bodies, win.deepestM,
-                win.lakeCells ? win.fetchM[(size_t)128*256+128] : 0.0f, win.clippedBodies);
+    std::printf("    VENTANA 256x256 (%.0f m/texel): %zu texeles de lago · %zu masas · hondo %.1f m"
+                " · masas cortadas por el borde %zu\n",
+                win.texelM, win.lakeCells, win.bodies, win.deepestM, win.clippedBodies);
     CHECK(win.lakeCells > 0, "la VENTANA si encuentra el lago que el global no ve");
     CHECK(win.texelM < texelG / 100.0,
           "y lo hace porque su texel es dos ordenes mas fino que el del bake global");
@@ -304,7 +231,7 @@ void test_water_fill_window() {
     CHECK(win.deepestM > 35.0f && win.deepestM < 41.0f,
           "y la profundidad maxima es la del cuenco (40 m), medida y no supuesta");
     CHECK(win.clippedBodies == 0,
-          "el lago cabe entero en la ventana → su fetch es exacto, no una cota inferior");
+          "el lago cabe entero en la ventana (ninguna masa cortada por el borde)");
 
     // ── (3) ⚠️ LA CONDICION DE CONTORNO SE CONSULTA DE VERDAD, y hay que probarlo: sin esto, un
     //     `waterFillWindow` que ignorara el borde entero daria EXACTAMENTE el mismo 500,00 m de
@@ -447,7 +374,7 @@ void test_water_window_policy() {
 }
 
 // THE SHORE BAND GOES ONLY UP (12-10, Andoni's capture of terraced blue slabs with walls on a slope).
-// `lakeWindowGpuRG` carries a lake's level into the dry texels around it so the terrain can cut the
+// `lakeWindowGpu` carries a lake's level into the dry texels around it so the terrain can cut the
 // shore per pixel. Carried into EVERY dry neighbour, the upper of two terraced lakes spilled its level
 // over the lower one's shore, and an outlet's downhill texels got a slab. A row, west to east:
 //     upper lake (410) | rim 410.5 | lower shore 404.6 | lower lake (404) | rising shore 406
@@ -456,18 +383,16 @@ void test_water_window_shore_rises() {
     namespace W = Haruka::World::Water;
     const int w = 5, h = 1;
     const std::vector<float> level = { 410.0f, W::WATER_FILL_DRY, W::WATER_FILL_DRY, 404.0f, W::WATER_FILL_DRY };
-    const std::vector<float> fetch = { 300.0f, 0.0f, 0.0f, 200.0f, 0.0f };
     const std::vector<float> ground = { 409.0f, 410.5f, 404.6f, 403.0f, 406.0f };
     std::vector<float> now, first;
-    W::lakeWindowGpuRG(level, fetch, w, h, 2, now, &ground);
-    W::lakeWindowGpuRG(level, fetch, w, h, 2, first, nullptr);
+    W::lakeWindowGpu(level, w, h, 2, now, &ground);
+    W::lakeWindowGpu(level, w, h, 2, first, nullptr);
     std::printf("    drawn level, west to east: %.1f %.1f %.1f %.1f %.1f  (into every neighbour: %.1f %.1f %.1f %.1f %.1f)\n",
-                now[0], now[2], now[4], now[6], now[8], first[0], first[2], first[4], first[6], first[8]);
-    CHECK(now[2] == 410.0f, "the rim (ground above the upper lake) takes the upper lake's level: its shore");
-    CHECK(now[4] == 404.0f, "the LOWER lake's shore keeps the lower level: the upper one does not spill over it");
-    CHECK(now[8] == 404.0f, "a shore that rises from the lower lake takes its level");
-    CHECK(now[5] < 0.0f && now[3] < 0.0f, "the band's texels are marked as shore (negative fetch: dry)");
-    CHECK(first[4] == 410.0f, "CONTROL: into every neighbour, the lower lake's shore got the UPPER level (the slab)");
+                now[0], now[1], now[2], now[3], now[4], first[0], first[1], first[2], first[3], first[4]);
+    CHECK(now[1] == 410.0f, "the rim (ground above the upper lake) takes the upper lake's level: its shore");
+    CHECK(now[2] == 404.0f, "the LOWER lake's shore keeps the lower level: the upper one does not spill over it");
+    CHECK(now[4] == 404.0f, "a shore that rises from the lower lake takes its level");
+    CHECK(first[2] == 410.0f, "CONTROL: into every neighbour, the lower lake's shore got the UPPER level (the slab)");
 }
 
 // A PUDDLE IS NOT A LAKE (12-10, Andoni: "desniveles notorios y el agua no se nivela"). On the real

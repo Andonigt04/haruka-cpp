@@ -1,4 +1,5 @@
 #include "Haruka/World/Props/GroundScatter.h"
+#include "Haruka/Settings/QualityBudget.h"   // la calidad como presupuesto de ms
 
 #include "Haruka/Core/Logger.h"
 #include "Haruka/Renderer/Shader.h"
@@ -222,6 +223,9 @@ float GroundScatter::thrPx() const {
 
 void GroundScatter::feedGpuMs(double ms, double now) {
     if (!m_ready) return;
+    // El presupuesto: el de su configuración por la calidad del follaje (`Settings::foliageBudgetScale`); el entorno manda.
+    static const bool s_budgetEnv = std::getenv("HARUKA_COVER_BUDGET_MS") != nullptr;
+    if (!s_budgetEnv) m_ctl.budgetMs = m_cfg.budgetMs * Settings::foliageBudgetScale();
     m_ctl.update(ms, now, m_over);
 }
 

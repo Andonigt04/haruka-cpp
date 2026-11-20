@@ -220,20 +220,14 @@ void FluidHost::update(float dt, const Tools::WorldPos& cameraPos) {
     // mayor que el margen dejaba una PELÍCULA de agua sobre todo el parche — y una película de un
     // centímetro es espuma de orilla saturada, o sea **la pantalla en blanco**. Con la lámina no hay
     // margen que ajustar porque no hay resta que descuadrar.
-    //
-    // Y DETRÁS DE LA LÁMINA, EL FETCH (segundo bloque de n² floats): el diámetro de la masa de agua
-    // conexa de cada celda. Sin él, el oleaje del parche salía con fetch "ilimitado" y un charco
-    // recibía el swell del océano (ver `ShallowWaterSim::fetchAt`). Va en el MISMO buffer que la
-    // lámina y se publica a la vez: separarlos dejaría un frame con la lámina nueva y el fetch viejo.
     if (publishInlandWater && m_sim && m_sim->valid()) {
         const int n = m_sim->size();
-        m_inlandSurface.assign((size_t)n * n * 2, 0.0f);       // 0 = sin lámina, no centinela
+        m_inlandSurface.assign((size_t)n * n, 0.0f);           // 0 = sin lámina, no centinela
         int wet = 0;
         for (int j = 0; j < n; ++j)
             for (int i = 0; i < n; ++i) {
                 const float d = m_sim->waterAt(i, j);
                 m_inlandSurface[(size_t)j * n + i] = d;
-                m_inlandSurface[(size_t)n * n + (size_t)j * n + i] = m_sim->fetchAt(i, j);
                 if (m_sim->hasWaterAt(i, j)) ++wet;
             }
         const float span = (float)(m_sim->cellSize() * (n - 1));

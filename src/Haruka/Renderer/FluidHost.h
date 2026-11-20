@@ -45,7 +45,7 @@ public:
     std::function<double(const glm::dvec3&)> bedRoughnessFn;
     /** @brief Publica la superficie del agua interior donde la dibuje el MAR. Lo pone el llamador
      *  con `TerrestrialPlanet::setInlandWater`; sin él, los ríos y lagos simulan pero no se ven.
-     *  El vector lleva 2·n² floats: [0, n²) lámina en metros, [n², 2n²) fetch en metros. */
+     *  El vector lleva n² floats: la lámina en metros. */
     std::function<void(const std::vector<float>&, int, const glm::vec3&, const glm::vec3&,
                        const glm::vec3&, const glm::vec3&, float)> publishInlandWater;
     /** @brief Elevación del mar de marea (m sobre el nivel del mar base) en una dirección radial. */

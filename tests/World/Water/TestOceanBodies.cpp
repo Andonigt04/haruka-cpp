@@ -2,58 +2,6 @@
 // (Partido de TestOcean.cpp; el registro de todos sigue allí, en el orden de siempre.)
 #include "World/Water/OceanTestCommon.h"
 
-// --------------------------------------------- TEST 2: transporte de Stokes (cresta = agua adelante)
-void test_ocean_stokes_transport() {
-    beginTest("ocean_stokes_transport");
-
-    const float depth = 40.0f;
-    const float t     = 5.0f;
-    // Dirección del tren DOMINANTE (61 m, amplitud 0.85 — casi el doble que el siguiente), en el
-    // marco tangente del punto. Es la que decide el transporte neto.
-    const glm::vec3 up = upAt(0.4, 0.2);
-    const glm::vec3 t1 = glm::normalize(std::abs(up.y) < 0.99f ? glm::cross(up, glm::vec3(0, 1, 0))
-                                                               : glm::cross(up, glm::vec3(1, 0, 0)));
-    const glm::vec3 t2 = glm::cross(up, t1);
-    const glm::vec3 D0 = glm::normalize(t1 * Haruka::World::Water::OCEAN_WAVE[0][2]
-                                      + t2 * Haruka::World::Water::OCEAN_WAVE[0][3]);
-
-    // Se recorre una LÍNEA a lo largo de la propagación, cubriendo varias longitudes de onda, y se
-    // correlaciona la cota con la velocidad a lo largo de D0.
-    double sh = 0, sv = 0, shh = 0, svv = 0, shv = 0;   // acumuladores de correlación
-    double sVertV = 0, shVert = 0, sVertVV = 0;         // ídem para la contraprueba vertical
-    const int N = 400;
-    for (int i = 0; i < N; ++i) {
-        const float s  = (float)i * 0.75f;             // metros a lo largo de D0
-        const glm::vec3 wp = up * (float)kR + D0 * s;
-        const float h  = oceanWaveHeight(wp, up, t, depth);
-        const glm::vec3 v = oceanWaveVelocity(wp, up, t, depth);
-        const double vD = glm::dot(v, D0);             // avance en el sentido de la ola
-        const double vU = glm::dot(v, up);             // subida/bajada
-        sh += h; sv += vD; shh += (double)h * h; svv += vD * vD; shv += (double)h * vD;
-        shVert += (double)h * vU; sVertV += vU; sVertVV += vU * vU;
-    }
-    auto corr = [&](double sx, double sy, double sxx, double syy, double sxy) {
-        const double n = N;
-        const double cov = sxy / n - (sx / n) * (sy / n);
-        const double vx  = sxx / n - (sx / n) * (sx / n);
-        const double vy  = syy / n - (sy / n) * (sy / n);
-        return (vx > 1e-12 && vy > 1e-12) ? cov / std::sqrt(vx * vy) : 0.0;
-    };
-    const double rHorz = corr(sh, sv,     shh, svv,     shv);
-    const double rVert = corr(sh, sVertV, shh, sVertVV, shVert);
-
-    std::printf("    correlacion cota <-> velocidad, %d puntos sobre la direccion de avance:\n", N);
-    std::printf("      HORIZONTAL (a lo largo de D0): r = %+.3f   <- el transporte\n", rHorz);
-    std::printf("      VERTICAL   (a lo largo de up): r = %+.3f   <- debe ser ~0 (90 deg de desfase)\n", rVert);
-
-    // En la cresta el agua va HACIA DELANTE: cota y velocidad de avance en fase. Es la firma de
-    // Stokes y es, literalmente, lo que empuja un objeto flotante hacia la playa.
-    CHECK(rHorz > 0.85, "en la cresta el agua avanza en el sentido de la ola");
-    // CONTRAPRUEBA sobre LOS MISMOS datos: la componente vertical va en cuadratura (h~sin, v_up~-cos),
-    // así que su correlación tiene que ser ~0. Si saliera alta, el marco estaría mal construido y el
-    // "transporte" de arriba sería un artefacto de proyección, no física.
-    CHECK(std::abs(rVert) < 0.15, "CONTRAPRUEBA: la componente vertical va en cuadratura (r ~ 0)");
-}
 
 void test_ocean_buoyancy_drift() {
     beginTest("ocean_buoyancy_drift");

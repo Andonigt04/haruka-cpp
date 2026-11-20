@@ -26,7 +26,16 @@
 #include <cstdlib>
 #include "Haruka/Core/Logger.h"
 
-extern "C" int haruka_rules_load_height_field(const char* path);
+// LO ÚNICO QUE EXPORTA EL MÓDULO (18-11): el resto va OCULTO (CMake: visibilidad hidden + `--exclude-libs,ALL`). ⚠️ Lleva
+// dentro HarukaPhysics y Jolt ESTÁTICOS, como el motor: exportándolo todo (5074 símbolos, 4777 de Jolt), en un proceso con
+// los dos (el host local carga el módulo) el enlazador dinámico resolvía las llamadas del módulo contra la copia del motor
+// —dos Jolt mezclados; ASan: "odr-violation: global 'sInstance' (Jolt/Core/Factory.cpp)"—.
+#if defined(__GNUC__) || defined(__clang__)
+#define HARUKA_RULES_API __attribute__((visibility("default")))
+#else
+#define HARUKA_RULES_API
+#endif
+extern "C" HARUKA_RULES_API int haruka_rules_load_height_field(const char* path);
 
 // ⚠️ EL CATALOGO DE PIEZAS, Y POR QUE NO LO MANDA EL CLIENTE.
 //
@@ -44,7 +53,7 @@ extern "C" int haruka_rules_load_height_field(const char* path);
 // {typeId, supports, needsFlat, half[3]}. Meter un parser de JSON aqui seria arrastrar una dependencia
 // a un .so que se carga dentro de un nodo de produccion, para leer un fichero que genera una
 // herramienta nuestra.
-extern "C" int haruka_rules_load_piece_catalog(const char* path);
+extern "C" HARUKA_RULES_API int haruka_rules_load_piece_catalog(const char* path);
 
 // El catalogo cargado de disco, si lo hay. Igual que el campo de altura: el host lo entrega UNA vez,
 // antes de crear zonas, y a partir de ahi solo se lee.
@@ -652,7 +661,7 @@ namespace
     };
 }
 
-extern "C" const DGS::GameModule* dgs_game_module_v1(void)
+extern "C" HARUKA_RULES_API const DGS::GameModule* dgs_game_module_v1(void)
 {
     static const bool once = [] { selfCheck(); return true; }();
     (void)once;
@@ -679,7 +688,7 @@ extern "C" const DGS::GameModule* dgs_game_module_v1(void)
 /// Entrega el campo YA EN MEMORIA. Es el camino del motor: `TerrestrialPlanet::m_heightCPU` es
 /// exactamente este dato, asi que no hay que decodificar nada ni tocar el disco.
 /// Devuelve 1 si queda instalado. `data == nullptr` lo DESINSTALA (vuelve al analitico).
-extern "C" int haruka_rules_set_height_field(int w, int h, const float* data, double baseRadiusM)
+extern "C" HARUKA_RULES_API int haruka_rules_set_height_field(int w, int h, const float* data, double baseRadiusM)
 {
     if (!data || w <= 0 || h <= 0 || !(baseRadiusM > 0.0)) {
         std::lock_guard<std::mutex> lk(g_fieldMx);
@@ -701,7 +710,7 @@ extern "C" int haruka_rules_set_height_field(int w, int h, const float* data, do
 
 /// Lo mismo, desde el fichero crudo que deja el bake (`<clave>_height.hfield`). Para un servidor
 /// headless que no comparte proceso con el motor.
-extern "C" int haruka_rules_load_piece_catalog(const char* path)
+extern "C" HARUKA_RULES_API int haruka_rules_load_piece_catalog(const char* path)
 {
     if (!path || !*path) return 0;
     std::FILE* f = std::fopen(path, "rb");
@@ -744,7 +753,7 @@ extern "C" int haruka_rules_load_piece_catalog(const char* path)
     return 1;
 }
 
-extern "C" int haruka_rules_load_height_field(const char* path)
+extern "C" HARUKA_RULES_API int haruka_rules_load_height_field(const char* path)
 {
     if (!path || !*path) return 0;
     auto f = std::make_shared<Haruka::Network::HeightField>();

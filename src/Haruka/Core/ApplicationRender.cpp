@@ -410,6 +410,14 @@ void Application::passCompute(RenderFrame& f) {
             glm::radians((double)_camera->zoom), vpAspect,
             (vpH > 0) ? (double)vpH : 1080.0,
             glm::dvec3(glm::normalize(_camera->getUp())));
+        // LA OCLUSIÓN (Hi-Z, Renderer/DepthPyramid.h): lo que tapaba la escena hace uno o dos frames, con su vista. Todos
+        // los recortes la leen por `m_frameView.sphereOccluded`. `HARUKA_OCCLUSION=0` la apaga (A/B).
+        {
+            static const bool s_occOff = [] { const char* e = std::getenv("HARUKA_OCCLUSION"); return e && e[0] == '0'; }();
+            RHI::Device* d = RHI::device();
+            if (!s_occOff && d && !m_depthPyramidInit) { m_depthPyramidInit = true; m_depthPyramid.init(d); }
+            m_frameView.occ = (!s_occOff && d) ? m_depthPyramid.latest(d->beginFrame()) : nullptr;
+        }
         _planetarySystem->prepareSimplePlanets(m_frameView);
 
         // LA CUBIERTA DENSA DE HIERBA: campo de suelo + siembra en la GPU. Aquí y no en el pase de
@@ -809,6 +817,23 @@ void Application::passClouds(RenderFrame& f) {
     // una nube porque un fondo no tiene dentro. Dibujándolo aquí, con la profundidad de la escena
     // a mano, la nube es un cuerpo que se recorre: si la cámara está dentro, el rayo arranca dentro
     // y la pérdida de visibilidad sale de la integración, sin ningún efecto de pantalla añadido.
+    // --- LA PIRÁMIDE DE OCLUSIÓN (Renderer/DepthPyramid.h): con TODA la geometría ya en la profundidad y fuera de pase.
+    // La leerán los recortes de un frame próximo (`m_frameView.occ`).
+    if (m_depthPyramidInit && _camera && f.renderW > 0 && f.renderH > 0) {
+        HARUKA_GPU_SCOPE("frame.occlusion.pyramid");
+        if (RHI::Device* d = RHI::device()) {
+            const glm::mat4 proj = _camera->getProjectionMatrix((float)f.renderW / (float)f.renderH);
+            const glm::mat4 vpRot = proj * glm::mat4(glm::mat3(_camera->getViewMatrix()));
+            m_depthPyramid.build(d->beginFrame(), f.sceneTargetPass, f.renderW, f.renderH, m_frameView, vpRot,
+                                 (double)_camera->getNearPlane());
+        }
+        static int s_occLogN = 0;
+        if (++s_occLogN % 300 == 0) {
+            const uint64_t t = World::g_occlusionTested.exchange(0), c = World::g_occlusionCulled.exchange(0);
+            HARUKA_LOGI("Oclusion", "ultimos 300 frames: %llu esferas mirando la oclusion, %llu tapadas (%.0f %%)",
+                        (unsigned long long)t, (unsigned long long)c, t ? 100.0 * (double)c / (double)t : 0.0);
+        }
+    }
     // --- NUBES VOLUMÉTRICAS: el modulo (Renderer/CloudPass.h) hornea, marcha y compone ---------
     {
         Haruka::Renderer::CloudPass::Frame cf;

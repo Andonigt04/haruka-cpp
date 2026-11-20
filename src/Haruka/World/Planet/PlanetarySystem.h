@@ -191,16 +191,11 @@ public:
      *  diferencia entre `sampleWaterLevel` y tu propia cota. */
     double sampleWaterDepth(const glm::dvec3& worldPos) const;
 
-    /** @brief EL ESTADO DEL MAR vigente: los cuatro trenes de olas + la cota de la lámina (marea).
-     *
-     *  ⚠️ Es la MISMA tabla que se subió a la GPU este frame (`TerrestrialPlanet::setOceanState`).
-     *  Quien necesite la ola en CPU debe leerla de aquí y no volver a derivarla del viento: dos
-     *  derivaciones son dos mares, y el motor ya pagó esa lección con el terreno. */
+    /** @brief EL ESTADO DEL MAR vigente: la cota de la lámina (con la marea). La MISMA que se subió a la GPU este
+     *  frame (`TerrestrialPlanet::setOceanState`) y la que toman las columnas. */
     const Water::OceanState& oceanState() const { return m_oceanState; }
     /// Lámina mínima (m) para que el agua dinámica cuente como agua: por debajo es suelo mojado.
     static constexpr float kDynamicWaterMinM = 0.05f;
-    /// El ANCLA del mar (mundo): las funciones de ola reciben posiciones RELATIVAS a ella.
-    const glm::dvec3& oceanAnchor() const { return m_sea.anchor; }
 
     /** @brief VELOCIDAD del agua en la superficie (m/s, marco del mundo). Cero si no hay agua.
      *
@@ -509,10 +504,6 @@ private:
     /// física — UNA derivación, dos consumidores.
     Water::OceanState m_oceanState = Water::oceanDefaultState();
     std::vector<TerrestrialPlanet::MassiveBody> m_skyTidal;   ///< ver `setSkyTidalBodies`
-    /// El mar sigue al viento (filtrado) y lleva el ancla de la fase. Ver `SeaFollower`.
-    Water::SeaFollower m_sea;
-    /// La mar de fondo que dice el clima (m, trenes largos): objetivo muestreado y valor filtrado.
-    float m_swellTarget = 0.0f, m_swellAmp = 0.0f, m_swellT = -1.0f, m_swellSampleT = -1.0e9f;
 
     // EL SUELO DEL JUEGO (ver sampleTerrainHeight)
     // ⚠️ AQUÍ VIVÍA `ReferenceSurface`: 12 KB de máquina —snapshot atómico, caché de 1 M entradas con

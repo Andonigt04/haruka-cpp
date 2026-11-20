@@ -11,7 +11,7 @@
 // ================================================================================================
 #include "Common/TestCommon.h"
 #include "Haruka/World/Planet/SkyEphemeris.h"
-#include "Haruka/World/Water/OceanWave.h"
+#include "Haruka/World/Water/SeaState.h"
 
 #include <algorithm>
 #include <cmath>

@@ -23,6 +23,10 @@ const int T = 32, CELLS = T * T, LX = (T - 1) * T, LIN = 2 * LX;
 layout(std140, binding = 0) uniform StepParams {
     ivec4 uCount;   // x = celdas de scratch · y = teselas despiertas · z = tuberías de borde · w = bit 0 advección, bit 1 aire
     dvec4 uStep;    // x = dt del subpaso · y = g · z = calado seco (kDryM) · w = abrigo de Jeffreys s·ρa/(ρw·g)
+    dvec4 uNhA;     // (de water_columns_nh.comp: uNh)
+    dvec4 uNhB;     // (de water_columns_nh.comp: uNh2)
+    dvec4 uAdv;     // x = kAdvShockFr²·g (el sensor de frentes de la advección, `WaterColumns::advShockFr`) · y = `ek` de la aceleración en la cara
+    dvec4 uRot;     // xyz = 2·Ω del marco (Coriolis, `WaterColumns::setFrameRotation`) · w = 1 si hay
 };
 layout(std140, binding = 1) uniform StepPass { ivec4 uPass; };   // x = pase
 
@@ -63,20 +67,39 @@ ivec2 linkCells(int l) {
     const int m = l - LX; return ivec2(m, m + T);
 }
 
-/// Media pendiente limitada (van Leer, por componente). ⚠️ Igual que `vanLeerHalf` en WaterColumns.cpp.
+/// Media pendiente limitada (van Leer TVD, por componente). ⚠️ Mismas operaciones, en el mismo orden, que `vanLeerHalf`
+/// en WaterColumns.cpp (allí sin saltos, con máscaras, para vectorizar; mismo resultado). Solo en los FRENTES (`advFace`).
 vec3 vanLeerHalf(vec3 a, vec3 b) {
     vec3 s = vec3(0.0);
     for (int k = 0; k < 3; ++k) {
         const float p = a[k] * b[k];
         if (p > 0.0) s[k] = (2.0 * p) / (a[k] + b[k]);
-        else if (p < 0.0 && abs(a[k]) <= 2.0 * abs(b[k]) && abs(b[k]) <= 2.0 * abs(a[k]))
-            s[k] = 0.5 * (a[k] + b[k]);   // un extremo SUAVE: la pendiente central
     }
     return 0.5 * s;
 }
 
-/// El caudal de una tubería (lo de `flux` en la CPU). `l` = la interior de la tesela (0..LIN−1) o −1 si es de borde.
-double flux(int a, int b, vec4 geo, vec3 n, double q, int l) {
+/// La cara reconstruida desde la celda de aguas arriba `up` (con la de detrás `bk` y la de aguas abajo `dn`), por
+/// componente: onda SUAVE → sin limitar, up + (a+b)/4 + (b−a)·ek; CORRIENTE o FRENTE (la velocidad `suUp` o un
+/// salto de `su*` con max(u², a², b²) > `thr2` = kAdvShockFr²·g·h) → van Leer TVD. ⚠️ Lo mismo, en el mismo orden y en float, que
+/// `advSlope`/`tileSlopes` en WaterColumns.cpp (allí por celda y eje; la parte impar de la cara de enfrente es la opuesta).
+vec3 advFace(vec3 up, vec3 bk, vec3 dn, vec3 suUp, vec3 suBk, vec3 suDn, float thr2, float ek) {
+    const vec3 a = up - bk, b = dn - up;
+    const vec3 au = suUp - suBk, bu = suDn - suUp;
+    const vec3 vl = vanLeerHalf(a, b);
+    precise vec3 C, E;   // `precise`: sin fundir (b−a)/12 + … en un FMA (la CPU va con -ffp-contract=off)
+    for (int k = 0; k < 3; ++k) {
+        const float a2 = au[k] * au[k], b2 = bu[k] * bu[k], c2 = suUp[k] * suUp[k];
+        const float m2 = a2 > b2 ? a2 : b2;
+        if ((m2 > c2 ? m2 : c2) > thr2) { C[k] = vl[k]; E[k] = 0.0; }
+        else { C[k] = (a[k] + b[k]) * 0.25; E[k] = (b[k] - a[k]) * ek; }
+    }
+    precise vec3 r = (up + C) + E;
+    return r;
+}
+
+/// El caudal de una tubería (lo de `flux` en la CPU). `l` = la interior de la tesela (0..LIN−1) o −1 si es de borde;
+/// `advTile`: ¿la tesela lleva advección? (las lentas, sin reconstrucción: como la CPU).
+double flux(int a, int b, vec4 geo, vec3 n, double q, int l, bool advTile) {
     const double dt = uStep.x, g = uStep.y, dry = uStep.z;
     const double w = double(geo.w);
     // La advección: el flujo de momento de la celda aguas arriba en esta cara, con media pendiente limitada hacia
@@ -84,11 +107,12 @@ double flux(int a, int b, vec4 geo, vec3 n, double q, int l) {
     if (advOn() && q != 0.0) {
         const bool fwd = q > 0.0;
         vec3 ma = vecOf(fwd ? a : b, V_ACC).xyz;
-        if (l >= 0) {
+        if (l >= 0 && advTile) {
             const int d = l < LX ? 1 : T, pos = l < LX ? l % (T - 1) : (l - LX) / T;
             const int up = fwd ? a : b, dn = fwd ? b : a, bk = fwd ? a - d : b + d;
             if ((fwd ? pos >= 1 : pos + 2 < T) && wet(bk) && wet(up) && wet(dn))
-                ma += vanLeerHalf(ma - vecOf(bk, V_ACC).xyz, vecOf(dn, V_ACC).xyz - ma);
+                ma = advFace(ma, vecOf(bk, V_ACC).xyz, vecOf(dn, V_ACC).xyz,
+                             vecOf(up, V_U).xyz, vecOf(bk, V_U).xyz, vecOf(dn, V_U).xyz, float(uAdv.x * cH[up]), float(uAdv.y));
         }
         q += dt * w * double(dot(ma, n));
     }
@@ -109,8 +133,9 @@ float cellScale(int c) { return wet(c) ? float(cStat[c].z / cH[c]) : 0.0; }
 
 /// La velocidad en la cara interior entre la celda t (ci, cj de su tesela) y t + d (d = ±1, ±T), con el agua
 /// saliendo de t (`outflow`) o entrando: la de aguas arriba + media pendiente limitada (van Leer, por componente).
-/// Primer orden si la de detrás cae fuera de la tesela o alguna está seca. ⚠️ Igual que `faceU` en
-/// `WaterColumns::advect` (mismo orden, en float).
+/// Primer orden si la de detrás cae fuera de la tesela o alguna está seca. ⚠️ El mismo valor que el CPU en
+/// `WaterColumns::advect`: allí la pendiente sale una vez por celda y eje (`tileSlopes`) y la cara de enfrente usa la
+/// opuesta (van Leer es simétrica e impar: exacto); aquí se calcula cara a cara. Mismo orden, en float.
 vec3 faceU(int t, int ci, int cj, int d, bool outflow) {
     const int di = d == 1 ? 1 : (d == -1 ? -1 : 0), dj = d == T ? 1 : (d == -T ? -1 : 0);
     const int up = outflow ? t : t + d, dn = outflow ? t + d : t;
@@ -119,7 +144,8 @@ vec3 faceU(int t, int ci, int cj, int d, bool outflow) {
     if (bi < 0 || bi >= T || bj < 0 || bj >= T) return uu;
     const int bk = t + (bj - cj) * T + (bi - ci);
     if (!wet(bk) || !wet(up) || !wet(dn)) return uu;
-    return uu + vanLeerHalf(uu - vecOf(bk, V_U).xyz, vecOf(dn, V_U).xyz - uu);
+    const vec3 ub = vecOf(bk, V_U).xyz, ud = vecOf(dn, V_U).xyz;
+    return advFace(uu, ub, ud, uu, ub, ud, float(uAdv.x * cH[up]), 1.0 / 12.0);
 }
 
 void main() {
@@ -137,10 +163,10 @@ void main() {
         const int k = t / LIN, l = t % LIN, s = aScr[k], base = s * CELLS;
         const ivec2 ab = linkCells(l) + base;
         const int g = s * LIN + l;   // la geometría va por HUECO de scratch (cambia solo si cambia su dueño)
-        lQ[t] = flux(ab.x, ab.y, lGeo[2 * g], lGeo[2 * g + 1].xyz, lQ[t], l);
+        lQ[t] = flux(ab.x, ab.y, lGeo[2 * g], lGeo[2 * g + 1].xyz, lQ[t], l, (sFlags[s].y & 1) != 0);
     } else if (pass == P_FLUX_B) {                 // caudal de las de borde
         if (t >= uCount.z) return;
-        bQ[t] = flux(bAB[t].x, bAB[t].y, bGeo[3 * t], bGeo[3 * t + 1].xyz, bQ[t], -1);
+        bQ[t] = flux(bAB[t].x, bAB[t].y, bGeo[3 * t], bGeo[3 * t + 1].xyz, bQ[t], -1, false);
     } else if (pass == P_SCALE_IN) {
         if (t >= uCount.y * LIN) return;
         const int k = t / LIN, l = t % LIN, base = aScr[k] * CELLS;
@@ -197,6 +223,15 @@ void main() {
                     m += -qo * faceU(t, ci, cj, fn[f] - t, qo > 0.0);
                 }
                 m *= float(cStat[t].z);
+                if (uRot.w != 0.0) {
+                    // CORIOLIS: −f·(k × h·u), f·k = (2Ω·K)·K/|K|², K = n_x × n_y. ⚠️ Igual, en float, que `advect` en la CPU.
+                    const int lxi = ci + 1 < T ? lb + cj * (T - 1) + ci : lb + cj * (T - 1) + ci - 1;
+                    const int lyi = cj + 1 < T ? lb + LX + cj * T + ci : lb + LX + (cj - 1) * T + ci;
+                    const vec3 nx = lGeo[2 * (lxi + gb) + 1].xyz, ny = lGeo[2 * (lyi + gb) + 1].xyz;
+                    const vec3 K = cross(nx, ny);
+                    const vec3 fk = K * (dot(vec3(uRot.xyz), K) / dot(K, K));
+                    m -= cross(fk, vecOf(t, V_U).xyz) * float(cH[t]);
+                }
             }
             for (int e = b0; e < b1; ++e) {
                 const int j = uCellB[e] >> 1;

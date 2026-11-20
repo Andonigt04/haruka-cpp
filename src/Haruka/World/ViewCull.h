@@ -20,17 +20,68 @@
  * (`sidePlanes` → `lib/view_cull.glsl`, `GroundScatter`/`ShellScatter`), vox (`Pyramid`, guardada por
  * `TerrestrialPlanet::prepare`) y objetos de escena (`sphereOutsideFrustum` + `sphereBelowHorizon` +
  * px, `ScenePass`; antes por anillos de distancia). Las luces (`FrameLights`) no recortan nada.
- * ⚠️ OCLUSIÓN: solo la del planeta liso (el horizonte). Lo que tapa una montaña NO se recorta: haría
- * falta una pirámide de profundidad (Hi-Z) del frame anterior, que consultarían todos desde aquí.
+ * OCLUSIÓN (15-11, Andoni "haz el culling"): el planeta liso (el horizonte) y, además, lo que TAPA LA ESCENA: la
+ * pirámide de distancias del frame dibujado (`OcclusionMap`, la hace `Renderer/DepthPyramid` en la GPU y la lee aquí con
+ * uno o dos frames de retraso). `sphereOccluded` la consulta con la vista con la que se capturó.
  *
  * Todo en double y sin GL: lo pueden usar los tests y el servidor igual.
  */
+#include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <limits>
+#include <vector>
 #include <glm/glm.hpp>
 
 #include "Haruka/World/Terrain/TerrainNode.h"
 
 namespace Haruka::World {
+
+struct ViewCull;
+
+/// Cuántas esferas se han consultado contra la oclusión y cuántas salieron tapadas (para el log; todos los hilos).
+inline std::atomic<uint64_t> g_occlusionTested{ 0 }, g_occlusionCulled{ 0 };
+
+/// LO QUE TAPA LA ESCENA, visto desde un frame ya dibujado: por casilla de la pantalla, la DISTANCIA PLANA (a lo largo
+/// de la vista, m) de lo MÁS LEJANO que se dibujó en ella. Algo que quede entero más lejos que eso en todas sus
+/// casillas está tapado. Cielo = +∞ (no tapa nada). Casillas en los ejes de `ViewCull`: x de −1 (izquierda) a +1
+/// (derecha) por `right`, y de −1 (abajo) a +1 (arriba) por `up`, fila 0 abajo. La llena `Renderer/DepthPyramid`.
+struct OcclusionMap {
+    int w = 0, h = 0;
+    std::vector<float> far;                  ///< w·h, fila a fila desde abajo
+    glm::dvec3 camPos{ 0.0 }, viewDir{ 0.0, 0.0, -1.0 }, right{ 1.0, 0.0, 0.0 }, up{ 0.0, 1.0, 0.0 };
+    double tanH = 1.0, tanV = 1.0;
+    bool valid() const { return w > 0 && h > 0 && far.size() == (size_t)w * h; }
+    /// Margen: lo tapado tiene que quedar un `kRelMargin` (y `kAbsMarginM`) más lejos que lo que tapa (el mapa es de
+    /// otro frame y de casillas gruesas: mejor dibujar de más que hacer un agujero).
+    static constexpr double kRelMargin = 0.02, kAbsMarginM = 1.0;
+    /// Casillas como mucho por lado del rectángulo de la esfera (más grande: no se mira, se dibuja).
+    static constexpr int kMaxSpan = 24;
+    /// ¿La esfera (centro en el mundo, radio) queda ENTERA detrás de lo dibujado? Conservador: si se sale del mapa,
+    /// toca la cámara o es muy grande en pantalla, NO.
+    bool sphereOccluded(const glm::dvec3& center, double radius) const {
+        if (!valid()) return false;
+        const glm::dvec3 rel = center - camPos;
+        const double f = glm::dot(rel, viewDir), x = glm::dot(rel, right), y = glm::dot(rel, up);
+        const double fn = f - radius;               // lo más cercano de la esfera, en distancia plana
+        if (!(fn > kAbsMarginM)) return false;
+        // La caja de la esfera, proyectada: x'/f' en las esquinas (x ± r, f ± r) acota toda la esfera.
+        const double fa = f - radius, fb = f + radius;
+        const double x0 = std::min((x - radius) / fa, (x - radius) / fb) / tanH, x1 = std::max((x + radius) / fa, (x + radius) / fb) / tanH;
+        const double y0 = std::min((y - radius) / fa, (y - radius) / fb) / tanV, y1 = std::max((y + radius) / fa, (y + radius) / fb) / tanV;
+        if (x0 < -1.0 || x1 > 1.0 || y0 < -1.0 || y1 > 1.0) return false;   // asoma por el borde del mapa
+        const int i0 = std::max(0, (int)std::floor((x0 * 0.5 + 0.5) * w)), i1 = std::min(w - 1, (int)std::floor((x1 * 0.5 + 0.5) * w));
+        const int j0 = std::max(0, (int)std::floor((y0 * 0.5 + 0.5) * h)), j1 = std::min(h - 1, (int)std::floor((y1 * 0.5 + 0.5) * h));
+        if (i1 - i0 >= kMaxSpan || j1 - j0 >= kMaxSpan) return false;
+        float m = 0.0f;
+        for (int j = j0; j <= j1; ++j) for (int i = i0; i <= i1; ++i) m = std::max(m, far[(size_t)j * w + i]);
+        if (!std::isfinite(m)) return false;
+        g_occlusionTested.fetch_add(1, std::memory_order_relaxed);
+        const bool hit = fn > (double)m * (1.0 + kRelMargin) + kAbsMarginM;
+        if (hit) g_occlusionCulled.fetch_add(1, std::memory_order_relaxed);
+        return hit;
+    }
+};
 
 struct ViewCull {
     glm::dvec3 camPos{ 0.0 };
@@ -45,6 +96,9 @@ struct ViewCull {
     double tanV = 0.4142, tanH = 0.7364;    ///< tangentes del medio campo vertical / horizontal
     double coneHalf  = 0.0;                 ///< semiángulo del cono que envuelve el frustum
     bool   cone      = true;                ///< false = sin recorte de frustum (solo horizonte)
+    const OcclusionMap* occ = nullptr;      ///< lo que tapa la escena (un frame dibujado antes); null = no se sabe
+    /// ¿La esfera queda tapada por lo dibujado (`OcclusionMap`)? Sin mapa, no.
+    bool sphereOccluded(const glm::dvec3& center, double radius) const { return occ && occ->sphereOccluded(center, radius); }
 
     static ViewCull make(const glm::dvec3& camPos, const glm::dvec3& viewDir, double fovYRad, double aspect,
                          double viewportH, const glm::dvec3& viewUp = glm::dvec3(0.0)) {

@@ -11,7 +11,9 @@ enum class TextureQuality : int { Low = 0, Medium = 1, High = 2, Ultra = 3 };
 enum class ShadowQuality  : int { Off = 0, Low = 1, Medium = 2, High = 3 };
 enum class AntialiasingMode : int { None = 0, FXAA = 1, TAA = 2 };
 // Drives simulated-water mesh density (river / shallow-water grid resolution).
-enum class WaterQuality   : int { Low = 0, Medium = 1, High = 2, Ultra = 3 };
+/// `Reference` (16-11, Andoni): NO es para jugar. Agua fina en todo lo visible (ver `Settings::waterIsReference`), a
+/// ~100-150 ms/frame: la base contra la que se miden las optimizaciones del agua.
+enum class WaterQuality   : int { Low = 0, Medium = 1, High = 2, Ultra = 3, Reference = 4 };
 // Resolución de texturas de terreno: Low=hd(2048) Medium=4k(4096) High=8k(8192) Ultra=16k(16384).
 // Carga la primera disponible desde la calidad seleccionada hacia abajo.
 enum class TerrainQuality : int { Low = 0, Medium = 1, High = 2, Ultra = 3 };
@@ -91,7 +93,10 @@ struct GraphicsSettings {
     TextureQuality  textureQuality  = TextureQuality::High;
     ShadowQuality   shadowQuality   = ShadowQuality::Medium;
     AntialiasingMode antialiasing   = AntialiasingMode::TAA;
-    WaterQuality    waterQuality    = WaterQuality::Medium;
+    /// La calidad del agua ESCALA su presupuesto de ms (`Settings/QualityBudget.h`): Alto = ×1,5 (columnas 6 ms, mar abierto 3,
+    /// franja 3D 7,5). De serie Alto desde el 15-11 (Andoni): con 4 ms la banda donde entra el mar se quedaba gruesa y el
+    /// oleaje no llegaba a la costa.
+    WaterQuality    waterQuality    = WaterQuality::High;
     // ⚠️ MEDIUM, NO LOW. Low = 2048, y los PNG del terreno son 4096: estaba tirando la MITAD de la
     // resolución de cada textura antes de subirla, que es la pixelación del suelo que se veía de
     // cerca. Medium = 4096 = el tamaño nativo del asset; por encima no hay nada que ganar (el
@@ -106,10 +111,9 @@ struct GraphicsSettings {
     /// se apoya en el mapa fino del nodo y no en la superficie que se dibuja con zancada, así que
     /// sobresale del terreno. Con ella apagada no se siembra, ni se prepara, ni se dibuja.
     bool            grass           = false;
-    /// El LÍQUIDO 3D (`World/Water/LiquidPatch`): un parche de agua simulada bajo la cámara, 3 ms de
-    /// GPU. APAGADO: será el ÚNICO agua cuando cubra mar, lagos y ríos; hasta entonces no se dibujan
-    /// dos (Andoni, 19-10: "no debería de haber dos renders").
-    bool            liquid          = false;
+    /// El LÍQUIDO 3D (`World/Water/LiquidPatch`): un parche de agua simulada bajo la cámara (es dueño de su sitio:
+    /// no hay dos renders). Las rompientes en tubo y su espuma; ~14-20 ms de GPU con la franja (su lazo de ms).
+    bool            liquid          = true;    ///< el líquido 3D bajo la cámara (rollos y espuma): de serie desde el 14-11 (Andoni)
     float           fov             = 90.0f;
     float           renderScale     = 1.0f;
     bool            vsync           = false;
@@ -184,7 +188,7 @@ inline void applyHighPreset(GraphicsSettings& g) {
     g.renderScale    = 1.0f;
     g.terrainQuality = TerrainQuality::Medium; // 4k (4096px); High=8k/Ultra=16k son paquetes opcionales
     g.foliageQuality = FoliageQuality::High;
-    g.waterQuality   = WaterQuality::Medium;
+    g.waterQuality   = WaterQuality::High;   // presupuesto ×1,5 (ver `waterQuality`)
     g.textureQuality = TextureQuality::High;
     g.antialiasing   = AntialiasingMode::FXAA;
     g.bloom          = true;
