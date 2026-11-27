@@ -310,6 +310,10 @@ void Application::cleanup() {
     m_props.shutdown();
     m_grass.shutdown();   // idem: su re-siembra también lee el planeta
 
+    // ⚠️ EL LÍQUIDO SUELTA EL AGUA DEL PLANETA ANTES DE QUE SE DESTRUYA (21-11, SIGSEGV al salir con HARUKA_WATER_LEVELS=1):
+    // `LiquidSea` guarda el planeta para devolverle la propiedad del agua (`setWaterOwner({})`) y su `shutdown` iba
+    // DESPUÉS de `_planetarySystem.reset()` → llamada sobre un planeta muerto. `disable` es idempotente; sus buffers siguen abajo.
+    m_liquidSea.disable();
 #ifdef HARUKA_MOD_PHYSICS
     _physicsEngine.reset();
 #endif
@@ -344,7 +348,7 @@ void Application::cleanup() {
     m_grass.shutdown();
     m_clouds.shutdown();  // idem las nubes (y espera al horneado del cielo si esta en vuelo)
 #ifdef HARUKA_MOD_FLUIDS
-    m_liquid.shutdown();  // el líquido 3D: sus buffers son del device, que se destruye abajo
+    m_liquidSea.shutdown();  // el líquido: sus buffers son del device, que se destruye abajo
 #endif
     m_wire.shutdown();
     m_sky.shutdown();

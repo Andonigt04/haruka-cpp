@@ -111,9 +111,9 @@ struct GraphicsSettings {
     /// se apoya en el mapa fino del nodo y no en la superficie que se dibuja con zancada, así que
     /// sobresale del terreno. Con ella apagada no se siembra, ni se prepara, ni se dibuja.
     bool            grass           = false;
-    /// El LÍQUIDO 3D (`World/Water/LiquidPatch`): un parche de agua simulada bajo la cámara (es dueño de su sitio:
-    /// no hay dos renders). Las rompientes en tubo y su espuma; ~14-20 ms de GPU con la franja (su lazo de ms).
-    bool            liquid          = true;    ///< el líquido 3D bajo la cámara (rollos y espuma): de serie desde el 14-11 (Andoni)
+    /// El LÍQUIDO (`World/Water/LiquidSea`): el mar bajo la cámara como niveles anidados de líquido (es dueño de su sitio: no hay
+    /// dos renders). Rollos, rompientes y espuma, dentro del presupuesto de ms de la calidad del agua. Apagado: solo el agua del planeta.
+    bool            liquid          = true;    ///< de serie (14-11 la franja; desde el 27-11, `LiquidSea`)
     float           fov             = 90.0f;
     float           renderScale     = 1.0f;
     bool            vsync           = false;

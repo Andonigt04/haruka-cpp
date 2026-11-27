@@ -57,9 +57,8 @@ set(PHYSICS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Octree.cpp")
 if(HARUKA_MOD_PHYSICS)
     list(APPEND PHYSICS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/PhysicsEngine.cpp")
 endif()
-# El AGUA EN COLUMNAS del planeta (el nivel grueso del líquido) también: la lleva el servidor. Usa la
-# esfera de cubo del terreno, que por eso vive aquí (y no en el motor ni en simbase: una sola copia).
-list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/WaterColumns\\.cpp$")
+# El MAR ABIERTO (HOS y su escalera) también: lo lleva el servidor. Usa la esfera de cubo del terreno, que por eso vive aquí
+# (y no en el motor ni en simbase: una sola copia). (El agua en columnas se quitó el 27-11.)
 list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/HosOcean\\.cpp$")
 list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/FineSea\\.cpp$")
 list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/SeaLadder\\.cpp$")
@@ -69,8 +68,7 @@ list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/SwellForcing\\.cpp$")
 list(FILTER ENGINE_SOURCES EXCLUDE REGEX "World/Terrain/CubeSphere\\.cpp$")
 list(APPEND PHYSICS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/World/Terrain/CubeSphere.cpp")
 if(HARUKA_MOD_FLUIDS)
-    list(APPEND PHYSICS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/WaterColumns.cpp"
-                                "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/HosOcean.cpp"
+    list(APPEND PHYSICS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/HosOcean.cpp"
                                 "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/FineSea.cpp"
                                 "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/SeaLadder.cpp"
                                 "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/SpectralWaves.cpp"
@@ -105,8 +103,6 @@ if(NOT HARUKA_MOD_SOFTBODY)
 endif()
 if(NOT HARUKA_MOD_FLUIDS)
     list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/.*\\.cpp$")
-    list(FILTER ENGINE_SOURCES EXCLUDE REGEX "renderer/shallow_water_renderer\\.cpp$")
-    list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Renderer/FluidRenderer\\.cpp$")
 endif()
 if(NOT HARUKA_MOD_AUDIO)
     list(FILTER ENGINE_SOURCES EXCLUDE REGEX "audio/.*\\.cpp$")

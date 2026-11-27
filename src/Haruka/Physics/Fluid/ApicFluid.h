@@ -18,6 +18,7 @@
 #include <vector>
 #include <algorithm>
 #include <memory>
+#include <functional>
 #include <glm/glm.hpp>
 #include "Haruka/Physics/Fluid/AirOnWater.h"
 
@@ -84,6 +85,10 @@ public:
         float wallStroke = 0.0f, wallT0 = 1.0f, wallTau = 0.3f;
         /// Cota del lecho por columna (nx·nz, índice k·nx + i), en m desde el fondo del parche.
         std::vector<float> bed;
+        /// El lecho MÁS BAJO dentro de cada columna (mismo índice; vacío = `bed`). LA ORILLA DENTRO DE LA CELDA (22-11): una columna seca por su
+        /// centro se dibuja y se nada a la cota del agua de al lado si su lecho más bajo queda por debajo (en celdas gruesas la arena bajo el
+        /// mar se veía seca tras un borde recto con pared). Va detrás de `bed` en el mismo buffer (`uBed[nx·nz + columna]`).
+        std::vector<float> bedMin;
         float fillLevel = 0.5f;           ///< se siembra líquido entre el lecho y esta cota
         /// Cota de llenado POR COLUMNA (nx·nz, k·nx + i); vacío = `fillLevel` en todas. Es el estado
         /// INICIAL del agua (un test lo usa para soltar una superficie no plana), no una fuerza.
@@ -134,12 +139,16 @@ public:
         bool resample = true;
         /// EL REMUESTREO QUE CONSERVA EL AGUA (19-11, punto 8): las partículas llevan su MASA (`x.w`); donde el muestreo se estira,
         /// una se PARTE en dos mitades (no se crea agua) y donde se apiña, una se JUNTA con otra (no se destruye). Ver
-        /// `ApicFluidMassConserved`. `APIC_RESAMPLE=c` lo enciende (A/B).
+        /// `ApicFluidMassConserved`. Con él el nivel lo lleva la VÁLVULA del borde en los dos sentidos (`LevelLoop::drive`); el de
+        /// antes solo sabe subirlo (`ApicFluidNested`: el fino se llenaba +2 cm). Lo piden los niveles anidados (`LiquidLevels`).
+        /// ⚠️ NO de serie (20-11, probado y vuelto atrás): con CELDAS ALTAS pierde masa en el suelo de la banda (`ApicFluidCoarseSwell`
+        /// −1,5 % de partículas en 120 s) y `ApicFluidTallCell` pasaba de 10/10 a 8/10 (nivel y energía 0,91). `APIC_RESAMPLE=c` (A/B).
         bool resampleConserve = false;
-        /// LA MASA ADAPTATIVA (20-11, con `resampleConserve`): en lo hondo y tranquilo (a más de 3 celdas de la superficie, sin
-        /// cizalla ni aireación) las partículas se juntan hasta 2 por celda (masa hasta 4); arriba y en la rompiente, masa 1.
-        /// Por física, no por distancia. A/B `APIC_ADAPTIVE=0|1`.
-        bool adaptiveMass = false;
+        /// LA REJILLA DE CELDAS ALTAS (20-11, paso 1 del agua fina en todas partes; Chentanez y Müller 2011): por columna, una
+        /// banda de `tallCellBand` celdas finas alrededor de la superficie (con partículas) y UNA celda alta del lecho a la banda
+        /// (sin partículas, velocidad lineal en vertical). 0 = la rejilla uniforme de siempre. Test `ApicFluidTallCell`: tiene
+        /// que verse IGUAL que la uniforme (Andoni: "igual o mejor que ahora"). (Aún sin efecto: en curso.)
+        int tallCellBand = 0;
         /// EL REMUESTREO SIN PERDER AGUA (19-11, `ApicFluidGameLevel`): con esto, `P_THIN` solo quita lo que `P_EMIT` añadió
         /// desde que se encendió. Quitar donde se apiña también quita agua COMPRIMIDA (masa perdida): la franja del juego se
         /// hundía 2,5-5 cm y el lazo del nivel se saturaba. Pero quitar sin tope es lo que borra el relieve congelado
@@ -150,7 +159,32 @@ public:
         /// NIVEL por segundo que se añaden (> 0: rellena las celdas de dentro por debajo de 7/8) o se dejan quitar de más (< 0). Con
         /// `thinBudget`. Lo pone `LevelLoop`, proporcional al error (un todo-o-nada oscilaba ±6 % de partículas).
         float massRate = 0.0f;
+        /// UN NIVEL ENTERO INTEGRADO (21-11, opción C): todas las columnas en la forma integrada desde el arranque, sin partículas ni presión
+        /// 3D y sin conversiones (el paso cuesta por columna). El criterio sigue marcando dónde hace falta 3D (`kPartFlags`): lo resuelve un
+        /// nivel hijo 3D (`LiquidLevels`). Sus caras 3D llevan el perfil de la columna (lo que leen los hijos, la siembra y el retorno).
+        bool integratedOnly = false;
+        /// LA COTA DEL DIBUJO por columna (`kPartDrawEta`/`kPartDrawMask`, en `P_ETA`): donde cruza 0,5 el campo que se pinta. La piden quienes
+        /// dibujan y nadan en él con niveles (`LiquidLevels`); sin pedirla, ni un ciclo más.
+        bool drawEta = false;
+        /// LA VELOCIDAD DE PARTIDA de cada partícula sembrada (en m/s, de su posición local); vacía = en reposo. Para los tests (una ola
+        /// progresiva en un tanque periódico).
+        std::function<glm::vec3(const glm::vec3&)> seedVelocity;
     };
+    /// Cada cuántos pasos mira el criterio del nivel integrado dónde no basta (`P_FORM`; lo lento: la cota media y la ola local).
+    static constexpr int kFormEvery = 4;
+    /// Vueltas rojo-negro de la presión no hidrostática de la forma integrada por paso (arranca de la del paso anterior).
+    static constexpr int kIntNhIters = 8;
+    /// Partes por columna de `surface()` (ver `apic_fluid.comp`: 0..11 lo de siempre, 12..25 la forma integrada).
+    static constexpr int kSurfParts = 29;
+    /// Índices de esas partes que leen otros (lo mismo que `S_*` en el shader).
+    static constexpr int kPartForm = 12, kPartQx = 13, kPartUx = 17, kPartUz = 18, kPartFlags = 19, kPartDrawEta = 24, kPartDrawMask = 25, kPartDepth = 26,
+                         kPartSoil = 27,   ///< (27-11) el agua que guarda el SUELO bajo la columna (m de lámina, `setWeatherMap`)
+                         kPartSnow = 28;   ///< (27-11) la NIEVE sobre la columna (m de agua equivalente): cuaja con la nevada, se funde con °C
+    /// Por debajo de tantas celdas de fondo el 3D no resuelve la vertical: la columna va integrada (lo mismo que `kMin3DCells` del shader).
+    /// 5 desde el 22-11 (Andoni, opción 1; antes 3): la corrección de la compresión mide la densidad en celdas cuyo núcleo no ve lecho ni
+    /// superficie (`kernelClear`: ~5 celdas de calado). Con menos no hay ninguna y las partículas se apiñaban sin corrección (un 3D de
+    /// 3,84 m en 13 m de fondo, −0,2 m de cota con su masa justa: `LiquidLevelsIntegratedGameLike`). Integrado no tiene ese problema.
+    static constexpr float kMin3DCells = 5.0f;
     /// Tope de la relajación de zona por PASO (rate·dt): medido estable 0,48, diverge 0,72; con margen.
     static constexpr float kZoneRelaxMaxPerStep = 0.3f;
     /// El campo de AIREACIÓN por nodo (fracción 0..1, ponderada por la presencia) vive en `field()` a partir de este
@@ -177,6 +211,13 @@ public:
     /// Lo que empuja el agua desde fuera, por frame (antes de `step`). `windAccel`: aceleración de
     /// la capa de superficie (m/s², x y z locales) = esfuerzo del viento / (ρ agua · dx).
     void setForcing(const glm::vec2& windAccel, const std::vector<Sphere>& spheres);
+    /// LAS OLAS QUE ENTRAN POR EL BORDE ABIERTO (21-11): de la lista `packed` (2 vec4 por ola: (kx, kz, ω, a), (fase, λ, -, -), ejes del
+    /// mar, amplitud de aguas hondas), las de λ en [lambdaMin, lambdaMax) se suman a lo que da la fuente (cota y velocidad, teoría lineal
+    /// con el calado de aquí). `t` = la hora del mar cuando el tiempo simulado de ÉSTE era 0 (s; la GPU le suma el suyo paso a paso, ver
+    /// `lib/sea_waves.glsl`); `toSea` = de las coordenadas de aquí al marco de la lista. Una vez por frame (Vulkan).
+    /// `lambdaMax ≤ lambdaMin` = ninguna.
+    static constexpr int kMaxSeaWaves = 96;
+    void setSeaWaves(const std::vector<glm::vec4>& packed, int count, float lambdaMin, float lambdaMax, float t, const glm::vec2& toSea, float gravity);
     /// EL VIENTO COMO PRESIÓN DEL AIRE sobre la superficie (lo que levanta olas): `windMS` en x y z
     /// locales; `sheltering` = s de Jeffreys (ver `AirOnWater::kShelter`); `phillips` = amplitud de las ráfagas en ρa·u*².
     void setWind(const glm::vec2& windMS, float sheltering = (float)AirOnWater::kShelter, float phillips = (float)AirOnWater::kPhillips);
@@ -188,15 +229,51 @@ public:
     /// La franja usa el perfil de Jacobsen (0 dentro, 1 en el borde); el agua que falta entra por el
     /// borde hasta la cota de la fuente y la que sale se retira (BORDE ABIERTO).
     struct Inflow { float width = 0.0f, angle = 0.0f, scale = 1.0f, yOffset = 0.0f; glm::vec2 offset{ 0.0f }; };
+    /// La fuente puede ser periódica (el azulejo de mar) o con paredes (20-11: el GRUESO que contiene a un fino, niveles anidados;
+    /// `offset` = el origen de este en el grueso, `scale` 1): su campo 3D tal cual en la franja.
     void setInflow(const ApicFluid* source, const Inflow& in);
     /// LA MISMA ENTRADA, pero desde un nivel PROMEDIADO EN LA VERTICAL (`WaterColumns`, el mar): una cota y una velocidad
     /// por columna de ESTE líquido. Nada de olas aquí: si la fuente trae una, entra; lo que haga después es de este solver.
     /// `width` = ancho de la franja (m). `width` ≤ 0 la quita.
-    void setInflowColumns(float width);
+    void setInflowColumns(float width, bool gpuFed = false);
+    /// LOS NIVELES ANIDADOS (20-11, paso 2): este líquido (el FINO) toma su entrada del GRUESO que lo contiene, en la GPU
+    /// (`fluid_nest_feed.comp`): la superficie, la horizontal MEDIA de la columna y la vertical bajo la superficie, a sus columnas de
+    /// entrada (A/B `APIC_NEST_UMEAN=0`: la horizontal bajo la superficie, la de antes del 20-11). `originInCoarse` = su origen en
+    /// coordenadas locales del grueso. Requiere `setInflowColumns(ancho, true)`. Se llama entre pasos (fuera de `step`).
+    void feedFrom(RHI::Context* ctx, const ApicFluid& coarse, const glm::vec3& originInCoarse);
     /// Cada frame, antes de `step` (nx·nz, índice k·nx + i). `eta`: cota de la superficie en m desde el fondo del parche
     /// (por debajo del lecho = seco). `vel`: (u, vertical EN LA SUPERFICIE, w).
     void updateInflowColumns(const std::vector<float>& eta, const std::vector<glm::vec3>& vel);
     RHI::BufferHandle faces() const { return m_faces; }
+
+    /// LA FUERZA DE MAREA (20-11, punto 12: las mareas salen del propio líquido, no de una cota escrita): una ACELERACIÓN de
+    /// cuerpo uniforme (m/s², ejes del parche) que se suma a la gravedad en cada paso. La da quien sabe dónde están la Luna y el
+    /// Sol (`World::Water::tideAccelAt`, el mismo potencial que `oceanTideAt`): en una cuenca, el agua se inclina hasta a/g.
+    void setBodyAccel(const glm::vec3& a);
+    /// (27-11) EL AGUA QUE ENTRA O SALE POR ARRIBA en las columnas INTEGRADAS: `rain` (m/s de lámina, en todas), `evap` (m/s, donde hay
+    /// agua) — las dos solo donde el lecho queda sobre `restLocal` (la cota de reposo, local: en tierra) — y hasta 4 fuentes `src` = (x, z
+    /// locales, radio, ritmo m/s; < 0 sumidero). Lo que hacía `ShallowWaterSim` (lluvia, manantial).
+    void setSources(float rain, float evap, float restLocal, const glm::vec4* src, int n);
+    /// (27-11) EL CLIMA POR SITIO sobre las columnas integradas de tierra: un mapa de `n`×`n` celdas (n ≤ `kWeatherMapSide`, 0 = sin mapa:
+    /// la lluvia uniforme de `setSources` y sin infiltración), de `cell` m, con su esquina en `originLocal` (x, z de este nivel). Cada celda
+    /// (fila z, columna x): x = LLUVIA (m/s de lámina) · y = NIEVE que cae (m/s de agua; la cuaja el clima, aquí no entra) · z = lo que el
+    /// SUELO puede tragar (m/s, conductividad; 0 helado o roca) · w = temperatura (°C). Bilineal entre centros. Con mapa, la lluvia
+    /// uniforme no cuenta.
+    static constexpr int kWeatherMapSide = 16;
+    void setWeatherMap(const glm::vec4* cells, int n, const glm::vec2& originLocal, float cell);
+    const glm::vec3& bodyAccel() const { return m_bodyAccel; }
+
+    /// LAS PARTÍCULAS DE AQUÍ SE RELAJAN HACIA LA VELOCIDAD DE `source` (20-11, `fluid_relax_to.comp`) dentro de `rect` (x0, x1, z0,
+    /// z1, coordenadas de aquí), con peso `weight` en el interior y bajando a 0 en `taperM` metros hacia el borde; solo donde
+    /// `source` tiene agua. `offsetXZ`: de aquí a la fuente (x_f = x + off.x); `yOffset`: y_f = y + esto. Dos usos: el RETORNO de
+    /// los niveles anidados (el grueso toma lo del fino en el solape) y la SIEMBRA de un parche nuevo desde el nivel de debajo
+    /// (peso 1). Entre pasos (fuera de `step`). Se puede llamar varias veces por frame (un UBO por llamada, `kRelaxRing`).
+    /// `seaWaves` (21-11, `lib/sea_waves.glsl`): +1 suma las olas del mar de AQUÍ (`setSeaWaves`: sembrar un nivel nuevo con su octava),
+    /// −1 quita las de la FUENTE (el retorno al padre, que no las resuelve), 0 nada.
+    /// (`keepLand`: en TIERRA no se toca nada — el retorno de un hijo, 27-11: el padre lleva su propia agua de lluvia, ver `fluid_relax_to`.)
+    void relaxTo(RHI::Context* ctx, const ApicFluid& source, const glm::vec2& offsetXZ, float yOffset, const glm::vec4& rect,
+                 float taperM, float weight, int seaWaves = 0, bool keepLand = false);
+    static constexpr int kRelaxRing = 32;
 
     /// ASIENTA el agua recién sembrada: `steps` pasos con amortiguación global fuerte, sin viento ni
     /// cuerpos, y el reloj vuelve a 0. Sin esto, el reparto con jitter de la siembra se reacomoda y ese
@@ -208,9 +285,13 @@ public:
     /// dispatches: quien llama reparte los pasos entre frames (`dispatchesPerStep`).
     void step(RHI::Context* ctx, int steps = 1);
     int  dispatchesPerStep() const {
+        if (m_cfg.integratedOnly) return 3 + 1 + 7 + 2 * kIntNhIters;
         const bool lazo = m_cfg.pressureTolPerS > 0.0f;
         const int mg = !m_mg ? 0 : 2 + (m_cfg.pressureMgPcg ? m_mg->dispatchesPcg(m_cfg.pressureMgCycles) : m_mg->dispatchesPer(m_cfg.pressureMgCycles));
-        return 19 + ((lazo || m_cfg.measureResidual) ? 1 : 0) + mg + 2 * (lazo ? m_cfg.pressureItersMax : m_cfg.pressureIters);
+        const int it = lazo ? m_cfg.pressureItersMax : m_cfg.pressureIters;
+        const int tmg = m_tallMg ? kTallMgCycles * (2 + m_tallMg->dispatchesPer(1)) : 0;
+        const int forms = 0;
+        return 19 + ((lazo || m_cfg.measureResidual) ? 1 : 0) + mg + 2 * it + (m_hasTall ? 2 * kTallPre * (kTallMgCycles + 1) + tmg + 2 * it + 2 : 0) + forms;
     }
     struct PressureResidual { float worst = 0, mean = 0, rhsWorst = 0; uint32_t cells = 0; int worstCell = -1; };   ///< ver `readPressureResidual`
     /// Las iteraciones de presión del próximo paso (las del lazo cerrado, o las fijas) y el último residuo que llegó.
@@ -225,14 +306,30 @@ public:
     /// Cota de la superficie por columna (nx·nz floats, índice k·nx + i, m desde el fondo del parche):
     /// lo que la física de cuerpos y los tests leen del agua.
     RHI::BufferHandle surface() const { return m_surface; }
-    bool readSurface(std::vector<float>& eta);
+    /// `parts` > 1 (tests): también lo que va detrás — presión del aire, suelo de la banda (celdas altas), superficie lenta.
+    bool readSurface(std::vector<float>& eta, int parts = 1);
+    /// EL NIVEL INTEGRADO: sus columnas y las que piden un nivel 3D más fino (`P_FORM`), leído SIN esperar a la GPU (unos frames de retraso).
+    struct FormCounts { int cols3D = 0, colsInt = 0, colsRefine = 0, conversions = 0; };
+    const FormCounts& formCounts() const { return m_forms; }
+    bool integratedOnly() const { return m_cfg.integratedOnly; }
+    /// Para tests: lo que tienen las columnas de entrada (`setInflowColumns`): cota (nx·nz) y velocidad (3 por columna).
+    bool readInflowColumns(std::vector<float>& eta, std::vector<float>& vel);
+    /// EL FONDO DE LA REJILLA SE MUEVE (20-11, "todo tiene que ser móvil"): la rejilla 3D sube `rows` filas (< 0 baja) sobre la
+    /// celda alta de debajo (lecho < 0). Las partículas, la superficie, la banda y la celda alta se rehacen; `baseY()` sube.
+    /// `inFrame`: el frame abierto de quien llama (se graba en él); nullptr = uno propio (fuera de un frame: tests).
+    bool shiftGrid(int rows, RHI::Context* inFrame = nullptr);
+    /// Cuánto ha subido la rejilla desde `init` (m): lo que el dibujo y las lecturas tienen que sumar a y local.
+    double baseY() const { return m_baseY; }
+    /// La REGLA del fondo móvil (por física): con la superficie media en y local, lo mantiene `needDepthM` por debajo (~λ/2 de la
+    /// ola dominante más la banda), con histéresis. Devuelve las filas desplazadas (0 = nada).
+    int followSurface(double meanSurfLocal, double needDepthM, int hysteresisRows = 4, RHI::Context* inFrame = nullptr);
     /// EL RESIDUO de la presión del último paso (con `Config::measureResidual`), en fracción de VOLUMEN por paso: lo que
     /// cada celda de agua gana o pierde porque las iteraciones no llegaron. `worst`/`mean` frente a `rhsWorst` (el de antes
     /// de iterar) dicen cuánto quitó la presión.
     bool readPressureResidual(PressureResidual& out);
     /// LA MASA, POR FUENTE (19-11): partículas acumuladas desde el arranque que mete el borde abierto, añade y quita el remuestreo, y
     /// salen por el borde; y el presupuesto del remuestreo (`Config::thinBudget`). Para los tests (espera a la GPU).
-    struct MassCounters { int64_t edgeIn = 0, resampleAdd = 0, resampleRemove = 0, edgeOut = 0, budget = 0; };
+    struct MassCounters { int64_t edgeIn = 0, resampleAdd = 0, resampleRemove = 0, edgeOut = 0, budget = 0; double tallCredit = 0.0, tallLost = 0.0, tallSeeded = 0.0; };   ///< `tallCredit`: masa guardada por las celdas altas (`uLive.y`)
     bool readMassCounters(MassCounters& out);
     /// Para TESTS: la pila de huecos libres (cima y entradas), para ver si casa con las partículas muertas.
     bool readFreeList(int& top, std::vector<int32_t>& entries);
@@ -248,6 +345,8 @@ public:
 
     int particleCount() const { return m_numParticles; }
     double simTime() const { return m_time; }
+    /// El próximo `step` reordena las partículas (`Config::sortEvery`): cuesta más (quien reparte el trabajo por frames lo prevé).
+    bool sortsNextStep() const { return m_sort && m_sinceSort + 1 >= m_cfg.sortEvery; }
     const Config& config() const { return m_cfg; }
     /// La corrección de la deriva de volumen (`Config::densityGain`) en caliente: la pone `LevelLoop`.
     void setDensityGain(float g) { if (g == m_cfg.densityGain) return; m_cfg.densityGain = g; if (m_dev && RHI::valid(m_params)) uploadParams(); }
@@ -307,14 +406,21 @@ public:
         /// ~25 s). Integral acotada (`massIntegMaxM` m·s). (Antes, el mismo PI quitando partículas dentro: el borde, solo de meter,
         /// reponía lo quitado — una bomba con corriente media que crecía la ola.)
         double valveTauS = 5.0, valveTiS = 20.0, massInteg = 0.0, massIntegMaxM = 0.05 * 20.0;
+        /// SIN INTEGRAR mientras el nivel se asienta (22-11, `LiquidLevelsSeaWaves` 3D): el padre recién sembrado nace +0,24 m alto, el
+        /// integral se cargaba a −0,7 m·s en esos segundos y luego METÍA agua 60 s con el hijo ya por encima (+10 cm a los 200 s, la ola
+        /// al 58 %). Mientras `freezeIntegral`, el integral se queda a 0 (manda la proporcional, que el asentamiento hace rápida).
+        bool freezeIntegral = false;
         float drive(ApicFluid& f, double levelErrM, double dt) {
             float g = update(levelErrM, dt);
             if (f.conservesMass()) {
                 static const double s_cg = std::getenv("APIC_COMP_GAIN") ? std::atof(std::getenv("APIC_COMP_GAIN")) : -1.0;
                 g = (float)(s_cg >= 0.0 ? s_cg : compressionGain);
-                static const double s_vt = std::getenv("APIC_VALVE_TAU") ? std::atof(std::getenv("APIC_VALVE_TAU")) : valveTauS;
-                massInteg = std::clamp(massInteg + errSmooth * dt, -massIntegMaxM, massIntegMaxM);
-                static const double s_vi = std::getenv("APIC_VALVE_TI") ? std::atof(std::getenv("APIC_VALVE_TI")) : valveTiS;
+                // (El `static` es SOLO el A/B por entorno: con el valor del miembro dentro, el primer lazo fijaba el de todos — 21-11.)
+                static const double s_vtEnv = std::getenv("APIC_VALVE_TAU") ? std::atof(std::getenv("APIC_VALVE_TAU")) : -1.0;
+                const double s_vt = s_vtEnv > 0.0 ? s_vtEnv : valveTauS;
+                massInteg = freezeIntegral ? 0.0 : std::clamp(massInteg + errSmooth * dt, -massIntegMaxM, massIntegMaxM);
+                static const double s_viEnv = std::getenv("APIC_VALVE_TI") ? std::atof(std::getenv("APIC_VALVE_TI")) : -1.0;
+                const double s_vi = s_viEnv > 0.0 ? s_viEnv : valveTiS;
                 massRate = (float)(-(errSmooth + massInteg / s_vi) / s_vt);
             }
             f.setDensityGain(g); f.setThinBudget(thinBudget); f.setMassRate(massRate);
@@ -329,6 +435,27 @@ private:
     Config m_cfg;
     int m_numParticles = 0;
     int m_perCellSeeded = 8;
+    std::vector<float> m_bandFloor;   ///< el suelo de la banda por columna (celdas altas, `Config::tallCellBand`; 0 = sin)
+    bool m_hasTall = false;           ///< alguna columna sigue por debajo de la rejilla (lecho < 0): la CELDA ALTA colapsada
+    static constexpr int kTallPre = 4;   ///< pasadas rojo-negro de la celda alta por vuelta (antes de la presión 3D; dos tandas)
+    /// Vueltas (rojo-negro + corrección barotrópica por multigrid 2D, `m_tallMg`) por paso; A/B `APIC_TALL_MG=<n>`. La corrección
+    /// vaciaba el agua con la sobrecorrección de serie del multigrid (1,8: DIVERGE con este operador casi singular, test
+    /// `GridMultigrid2D`); con 1,3 converge (×0,35 por ciclo) y `ApicFluidTallCell` pasa 9/9 con 1 ciclo (20-11).
+    static constexpr int kTallMgCycles = 1;
+    std::unique_ptr<Renderer::GpuGridMultigrid> m_tallMg;   ///< la corrección barotrópica de la celda alta (nx × 1 × nz)
+    void tallBarotropic(RHI::Context* ctx);
+    bool readFloats(RHI::BufferHandle src, size_t count, std::vector<float>& out);   ///< copia a la CPU (espera a la GPU)
+    RHI::PipelineHandle m_nestPipe{}; RHI::BufferHandle m_nestUbo{};   ///< `feedFrom` (niveles anidados)
+    RHI::BufferHandle m_seaWavesUbo{};   ///< `setSeaWaves` (vacío = ninguna)
+    RHI::PipelineHandle m_relaxPipe{}; RHI::BufferHandle m_relaxUbo[kRelaxRing]{}; int m_relaxNext = 0;   ///< `relaxTo`
+    glm::vec3 m_bodyAccel{ 0.0f };   ///< `setBodyAccel` (la marea)
+    float     m_rain = 0.0f, m_evap = 0.0f, m_restLocal = 1e9f;   ///< `setSources`
+    glm::vec4 m_src[4]{};
+    glm::vec4 m_wxGrid{0.0f};                              ///< `setWeatherMap`: x0, z0 locales, celda, lado (0 = sin mapa)
+    std::vector<glm::vec4> m_wx;                           ///< sus celdas
+    int       m_srcCount = 0;
+    int    m_shiftRows = 0;    ///< filas del desplazamiento en curso (`shiftGrid`, `P_SHIFT`); 0 el resto del tiempo
+    double m_baseY = 0.0;      ///< cuánto ha subido la rejilla en el mundo desde `init` (m): y_mundo = y_local + esto
     double m_time = 0.0;
     RHI::PipelineHandle m_pipe{};
     void bindAll(RHI::Context* ctx);
@@ -336,7 +463,8 @@ private:
 
     // Un UBO por pase + el segundo color del remuestreo (quitar), el de la presión y la segunda capa de la extrapolación.
     // Un UBO por pase (25) + los colores de más: presión 1, extrapolación 1, quitar/juntar 1, 2 y 3.
-    static constexpr int kPassUbos = 30;
+    // + la forma integrada (21-11): sus dos pases y los colores de más del paso integrado (2, 3, 4, 7, 8, 9, 10, 12).
+    static constexpr int kPassUbos = 51;
     RHI::BufferHandle m_params{}, m_passUbo[kPassUbos]{}, m_particles{}, m_accum{}, m_faces{},
                       m_count{} /* [cuentas | tipo] */, m_pressure{} /* [presión | lado derecho | φ] */,
                       m_bed{}, m_state{}, m_nodeAcc{}, m_field{}, m_solids{}, m_surface{}, m_free{}, m_sdfAcc{};
@@ -363,8 +491,21 @@ private:
     int m_iters = 40;
     PressureResidual m_lastResid;
     bool m_fieldFresh = false;   ///< el campo suave (`uNodeAcc`) está al día con las partículas (ver `step`)
+    /// Las cuentas y tipos por celda (los del P2G anterior) NO valen: al crear el líquido (aún no hubo P2G: cuentas a 0, tipos sin marcar)
+    /// y tras desplazar la rejilla (son de las filas de antes). Ese paso ni emite ni remuestrea (22-11: en el primer paso el borde veía sus
+    /// celdas vacías y las rellenaba todas — también las sembradas y las de bajo el lecho —: el hijo de `LiquidLevelsIntegratedGameLike`
+    /// nacía con +7 544 partículas de más).
+    bool m_countsStale = true;
     void pollResidual(RHI::Context* ctx);
     void queueResidual(RHI::Context* ctx, int iters);
+    // EL NIVEL INTEGRADO: los contadores (`uForm`) a la CPU, en anillo, sin esperar.
+    ResidSlot m_formRb[kResidRing];
+    int m_formRbNext = 0;
+    FormCounts m_forms;
+    int m_sinceForm = 0;
+    void pollForms(RHI::Context* ctx);
+    void queueForms(RHI::Context* ctx);
+    void integratedStep(RHI::Context* ctx);
 };
 
 } // namespace Haruka::Physics::Fluid

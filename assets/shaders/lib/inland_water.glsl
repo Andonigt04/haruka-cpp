@@ -12,23 +12,12 @@
  *     profundidad = nivel del agua − cota del suelo
  *
  * Para el mar el nivel es 0 (el campo de alturas ya viene desplazado para que el nivel del mar sea
- * la cota 0). Para un lago o un río, el nivel lo publica la simulación de aguas someras en el SSBO
- * de aquí. El resto —olas con bajío, rompiente, espuma, absorción, y dónde acaba el agua— sale igual
- * para los tres orígenes, porque es el mismo código leyendo el mismo campo.
- *
- * El parche de la sim es local (420 m alrededor del jugador): fuera de él no hay agua interior y el
- * campo devuelve su centinela, así que el mar se queda con su 0 y no cambia nada.
+ * la cota 0). Para un lago, el del lago horneado (`WaterFill`, global y ventana fina). Lo DINÁMICO
+ * (lluvia, ríos, charcos) lo lleva el líquido `LiquidSea` en su zona (27-11: el parche de aguas
+ * someras de 420 m, `ShallowWaterSim`, se quitó).
  */
 #ifndef HARUKA_INLAND_WATER_GLSL
 #define HARUKA_INLAND_WATER_GLSL
-
-layout(std140, binding = 24) uniform InlandParams {
-    vec4 uInlandAnchor;   // xyz = ancla del parche relativa al OJO
-    vec4 uInlandTanU;     // xyz = eje +X del parche (unitario, en el plano tangente)
-    vec4 uInlandTanV;     // xyz = eje +Z del parche
-    vec4 uInlandMisc;     // x = lado del parche (m) · y = celdas por lado · z libre · w = 1 si hay campo
-};
-layout(std430, binding = 25) readonly buffer InlandWater { float uInlandSurface[]; };
 
 /// ── LOS LAGOS DEL MUNDO, HORNEADOS CON EL PLANETA (2026-09-01) ─────────────────────────────────
 ///
@@ -50,54 +39,6 @@ const float HARUKA_LAKE_DRY = -1.0e30;
 
 /// Centinela de "sin agua interior aquí". Gemelo de `TerrestrialPlanet::kNoInlandWater`.
 const float HARUKA_NO_INLAND = -1e9;
-
-/**
- * @brief LÁMINA de agua interior en un punto (m), 0 si aquí no hay o si cae fuera del parche.
- * @param posRelEye  posición del punto RELATIVA AL OJO (el mismo marco que el ancla).
- *
- * ⚠️ DEVUELVE PROFUNDIDAD, NO COTA, y ese cambio es el que quita la película blanca. Devolvía la
- * cota absoluta que publicaba la sim, y esa cota lleva DENTRO la idea que la sim tiene del suelo
- * (`sampleTerrainHeight`, corte fino). El shader le restaba LA SUYA (el relieve al corte del vano),
- * así que la diferencia entre los dos cortes se convertía en profundidad dibujada: agua de un
- * centímetro sobre todo el parche, que es espuma de orilla saturada — pantalla blanca.
- *
- * Con la lámina, quien la compone es `harukaWaterLevelAt` como `suelo_DEL_SHADER + lámina`: los dos
- * suelos se cancelan y en seco la profundidad es 0 exacta.
- *
- * Bilineal a mano, como el resto de campos del terreno: el filtrado del hardware usa pesos de 8 bits
- * en varias GPU y aquí eso se vería como escalones en la lámina de un lago quieto.
- */
-float harukaInlandWaterDepthAt(vec3 posRelEye) {
-    if (uInlandMisc.w < 0.5) return 0.0;
-    int   n    = int(uInlandMisc.y);
-    float span = uInlandMisc.x;
-    if (n <= 1 || span <= 0.0) return 0.0;
-
-    // Del mundo al parche: proyección sobre sus dos ejes tangentes, en metros desde el ancla.
-    vec3  rel = posRelEye - uInlandAnchor.xyz;
-    float u   = dot(rel, uInlandTanU.xyz);
-    float v   = dot(rel, uInlandTanV.xyz);
-    // Celdas: el parche va de -span/2 a +span/2 y su celda mide span/(n-1).
-    float fx = (u + span * 0.5) / span * float(n - 1);
-    float fy = (v + span * 0.5) / span * float(n - 1);
-    if (fx < 0.0 || fy < 0.0 || fx > float(n - 1) || fy > float(n - 1)) return 0.0;
-
-    int   x0 = int(floor(fx)), y0 = int(floor(fy));
-    int   x1 = min(x0 + 1, n - 1), y1 = min(y0 + 1, n - 1);
-    float tx = fx - float(x0), ty = fy - float(y0);
-    float s00 = uInlandSurface[y0 * n + x0], s10 = uInlandSurface[y0 * n + x1];
-    float s01 = uInlandSurface[y1 * n + x0], s11 = uInlandSurface[y1 * n + x1];
-    // ⚠️ AQUÍ HABÍA UN RECHAZO POR ESQUINA SECA, Y ERA EL BORDE EN ESCALERA. Decía: si CUALQUIERA de
-    // las cuatro esquinas traía el centinela, no se interpolaba —mezclar una cota real con -1e9
-    // hundiría la lámina— y se devolvía "sin agua". El agua se cortaba en la REJILLA: escalones de
-    // 4,4 m, y un agujero por cada celda con menos de 2 cm ("partes faltantes").
-    //
-    // Ya no existe el centinela: el campo son METROS DE LÁMINA y las celdas secas traen 0, que
-    // interpola solo. Fuera del parche manda el recorte de `fx/fy` de arriba.
-    float a = s00 + (s10 - s00) * tx;
-    float b = s01 + (s11 - s01) * tx;
-    return max(a + (b - a) * ty, 0.0);   // la lámina no es negativa
-}
 
 /**
  * @brief Cota de la lámina del LAGO HORNEADO en esa dirección, o el centinela si aquí no hay.
@@ -165,13 +106,8 @@ float harukaWindowLakeAt(vec3 dir) {
  * cuatro, con centinelas por debajo de todo, hace exactamente eso sin ramas.
  */
 float harukaWaterLevelAt(vec3 posRelEye, vec3 dir, float seaLevelM, float groundH) {
-    // El parche llega en METROS DE LÁMINA y se apoya en EL SUELO DE QUIEN PREGUNTA (ver
-    // `harukaInlandWaterDepthAt`): así los dos suelos se cancelan y en seco la lámina es 0, o sea
-    // que el parche no puede inventar agua ni aunque su idea del terreno no sea la de aquí.
-    const float patchD = harukaInlandWaterDepthAt(posRelEye);
-    const float patchLv = (patchD > 0.0) ? (groundH + patchD) : HARUKA_NO_INLAND;
-    return max(max(seaLevelM, patchLv),
-               max(harukaBakedLakeAt(dir), harukaWindowLakeAt(dir)));
+    // (27-11: el parche de agua dinámica — `ShallowWaterSim` — se quitó: lo dinámico es el líquido `LiquidSea`, que manda en su zona.)
+    return max(seaLevelM, max(harukaBakedLakeAt(dir), harukaWindowLakeAt(dir)));
 }
 
 #endif // HARUKA_INLAND_WATER_GLSL

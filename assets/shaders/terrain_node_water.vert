@@ -39,7 +39,6 @@
 #include "lib/terrain_detail.glsl"   // harukaSampleHeightField / harukaEquirectUV
 #include "lib/ocean_params.glsl"     // harukaSeaLevelM
 #include "lib/inland_water.glsl"     // harukaWaterLevelAt (mar + lago horneado + parche)
-#include "lib/node_surface_view.glsl" // harukaNodeViewAt: la cota del agua de columnas por nodo
 #include "lib/vox_cut.glsl"           // harukaVoxCutLookup
 #include "lib/surface_bowls.glsl"     // harukaSurfaceBowls: los cráteres hunden también el FONDO
 #include "lib/open_sea.glsl"          // harukaOpenSeaAt: el mar de viento de agua honda (HOS, bandas)
@@ -76,8 +75,8 @@ layout(location = 3) out float vFoam;     // la AIREACIÓN de las columnas aquí
 layout(location = 4) flat out int vWStride;   // vista 4 (HARUKA_TERRAIN_V5_DEBUG): color por zancada, tambien el agua
 layout(location = 5) flat out int vWLevel;
 layout(location = 11) out vec3  vSeaG;
-layout(location = 12) out float vColCell;   // la celda de las columnas del nodo (m)   // pendiente del mar abierto en el vértice (el fragmento la cambia por la suya)
-layout(location = 10) flat out float vFromState;   // 1 = la superficie es la del estado (columnas): sin olas escritas
+layout(location = 12) out float vLake;      // 1 = agua de LAGO (sobre el mar): la dibuja este pase también donde manda el líquido
+layout(location = 10) flat out float vFromState;   // 1 = lleva el mar abierto (el píxel le suma lo que la malla no)
 
 const float HARUKA_SKIRT_FLAG = 4096.0;   // = TerrainNodeRenderer::kSkirtFlag
 
@@ -264,31 +263,20 @@ void main() {
     }
 
     // ── Y AHORA SI, LA COTA DEL AGUA, en UNA respuesta ─────────────────────────────────────────
-    // Con vista de COLUMNAS (`I.misc.w` = su hueco en el atlas) es ella: el agua simulada del planeta,
-    // la misma que nada la física. Sin vista (aún no hecha, o el agua de columnas apagada), lo de
-    // antes: mar, lago horneado, ventana o parche.
-    const int   colSlot = int(I.misc.w);
-    // EL AGUA DESDE SU ESTADO (Andoni, 2026-10-19/23: un solo render y una sola física; las olas salen
-    // de la física, no se escriben). Con vista de columnas la superficie ES la de las columnas: ni
-    // trepada (`harukaSwash`) ni Gerstner encima. Lo que las columnas resuelven (olas de ≥ 2 celdas,
-    // resaltos, mareas, lo que entra al cavar) es lo que se ve; el mar de viento lo pondrá HOS. Sin
-    // vista, lo de antes.
-    const bool  fromState = colSlot >= 0;
-    const float level = fromState ? harukaNodeViewAt(colSlot, vec2(t) / float(cells))
-                                  : harukaWaterLevelAt(posRelEye, dir, harukaSeaLevelM(), groundH);
-
+    // LA COTA: el mar a la marea, el lago horneado, la ventana o el parche (`harukaWaterLevelAt`). (Las columnas del planeta, con su
+    // vista por nodo, se quitaron el 27-11: el mar bajo la cámara es el líquido `LiquidSea`, que manda en su zona; fuera, esto.)
+    const float level = harukaWaterLevelAt(posRelEye, dir, harukaSeaLevelM(), groundH);
     const float depthRest0 = level - groundH;
-    // EL MAR ABIERTO (HOS, `World/Water/OpenSea`): el mismo agua, la parte que las columnas de AQUÍ no llevan
-    // (`harukaOpenSeaColOwn`: solo la que reciben, por fondo y celda), encima de ellas. Celda y fondo del PUNTO, no
-    // del nodo: con la celda del nodo (`I.misc.z`) dos nodos vecinos desplazaban distinto su borde común → zigzag
-    // y grietas (Andoni 14-11). Lo mismo que suma la colisión (`OpenSea::elevationAt`).
+    // EL MAR ABIERTO (HOS, `World/Water/OpenSea`) ENTERO encima (celda 0 = todo suyo, `harukaOpenSeaColOwn`), solo sobre el mar (en un
+    // lago la cota es la suya, quieta). Fondo del PUNTO, no del nodo (con el del nodo, grietas entre vecinos). Lo mismo que suma la
+    // colisión (`OpenSea::elevationAt`).
     float seaEta = 0.0;
     vec3  seaG   = vec3(0.0);
-    const float colCellHere = fromState ? harukaNodeViewCellAt(colSlot, vec2(t) / float(cells)) : 0.0;
-    if (fromState && depthRest0 > 0.0 && harukaOpenSeaOn()) {
+    const bool seaHere = depthRest0 > 0.0 && harukaOpenSeaOn() && harukaWindowLakeAt(dir) <= HARUKA_NO_INLAND;
+    if (seaHere) {
         precise dvec3 pLs = dirD * (double(R) + double(level)) + dvec3(uCenter.xyz);
         const vec3 wpSea = vec3(pLs) + uCenterLo.xyz - uSeaAnchor.xyz;
-        seaEta = harukaOpenSeaAt(wpSea, dir, colCellHere, depthRest0, 1e6, seaG);   // la malla no lleva lo de la escalera: el píxel sí
+        seaEta = harukaOpenSeaAt(wpSea, dir, 0.0, depthRest0, 1e6, seaG);   // la malla no lleva lo de la escalera: el píxel sí
     }
     const float levelSw   = level + seaEta;   // (la trepada escrita se fue con el Gerstner, 14-11)
     const float depthRest = levelSw - groundH;
@@ -332,32 +320,12 @@ void main() {
 
     vec3  n  = dir;
     vec3  disp = vec3(0.0);
-    if (fromState && depthRest > 0.0) {
-        // LA NORMAL DE LA PROPIA SUPERFICIE: diferencias centradas a una celda de columna en cada eje
-        // del nodo. Las tangentes, con el punto EXACTO del cubo (double) más lo que sube el agua; una
-        // vecina seca toma la cota de aquí (la orilla no inventa pendiente hacia −∞).
-        const int    cc = max(cells / HARUKA_VIEW_CELLS, 1);   // téxeles del nodo por celda de columna
-        precise double cl = 2.0LF * double(cc) / den;
-        const vec2  fC = vec2(t) / float(cells), dF = vec2(float(cc) / float(cells), 0.0);
-        float hxp = harukaNodeViewAt(colSlot, fC + dF.xy), hxm = harukaNodeViewAt(colSlot, fC - dF.xy);
-        float hyp = harukaNodeViewAt(colSlot, fC + dF.yx), hym = harukaNodeViewAt(colSlot, fC - dF.yx);
-        if (hxp < HARUKA_VIEW_NONE * 0.5) hxp = level;
-        if (hxm < HARUKA_VIEW_NONE * 0.5) hxm = level;
-        if (hyp < HARUKA_VIEW_NONE * 0.5) hyp = level;
-        if (hym < HARUKA_VIEW_NONE * 0.5) hym = level;
-        const vec3 tx = vec3((harukaCubeFaceToDir(I.node.x, lx + cl, ly) - harukaCubeFaceToDir(I.node.x, lx - cl, ly)) * double(R))
-                      + dir * (hxp - hxm);
-        const vec3 ty = vec3((harukaCubeFaceToDir(I.node.x, lx, ly + cl) - harukaCubeFaceToDir(I.node.x, lx, ly - cl)) * double(R))
-                      + dir * (hyp - hym);
-        const vec3 nn = cross(tx, ty);
-        n = (dot(nn, nn) > 1e-12) ? normalize(nn) * sign(dot(nn, dir)) : dir;
-        n = normalize(n - seaG);   // + la pendiente del mar abierto (0 sin él)
-    }   // sin vista (agua quieta: lago, parche): plana, sin olas escritas
+    if (depthRest > 0.0) n = normalize(dir - seaG);   // la pendiente del mar abierto (0 en un lago)
     vNormal = n;
-    vFromState = fromState ? 1.0 : 0.0;
+    vFromState = seaHere ? 1.0 : 0.0;
     vSeaG = seaG;
-    vColCell = colCellHere;
-    vFoam    = fromState ? harukaNodeViewAerationAt(colSlot, vec2(t) / float(cells)) : 0.0;
+    vLake = level > harukaSeaLevelM() + 0.25 ? 1.0 : 0.0;
+    vFoam    = 0.0;   // (la espuma de las columnas se fue con ellas; la del líquido la pinta `water_surface.frag`)
     vWStride = I.slot.z;
     vWLevel  = I.node.y;
 

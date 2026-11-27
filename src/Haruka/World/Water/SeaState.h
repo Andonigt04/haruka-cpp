@@ -3,8 +3,8 @@
  * @brief Lo que queda del mar escrito (14-11): el interruptor, el reloj del mar, la MAREA y la cota de la lámina.
  *
  * Las olas escritas (Gerstner, su trepada, su rizo y su espuma: `OceanWave.h` y `ocean_wave.glsl`) se borraron el
- * 2026-11-14 (Andoni: "una sola agua, las olas emergen"). Las olas son de la física: las columnas
- * (`Physics/Fluid/WaterColumns`) y el mar abierto (`World/Water/OpenSea`). Sin ellas el agua queda QUIETA a su cota.
+ * 2026-11-14 (Andoni: "una sola agua, las olas emergen"). Las olas son de la física: el líquido bajo la cámara
+ * (`World/Water/LiquidSea`) y el mar abierto (`World/Water/OpenSea`). Sin ellos el agua queda QUIETA a su cota.
  */
 #pragma once
 
@@ -82,6 +82,25 @@ inline double oceanTideAt(const glm::dvec3& dir, double planetRadius,
         h += bodyGM[i] * (3.0 * c * c - 1.0) / (2.0 * D * D * D);
     }
     return h * scale;
+}
+
+/**
+ * @brief LA FUERZA DE MAREA en un punto (20-11, punto 12 del agua fina en todas partes: las mareas salen del propio líquido).
+ *
+ * La aceleración HORIZONTAL que, en equilibrio, inclina el agua hasta la cota de `oceanTideAt` — el MISMO potencial: a = g·∇h sobre
+ * la esfera (el agua sube hacia donde empuja). Así la marea que hace el líquido (`ApicFluid::setBodyAccel`) y la que dibuja y nada el
+ * resto del juego son UNA. Marco del mundo (m/s²); `dir` unitario desde el centro del planeta.
+ */
+inline glm::dvec3 tideAccelAt(const glm::dvec3& dir, double planetRadius, const glm::dvec3* bodyPos, const double* bodyGM, int bodyCount,
+                              double gravity) {
+    if (planetRadius <= 0.0 || bodyCount <= 0) return glm::dvec3(0.0);
+    const glm::dvec3 ref = std::abs(dir.y) < 0.9 ? glm::dvec3(0, 1, 0) : glm::dvec3(1, 0, 0);
+    const glm::dvec3 t1 = glm::normalize(glm::cross(ref, dir)), t2 = glm::cross(dir, t1);
+    const double d = 1e-4;   // rad (≈ 600 m en la Tierra): la marea varía en miles de km
+    auto h = [&](const glm::dvec3& q) { return oceanTideAt(glm::normalize(q), planetRadius, bodyPos, bodyGM, bodyCount); };
+    const double g1 = (h(dir + t1 * d) - h(dir - t1 * d)) / (2.0 * d * planetRadius);
+    const double g2 = (h(dir + t2 * d) - h(dir - t2 * d)) / (2.0 * d * planetRadius);
+    return gravity * (g1 * t1 + g2 * t2);
 }
 
 } // namespace Haruka::World::Water

@@ -1,0 +1,217 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+/*
+ * fluid_relax_to.comp — LAS PARTÍCULAS DE UN LÍQUIDO SE RELAJAN HACIA LA VELOCIDAD DE OTRO en un rectángulo (20-11, paso 2 del
+ * agua fina en todas partes). GENÉRICO: dos líquidos de partículas con rejilla escalonada (`ApicFluid`), el de aquí (el que se
+ * toca) y la FUENTE (de la que se lee). Dos usos, la misma cuenta:
+ *   · EL RETORNO (fino → grueso): en el solape, el grueso toma lo que hace el fino que tiene dentro — un solo dueño en cada sitio
+ *     (Andoni, 05-11: "no quiero dos capas"); el grueso ve la ola que el fino resolvió.
+ *   · LA SIEMBRA (grueso → fino nuevo): un parche que nace arranca con la velocidad del nivel de debajo (peso 1 en todo él), no en
+ *     reposo: "todo tiene que ser móvil", y un parche que se mueve no puede perder el agua que lleva.
+ * Peso: `uSg.z` en el interior del rectángulo, bajando a 0 en `uSg.w` metros hacia su borde (smoothstep). Solo donde la fuente
+ * tiene agua (bajo su superficie). La C de APIC se escala con (1 − peso): la de la fuente no se conoce aquí sin derivar su campo;
+ * dejarla entera mezclaría el gradiente de un líquido con la velocidad del otro.
+ */
+layout(local_size_x = 128) in;
+
+layout(std140, binding = 0) uniform RelaxTo {
+    ivec4 uT;     // aquí: nx, ny, nz, huecos de partícula
+    vec4  uTg;    // aquí: dx · y = 1: modo COLUMNAS (las columnas de un nivel INTEGRADO de aquí: su cota y su caudal) · w = tiempo simulado del dueño de las olas (`SEA_WAVES_TIME`) · z = las olas del mar
+                  // (`lib/sea_waves.glsl`): +1 SUMAR las de aquí (sembrar un nivel nuevo con su octava), −1 QUITAR las de la fuente (el
+                  // retorno: el padre no resuelve la octava del hijo; con ella el padre la tenía y el hijo la volvía a meter — se contaba dos
+                  // veces: onda estacionaria en `LiquidLevelsSeaWaves`), 0 nada
+    ivec4 uS;     // fuente: nx, ny, nz, bits (2 = sin periodicidad en x, 4 = sin periodicidad en z)
+    vec4  uSg;    // fuente: dx · desfase de cota (y_fuente = y_aquí + esto) · peso máximo · ancho de la bajada (m)
+    vec4  uOff;   // xy = desplazamiento de aquí a la fuente en xz (x_f = x + off.x, z_f = z + off.y) · z = la cota de REPOSO de aquí (local) ·
+                  // w = 1 si la hay: en TIERRA (lecho sobre el reposo) se lleva la PROFUNDIDAD media de la fuente, no su cota · 2: y en tierra
+                  // no se toca nada (el retorno de un hijo a su padre)
+    vec4  uRect;  // el rectángulo, en coordenadas de AQUÍ: x0, x1, z0, z1
+};
+struct Particle { vec4 x; vec4 v; vec4 cu; vec4 cv; vec4 cw; };
+layout(std430, binding = 1) buffer Particles { Particle uP[]; };
+layout(std430, binding = 2) readonly buffer SrcFaces { float sVel[]; };   // u | v | w de la fuente
+layout(std430, binding = 3) readonly buffer SrcSurf  { float sSurf[]; };  // su superficie por columna
+// EL LÍQUIDO EN DOS FORMAS (21-11): las columnas de AQUÍ (`ApicFluid` `uSurf`: cota [0,N), forma [12N], caudal −x [13N], −z [14N]) y su
+// lecho. Una columna integrada no tiene partículas: el retorno (fino → grueso) va a su cota y su caudal.
+layout(std430, binding = 4) buffer TgtSurf { float tSurf[]; };
+layout(std430, binding = 5) readonly buffer TgtBed { float tBed[]; };
+layout(std430, binding = 6) readonly buffer SrcBed { float sBed[]; };   // (27-11) el lecho de la fuente: su profundidad
+#define SEA_WAVES_TIME (uSwA.y + uTg.w)   // uTg.w = el tiempo simulado del dueño de esas olas (ver `lib/sea_waves.glsl`)
+#include "lib/sea_waves.glsl"
+
+float tBedAt(vec2 xz) {   // el lecho de AQUÍ en (x, z) de aquí
+    const ivec2 c = clamp(ivec2(floor(xz / uTg.x)), ivec2(0), ivec2(uT.x - 1, uT.z - 1));
+    return tBed[c.y * uT.x + c.x];
+}
+// Las olas a sumar (+) o quitar (−) en un punto de AQUÍ `x` (y de aquí), con la fuente en `ps` (y de la fuente). Cada una en el marco de
+// su lista: la de aquí (siembra) en el de aquí; la de la fuente (retorno) en el de la fuente (cota y lecho pasados a su y).
+float seaSign() { return uTg.z > 0.5 ? 1.0 : uTg.z < -0.5 ? -1.0 : 0.0; }
+vec3 seaVelHere(vec3 x, vec3 ps, float etaSrcY) {
+    const float s = seaSign();
+    if (s == 0.0 || !seaWavesOn()) return vec3(0.0);
+    const float bedH = tBedAt(x.xz);
+    if (s > 0.0) return seaWaveVel(x, etaSrcY - uSg.y, bedH);
+    // EL RETORNO, CON LA SUPERFICIE MEDIA (22-11): la cota de la fuente LLEVA esas olas; tomarla como media (calado y techo del perfil
+    // lineal) quitaba de más bajo la cresta y de menos bajo el seno — un error de segundo orden en fase con la ola (el orden del transporte
+    // de Stokes) que el padre recibía como corriente media y devolvía al hijo por su banda: el nivel del hijo 3D hacía una cúpula de +4 cm
+    // (`LiquidLevelsSeaWaves`, sin retorno no). La media = la cota menos la de las olas (como `inflowSurfaceBase` en `apic_fluid.comp`).
+    const float etaMean = etaSrcY - seaWaveEta(ps.xz, etaSrcY, bedH + uSg.y);
+    return -seaWaveVel(ps, etaMean, bedH + uSg.y);
+}
+float seaEtaHere(vec2 x, vec2 ps, float etaSrcY) {
+    const float s = seaSign();
+    if (s == 0.0 || !seaWavesOn()) return 0.0;
+    const float bedH = tBedAt(x);
+    return s > 0.0 ? seaWaveEta(x, etaSrcY - uSg.y, bedH) : -seaWaveEta(ps, etaSrcY, bedH + uSg.y);
+}
+vec2 seaFluxHere(vec2 x, vec2 ps, float etaSrcY) {
+    const float s = seaSign();
+    if (s == 0.0 || !seaWavesOn()) return vec2(0.0);
+    const float bedH = tBedAt(x);
+    return s > 0.0 ? seaWaveFlux(x, etaSrcY - uSg.y, bedH) : -seaWaveFlux(ps, etaSrcY, bedH + uSg.y);
+}
+
+bool perX() { return (uS.w & 2) == 0; }
+bool perZ() { return (uS.w & 4) == 0; }
+int wrapOrClampI(int i, int n, bool per, int nOpen) { return per ? ((i % n) + n) % n : clamp(i, 0, nOpen - 1); }
+float srcFace(int comp, int i, int j, int k) {
+    const int fx = uS.x, fy = uS.y, fz = uS.z;
+    const int nxU = fx + (perX() ? 0 : 1), nzW = fz + (perZ() ? 0 : 1);
+    const int numU = nxU * fy * fz, numV = fx * (fy + 1) * fz;
+    if (comp == 0) {
+        i = wrapOrClampI(i, fx, perX(), nxU); j = clamp(j, 0, fy - 1); k = wrapOrClampI(k, fz, perZ(), fz);
+        return sVel[(k * fy + j) * nxU + i];
+    }
+    if (comp == 1) {
+        i = wrapOrClampI(i, fx, perX(), fx); j = clamp(j, 0, fy); k = wrapOrClampI(k, fz, perZ(), fz);
+        return sVel[numU + (k * (fy + 1) + j) * fx + i];
+    }
+    i = wrapOrClampI(i, fx, perX(), fx); j = clamp(j, 0, fy - 1); k = wrapOrClampI(k, fz, perZ(), nzW);
+    return sVel[numU + numV + (k * fy + j) * fx + i];
+}
+float srcComp(int comp, vec3 p) {   // trilineal en la retícula escalonada de la componente
+    const vec3 sh = comp == 0 ? vec3(0.0, 0.5, 0.5) : comp == 1 ? vec3(0.5, 0.0, 0.5) : vec3(0.5, 0.5, 0.0);
+    const vec3 g = p / uSg.x - sh;
+    const ivec3 b = ivec3(floor(g));
+    const vec3 f = g - vec3(b);
+    float r = 0.0;
+    for (int q = 0; q < 8; ++q) {
+        const ivec3 o = ivec3(q & 1, (q >> 1) & 1, q >> 2);
+        const vec3 w = mix(1.0 - f, f, vec3(o));
+        r += w.x * w.y * w.z * srcFace(comp, b.x + o.x, b.y + o.y, b.z + o.z);
+    }
+    return r;
+}
+float srcBedAt(vec2 xz) {           // el lecho de la fuente, bilineal entre centros de columna
+    const vec2 g = xz / uSg.x - 0.5;
+    const ivec2 b = ivec2(floor(g));
+    const vec2 f = g - vec2(b);
+    float r = 0.0;
+    for (int q = 0; q < 4; ++q) {
+        const ivec2 o = ivec2(q & 1, q >> 1);
+        const int i = wrapOrClampI(b.x + o.x, uS.x, perX(), uS.x), k = wrapOrClampI(b.y + o.y, uS.z, perZ(), uS.z);
+        const vec2 w = mix(1.0 - f, f, vec2(o));
+        r += w.x * w.y * sBed[k * uS.x + i];
+    }
+    return r;
+}
+float srcSurfAt(vec2 xz) {          // bilineal entre centros de columna
+    const vec2 g = xz / uSg.x - 0.5;
+    const ivec2 b = ivec2(floor(g));
+    const vec2 f = g - vec2(b);
+    float r = 0.0;
+    for (int q = 0; q < 4; ++q) {
+        const ivec2 o = ivec2(q & 1, q >> 1);
+        const int i = wrapOrClampI(b.x + o.x, uS.x, perX(), uS.x), k = wrapOrClampI(b.y + o.y, uS.z, perZ(), uS.z);
+        const vec2 w = mix(1.0 - f, f, vec2(o));
+        r += w.x * w.y * sSurf[k * uS.x + i];
+    }
+    return r;
+}
+
+void relaxColumn(int id) {
+    const int N = uT.x * uT.z;
+    if (id >= N || tSurf[12 * N + id] < 0.5) return;   // solo las integradas
+    const int i = id % uT.x, k = id / uT.x;
+    const float dx = uTg.x, bed = tBed[id];
+    for (int part = 0; part < 3; ++part) {   // 0 = la cota (centro) · 1 = el caudal −x · 2 = el caudal −z (en su cara)
+        const vec2 xz = part == 0 ? (vec2(i, k) + 0.5) * dx : part == 1 ? vec2(float(i) * dx, (float(k) + 0.5) * dx) : vec2((float(i) + 0.5) * dx, float(k) * dx);
+        const float d = min(min(xz.x - uRect.x, uRect.y - xz.x), min(xz.y - uRect.z, uRect.w - xz.y));
+        if (d <= 0.0) continue;
+        const float w = uSg.z * (uSg.w > 0.0 ? smoothstep(0.0, uSg.w, d) : 1.0);
+        if (w <= 0.0) continue;
+        const vec2 ps = xz + uOff.xy;
+        const float etaSY = srcSurfAt(ps);
+        const float etaS = etaSY - uSg.y + seaEtaHere(xz, ps, etaSY);   // en la y de aquí (± las olas del mar, `uTg.z`)
+        if (part == 0) {
+            // EN TIERRA, LA PROFUNDIDAD MEDIA DE LA FUENTE EN TODA LA CELDA (27-11): tomada en UN punto (el centro), con la lluvia recogida
+            // en las hondonadas del fino, una celda gruesa de cientos de metros tomaba la cota de una hondonada — decenas de metros de agua
+            // sobre toda la celda (miles de millones de m³ en un minuto de lluvia). El agua se conserva: la media de la lámina.
+            // TIERRA si lo es AQUÍ o en la FUENTE (27-11): con solo el lecho de aquí, al sembrar un nivel fino cuyo terreno queda bajo el
+            // mar dentro de una celda gruesa de tierra, tomaba la COTA del padre — su lecho grueso más la lámina — sobre un lecho más bajo.
+            // La cota solo pasa de mar a mar; si no, la profundidad (que conserva).
+            const bool land0 = uOff.w > 0.5 && (bed >= uOff.z || srcBedAt(ps) - uSg.y >= uOff.z);
+            // EL RETORNO NO TOCA LA TIERRA (27-11, `uOff.w` = 2): el padre lleva su propia agua gruesa de lluvia. Con la profundidad media del
+            // hijo en su lecho grueso, el agua que el hijo junta en sus hondonadas eran MONTÍCULOS en el padre, que corrían a sus vecinas de
+            // fuera del hijo sin quitársela al hijo — y el retorno siguiente la volvía a poner: 2-3× la lluvia en el juego, en cuencas.
+            if (land0 && uOff.w > 1.5) continue;
+            if (land0) {
+                const int m = clamp(int(dx / uSg.x + 0.5), 1, 8);
+                float sumH = 0.0; int n = 0;
+                for (int b = 0; b < m; ++b) for (int a = 0; a < m; ++a) {
+                    const vec2 pq = xz + ((vec2(a, b) + 0.5) / float(m) - 0.5) * dx;
+                    if (min(min(pq.x - uRect.x, uRect.y - pq.x), min(pq.y - uRect.z, uRect.w - pq.y)) <= 0.0) continue;
+                    const vec2 q = pq + uOff.xy;
+                    sumH += max(srcSurfAt(q) - srcBedAt(q), 0.0); ++n;
+                }
+                if (n > 0) tSurf[id] = mix(tSurf[id], bed + sumH / float(n), w);
+                continue;
+            }
+            tSurf[id] = mix(tSurf[id], max(etaS, bed), w);
+            continue;
+        }
+        // (En tierra, la lámina de la FUENTE en su lecho: con su cota menos el lecho de aquí — otra muestra del terreno — salían láminas y
+        // caudales falsos que metían agua, 27-11.)
+        const bool landHere = uOff.w > 0.5 && (bed >= uOff.z || srcBedAt(ps) - uSg.y >= uOff.z);
+        if (landHere && uOff.w > 1.5) continue;   // (el retorno no toca la tierra, arriba)
+        const float h = landHere ? max(etaSY - srcBedAt(ps), 0.0) : max(etaS - bed, 0.0);
+        if (h <= 1e-3) continue;
+        const vec3 pm = vec3(ps.x, 0.5 * (etaS + bed) + uSg.y, ps.y);   // a media columna (la media de un perfil lineal)
+        const vec2 qW = seaFluxHere(xz, ps, etaSY);
+        const float qS = srcComp(part == 1 ? 0 : 2, pm) * h + (part == 1 ? qW.x : qW.y);
+        tSurf[(part == 1 ? 13 : 14) * N + id] = mix(tSurf[(part == 1 ? 13 : 14) * N + id], qS, w);
+    }
+}
+
+void main() {
+    const int id = int(gl_GlobalInvocationID.x);
+    if (uTg.y > 0.5) { relaxColumn(id); return; }
+    if (id >= uT.w) return;
+    Particle p = uP[id];
+    if (p.x.w <= 0.0) return;   // hueco libre
+    const vec3 x = p.x.xyz;
+    // El peso: dentro del rectángulo, bajando hacia su borde.
+    const float d = min(min(x.x - uRect.x, uRect.y - x.x), min(x.z - uRect.z, uRect.w - x.z));
+    if (d <= 0.0) return;
+    const float w = uSg.z * (uSg.w > 0.0 ? smoothstep(0.0, uSg.w, d) : 1.0);
+    if (w <= 0.0) return;
+    const vec3 ps = vec3(x.x + uOff.x, x.y + uSg.y, x.z + uOff.y);
+    const float etaSY = srcSurfAt(ps.xz);
+    if (ps.y > etaSY) return;   // la fuente no tiene agua ahí (la rociada de aquí es de aquí)
+    vec3 vs = vec3(srcComp(0, ps), srcComp(1, ps), srcComp(2, ps)) + seaVelHere(x, ps, etaSY);
+    // EL RETORNO LLEVA TAMBIÉN EL NIVEL (22-11): con solo la velocidad, el padre recibía el flujo medio del hijo pero no su cota, se vaciaba
+    // donde el hijo estaba alto (−14 cm), su presión empujaba agua hacia ahí — hacia DENTRO en la banda del hijo, que lee al padre — y el
+    // hijo ganaba masa: una cúpula que se realimentaba (`LiquidLevelsSeaWaves` 3D +5 cm; sin retorno, plano). La vertical lleva la
+    // superficie de aquí hacia la cota MEDIA de la fuente (sin las olas que aquí no van) a `kLevelTie` por segundo, como la
+    // zona atada de `apic_fluid.comp` (lo que falte de cota, repartido en la altura). Conserva el agua de aquí: la mueve la presión.
+    if (seaSign() < 0.0) {
+        const float kLevelTie = 0.5;   // 1/s
+        const ivec2 tc = clamp(ivec2(floor(x.xz / uTg.x)), ivec2(0), ivec2(uT.x - 1, uT.z - 1));
+        const float etaHere = tSurf[tc.y * uT.x + tc.x], bedHere = tBed[tc.y * uT.x + tc.x];
+        const float etaSrcMean = etaSY - uSg.y + seaEtaHere(x.xz, ps.xz, etaSY);   // en la y de aquí, sin las olas de la fuente
+        vs.y += (etaSrcMean - etaHere) * kLevelTie * clamp((x.y - bedHere) / max(etaHere - bedHere, 1e-3), 0.0, 1.0);
+    }
+    p.v.xyz = mix(p.v.xyz, vs, w);
+    p.cu.xyz *= 1.0 - w; p.cv.xyz *= 1.0 - w; p.cw.xyz *= 1.0 - w;
+    uP[id] = p;
+}

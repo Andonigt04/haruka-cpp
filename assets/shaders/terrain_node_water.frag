@@ -26,9 +26,9 @@ layout(location = 4) flat in int vWStride;
 layout(location = 5) flat in int vWLevel;
 layout(location = 6) in float vSheet;
 layout(location = 11) in vec3  vSeaG;
-layout(location = 12) in float vColCell;
-layout(location = 3) in float vFoam;   // la aireación de las columnas (espuma donde rompen)
-layout(location = 10) flat in float vFromState;   // 1 = superficie del estado (columnas): ni Gerstner ni rizo por píxel
+layout(location = 12) in float vLake;   // 1 = agua de lago (ver el vertex)
+layout(location = 3) in float vFoam;   // aireación (0: la espuma la pinta el líquido)
+layout(location = 10) flat in float vFromState;   // 1 = lleva el mar abierto (su pendiente por píxel)
 
 // Lo que solo lee el pase de AGUA (el UBO 0 lo comparte con el terreno): x libre, y = ¿el ojo bajo el agua?
 // `uOwner*`: la zona que ya tiene otro dueño (relativa al ojo): dentro, este pase no dibuja. Un solo agua en cada sitio.
@@ -47,7 +47,9 @@ void main() {
     // keeps it: that vertex lies on its own ground, maybe metres below the lake, and with `vSheet <
     // 0.5` half of such a triangle was drawn as a sloping wall from the lake down to it (12-10).
     if (vDepth <= 0.0 && vSheet < 0.999) discard;
-    if (uOwnerOrigin.w > 0.5) {
+    // (27-11) Solo el MAR: los lagos (agua quieta horneada) son de este pase también dentro de la zona del líquido — el líquido lleva el
+    // mar y el agua que deja la lluvia, no los lagos.
+    if (uOwnerOrigin.w > 0.5 && vLake < 0.5) {
         const vec3 fromOwner = vFragPos - uOwnerOrigin.xyz;
         const float ox = dot(fromOwner, uOwnerX.xyz), oz = dot(fromOwner, uOwnerZ.xyz);
         if (ox >= 0.0 && ox <= uOwnerX.w && oz >= 0.0 && oz <= uOwnerZ.w) discard;
@@ -73,7 +75,7 @@ void main() {
     // distancia se quedaba sin la pendiente de sus olas y salía liso (medido: 1 nivel de luz de variación).
     if (fromState && vDepth > 0.0 && harukaOpenSeaOn()) {
         vec3 gSea;
-        harukaOpenSeaAt(vFragPos - uSeaAnchor.xyz, up, vColCell, vDepth, footM, gSea);
+        harukaOpenSeaAt(vFragPos - uSeaAnchor.xyz, up, 0.0, vDepth, footM, gSea);
         const float texM = uSeaBand[0].x / uSeaBandK[0].y;   // téxel del mar vivo
         const float keepPix = 1.0 - smoothstep(0.5, 2.0, footM / max(texM, 1e-4));
         nGeo = normalize(nGeo + vSeaG - mix(vSeaG, gSea, keepPix));

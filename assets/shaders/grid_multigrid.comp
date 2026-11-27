@@ -42,12 +42,39 @@ layout(std140, binding = 0) uniform MgPass {
     ivec4 uPer;     // periódico en x, y, z · w = número de niveles
     vec4  uMisc;    // x = α de la prolongación · y = ω del suavizado
     ivec4 uLv[16];  // TAIL: cada nivel (nx, ny, nz, desplazamiento)
-    ivec4 uPcg;     // x = principio del bloque del gradiente conjugado · y = grupos del nivel 0 (sumas parciales)
+    ivec4 uPcg;     // x = principio del bloque del gradiente conjugado · y = grupos del nivel 0 (sumas parciales) · z = principio de las MÁSCARAS
 };
 layout(std430, binding = 2) coherent buffer Mg { float uM[]; };
 
 const int OP_SETUP = 0, OP_SMOOTH = 1, OP_RESTRICT = 2, OP_PROLONG = 3, OP_TAIL = 4,
-          OP_PCG_INIT1 = 5, OP_PCG_INIT2 = 6, OP_PCG_DOT = 7, OP_PCG_P = 8, OP_PCG_Q = 9, OP_PCG_X = 10, OP_PCG_FINAL = 11, OP_PCG_RED = 12;
+          OP_PCG_INIT1 = 5, OP_PCG_INIT2 = 6, OP_PCG_DOT = 7, OP_PCG_P = 8, OP_PCG_Q = 9, OP_PCG_X = 10, OP_PCG_FINAL = 11, OP_PCG_RED = 12,
+          OP_MASK_CLEAR = 13, OP_MASK0 = 14, OP_COMPACT = 15;
+// LOS BLOQUES DISPERSOS (20-11): por nivel, una MÁSCARA de un float por grupo de 128 celdas (1 = alguna celda del sistema, d > 0).
+// Suavizar, restringir y prolongar saltan el GRUPO entero vacío (aire, tierra): exacto — una celda con d = 0 está fuera del sistema
+// y nadie lee lo que deja. La del nivel 0 la pone `OP_MASK0` (tras escribirlo quien lo usa); las gruesas, `OP_SETUP`.
+int levelOf(ivec4 d) { for (int l = 0; l < 16; ++l) if (uLv[l].w == d.w && uLv[l].x == d.x) return l; return 0; }
+int maskStart(int l) {
+    int o = uPcg.z;
+    for (int k = 0; k < l; ++k) o += (uLv[k].x * uLv[k].y * uLv[k].z + 127) / 128;
+    return o;
+}
+// (uPcg.w = 1: encendido; A/B `HARUKA_MG_SPARSE=1`.)
+// 20-11 noche, DE VERDAD: saltar el grupo DENTRO de un dispatch denso no ahorraba nada (medido: 35,64 → 35,60 ms; una celda d = 0
+// ya salía al momento). Ahora `OP_COMPACT` deja por nivel la LISTA de grupos con sistema y los argumentos de un dispatch INDIRECTO
+// (`uAct`): suavizar, restringir y prolongar se LANZAN solo sobre ella (`RHI::Context::dispatchIndirect`). Exacto: dentro de un
+// color cada celda es independiente, el orden de la lista no cambia nada.
+layout(std430, binding = 3) buffer Act { uint uAct[]; };   // [4·nivel: grupos, 1, 1, cuenta] · luego las listas
+int actList(int l) {
+    int o = 4 * 16;
+    for (int k = 0; k < l; ++k) o += (uLv[k].x * uLv[k].y * uLv[k].z + 127) / 128;
+    return o;
+}
+/// La celda de este hilo: con los bloques dispersos, el grupo sale de la lista del nivel (dispatch indirecto).
+int cellOf(ivec4 d) {
+    if (uPcg.w == 0) return int(gl_GlobalInvocationID.x);
+    const int g = int(uAct[actList(levelOf(d)) + int(gl_WorkGroupID.x)]);
+    return g * 128 + int(gl_LocalInvocationID.x);
+}
 const int V_SOL = 0, V_R = 1, V_P = 2, V_Q = 3;
 shared float sRed[128];
 const int F_X = 0, F_B = 1, F_D = 2, F_WX = 3, F_WY = 4, F_WZ = 5;
@@ -136,10 +163,15 @@ void prolongCell(ivec4 f, ivec4 cd, int id) {
 void sync() { memoryBarrierBuffer(); barrier(); }
 
 void main() {
-    const int id = int(gl_GlobalInvocationID.x);
+    int id = int(gl_GlobalInvocationID.x);
     const int op = uOp.x;
+    // Los pases de un nivel con lista (bloques dispersos): la celda de verdad.
+    if (op == OP_SMOOTH || op == OP_PROLONG) id = cellOf(uDimF);
+    else if (op == OP_RESTRICT) id = cellOf(uDimC);
     // ── EL GRADIENTE CONJUGADO (nivel 0) ──
-    if (op >= OP_PCG_INIT1) {
+    // (las máscaras, 13-14, van detrás: este bloque es SOLO el gradiente conjugado — 20-11 las tragaba y la máscara del nivel 0
+    //  quedaba vacía: con los bloques dispersos no se suavizaba nada)
+    if (op >= OP_PCG_INIT1 && op <= OP_PCG_RED) {
         const ivec4 f = uLv[0];
         const int n = cells(f);
         const bool act = id < n && uM[at(f, F_D, min(id, n - 1))] > 0.0;
@@ -192,6 +224,24 @@ void main() {
             if (id == 0) uM[scal(0)] = rz;   // para la β de la vuelta siguiente
             return;
         }
+        return;
+    }
+    if (op == OP_MASK_CLEAR) {   // todas las máscaras a 0 (un hilo por grupo de todos los niveles) y las cabeceras de las listas
+        int total = 0; for (int l = 0; l < uPer.w; ++l) total += (cells(uLv[l]) + 127) / 128;
+        if (id < total) uM[uPcg.z + id] = 0.0;
+        if (id < 16) { uAct[4 * id] = 0u; uAct[4 * id + 1] = 1u; uAct[4 * id + 2] = 1u; uAct[4 * id + 3] = 0u; }
+        return;
+    }
+    if (op == OP_COMPACT) {      // un hilo por grupo de todos los niveles: los que tienen sistema, a la lista de su nivel
+        int l = 0, g = id;
+        while (l < uPer.w && g >= (cells(uLv[l]) + 127) / 128) { g -= (cells(uLv[l]) + 127) / 128; ++l; }
+        if (l >= uPer.w) return;
+        if (uM[maskStart(l) + g] != 0.0) uAct[actList(l) + int(atomicAdd(uAct[4 * l], 1u))] = uint(g);
+        return;
+    }
+    if (op == OP_MASK0) {        // el nivel 0: un hilo por celda
+        const ivec4 f = uLv[0];
+        if (id < cells(f) && uM[at(f, F_D, id)] > 0.0) uM[uPcg.z + id / 128] = 1.0;
         return;
     }
     if (op == OP_SMOOTH) {
@@ -261,6 +311,7 @@ void main() {
         // Un agregado sin salida (todo rodeado de sí mismo y de sólido) tendría d ≈ 0 — lo que quede es redondeo — y el
         // sistema singular, como su trozo fino: fuera (relativo a lo que sumó, no un valor fijo).
         uM[at(uDimC, F_D, id)] = d > 1e-5 * dSum ? d : 0.0;
+        if (d > 1e-5 * dSum) uM[maskStart(levelOf(uDimC)) + id / 128] = 1.0;   // la máscara del grueso (bloques dispersos)
         uM[at(uDimC, F_WX, id)] = w.x;
         uM[at(uDimC, F_WY, id)] = w.y;
         uM[at(uDimC, F_WZ, id)] = w.z;

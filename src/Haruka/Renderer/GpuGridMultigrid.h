@@ -32,6 +32,9 @@ public:
         /// Desde el primer nivel con como mucho estas celdas, el resto del V-ciclo va en UN dispatch de un grupo (la cola).
         int   tailCells = 4096;
         int   smoothPre = 2, smoothPost = 2;   ///< vueltas de rojo-negro por nivel al bajar y al subir (la cola usa `smoothPre`)
+        /// Los BLOQUES DISPERSOS (no lanzar los grupos sin sistema; lista por nivel + dispatch indirecto): −1 = lo que diga
+        /// `HARUKA_MG_SPARSE` (apagado de serie), 0/1 forzado (los tests comparan los dos en el mismo proceso).
+        int   sparse = -1;
         float prolongAlpha = 1.8f;   ///< sobrecorrección de la prolongación (la P constante a trozos corrige de menos; medido `GridMultigrid`)
         float omega = 1.0f;          ///< ω del suavizado
     };
@@ -68,6 +71,12 @@ private:
     struct PassUBO { int32_t op[4], dimF[4], dimC[4], per[4]; float misc[4]; int32_t lv[kMaxLevels][4]; int32_t pcg[4]; };
     enum { kPcgInit1 = 0, kPcgInit2, kPcgDot, kPcgPFirst, kPcgP, kPcgQ, kPcgX, kPcgFinal, kPcgRedRz, kPcgRedPq, kPcgUbos };
     RHI::BufferHandle m_pcgUbo[kPcgUbos]{};
+    RHI::BufferHandle m_maskClearUbo{}, m_mask0Ubo{}, m_compactUbo{};   ///< los bloques dispersos (máscara por grupo de 128 celdas y nivel)
+    RHI::BufferHandle m_act{};   ///< sus listas por nivel + argumentos del dispatch indirecto (binding 3)
+    void runLevel(RHI::Context* ctx, RHI::BufferHandle ubo, int level, uint32_t threads);   ///< con lista si hay bloques dispersos
+    void bindAll(RHI::Context* ctx);
+    bool sparseOn() const;
+    int m_maskGroups = 0;
     enum { kSetup = 0, kSmooth0, kSmooth1, kRestrict, kProlong, kPerLevel };   // UBOs por nivel; el grueso, aparte
     void run(RHI::Context* ctx, RHI::BufferHandle ubo, uint32_t threads);
     void cycle(RHI::Context* ctx, int l);

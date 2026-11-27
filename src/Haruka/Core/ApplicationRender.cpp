@@ -39,6 +39,7 @@
 #include <glm/gtx/quaternion.hpp>   // glm::rotation (eje→cuaternión: up del prototipo → dir radial)
 
 #include "Haruka/World/Planet/PlanetarySystem.h"
+#include "Haruka/Renderer/SkyLight.h"
 #include "Haruka/World/Terrain/TerrainLOD.h"   // TERRAIN_COLLIDE_UNIFORM_M (radio del alambre de colision)
 #include "Haruka/Core/Components/MeshRendererComponent.h"
 #include "Haruka/Core/Components/MaterialComponent.h"
@@ -196,8 +197,34 @@ void Application::renderFrameContent() {
     _iTotalVertices     = f.totalVertices;      _iTotalTriangles    = f.totalTriangles;
     passGameWorld(f);         // hook del juego (onRenderWorld)
     passPrecipitation(f);     // lluvia/nieve como geometria, con el depth de la escena aun atado
-    passFluid(f);             // rios/lagos + splash (FluidHost)
+    passFluid(f);             // el líquido (mar, lagos, lluvia: `LiquidSea`)
     passClouds(f);            // nubes volumetricas (modulo): despues de toda la geometria
+    // LA VISTA BAJO EL AGUA (21-11): con el ojo por debajo de la cota del agua de ahí (la que se nada: el líquido fino donde manda,
+    // el mar del planeta fuera), el post-proceso funde lo que se ve hacia el color del agua desde dentro con la distancia
+    // (`PostPass::setMedium`): el agua absorbe 0,055 por metro (la misma que la superficie vista desde abajo, `lib/ocean_shade.glsl`) y
+    // su color es el del agua iluminada por el Sol y el cielo de ahora, menos lo que se come la columna sobre el ojo.
+    {
+        bool under = false; float col[3] = { 0, 0, 0 };
+        glm::dvec3 pc; double R = 0.0;
+        if (_camera && _planetarySystem && _planetarySystem->getActivePlanet(pc, R) && R > 0.0) {
+            const glm::dvec3 cam(_camera->position);
+            const double camY = glm::length(cam - pc) - R;
+            const double lvl = _planetarySystem->sampleWaterLevel(cam);
+            if (lvl != World::Planet::PlanetarySystem::kNoWater && std::isfinite(lvl) && camY < lvl - 0.02) {
+                under = true;
+                const auto& L = m_skyLight.data();
+                const glm::dvec3 up = glm::normalize(cam - pc);
+                const double sunUp = std::max(glm::dot(up, glm::dvec3(L.sunDir)), 0.0);
+                const glm::dvec3 E = glm::dvec3(L.ambientUp) + glm::dvec3(L.sunGround) * sunUp;
+                const glm::dvec3 body = glm::dvec3(0.00018, 0.0099, 0.055) * 1.15 * E * std::exp(-(lvl - camY) * 0.055);
+                const glm::dvec3 disp = Haruka::Renderer::skyDisplay(body);
+                col[0] = (float)disp.x; col[1] = (float)disp.y; col[2] = (float)disp.z;
+            }
+        }
+        const float aspect = f.renderH > 0 ? (float)f.renderW / (float)f.renderH : 1.0f;
+        m_post.setMedium(under, 0.055f, col, _camera ? _camera->getNearPlane() : 0.1f,
+                         _camera ? std::tan(glm::radians(_camera->zoom) * 0.5f) : 1.0f, aspect);
+    }
     m_post.composite((int)f.width, (int)f.height);   // FXAA + bloom + upscale al backbuffer
     frameEnd(f);              // backbuffer para el editor, captura limpia, ImGui
 }
@@ -434,10 +461,12 @@ void Application::passCompute(RenderFrame& f) {
         // EL LÍQUIDO 3D: colocar, empujar (viento, cuerpos), avanzar y extraer su superficie. Compute,
         // así que aquí y no en el pase de escena.
 #ifdef HARUKA_MOD_FLUIDS
-        if (Settings::SettingsManager::get().graphics().liquid) {
-            if (RHI::Device* d = RHI::device()) m_liquid.prepare(d->beginFrame(), liquidFrame(vpW, vpH));
+        // EL MAR COMO NIVELES DE LÍQUIDO (de serie desde el 27-11; `HARUKA_WATER_LEVELS=0` o el ajuste `Liquid=0` lo apagan: queda solo el
+        // agua del planeta). La franja `LiquidPatch` ya no existe.
+        if (World::Water::LiquidSea::enabled() && Settings::SettingsManager::get().graphics().liquid) {
+            if (RHI::Device* d = RHI::device()) m_liquidSea.prepare(d->beginFrame(), liquidFrame(vpW, vpH));
         } else {
-            m_liquid.disable();   // suelta la memoria de GPU
+            m_liquidSea.disable();   // devuelve el agua al planeta
         }
 #endif
 
@@ -454,11 +483,12 @@ void Application::passCompute(RenderFrame& f) {
 }
 
 #ifdef HARUKA_MOD_FLUIDS
-World::Water::LiquidPatch::Frame Application::liquidFrame(int viewW, int viewH) {
-    World::Water::LiquidPatch::Frame lf;
+World::Water::LiquidSea::Frame Application::liquidFrame(int viewW, int viewH) {
+    World::Water::LiquidSea::Frame lf;
     lf.camera = _camera.get(); lf.planets = _planetarySystem.get(); lf.physics = getPhysicsEngineOrNull();
     lf.wind = m_sky.weather().windVec;
     lf.dt = deltaTime > 0.0f ? (float)deltaTime : 0.016f;
+    lf.rain = m_sky.weather().rainAmount;
     lf.viewH = viewH > 0 ? viewH : 1080;
     lf.aspect = (viewW > 0 && viewH > 0) ? (float)viewW / (float)viewH : _camera->aspectRatio;
     return lf;
@@ -649,6 +679,9 @@ void Application::passPlanetUpdate(RenderFrame& f) {
         // point is that both machines compute the same `t`.
         if (m_dgs.hasWorldTime())
             _planetarySystem->setWorldClock(m_dgs.worldTimeSeconds());
+        // LA AUTORIDAD DEL AGUA (20-11, punto 15): con sesión de red, la física flota en el estado del mar determinista (el mismo en
+        // el servidor y en cada cliente); el líquido fino queda para la vista y la predicción local.
+        _planetarySystem->setWaterAuthoritySeaState(m_dgs.isConnected());
 #endif
         _planetarySystem->update(deltaTime > 0.0f ? deltaTime : 0.016, glm::dvec3(_camera->position));
     }
@@ -793,14 +826,10 @@ void Application::passFluid(RenderFrame& f) {
     // EL LÍQUIDO 3D: aquí, tras el terreno y el agua (`passPlanet`), con el target de escena y su
     // depth aún atados. En `passProps` lo pisaba el terreno, que va después y no lo veía: el líquido
     // es transparente y no escribe profundidad.
-    if (Settings::SettingsManager::get().graphics().liquid)
-        if (RHI::Device* d = RHI::device()) m_liquid.draw(d->beginFrame(), liquidFrame((int)f.renderW, (int)f.renderH));
-    // Rios/lagos/charcos + splash: el enganche al planeta es `World::FluidBridge` (world/water).
-    World::Water::FluidBridge::Frame ff;
-    ff.planets = _planetarySystem.get(); ff.camera = _camera.get(); ff.dt = deltaTime;
-    ff.rainAmount = m_sky.weather().rainAmount; ff.renderW = f.renderW; ff.renderH = f.renderH;
-    ff.sceneTargetPass = f.sceneTargetPass; ff.perFrameUBO = m_uboPerFrameH;
-    World::Water::FluidBridge::run(_fluidHost, ff);
+    if (World::Water::LiquidSea::enabled() && Settings::SettingsManager::get().graphics().liquid)
+        if (RHI::Device* d = RHI::device()) m_liquidSea.draw(d->beginFrame(), liquidFrame((int)f.renderW, (int)f.renderH));
+    // (Ríos, charcos y salpicaduras eran `FluidHost` — aguas someras + partículas PBF — por `FluidBridge`: quitados el 27-11. La lluvia,
+    // los manantiales y las salpicaduras los lleva el líquido.)
 #else
     (void)f;
 #endif
@@ -843,7 +872,7 @@ void Application::passClouds(RenderFrame& f) {
         cf.height = f.renderH;
         cf.rainOverride = m_rainOverride; cf.windVec = m_sky.weather().windVec; cf.aerial = m_sky.weather().aerial;
 #ifdef HARUKA_MOD_FLUIDS
-        cf.dynamicWaterM3 = _fluidHost ? _fluidHost->dynamicWaterM3 : 0.0;
+        cf.dynamicWaterM3 = m_liquidSea.dynamicWaterM3();
 #endif
         m_clouds.draw(cf);
     }

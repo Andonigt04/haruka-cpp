@@ -2331,6 +2331,8 @@ if (m_swapchain && m_swapchain->valid())
         // Se llama con el frame YA terminado (fence esperada): las marcas están escritas y WAIT no
         // bloquea. Con frames en vuelo el resultado es el del frame que acaba de terminar, no el
         // que se graba — un frame de retraso, lo normal en un perfilador de GPU.
+        // (Un frame SIN tramos no toca la lista: queda la del último que los tuvo. Quien suma por frame mira `gpuScopesFrame()` para no
+        // contar la misma dos veces — 21-11: los niveles del líquido dan sus pasos a ráfagas y salían ×4 de coste falso.)
         if (!pool || used == 0) return;
         std::vector<uint64_t> ticks((size_t)used, 0);
         if (vkGetQueryPoolResults(m_device, pool, 0, used,
@@ -2348,6 +2350,7 @@ if (m_swapchain && m_swapchain->valid())
             r.ms    = (double)(ticks[sc.q1] - ticks[sc.q0]) * (double)m_gpuTimestampNs * 1e-6;
             m_gpuScopesDone.push_back(std::move(r));
         }
+        m_gpuScopesDoneFrame = ++m_gpuScopesSerial;
     }
 
     // Variante del pipeline para UN render pass concreto. Los pipelines de la fase 4 se crean

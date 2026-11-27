@@ -1,6 +1,7 @@
 #include "Haruka/Renderer/GpuGridMultigrid.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -13,9 +14,15 @@ namespace Haruka::Renderer {
 namespace {
 // Mismo orden que `grid_multigrid.comp`.
 enum Op { OP_SETUP = 0, OP_SMOOTH, OP_RESTRICT, OP_PROLONG, OP_TAIL,
-          OP_PCG_INIT1, OP_PCG_INIT2, OP_PCG_DOT, OP_PCG_P, OP_PCG_Q, OP_PCG_X, OP_PCG_FINAL, OP_PCG_RED };
+          OP_PCG_INIT1, OP_PCG_INIT2, OP_PCG_DOT, OP_PCG_P, OP_PCG_Q, OP_PCG_X, OP_PCG_FINAL, OP_PCG_RED, OP_MASK_CLEAR = 13, OP_MASK0 = 14, OP_COMPACT = 15 };
 constexpr int kFields = 6;   // x, b, d, wx, wy, wz
+// Los bloques dispersos (no LANZAR los grupos de 128 celdas sin sistema: lista por nivel + dispatch indirecto): A/B
+// `HARUKA_MG_SPARSE=1`, APAGADO de serie. La versión de 20-11 tarde (saltar dentro de un dispatch denso) era exacta pero no
+// ahorraba nada; ésta (20-11 noche) está SIN MEDIR. Apagado no cuesta ni los dispatches de máscaras y listas.
+bool sparseBlocksEnv() { static const bool s = [] { const char* e = std::getenv("HARUKA_MG_SPARSE"); return e && e[0] == '1'; }(); return s; }
 }
+
+bool GpuGridMultigrid::sparseOn() const { return m_cfg.sparse >= 0 ? m_cfg.sparse != 0 : sparseBlocksEnv(); }
 
 bool GpuGridMultigrid::init(RHI::Device* dev, const Config& cfg) {
     shutdown();
@@ -39,8 +46,20 @@ bool GpuGridMultigrid::init(RHI::Device* dev, const Config& cfg) {
     // y escalares.
     const int32_t n0 = cfg.nx * cfg.ny * cfg.nz, groups0 = (n0 + 127) / 128, pcgOff = off;
     off += 4 * n0 + 2 * groups0 + 4;
+    // LAS MÁSCARAS de los bloques dispersos (un float por grupo de 128 celdas de cada nivel), detrás de todo.
+    const int32_t maskOff = off;
+    m_maskGroups = 0;
+    for (size_t l = 0; l < m_dims.size() / 4; ++l) m_maskGroups += (m_dims[4 * l] * m_dims[4 * l + 1] * m_dims[4 * l + 2] + 127) / 128;
+    off += m_maskGroups;
     const std::vector<float> zero((size_t)off, 0.0f);
     m_buf = m_dev->createBuffer(RHI::BufferUsage::Storage, zero.size() * sizeof(float), zero.data(), RHI::BufferMemory::Static);
+    // LAS LISTAS de grupos con sistema por nivel y sus argumentos de dispatch INDIRECTO (bloques dispersos): [4·nivel] cabeceras
+    // (grupos, 1, 1, -) y detrás las listas. Siempre creado y ligado (el shader lo nombra); se usa con `HARUKA_MG_SPARSE=1`.
+    {
+        std::vector<uint32_t> act((size_t)(4 * kMaxLevels + m_maskGroups), 0u);
+        for (int l = 0; l < kMaxLevels; ++l) { act[(size_t)4 * l + 1] = 1u; act[(size_t)4 * l + 2] = 1u; }
+        m_act = m_dev->createBuffer(RHI::BufferUsage::Indirect, act.size() * sizeof(uint32_t), act.data(), RHI::BufferMemory::Static);
+    }
 
     // Un UBO fijo por (operación, nivel): en Vulkan no se puede cambiar uno entre dispatches del mismo frame.
     const int L = levels();
@@ -54,7 +73,7 @@ bool GpuGridMultigrid::init(RHI::Device* dev, const Config& cfg) {
         for (int q = 0; q < 4; ++q) { u.dimF[q] = m_dims[4 * l + q]; u.dimC[q] = lc < L ? m_dims[4 * lc + q] : 0; u.per[q] = per[q]; }
         u.per[3] = L;
         for (int k = 0; k < L; ++k) for (int q = 0; q < 4; ++q) u.lv[k][q] = m_dims[4 * k + q];
-        u.pcg[0] = pcgOff; u.pcg[1] = groups0;
+        u.pcg[0] = pcgOff; u.pcg[1] = groups0; u.pcg[2] = maskOff; u.pcg[3] = sparseOn() ? 1 : 0;
         u.misc[0] = cfg.prolongAlpha; u.misc[1] = cfg.omega;
         return m_dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(u), &u, RHI::BufferMemory::Static);
     };
@@ -73,6 +92,9 @@ bool GpuGridMultigrid::init(RHI::Device* dev, const Config& cfg) {
     const int pcgOps[kPcgUbos][2] = { { OP_PCG_INIT1, 0 }, { OP_PCG_INIT2, 0 }, { OP_PCG_DOT, 0 }, { OP_PCG_P, 1 }, { OP_PCG_P, 0 },
                                       { OP_PCG_Q, 0 }, { OP_PCG_X, 0 }, { OP_PCG_FINAL, 0 }, { OP_PCG_RED, 0 }, { OP_PCG_RED, 1 } };
     for (int q = 0; q < kPcgUbos; ++q) m_pcgUbo[q] = make(pcgOps[q][0], pcgOps[q][1], 0, 0, L > 1 ? 1 : L);
+    m_maskClearUbo = make(OP_MASK_CLEAR, 0, 0, 0, L > 1 ? 1 : L);
+    m_mask0Ubo = make(OP_MASK0, 0, 0, 0, L > 1 ? 1 : L);
+    m_compactUbo = make(OP_COMPACT, 0, 0, 0, L > 1 ? 1 : L);
     m_tailUbo = make(OP_TAIL, std::max(cfg.smoothPre, 0), std::max(cfg.coarseSweeps, 1), L - 1, L);
     return RHI::valid(m_buf);
 }
@@ -83,6 +105,11 @@ void GpuGridMultigrid::shutdown() {
     m_ubo.clear();
     if (RHI::valid(m_tailUbo)) m_dev->destroy(m_tailUbo);
     for (auto& b : m_pcgUbo) { if (RHI::valid(b)) m_dev->destroy(b); b = {}; }
+    if (RHI::valid(m_maskClearUbo)) m_dev->destroy(m_maskClearUbo);
+    if (RHI::valid(m_mask0Ubo)) m_dev->destroy(m_mask0Ubo);
+    if (RHI::valid(m_compactUbo)) m_dev->destroy(m_compactUbo);
+    if (RHI::valid(m_act)) m_dev->destroy(m_act);
+    m_maskClearUbo = {}; m_mask0Ubo = {}; m_compactUbo = {}; m_act = {};
     if (RHI::valid(m_buf)) m_dev->destroy(m_buf);
     if (RHI::valid(m_pipe)) m_dev->destroy(m_pipe);
     m_tailUbo = {}; m_buf = {}; m_pipe = {};
@@ -96,25 +123,43 @@ void GpuGridMultigrid::run(RHI::Context* ctx, RHI::BufferHandle ubo, uint32_t th
     ctx->memoryBarrier(RHI::Barrier_Storage);   // compute → compute
 }
 
-void GpuGridMultigrid::setup(RHI::Context* ctx) {
-    if (!ready() || !ctx) return;
+void GpuGridMultigrid::runLevel(RHI::Context* ctx, RHI::BufferHandle ubo, int level, uint32_t threads) {
+    if (!sparseOn()) { run(ctx, ubo, threads); return; }
+    // Solo los grupos con sistema del nivel (su lista, `OP_COMPACT`): los vacíos no se lanzan.
+    ctx->bindUniformBuffer(0, ubo);
+    ctx->dispatchIndirect(m_act, (size_t)16 * (size_t)level);
+    ctx->memoryBarrier(RHI::Barrier_Storage);
+}
+
+void GpuGridMultigrid::bindAll(RHI::Context* ctx) {
     ctx->bindPipeline(m_pipe);
     ctx->bindStorageBuffer(2, m_buf);
+    ctx->bindStorageBuffer(3, m_act);
+}
+
+void GpuGridMultigrid::setup(RHI::Context* ctx) {
+    if (!ready() || !ctx) return;
+    bindAll(ctx);
+    // Las máscaras de los bloques dispersos: a 0, la del nivel 0 de lo que escribió quien lo usa; las gruesas las pone OP_SETUP.
+    if (sparseOn()) {
+        run(ctx, m_maskClearUbo, (uint32_t)m_maskGroups);
+        run(ctx, m_mask0Ubo, (uint32_t)(m_dims[0] * m_dims[1] * m_dims[2]));
+    }
     for (int l = 0; l + 1 < levels(); ++l) {
         const int* c = &m_dims[4 * (l + 1)];
         run(ctx, m_ubo[(size_t)l * kPerLevel + kSetup], (uint32_t)(c[0] * c[1] * c[2]));
     }
+    if (sparseOn()) run(ctx, m_compactUbo, (uint32_t)m_maskGroups);   // las listas, con todas las máscaras ya puestas
 }
 
 void GpuGridMultigrid::smooth(RHI::Context* ctx, int level, int sweeps) {
     if (!ready() || !ctx || level < 0 || level >= levels() || (level + 1 == levels() && levels() > 1)) return;
-    ctx->bindPipeline(m_pipe);
-    ctx->bindStorageBuffer(2, m_buf);
+    bindAll(ctx);
     const int* d = &m_dims[4 * level];
     const uint32_t n = (uint32_t)(d[0] * d[1] * d[2]);
     for (int s = 0; s < sweeps; ++s) {
-        run(ctx, m_ubo[(size_t)level * kPerLevel + kSmooth0], n);
-        run(ctx, m_ubo[(size_t)level * kPerLevel + kSmooth1], n);
+        runLevel(ctx, m_ubo[(size_t)level * kPerLevel + kSmooth0], level, n);
+        runLevel(ctx, m_ubo[(size_t)level * kPerLevel + kSmooth1], level, n);
     }
 }
 
@@ -129,25 +174,23 @@ void GpuGridMultigrid::cycle(RHI::Context* ctx, int l) {
     const int* c = &m_dims[4 * (l + 1)];
     const uint32_t nf = (uint32_t)(f[0] * f[1] * f[2]), nc = (uint32_t)(c[0] * c[1] * c[2]);
     const size_t u = (size_t)l * kPerLevel;
-    for (int s = 0; s < m_cfg.smoothPre; ++s) { run(ctx, m_ubo[u + kSmooth0], nf); run(ctx, m_ubo[u + kSmooth1], nf); }
-    run(ctx, m_ubo[u + kRestrict], nc);
+    for (int s = 0; s < m_cfg.smoothPre; ++s) { runLevel(ctx, m_ubo[u + kSmooth0], l, nf); runLevel(ctx, m_ubo[u + kSmooth1], l, nf); }
+    runLevel(ctx, m_ubo[u + kRestrict], l + 1, nc);
     cycle(ctx, l + 1);
-    run(ctx, m_ubo[u + kProlong], nf);
+    runLevel(ctx, m_ubo[u + kProlong], l, nf);
     // Al subir, los colores al revés: el V-ciclo queda simétrico.
-    for (int s = 0; s < m_cfg.smoothPost; ++s) { run(ctx, m_ubo[u + kSmooth1], nf); run(ctx, m_ubo[u + kSmooth0], nf); }
+    for (int s = 0; s < m_cfg.smoothPost; ++s) { runLevel(ctx, m_ubo[u + kSmooth1], l, nf); runLevel(ctx, m_ubo[u + kSmooth0], l, nf); }
 }
 
 void GpuGridMultigrid::vcycle(RHI::Context* ctx) {
     if (!ready() || !ctx) return;
-    ctx->bindPipeline(m_pipe);
-    ctx->bindStorageBuffer(2, m_buf);
+    bindAll(ctx);
     cycle(ctx, 0);
 }
 
 void GpuGridMultigrid::pcg(RHI::Context* ctx, int iters) {
     if (!ready() || !ctx) return;
-    ctx->bindPipeline(m_pipe);
-    ctx->bindStorageBuffer(2, m_buf);
+    bindAll(ctx);
     const uint32_t n0 = (uint32_t)(m_dims[0] * m_dims[1] * m_dims[2]);
     run(ctx, m_pcgUbo[kPcgInit1], n0);
     run(ctx, m_pcgUbo[kPcgInit2], n0);
@@ -209,7 +252,7 @@ bool GpuGridMultigrid::readX(std::vector<float>& x) {
 }
 
 int GpuGridMultigrid::dispatchesPer(int cycles) const {
-    return (levels() - 1) + cycles * (m_tail * (2 * m_cfg.smoothPre + 2 * m_cfg.smoothPost + 2) + 1);
+    return (sparseOn() ? 3 : 0) + (levels() - 1) + cycles * (m_tail * (2 * m_cfg.smoothPre + 2 * m_cfg.smoothPost + 2) + 1);   // + máscaras y listas (si hay bloques dispersos)
 }
 
 } // namespace Haruka::Renderer

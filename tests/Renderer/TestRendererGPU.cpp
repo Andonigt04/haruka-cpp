@@ -284,8 +284,8 @@ void testEnginePipelines()
         { "post: bloom extract",   sh+"fullscreen_tri.vert", sh+"bloom_extract.frag", "", "", false },
         { "post: bloom blur",      sh+"fullscreen_tri.vert", sh+"bloom_blur.frag", "", "", false },
         { "post: present",         sh+"fullscreen_tri.vert", sh+"post_present.frag", "", "", false },
-        { "fluido: blur",          sh+"fullscreen_tri.vert", sh+"fluid_blur.frag", "", "", false },
-        { "fluido: superficie",    sh+"fullscreen_tri.vert", sh+"fluid_surface.frag", "", "", false },
+        { "liquido: malla",        sh+"iso_mesh.vert", sh+"water_surface.frag", "", "", false },
+        { "liquido: alturas",      sh+"heightfield_mesh.vert", sh+"water_surface.frag", "", "", false },
         { "nubes: composicion",    sh+"fullscreen_tri.vert", sh+"cloud_upsample.frag", "", "", false },
         { "IBL: BRDF LUT",         sh+"fullscreen_tri.vert", sh+"brdf_lut.frag", "", "", false },
         // El campo de suelo (Renderer/GroundField). Con los `BIND_*` de lib/backend.glsl su sampler caía

@@ -39,6 +39,13 @@ public:
     /// Al final del frame: FXAA + bloom + upscale al backbuffer. No hace nada si no esta activo.
     void composite(int windowW, int windowH);
 
+    /// EL OJO DENTRO DE UN MEDIO (21-11, la vista bajo el agua; genérico: agua, barro, lo que sea): cada píxel se funde hacia `color` (el de
+    /// pantalla) con 1 − e^(−distancia·`extinctionPerM`), la distancia sacada del depth de la escena (Z invertida y lejano infinito:
+    /// distancia = `nearPlane`/depth a lo largo del rayo). `on` = false lo quita (sin copia de profundidad ni coste). Lo decide quien sabe
+    /// dónde está el ojo, cada frame. ⚠️ Solo con el post activo (FXAA, bloom o escala): sin él la escena va directa a pantalla.
+    void setMedium(bool on, float extinctionPerM = 0.0f, const float color[3] = nullptr, float nearPlane = 0.1f, float tanHalfFovY = 1.0f,
+                   float aspect = 1.0f);
+
 private:
     RHI::TextureHandle renderBloom(RHI::TextureHandle srcColorTex);
 
@@ -56,6 +63,11 @@ private:
     int m_bloomW = 0, m_bloomH = 0;
     RHI::PipelineHandle   m_presentPSO{};
     RHI::BufferHandle     m_presentUBO{};
+    // El medio (`setMedium`) y la copia muestreable de la profundidad de la escena (como `CloudPass`).
+    bool  m_medium = false;
+    float m_mediumExt = 0.0f, m_mediumColor[3] = { 0, 0, 0 }, m_mediumNear = 0.1f, m_mediumTan = 1.0f, m_mediumAspect = 1.0f;
+    RHI::RenderPassHandle m_depthCopy{};
+    int m_depthCopyW = 0, m_depthCopyH = 0;
 };
 
 } // namespace Haruka::Renderer

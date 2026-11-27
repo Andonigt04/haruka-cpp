@@ -175,14 +175,18 @@ public:
     /** @brief UN SOLO AGUA EN CADA SITIO: dentro de este rectángulo manda otro fluido (el líquido 3D). No se dibuja el
      *  agua de siempre y la cota que se nada es `level(posición)`; si `level` da NaN (aún sin dato), la de siempre.
      *  `lengthX` = 0 lo quita. */
-    struct WaterOwner : TerrestrialPlanet::WaterOwnerRect { std::function<double(const glm::dvec3&)> level; };
+    /// `velocity` (21-11, `LiquidSea`): la corriente en la superficie del dueño (mundo, m/s); vacía = la del estado del mar.
+    struct WaterOwner : TerrestrialPlanet::WaterOwnerRect {
+        std::function<double(const glm::dvec3&)> level;
+        std::function<glm::dvec3(const glm::dvec3&)> velocity;
+    };
     void setWaterOwner(const WaterOwner& o);
-
-    /** @brief EL AGUA DINÁMICA (lluvia, cauces, charcos: la simulación de aguas someras) para la
-     *  física: `fn(posición)` = metros de LÁMINA ahí (≤ 0 = seco o fuera del parche). La enchufa el
-     *  fluido (`FluidBridge`). Sin ella, `sampleWaterLevel` no la veía: el agua que se dibujaba sobre
-     *  el parche no existía para el cuerpo, que andaba por el fondo como en seco. */
-    void setDynamicWaterFn(std::function<float(const glm::dvec3&)> fn) { m_dynamicWaterFn = std::move(fn); }
+    /** @brief QUIÉN DECIDE EL AGUA para la física (20-11, punto 15, decidido con Andoni). `true`: el ESTADO DEL MAR determinista
+     *  (función pura del reloj del mundo, el mismo en el servidor y en cada cliente): `sampleWaterLevel` no mira la zona con dueño
+     *  (el líquido fino, que no es determinista entre máquinas: es lo que se VE y la predicción local). Lo pone la aplicación cuando
+     *  hay sesión de red; sin red, `false` (se nada lo que se ve). */
+    void setWaterAuthoritySeaState(bool on) { m_waterAuthoritySea = on; }
+    bool waterAuthoritySeaState() const { return m_waterAuthoritySea; }
 
     /** @brief Profundidad de la columna de agua en un punto (m; 0 si no hay agua).
      *
@@ -194,8 +198,6 @@ public:
     /** @brief EL ESTADO DEL MAR vigente: la cota de la lámina (con la marea). La MISMA que se subió a la GPU este
      *  frame (`TerrestrialPlanet::setOceanState`) y la que toman las columnas. */
     const Water::OceanState& oceanState() const { return m_oceanState; }
-    /// Lámina mínima (m) para que el agua dinámica cuente como agua: por debajo es suelo mojado.
-    static constexpr float kDynamicWaterMinM = 0.05f;
 
     /** @brief VELOCIDAD del agua en la superficie (m/s, marco del mundo). Cero si no hay agua.
      *
@@ -494,8 +496,8 @@ public:
     void generateSimpleLOD(const std::string& name, int lod);
 
 private:
-    std::function<float(const glm::dvec3&)> m_dynamicWaterFn;   ///< ver `setDynamicWaterFn`
     WaterOwner m_waterOwner;                                    ///< ver `setWaterOwner`
+    bool m_waterAuthoritySea = false;                           ///< ver `setWaterAuthoritySeaState`
     std::vector<Planet> m_planets;
     std::vector<std::unique_ptr<TerrestrialPlanet>> m_simplePlanets;
     double m_simulationTime = 0.0;

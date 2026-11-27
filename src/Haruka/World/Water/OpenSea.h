@@ -22,7 +22,7 @@
  * con borrascas de 760-2 500 km de radio, lo que se ve desde la superficie está bajo el mismo viento).
  *
  * ── DÓNDE ────────────────────────────────────────────────────────────────────────────────────────────
- * HOS es agua HONDA (fondo infinito). Lo somero es de las columnas (el acople de las dos, H5: `relaxTarget`).
+ * HOS es agua HONDA (fondo infinito). Lo somero bajo la cámara es del líquido (`LiquidSea`, que lo lee por su borde).
  *
  * ── UN RENDER, UNA COLISIÓN ──────────────────────────────────────────────────────────────────────────
  * La cota del mar vive en un buffer de la GPU (`surface`) que lee el pase de agua (`lib/open_sea.glsl`) y se
@@ -55,7 +55,7 @@ namespace Haruka::RHI { class Context; class Device; }
 namespace Haruka::Renderer { class GpuHosOcean; }
 namespace Haruka::World { class WeatherSystem; }
 namespace Haruka::World::Water { class PlanetSwell; }
-namespace Haruka::Physics::Fluid { class HosOcean; }
+namespace Haruka::Physics::Fluid { class HosOcean; struct SpectralGrid; }
 
 namespace Haruka::World::Water {
 
@@ -143,6 +143,10 @@ public:
     /// columnas tienen celdas de `colCellM` (m) y `depthM` de agua: la MISMA que dibuja el pase de agua (un frame de
     /// retraso). Solo la parte que las columnas no llevan (ver `drawWeight`).
     double elevationAt(const glm::dvec3& worldPos, double colCellM, double depthM) const;
+    /// DIAGNÓSTICO (22-11, `HARUKA_SEA_DIAG=1` en `Planet`): las piezas de `elevationAt` en un punto — la cota del trozo (`coarse`), el
+    /// peso con que se dibuja encima de las columnas, la λ de pico con la que se reparte el dueño, lo de la escalera, y la λ del mar de fondo.
+    struct ElevDebug { double coarse = 0.0, drawW = 0.0, lambdaP = 0.0, levels = 0.0, swellLp = 0.0, swellHs = 0.0; bool live = false; };
+    ElevDebug elevationDebug(const glm::dvec3& worldPos, double colCellM, double depthM) const;
     /// DE QUIÉN ES LA ESCALA `lambdaM` AQUÍ ("dueño por física"): de las columnas donde su celda la RESUELVE (≤ λ/8
     /// entera, ≥ λ/4 nada: una malla lleva lo que tiene 4-8 celdas por largo); si no, del mar abierto. Es lo que NO se
     /// dibuja ni se nada del mar abierto (`drawWeight` = 1 − esto). En hondo (kh > 3) las columnas finas están atadas a
@@ -154,34 +158,19 @@ public:
     /// gruesas: arreglado 15-11, `advSlope` en WaterColumns.cpp) y por grietas entre nodos (arregladas: la celda va por
     /// muestra en las vistas). Función solo del punto: igual en GLSL (`harukaOpenSeaColOwn`). Sin columnas (celda 0): 0.
     static double colOwn(double colCellM, double depthM, double lambdaM);
-    /// CON QUÉ PESO SE RELAJAN LAS COLUMNAS HACIA EL MAR ABIERTO (`relaxTarget`): donde él vale (kh de 2 a 3 para
-    /// arriba: hondo para esa escala) y ellas la resuelven (`colOwn`). En somero, libres: la ola entra por la banda.
-    static double relaxWeight(double colCellM, double depthM, double lambdaM);
     /// CUÁNTO DE ESTE FLUIDO SE DIBUJA (y se nada) ENCIMA DE LAS COLUMNAS: 1 − `colOwn`.
     static double drawWeight(double colCellM, double depthM, double lambdaM) { return 1.0 - colOwn(colCellM, depthM, lambdaM); }
-    /// LO QUE TOMAN LAS COLUMNAS en su frontera (`WaterColumns::setRelaxation`): el estado de aquí, con peso
-    /// `relaxWeight`. Lo demás lo llevan ellas solas.
-    struct Relax { double w = 0.0, eta = 0.0; glm::dvec3 Q{ 0.0 }; };
-    Relax relaxTarget(const glm::dvec3& worldPos, double colCellM, double depthM) const;
-    /// `relaxTarget` por LOTES: `n` celdas `cell[i]` de una tesela de columnas (`key`, sin uso desde que no hay mapa
-    /// de viento que guardar), en `center + dir·R`. Mismo resultado que `relaxTarget` celda a celda. Se puede llamar
-    /// a la vez desde varios hilos.
-    void relaxTargets(uint64_t key, int n, const int* cell, const glm::dvec3* dir, const double* cellM, const double* depthM,
-                      const glm::dvec3& center, double R, Relax* out);
-    /// El tiempo de relajación (s): 1/ω de la escala que más pesa junto a la cámara.
-    double relaxTau() const { return m_relaxTau; }
     /// EL ESTADO DEL FLUIDO en un punto (sin apagar nada): la cota η (m), el CAUDAL de la columna Q (m²/s, por
     /// metro de ancho, marco del mundo, tangente) y la escala del fluido que más pesa (λ del pico, m). Lo que
     /// toman las columnas en su frontera (H5) para seguir el MISMO agua. Un frame de retraso, como `elevationAt`.
     struct State { double eta = 0.0; glm::dvec3 Q{ 0.0 }; double lambdaP = 0.0; bool valid = false; };
     State stateAt(const glm::dvec3& worldPos) const;
+    /// EL ESPECTRO DEL MAR DE FONDO en `dir` (20-11, para la parte sub-celda de los niveles del líquido, `Physics::Fluid::SubcellSea`):
+    /// E(f, θ) del oleaje del planeta y su rejilla (θ HACIA donde va la ola, desde el ESTE, antihorario mirando desde arriba).
+    /// false si aún no hay mar de fondo.
+    bool swellSpectrumAt(const glm::dvec3& dir, std::vector<float>& E, Physics::Fluid::SpectralGrid& grid) const;
     /// El viento (m/s) que lleva ahora la física del mar.
     double seaWind() const;
-    /// EL ARRANQUE DEL AGUA (`Planet::kWaterWarmS`): mientras va por detrás, mostrar el mar a la hora de su física (y no a
-    /// la hora objetivo), para que las columnas, que avanzan lo mismo, tomen un mar de verdad.
-    void setFollowPhysics(bool on) { m_followPhysics = on; }
-    /// La hora (del mundo) del mar que se mostró este frame: la de su física en el arranque; si no, la del reloj.
-    double shownWorldTime() const { return m_physicsWorldT; }
 
     /// Para el registro y los tests.
     int    activeBands() const;
@@ -248,14 +237,20 @@ private:
     // El trozo en el mundo: ancla en la superficie, su marco tangente, y el giro trozo ← ancla (fijo).
     bool       m_anchored = false;
     glm::dvec3 m_anchor{ 0.0 }, m_t1{ 1, 0, 0 }, m_t2{ 0, 0, 1 }, m_center{ 0.0 };
+    // EL MONTAJE DE TEST ANALÍTICO (`PlanetSwell::fixedAnalytic`, 22-11): el lecho y el nivel del mar (calado de cada punto) y el este y
+    // norte de la cámara (el marco de las ondas). Ver `fixedAnalyticAt`.
+    std::function<double(const glm::dvec3&)> m_bedFn;
+    double m_seaLevelM = 0.0;
+    glm::dvec3 m_fixE{ 1, 0, 0 }, m_fixN{ 0, 0, 1 };
+    /// Las ondas lineales del montaje en `p` (cota y caudal, con el calado `depthM` o, si ≤ 0, el del lecho): dispersión y asomeramiento.
+    void fixedAnalyticAt(const glm::dvec3& p, double depthM, double& eta, glm::dvec3& Q) const;
+    double fixedLambdaP() const;
     double     m_rotC = 1.0, m_rotS = 0.0;
     double     m_time0 = 0.0;            ///< el reloj del mundo al empezar (el mar sigue su propio reloj)
     /// EL PASADO (ver `kReplayHours`): la copia del clima para el viento de otras horas; si el mar está al día (se
     /// dibuja y se nada); la malla a la que pasa al ponerse al día; el reloj del mundo al empezar a reproducir.
     std::unique_ptr<WeatherSystem> m_wx;
     bool       m_live = false;
-    bool       m_followPhysics = false;   ///< ver `setFollowPhysics`
-    double     m_physicsWorldT = 0.0;     ///< ver `shownWorldTime`
     int        m_nLive = 256;
     double     m_replayWall = 0.0;   ///< segundos de juego que lleva poniéndose al día
     double     m_replaySeaT0 = -1.0; ///< hora del mar al empezar la ventana del lazo (para medir el ritmo del pasado)
@@ -272,7 +267,6 @@ private:
     std::vector<float> m_eta;            ///< la cota de cada banda (np² cada una), la de la última vuelta
     std::vector<float> m_q;              ///< el caudal de cada banda (np² × 2: Qx, Qy en el marco del trozo)
     double m_logT = 0.0;
-    double m_relaxTau = 1.0;
     // ── EL MAR DE FONDO (Andoni 14-11: "no hay ni olas ni oleaje"): el oleaje del planeta (`PlanetSwell`) entra en
     // los modos del trozo como TASAS por ola (`SwellForcing`), y el trozo se dobla hasta que le caben sus olas.
     /// Cada cuánto (s del mar) se mira el oleaje que llega y se rehacen sus tasas; olas de pico que tienen que caber

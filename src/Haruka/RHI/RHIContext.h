@@ -56,6 +56,11 @@ namespace Haruka::RHI
             virtual void drawIndexedIndirect(BufferHandle cmds, uint32_t drawCount,
                                              uint32_t stride, size_t offset = 0) = 0;
             virtual void dispatch(uint32_t x, uint32_t y, uint32_t z) = 0;          // glDispatchCompute
+            /** @brief Dispatch INDIRECTO (20-11): los grupos (x, y, z: tres uint32) los lee la GPU de `args` en `offset`,
+             *  escritos por un compute anterior (un buffer `BufferUsage::Indirect`, que sirve también de almacenamiento).
+             *  Para lanzar solo el trabajo que hay (los bloques con agua) sin volver a la CPU.
+             *  GL: glDispatchComputeIndirect. Vulkan: vkCmdDispatchIndirect. */
+            virtual void dispatchIndirect(BufferHandle args, size_t offset = 0) = 0;
             /** @brief Copia GPU→GPU entre buffers GRABADA EN EL FRAME, en orden con los dispatch de
              *  alrededor y con sus barreras: ve lo que escribieron los anteriores y los siguientes ven
              *  la copia. Para leer de la GPU SIN PARAR el frame: copia a un buffer Readback +

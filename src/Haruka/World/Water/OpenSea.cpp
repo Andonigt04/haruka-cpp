@@ -112,7 +112,7 @@ OpenSea::OpenSea() = default;
 OpenSea::~OpenSea() { shutdown(); }
 
 bool OpenSea::enabled() {
-    // Encendido por defecto desde el 14-11 (ver PlanetWater::enabled); `HARUKA_WATER_HOS=0` lo apaga para comparar.
+    // Encendido por defecto desde el 14-11; `HARUKA_WATER_HOS=0` lo apaga para comparar.
     static const bool on = [] { const char* e = std::getenv("HARUKA_WATER_HOS"); return !(e && e[0] == '0'); }();
     return on;
 }
@@ -316,13 +316,6 @@ double OpenSea::colOwn(double colCellM, double depthM, double lambdaM) {
     return 1.0 - smoothstep(0.125, 0.25, colCellM / lam);
 }
 
-double OpenSea::relaxWeight(double colCellM, double depthM, double lambdaM) {
-    if (!(colCellM > 0.0) || !(depthM > 0.0)) return 0.0;
-    const double lam = std::max(lambdaM, 1e-3);
-    const double kh = 2.0 * kPi / lam * depthM;
-    return smoothstep(2.0, 3.0, kh) * colOwn(colCellM, depthM, lambdaM);
-}
-
 double OpenSea::elevationAt(const glm::dvec3& worldPos, double colCellM, double depthM) const {
     if (!m_ready || !m_anchored || !m_live) return 0.0;   // poniéndose al día: aún no hay mar que nadar
     const glm::dvec2 a(glm::dot(worldPos - m_anchor, m_t1), glm::dot(worldPos - m_anchor, m_t2));
@@ -337,7 +330,33 @@ double OpenSea::elevationAt(const glm::dvec3& worldPos, double colCellM, double 
     const double coarse = (at(x0, y0) * (1 - u) + at(x0 + 1, y0) * u) * (1 - v) + (at(x0, y0 + 1) * (1 - u) + at(x0 + 1, y0 + 1) * u) * v;
     if (oneState()) return drawWeight(colCellM, depthM, B.lambdaP) >= 0.5 ? coarse : 0.0;
     // Los niveles de la escalera, enteros (la colisión; el dibujo los deja donde el píxel no los resuelve).
-    return drawWeight(colCellM, depthM, B.lambdaP) * coarse + levelsEta(0, ra + B.off, 0.0);
+    double fix = 0.0;
+    if (PlanetSwell::fixedAnalytic()) {   // el montaje de test analítico, con el mismo reparto de dueño (ver `fixedAnalyticAt`)
+        glm::dvec3 q(0.0);
+        fixedAnalyticAt(worldPos, depthM, fix, q);
+        fix *= drawWeight(colCellM, depthM, fixedLambdaP());
+    }
+    return drawWeight(colCellM, depthM, B.lambdaP) * coarse + levelsEta(0, ra + B.off, 0.0) + fix;
+}
+
+OpenSea::ElevDebug OpenSea::elevationDebug(const glm::dvec3& worldPos, double colCellM, double depthM) const {
+    ElevDebug d;
+    d.live = m_ready && m_anchored && m_live;
+    d.swellLp = m_swellLp; d.swellHs = m_swellHs;
+    if (!d.live) return d;
+    const State st = stateAt(worldPos);
+    d.coarse = st.eta; d.lambdaP = st.lambdaP;
+    d.drawW = drawWeight(colCellM, depthM, m_band[0]->lambdaP);
+    const glm::dvec2 a(glm::dot(worldPos - m_anchor, m_t1), glm::dot(worldPos - m_anchor, m_t2));
+    const glm::dvec2 ra(m_rotC * a.x - m_rotS * a.y, m_rotS * a.x + m_rotC * a.y);
+    d.levels = levelsEta(0, ra + m_band[0]->off, 0.0);
+    return d;
+}
+
+bool OpenSea::swellSpectrumAt(const glm::dvec3& dir, std::vector<float>& E, Physics::Fluid::SpectralGrid& grid) const {
+    if (!m_swell || !m_swell->ready()) return false;
+    grid = m_swell->grid();
+    return m_swell->spectrumAt(dir, E);
 }
 
 OpenSea::State OpenSea::stateAt(const glm::dvec3& worldPos) const {
@@ -367,25 +386,36 @@ OpenSea::State OpenSea::stateAt(const glm::dvec3& worldPos) const {
     st.Q = qa.x * m_t1 + qa.y * m_t2;
     st.lambdaP = B.lambdaP;
     st.valid = true;
+    if (PlanetSwell::fixedAnalytic()) {   // el montaje de test analítico (ver `fixedAnalyticAt`)
+        double e = 0.0; glm::dvec3 q(0.0);
+        fixedAnalyticAt(worldPos, -1.0, e, q);
+        st.eta += e; st.Q += q; st.lambdaP = std::max(st.lambdaP, fixedLambdaP());
+    }
     return st;
 }
 
-OpenSea::Relax OpenSea::relaxTarget(const glm::dvec3& worldPos, double colCellM, double depthM) const {
-    Relax r;
-    if (!m_ready || !m_anchored) return r;
-    const State st = stateAt(worldPos);
-    if (!st.valid || !(st.lambdaP > 0.0)) return r;
-    r.w = relaxWeight(colCellM, depthM, st.lambdaP);
-    r.eta = st.eta; r.Q = st.Q;
-    return r;
+double OpenSea::fixedLambdaP() const {
+    const double T = PlanetSwell::fixedPeakPeriod();
+    return T > 0.0 ? 9.81 * T * T / (2.0 * kPi) : 0.0;
 }
 
-void OpenSea::relaxTargets(uint64_t, int n, const int* cell, const glm::dvec3* dir, const double* cellM,
-                           const double* depthM, const glm::dvec3& center, double R, Relax* out) {
-    // Sin mapa de viento (un mar vivo) no hay nada que guardar por tesela: celda a celda.
-    for (int i = 0; i < n; ++i) {
-        const int c = cell[i];
-        out[i] = relaxTarget(center + dir[c] * R, cellM[c], depthM[c]);
+void OpenSea::fixedAnalyticAt(const glm::dvec3& p, double depthM, double& eta, glm::dvec3& Q) const {
+    eta = 0.0; Q = glm::dvec3(0.0);
+    const auto& waves = PlanetSwell::fixedWaves();
+    if (waves.empty()) return;
+    double h = depthM;
+    if (!(h > 0.0)) h = m_bedFn ? m_seaLevelM - m_bedFn(glm::normalize(p - m_center)) : 1e4;
+    h = std::max(h, 0.05);
+    const glm::dvec2 x(glm::dot(p - m_anchor, m_fixE), glm::dot(p - m_anchor, m_fixN));
+    const double g = 9.81;
+    for (const auto& w : waves) {
+        // k con el calado (Fenton, explícita) y el asomeramiento √(cg∞/cg) — como `lib/sea_waves.glsl`.
+        const double k0 = w.omega * w.omega / g, k = k0 / std::pow(std::tanh(std::pow(k0 * h, 0.75)), 2.0 / 3.0);
+        const double kh = std::min(k * h, 20.0), cg = 0.5 * (w.omega / k) * (1.0 + 2.0 * kh / std::sinh(2.0 * kh));
+        const double A = w.a * std::min(std::sqrt((0.5 * g / w.omega) / std::max(cg, 1e-4)), 2.0);
+        const double c = std::cos(k * glm::dot(w.dir, x) - w.omega * m_now + w.phase);
+        eta += A * c;
+        Q += (A * (w.omega / k) * c) * (w.dir.x * m_fixE + w.dir.y * m_fixN);
     }
 }
 
@@ -405,6 +435,13 @@ void OpenSea::update(const Frame& f) {
     m_ctx = f.ctx;
     m_center = f.planetCenter;
     m_now = f.time;
+    m_bedFn = f.bed; m_seaLevelM = f.seaLevelM;
+    {   // el marco de las ondas del montaje de test (este y norte junto a la cámara)
+        const glm::dvec3 up = glm::normalize(f.cameraPos - f.planetCenter);
+        glm::dvec3 east = glm::cross(glm::dvec3(0, 1, 0), up);
+        east = glm::length(east) > 1e-9 ? glm::normalize(east) : m_t1;
+        m_fixE = east; m_fixN = glm::cross(up, east);
+    }
     updateSwell(f);
     {   // Recentrar cuando el punto de la superficie bajo la cámara se aleja del ancla.
         const glm::dvec3 below = f.planetCenter + glm::normalize(f.cameraPos - f.planetCenter) * f.planetRadius;
@@ -492,11 +529,7 @@ void OpenSea::update(const Frame& f) {
                 g.recordPasses(f.ctx, (g.passesLeft() + framesLeft - 1) / framesLeft);
             }
         }
-        // EN EL ARRANQUE DEL AGUA (`setFollowPhysics`): lo que se ve (y lo que toman las columnas) es el mar a la hora de SU
-        // física, no a la hora objetivo que aún no ha alcanzado (lo de entonces no era el mar: la banda recibía 0,02-0,05 m
-        // en vez de 0,1-0,15).
-        const double tShow = (m_followPhysics && behind) ? g.time() : t;
-        if (b == 0) m_physicsWorldT = (m_followPhysics && behind) ? g.time() - B.clock : f.time;
+        const double tShow = t;
         g.display(f.ctx, tShow, m_surface, (size_t)b * bandBytes);
         const auto c0 = std::chrono::steady_clock::now();
         if (m_live) { driveLadder(B, b, tShow); bakeLevels(B, tShow); }
@@ -531,7 +564,6 @@ void OpenSea::update(const Frame& f) {
     }
     writeParams(f);
     lodLoop(f);
-    m_relaxTau = 1.0 / std::sqrt(2.0 * kPi * 9.81 / std::max(m_band[0]->lambdaP, 1e-3));
     // Las cotas de la escalera, CADA frame: en Vulkan un buffer Dynamic lleva una copia por frame en vuelo, y subido
     // solo al cambiar, las otras copias se quedaban viejas (lo mismo que pasaba con el mapa de viento, 27-10).
     if (!m_lvl.empty()) m_dev->updateBuffer(m_windBuf, 0, m_lvl.size() * 4, m_lvl.data());
@@ -742,6 +774,9 @@ void OpenSea::updateSwell(const Frame& f) {
         });
     }
     m_swell->update(*f.weather, f.weather->time());
+    // El montaje de test ANALÍTICO: el mar abierto no lleva el mar de fondo (lo dan las ondas de `fixedAnalyticAt` en las consultas);
+    // el espectro sigue sirviéndose a los niveles del líquido (`swellSpectrumAt`), como en el juego.
+    if (PlanetSwell::fixedAnalytic()) return;
     if (!m_swell->ready() || !m_live || !m_band[0]) return;
     if (f.time - m_swellT < kSwellEveryS && !m_swellE.empty()) return;
     // El espectro que llega a la cámara, del marco del planeta (θ desde el ESTE) al del trozo: el este y el norte de
@@ -953,14 +988,12 @@ void OpenSea::shutdown() {}
 void OpenSea::update(const Frame&) {}
 void OpenSea::updateSwell(const Frame&) {}
 double OpenSea::elevationAt(const glm::dvec3&, double, double) const { return 0.0; }
+OpenSea::ElevDebug OpenSea::elevationDebug(const glm::dvec3&, double, double) const { return {}; }
 double OpenSea::seaWind() const { return 0.0; }
 OpenSea::State OpenSea::stateAt(const glm::dvec3&) const { return {}; }
+bool OpenSea::swellSpectrumAt(const glm::dvec3&, std::vector<float>&, Physics::Fluid::SpectralGrid&) const { return false; }
 bool OpenSea::swellReady() const { return true; }
 double OpenSea::colOwn(double, double, double) { return 1.0; }
-double OpenSea::relaxWeight(double, double, double) { return 0.0; }
-OpenSea::Relax OpenSea::relaxTarget(const glm::dvec3&, double, double) const { return {}; }
-void OpenSea::relaxTargets(uint64_t, int n, const int*, const glm::dvec3*, const double*, const double*, const glm::dvec3&,
-                           double, Relax* out) { for (int i = 0; i < n; ++i) out[i] = Relax{}; }
 int OpenSea::activeBands() const { return 0; }
 double OpenSea::bandLength(int) const { return 0.0; }
 int OpenSea::ladderLevels(int) const { return 0; }

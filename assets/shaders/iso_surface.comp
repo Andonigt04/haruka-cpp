@@ -21,7 +21,7 @@ layout(local_size_x = 128) in;
 
 layout(std140, binding = 0) uniform IsoParams {
     ivec4 uDims;     // nodos x, y, z · z periódico (1/0)
-    vec4  uIso;      // x = lado de celda (m) · y = umbral · z = capacidad (vértices) · w = 1: lados x/z abiertos
+    vec4  uIso;      // x = lado de celda (m) · y = umbral · z = capacidad (vértices) · w = bits: 1 lados x/z abiertos, 2 fondo abierto
     vec4  uOrigin;   // xyz = posición del nodo (0,0,0) en el marco de salida · w = índice del ATRIBUTO en el campo (−1 = ninguno)
 };
 layout(std140, binding = 1) uniform IsoPass { ivec4 uPass; };
@@ -45,7 +45,10 @@ int numCells() { return cellsX() * cellsY() * cellsZ(); }
 float field(int i, int j, int k) {
     if (periodic()) k = ((k % uDims.z) + uDims.z) % uDims.z;
     // Lados abiertos: fuera en x/z vale lo del borde, así la superficie no se cierra en una pared.
-    if (uIso.w > 0.5) { i = clamp(i, 0, uDims.x - 1); if (!periodic()) k = clamp(k, 0, uDims.z - 1); }
+    const int open = int(uIso.w + 0.5);
+    if ((open & 1) != 0) { i = clamp(i, 0, uDims.x - 1); if (!periodic()) k = clamp(k, 0, uDims.z - 1); }
+    // Fondo abierto: bajo la rejilla, lo de su fila de abajo (un líquido que sigue por debajo: sin tapa ni normales torcidas en el fondo).
+    if ((open & 2) != 0) j = max(j, 0);
     if (i < 0 || j < 0 || k < 0 || i >= uDims.x || j >= uDims.y || k >= uDims.z) return 0.0;
     return uField[(k * uDims.y + j) * uDims.x + i];
 }

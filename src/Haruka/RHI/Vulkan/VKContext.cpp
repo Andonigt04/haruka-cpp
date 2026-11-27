@@ -415,9 +415,12 @@ namespace Haruka::RHI::Vulkan
                                                   (uint64_t)kv.second.sampler, (uint64_t)kv.second.imageLayout });
         uint64_t h = 1469598103934665603ull;
         for (uint64_t v : m_stateKey) { h ^= v; h *= 1099511628211ull; h ^= h >> 29; }
-        auto& bucket = m_setCache[h];
-        for (CachedSet& e : bucket)
-            if (e.key == m_stateKey) { e.lastUse = frame; return e.set; }
+        // ⚠️ SIN REFERENCIA AL CUBO A TRAVÉS DE `reclaimCache` (21-11, SIGSEGV en el juego con el agua nueva): `m_setCache[h]` creaba
+        // un cubo VACÍO, y con el pool lleno `reclaimCache` borra los cubos vacíos — ése incluido — y el `push_back` de abajo escribía
+        // en memoria liberada (el vector salía con basura: `CachedSet` en 0x0 / 0x2000). Se busca sin crear y se inserta al final.
+        if (auto found = m_setCache.find(h); found != m_setCache.end())
+            for (CachedSet& e : found->second)
+                if (e.key == m_stateKey) { e.lastUse = frame; return e.set; }
         // Uno nuevo: del pool propio (lo crea la primera vez; mismo layout que el anillo).
         if (!m_cachePool) {
             VkDescriptorPoolSize sizes[3] = {
@@ -442,7 +445,7 @@ namespace Haruka::RHI::Vulkan
         if (vkAllocateDescriptorSets(m_dev.m_device, &sai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
         flushShadowInto(set);
         ++m_cacheCount;
-        bucket.push_back({ set, m_stateKey, frame });
+        m_setCache[h].push_back({ set, m_stateKey, frame });
         // El índice inverso: cada recurso de este estado apunta a este hash (para olvidarlo al destruirlo).
         for (size_t i = 0; i + 3 < m_stateKey.size(); i += 4) m_cacheByRes[m_stateKey[i + 1]].push_back(h);
         return set;
@@ -710,6 +713,28 @@ namespace Haruka::RHI::Vulkan
         vkCmdDispatch(m_dev.m_frameCmd, x, y, z);
     }
 
+    void VKContext::dispatchIndirect(BufferHandle args, size_t offset)
+    {
+        if (!m_hasPipeline || !m_compute) return;
+        if (m_inPass)
+        {
+            static bool warned = false;
+            if (!warned) { warned = true; HARUKA_LOGE("RHI/VK", "vkCmdDispatchIndirect DENTRO de un render pass: ilegal. Se OMITE."); }
+            return;
+        }
+        const VKBuffer* b = m_dev.buffer(args);
+        if (!b || !b->buffer) return;
+        b->lastUse = m_dev.m_frameIndex;
+        if (!ensurePipeline()) return;
+        // Lo escribió un compute anterior: que la lectura del comando lo vea.
+        VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        vkCmdPipelineBarrier(m_dev.m_frameCmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+        vkCmdDispatchIndirect(m_dev.m_frameCmd, b->buffer, (VkDeviceSize)offset);
+    }
+
     void VKContext::copyBuffer(BufferHandle src, BufferHandle dst, size_t srcOff, size_t dstOff, size_t bytes)
     {
         const BufferCopyRegion r{ srcOff, dstOff, bytes };
@@ -735,9 +760,16 @@ namespace Haruka::RHI::Vulkan
         mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
         m_copyRegions.clear();
-        for (uint32_t i = 0; i < count; ++i)
-            if (regions[i].bytes)
-                m_copyRegions.push_back({ (VkDeviceSize)regions[i].srcOffset, (VkDeviceSize)regions[i].dstOffset, (VkDeviceSize)regions[i].bytes });
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!regions[i].bytes) continue;
+            // Fuera de rango = la GPU escribe/lee memoria ajena (page fault del CP, cuelgue de toda la sesión, 21-11). Se OMITE y se avisa.
+            if (regions[i].srcOffset + regions[i].bytes > s->size || regions[i].dstOffset + regions[i].bytes > d->size) {
+                HARUKA_LOGE("RHI/VK", "copyBuffer fuera de rango (src %zu+%zu/%zu, dst %zu+%zu/%zu): se OMITE", (size_t)regions[i].srcOffset,
+                            (size_t)regions[i].bytes, s->size, (size_t)regions[i].dstOffset, (size_t)regions[i].bytes, d->size);
+                continue;
+            }
+            m_copyRegions.push_back({ (VkDeviceSize)regions[i].srcOffset, (VkDeviceSize)regions[i].dstOffset, (VkDeviceSize)regions[i].bytes });
+        }
         if (!m_copyRegions.empty())
             vkCmdCopyBuffer(c, s->buffer, d->buffer, (uint32_t)m_copyRegions.size(), m_copyRegions.data());
         // Lo copiado, visible para lo que venga en el frame y para la CPU (Readback) tras la fence.

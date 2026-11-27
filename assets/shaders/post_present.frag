@@ -19,6 +19,7 @@ layout(location = 0) in  vec2 TexCoords;
 
 layout(binding = 0) uniform sampler2D u_scene;   // HDR scene color
 layout(binding = 1) uniform sampler2D u_bloomTex; // blurred bright-pass
+layout(binding = 2) uniform sampler2D u_depth;    // EL MEDIO: copia de la profundidad de la escena (solo se lee con u_medium.x > 0,5)
 
 // UBO (binding 3) — antes eran uniforms sueltos (glUniform1i/2f/1f). Los glUniform* NO existen en
 // Vulkan → los parámetros van por UBO (ruta PSO/RHI). Los flags son FLOAT (no int/bool): el
@@ -29,6 +30,8 @@ layout(std140, binding = 3) uniform PresentParams {
     float u_bloomStrength;
     float u_fxaa;           // >0.5 = on
     float u_bloom;          // >0.5 = on
+    vec4  u_medium;         // EL OJO DENTRO DE UN MEDIO (`PostPass::setMedium`): x = on · y = extinción (1/m) · z = plano cercano · w = tan(fov/2)
+    vec4  u_mediumColor;    // rgb = color del medio (de pantalla) · a = aspecto
 };
 
 float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
@@ -69,6 +72,17 @@ void main() {
 
     if (u_bloom > 0.5)
         color += texture(u_bloomTex, TexCoords).rgb * u_bloomStrength;
+
+    // EL OJO DENTRO DE UN MEDIO (21-11, la vista bajo el agua): lo que se ve se funde hacia el color del medio con la distancia a la
+    // que está (Beer-Lambert, 1 − e^(−d·k)). Z invertida y lejano infinito: z de vista = cerca / depth; la distancia, a lo largo del rayo.
+    // Sin nada detrás (depth 0, el cielo) = el medio entero.
+    if (u_medium.x > 0.5) {
+        const float d = texture(u_depth, TexCoords).r;
+        const vec2 ndc = TexCoords * 2.0 - 1.0;
+        const float ray = length(vec3(ndc.x * u_medium.w * u_mediumColor.a, ndc.y * u_medium.w, 1.0));
+        const float dist = d > 1e-7 ? (u_medium.z / d) * ray : 1e6;
+        color = mix(color, u_mediumColor.rgb, 1.0 - exp(-dist * u_medium.y));
+    }
 
     FragColor = vec4(color, 1.0);
 }

@@ -144,6 +144,7 @@ namespace Haruka::RHI::Vulkan
             void gpuScopeBegin(const char* name) override;
             void gpuScopeEnd() override;
             const std::vector<GpuScope>& gpuScopes() const override { return m_gpuScopesDone; }
+            uint64_t gpuScopesFrame() const override { return m_gpuScopesDoneFrame; }
             // ImGui (fase 7): inicia ImGui_ImplVulkan + render pass/framebuffers propios para dibujar
             // la UI sobre el backbuffer. Solo Vulkan; los demás backends no-op.
             bool     initUi() override;
@@ -344,7 +345,8 @@ namespace Haruka::RHI::Vulkan
             VkCommandPool              m_framePool = VK_NULL_HANDLE;
             // Timestamps de GPU: un query pool de `kGpuQueries` marcas por frame. Cada scope gasta dos
             // (inicio/fin); se resuelven tras el `vkDeviceWaitIdle` de endFrame (ya están listas).
-            static constexpr uint32_t  kGpuQueries = 256;
+            static constexpr uint32_t  kGpuQueries = 2048;   // 21-11: 256 se desbordaban con los tramos por pase de varios niveles
+            uint64_t m_gpuScopesDoneFrame = 0, m_gpuScopesSerial = 0;   ///< `gpuScopesFrame`: cambia cada vez que llega una lista nueva
             VkQueryPool                m_gpuQueryPool = VK_NULL_HANDLE;
             uint32_t                   m_gpuQueryUsed = 0;
             float                      m_gpuTimestampNs = 0.0f;   ///< ns por tick (limits.timestampPeriod)

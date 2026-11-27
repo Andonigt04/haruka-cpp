@@ -150,6 +150,9 @@ namespace Haruka::RHI
             virtual void gpuScopeBegin(const char* /*name*/) {}
             virtual void gpuScopeEnd() {}
             virtual const std::vector<GpuScope>& gpuScopes() const { static const std::vector<GpuScope> none; return none; }
+            /// Un número que CAMBIA cada vez que `gpuScopes()` trae la lista de otro frame (0 = nunca). Un frame sin tramos no la cambia: quien
+            /// suma por frame cuenta solo cuando cambia (si no, una ráfaga se cuenta en cada frame vacío que le sigue).
+            virtual uint64_t gpuScopesFrame() const { return 0; }
 
             // ImGui (fase 7): el host inicia el renderer de UI del backend cuando corresponde
             // (Vulkan → ImGui_ImplVulkan; GL → no-op, se usa el impl GL existente). false = no-op.

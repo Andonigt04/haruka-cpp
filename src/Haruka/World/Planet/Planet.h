@@ -40,7 +40,6 @@
 #include "Haruka/Renderer/VoxRenderer.h"
 #include "Haruka/World/WeatherSystem.h"
 #include "Haruka/World/Water/WaterFill.h"          // WaterWindowResult: el relleno FINO de una ventana
-#include "Haruka/World/Water/PlanetWater.h"        // el agua del planeta en columnas (render + colisión)
 #include "Haruka/World/Water/OpenSea.h"            // el mar de viento de agua honda (HOS, bandas)
 #include "Haruka/World/ViewCull.h"                // la vista del frame: un solo recorte para todos
 #include <future>
@@ -676,18 +675,6 @@ public:
      *  Sin ella el parche quedaría pegado a la cámara y se deslizaría sobre el terreno al caminar.
      *
      *  `verts`/`tris` solo hacen falta cuando cambia la revisión; pasar `nullptr` reusa los buffers. */
-    /** @brief Publica el agua interior (ríos/lagos) para que la dibuje el MAR.
-     *  @param surfaceM  n×n **metros de LÁMINA** (profundidad), 0 en las celdas sin agua.
-     *                   ⚠️ Fueron COTAS absolutas y ya no lo son: una cota lleva dentro la idea que
-     *                   la sim tiene del suelo, y el shader le restaba la SUYA (otro corte de
-     *                   octavas) — esa diferencia salía como profundidad dibujada y pintaba una
-     *                   película de agua sobre todo el parche. Con la lámina, los dos suelos se
-     *                   cancelan. Ver `harukaInlandWaterDepthAt`.
-     *  @param n         lado del parche · @param anchorRelEye ancla del parche relativa al ojo
-     *  @param tan,bit,up  marco tangente del parche · @param spanM  lado del parche en metros */
-    void setInlandWater(const std::vector<float>* surfaceM, int n,
-                        const glm::vec3& anchorRelEye, const glm::vec3& tan,
-                        const glm::vec3& bit, const glm::vec3& up, float spanM);
     /** @brief Centinela de "aquí no hay agua interior". Muy negativo para que `max(0, x)` lo ignore. */
     static constexpr float kNoInlandWater = -1e9f;
 
@@ -735,25 +722,6 @@ private:
     //  · cerca: los anillos de la rejilla (`m_ringGrid*`, heredada del clipmap borrado), teselados y con
     //    olas de Gerstner. No hay buffers propios: solo otro pipeline sobre la misma rejilla.
     //  · lejos: esta esfera a nivel del mar, lisa (a esa distancia la ola es subpíxel).
-    /**
-     * @brief AGUA INTERIOR (ríos y lagos) como CAMPO, no como una segunda superficie.
-     *
-     * ⚠️ Ésta es la lección cara de la sesión del agua: había tres sistemas dibujando agua con tres
-     * mallas y tres shaders, cada uno con su propia respuesta a "¿aquí hay agua?", y ninguno
-     * coincidía con los otros. Ahora hay UNA superficie —la del mar— y la pregunta la responde un
-     * solo campo: `nivel del agua − cota del suelo`. Para el mar el nivel es 0; para un lago, la
-     * superficie que publica la simulación de aguas someras.
-     *
-     * Esto es esa publicación: una textura R32F con la COTA de la superficie del agua (m sobre el
-     * nivel del mar) en cada celda del parche, y el marco tangente para localizar la celda desde una
-     * dirección del planeta. Fuera del parche, o en celda seca, va un centinela muy negativo y el
-     * mar se queda con su 0.
-     */
-    Haruka::RHI::BufferHandle  m_inlandWaterSSBO;   ///< n·n cotas del agua (m sobre el mar)
-    Haruka::RHI::BufferHandle  m_inlandWaterUBO;
-    bool                       m_inlandWaterValid = false;
-    glm::vec3                  m_inlandCenterRelEye{0.0f};   ///< centro del parche, relativo al ojo
-    float                      m_inlandSpanM = 0.0f;
     /// PASE DE TERRENO v5 (quadtree + pool de nodos). Opt-in con `HARUKA_TERRAIN_V5=1`; cuando está
     /// activo SUSTITUYE a la malla base y al clipmap — no se suma a ellos, porque tres superficies
     /// coplanares es justo el bug que el v5 viene a quitar. Ver `docs/archivo/PLAN_TERRENO_V5.md`.
@@ -786,14 +754,12 @@ public:
     bool groundView(const glm::dvec3& cameraPos, double radiusM, GroundView& out) const;
     Vox::VoxWorld&       vox()       { return m_vox; }
     const Vox::VoxWorld& vox() const { return m_vox; }
-    /// EL AGUA del cuerpo en columnas: dónde hay, cuánta y cómo corre (ver `PlanetWater.h`).
-    const Water::PlanetWater& planetWater() const { return m_planetWater; }
-    Water::PlanetWater&       planetWater()       { return m_planetWater; }
-    /// EL MAR ABIERTO sobre las columnas (ver `OpenSea.h`): lo dibuja el pase de agua y lo suma la colisión.
+    /// LA PROFUNDIDAD DEL MAR en un punto (m, ≥ 0): nivel del mar − terreno.
+    double seaDepthAt(const glm::dvec3& worldPos) const;
+    /// EL MAR ABIERTO (ver `OpenSea.h`): fuera del líquido (`LiquidSea`) lo dibuja el pase de agua y lo suma la colisión; el líquido
+    /// lo lee por su borde. (Las columnas del planeta se quitaron el 27-11: el mar bajo la cámara es el líquido.)
     const Water::OpenSea& openSea() const { return m_openSea; }
-    /// EL AGUA AL DÍA: terminó el arranque (`kWaterWarmS`: el reloj del agua corre deprisa hasta que el oleaje llega a la
-    /// costa). Antes, el agua de aquí aún está llegando a ×`kWaterWarmRate`: lo que se siembre de ella (la franja 3D) recibe
-    /// después un escalón (17-11: +0,28 m de nivel y ~60 columnas de espuma). Sin agua en columnas no hay arranque: al día.
+    /// EL AGUA AL DÍA: el mar abierto ya tiene su mar de fondo (lo que se siembre de él antes recibiría un escalón).
     bool waterAtPace() const;
     /// La zona del agua que manda otro fluido (`PlanetarySystem::setWaterOwner`): el pase de agua no dibuja dentro.
     struct WaterOwnerRect { glm::dvec3 origin{ 0.0 }, axisX{ 0.0 }, axisZ{ 0.0 }; double lengthX = 0.0, lengthZ = 0.0; };
@@ -881,24 +847,9 @@ private:
     static Haruka::RHI::BufferHandle s_ubo;
     static bool s_shadersReady;
 
-    /// ⚠️ EL ÚLTIMO MIEMBRO, a propósito: se destruye el PRIMERO. Sus tareas en el pool muestrean el
-    /// lecho con `this`, y su destructor las espera antes de que se vaya nada de lo que leen.
-    Water::PlanetWater m_planetWater;
     Water::OpenSea     m_openSea;
     double             m_openSeaClock = 0.0;   ///< su reloj (s de juego desde que empezó)
-    /// EL ARRANQUE DEL AGUA (15-11, Andoni): las columnas empiezan en reposo y el oleaje tarda ~400 s en llegar de la banda
-    /// donde entra el mar a la orilla (medido). Al estar listas, el reloj del agua (columnas + mar abierto) corre
-    /// `kWaterWarmRate` veces más deprisa hasta sumar `kWaterWarmS` de más: el mar abierto se pone al día por su camino de
-    /// siempre (subpasos con presupuesto) y las columnas dan pasos largos. Física, nada inventado: el mismo mar, antes.
-    /// `HARUKA_WATER_WARM_S=<s>` (0 = sin arranque).
-    static constexpr double kWaterWarmS = 360.0, kWaterWarmRate = 40.0;
-    double             m_waterWarmLeft = -1.0;  ///< lo que falta de arranque (s de agua); < 0 = aún no empezó
-    double             m_waterWarmExtra = 0.0;  ///< el tiempo de más de este frame
-    double             m_waterWarmWall = 0.0;   ///< s de juego que lleva
-    double             m_colsWorldT = -1.0;     ///< la hora (reloj del agua) a la que van las columnas en el arranque
-    bool               m_warmFollow = false;    ///< las columnas siguen la hora de la física del mar (arranque en curso)
     double             m_swellReadyAt = -1.0;   ///< reloj del agua cuando el mar de fondo llegó (el arranque espera tras él)
-    bool               m_openSeaRelax = false; ///< ¿las columnas ya toman su estado en la frontera? (H5)
 };
 
 }} // namespace Haruka::World

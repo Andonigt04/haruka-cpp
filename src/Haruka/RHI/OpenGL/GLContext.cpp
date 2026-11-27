@@ -284,6 +284,18 @@ namespace Haruka::RHI::OpenGL
         glMemoryBarrier(GL_ALL_BARRIER_BITS);   // conservador: asegura visibilidad tras el compute
     }
 
+    void GLContext::dispatchIndirect(BufferHandle args, size_t offset)
+    {
+        const GLBuffer* b = m_device->buffer(args);
+        if (!b) return;
+        // Lo escribió un compute: que el comando lo vea (GL_COMMAND_BARRIER_BIT), como el resto de lecturas.
+        glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+        glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, b->id);
+        glDispatchComputeIndirect((GLintptr)offset);
+        glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, 0);
+        glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    }
+
     void GLContext::blitDepth(RenderPassHandle src, RenderPassHandle dst, int w, int h)
     {
         const GLuint srcFBO = (src.id == 0) ? 0 : (m_device->renderTarget(src) ? m_device->renderTarget(src)->fbo : 0);

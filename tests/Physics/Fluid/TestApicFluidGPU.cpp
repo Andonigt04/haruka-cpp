@@ -16,7 +16,10 @@
 #include "RHI/Common/RHITestCommon.h"
 
 #include "Haruka/Physics/Fluid/ApicFluid.h"
-#include "Haruka/World/Water/LiquidPatch.h"
+#include "Haruka/World/Water/WaterMaterial.h"
+// La relajación de la zona de mar de la franja del juego (`LiquidPatch::kZoneRelaxPerPeriod`, la franja quitada el 27-11): en los
+// tests de la franja, la misma (ApicFluidFollowsSea rms 142 % → 22 %, ApicFluidRollo).
+static constexpr double kStripZoneRelaxPerPeriod = 80.0;
 #include "Haruka/IO/ImageWriter.h"
 #include <cstring>
 #include <string>
@@ -221,7 +224,15 @@ int countDrawnBubbles(const std::vector<float>& field, glm::ivec3 d) {
     for (int k = 0; k < d.z; ++k) for (int i = 0; i < d.x; ++i) {
         int top = -1;
         for (int j = d.y - 1; j >= 0; --j) if (field[((size_t)k * d.y + j) * d.x + i] >= 0.5f) { top = j; break; }
-        for (int j = 1; j + 2 <= top; ++j) if (field[((size_t)k * d.y + j) * d.x + i] < 0.5f) ++n;
+        for (int j = 1; j + 2 <= top; ++j) if (field[((size_t)k * d.y + j) * d.x + i] < 0.5f) {
+            ++n;
+            // `APIC_DRAWN_DUMP=1` (diagnóstico): dónde está el nodo, su valor y los de debajo/encima.
+            static const bool s_dump = std::getenv("APIC_DRAWN_DUMP") != nullptr;
+            if (s_dump && n <= 12) {
+                auto at = [&](int jj) { return field[((size_t)k * d.y + jj) * d.x + i]; };
+                std::printf("        [nodo dibujado] i %d j %d k %d (cima %d de %d): %.3f · abajo %.3f · arriba %.3f\n", i, j, k, top, d.y, at(j), at(j - 1), at(j + 1));
+            }
+        }
     }
     return n;
 }
@@ -366,9 +377,9 @@ void testApicFluidFollowsSea() {
     c.dt = std::getenv("APIC_ZONE_DT") ? (float)std::atof(std::getenv("APIC_ZONE_DT")) : 0.008f; c.fillLevel = 0.5f;
     c.bed.assign((size_t)c.nx * c.nz, 0.0f);
     const double h = 0.5, H = 2.0, a = 0.025, T = 2.0, g = 9.81, kPi = 3.141592653589793, om = 2.0 * kPi / T;
-    // La tasa, como la pone la franja: `LiquidPatch::kZoneRelaxPerPeriod` por periodo de pico.
+    // La tasa, como la pone la franja: `kStripZoneRelaxPerPeriod` por periodo de pico.
     static const float s_rate = std::getenv("APIC_ZONE_RELAX") ? (float)std::atof(std::getenv("APIC_ZONE_RELAX"))
-                                                               : (float)(Haruka::World::Water::LiquidPatch::kZoneRelaxPerPeriod / T);
+                                                               : (float)(kStripZoneRelaxPerPeriod / T);
     c.zoneRelaxRate = s_rate;
     auto waveK = [&](double depth) { double k = om * om / g; for (int it = 0; it < 60; ++it) k = om * om / (g * std::tanh(k * depth)); return k; };
     const double k = waveK(H), kh = waveK(h);
@@ -545,17 +556,17 @@ struct RolloRun { Pocket best; double bestT = 0.0; int lost = 0; double secs = 0
 /// `lam`: escala de FROUDE del tanque de laboratorio (h 0,5 m): longitudes ×λ, tiempos ×√λ. Un líquido sin constantes con
 /// unidades escondidas rompe IGUAL a cualquier tamaño.
 /// `zonePerPeriod` > 0: además del borde, TODA la zona atada a un mar que no rompe (la solitaria sin asomerar, lo que daría un
-/// nivel grueso), como la franja del juego (`LiquidPatch::kZoneRelaxPerPeriod`): la rotura tiene que seguir siendo suya.
-/// `aerated`: con la aireación del AGUA (`LiquidPatch::kWaterAeration*`) y su asiento, y cuenta la espuma visible.
+/// nivel grueso), como la franja del juego (`kStripZoneRelaxPerPeriod`): la rotura tiene que seguir siendo suya.
+/// `aerated`: con la aireación del AGUA (`WaterMaterial::kAeration*`) y su asiento, y cuenta la espuma visible.
 RolloRun runRollo(double Hrel, double seconds, const char* shotTag, double lam = 1.0, double zonePerPeriod = 0.0, bool aerated = false) {
     RolloRun r;
     ApicFluid::Config c = beachTank(0.0f);
     c.wallStroke = 0.0f;
     if (aerated) {
-        using Haruka::World::Water::LiquidPatch;
-        c.aerationShear = LiquidPatch::kWaterAerationShear; c.aerationGain = LiquidPatch::kWaterAerationGain;
-        c.aerationSpray = LiquidPatch::kWaterAerationSpray; c.aerationLife = LiquidPatch::kWaterAerationLife;
-        c.aerationSprayV = LiquidPatch::kWaterAerationSprayV;
+        using Haruka::World::Water::WaterMaterial;
+        c.aerationShear = WaterMaterial::kAerationShear; c.aerationGain = WaterMaterial::kAerationGain;
+        c.aerationSpray = WaterMaterial::kAerationSpray; c.aerationLife = WaterMaterial::kAerationLife;
+        c.aerationSprayV = WaterMaterial::kAerationSprayV;
     }
     std::vector<float> foamField;
     const float L = (float)lam, T = (float)std::sqrt(lam);
@@ -589,7 +600,7 @@ RolloRun runRollo(double Hrel, double seconds, const char* shotTag, double lam =
     for (auto& x : r.stX) x *= lam;
     r.stH.assign(r.stX.size(), 0.0);
     for (double t = 0.0; t < seconds; t += perUpdate * c.dt) {
-        if (aerated) f.setAerationActive(t > Haruka::World::Water::LiquidPatch::kAerationSettleS * T);
+        if (aerated) f.setAerationActive(t > Haruka::World::Water::WaterMaterial::kAerationSettleS * T);
         const int fed = zonePerPeriod > 0.0 ? c.nx : keep;
         for (int q = 0; q < fed; ++q) {
             const double x = (q + 0.5) * c.dx, xi = kap * (x - x0 - cel * t);
@@ -614,6 +625,20 @@ RolloRun runRollo(double Hrel, double seconds, const char* shotTag, double lam =
         if (p.lengthM > r.best.lengthM) { r.best = p; r.bestT = f.simTime(); r.atBest = ps; }
         if (r.firstX < 0.0 && p.lengthM > 0.0) { r.firstX = p.xM; r.firstT = f.simTime(); }
         if (aerated && f.readField(foamField, true)) {
+            // EL VUELCO VISTO EN EL CAMPO DIBUJADO (27-11): aire con agua ENCIMA y por encima del REPOSO solo puede ser el labio de una cresta
+            // que vuelca (el tubo) — es el vuelco, el mismo "agua sobre aire" que `findPocket`, que con sus 8 partículas por celda lo ve una
+            // lectura más tarde (22-11: el tubo en x 41,0 m t 10,20 s contaba como "burbujas antes del vuelco", que el detector daba a 10,3).
+            // El aire atrapado POR DEBAJO del reposo sí es la burbuja espuria que se prohíbe antes de romper.
+            if (r.firstX < 0.0) {
+                const glm::ivec3 d = f.fieldDims();
+                const int jRest = (int)std::ceil(h / c.dx);
+                for (int k = 0; k < d.z && r.firstX < 0.0; ++k) for (int i = 0; i < d.x && r.firstX < 0.0; ++i) {
+                    auto wet = [&](int j) { return foamField[((size_t)k * d.y + j) * d.x + i] >= 0.5f; };
+                    int top = -1;
+                    for (int j = d.y - 1; j >= 0; --j) if (wet(j)) { top = j; break; }
+                    for (int j = jRest; j + 2 <= top; ++j) if (!wet(j)) { r.firstX = i * c.dx; r.firstT = f.simTime(); break; }
+                }
+            }
             const int nf = countVisibleFoam(foamField, f.fieldDims(), 0.3f, nullptr);
             int& slot = r.firstX < 0.0 ? r.foamBefore : r.foamAfter;
             slot = std::max(slot, nf);
@@ -628,7 +653,15 @@ RolloRun runRollo(double Hrel, double seconds, const char* shotTag, double lam =
                     auto wet = [&](int j) { return foamField[((size_t)k * d.y + j) * d.x + i] >= 0.5f; };
                     int top = -1;
                     for (int j = d.y - 1; j >= 0; --j) if (wet(j)) { top = j; break; }
-                    for (int j = std::max(jBed, 1); j + 2 <= top; ++j) if (!wet(j)) (i <= iBand ? nb : i >= d.x - 3 ? ne : ni)++;
+                    for (int j = std::max(jBed, 1); j + 2 <= top; ++j) if (!wet(j)) {
+                        (i <= iBand ? nb : i >= d.x - 3 ? ne : ni)++;
+                        // `APIC_BREAK_WHERE=1` (diagnóstico): dónde está, con el lecho y la cima de la columna.
+                        static const bool s_where = std::getenv("APIC_BREAK_WHERE") != nullptr;
+                        if (s_where && i > iBand && i < d.x - 3)
+                            std::printf("        [rompiente burbuja] t %.2f s · i %d j %d k %d · lecho %.3f m (j %d) · cima j %d · campo %.2f (abajo %.2f, arriba %.2f)\n",
+                                        f.simTime(), i, j, k, bed, jBed, top, foamField[((size_t)k * d.y + j) * d.x + i],
+                                        foamField[((size_t)k * d.y + j - 1) * d.x + i], foamField[((size_t)k * d.y + j + 1) * d.x + i]);
+                    }
                 }
                 r.bubBand = std::max(r.bubBand, nb); r.bubInner = std::max(r.bubInner, ni); r.bubEnd = std::max(r.bubEnd, ne);
             }
@@ -750,21 +783,21 @@ struct CalmFoamRun { int foamMax = 0; double foamMean = 0.0; float aerMax = 0.0f
 /// `gameFeed`: el agua de fuera entra COMO EN EL JUEGO (`LiquidPatch::sampleSea`): muestreada cada 1 m (8 celdas) e interpolada,
 /// sin velocidad vertical. Si no, analítica en cada celda con su w = ∂η/∂t.
 CalmFoamRun runCalmFoam(double a, double T, float spray, float gain, bool resample, bool narrow = false, bool gameFeed = false) {
-    using Haruka::World::Water::LiquidPatch;
+    using Haruka::World::Water::WaterMaterial;
     ApicFluid::Config c;
     c.periodicZ = true;
     c.dx = 0.12f; c.nx = narrow ? 308 : 101; c.ny = 21; c.nz = narrow ? 8 : 28;   // la franja del juego en ese sitio
     c.dt = std::min(1.0f / 60.0f, 0.5f * c.dx / 3.0f);
     c.pressureIters = 40;
-    c.aerationShear = LiquidPatch::kWaterAerationShear; c.aerationGain = gain;
-    c.aerationSpray = spray; c.aerationLife = LiquidPatch::kWaterAerationLife; c.aerationSprayV = LiquidPatch::kWaterAerationSprayV;
+    c.aerationShear = WaterMaterial::kAerationShear; c.aerationGain = gain;
+    c.aerationSpray = spray; c.aerationLife = WaterMaterial::kAerationLife; c.aerationSprayV = WaterMaterial::kAerationSprayV;
     c.resample = resample;
     const double h = 1.5, g = 9.81, kPi = 3.141592653589793, om = 2.0 * kPi / T;
     c.fillLevel = (float)h;
     // EL LECHO DEL JUEGO en ese sitio (`[Liquido] franja ... lecho de 0,36 a 0,65 m sobre el fondo`): rampa hacia tierra.
     c.bed.assign((size_t)c.nx * c.nz, 0.0f);
     for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) c.bed[(size_t)k * c.nx + i] = narrow ? 0.23f + 0.66f * (i + 0.5f) / c.nx : 0.36f + 0.29f * (i + 0.5f) / c.nx;
-    c.zoneRelaxRate = (float)(LiquidPatch::kZoneRelaxPerPeriod / T);
+    c.zoneRelaxRate = (float)(kStripZoneRelaxPerPeriod / T);
     double k = om * om / g;
     for (int it = 0; it < 60; ++it) k = om * om / (g * std::tanh(k * h));
     const double cg = 0.5 * om / k * (1.0 + 2.0 * k * h / std::sinh(2.0 * k * h)), ramp = 2.0 * T;
@@ -782,7 +815,7 @@ CalmFoamRun runCalmFoam(double a, double T, float spray, float gain, bool resamp
     int tick = 0;
     std::vector<double> prof; int profN = 0;
     for (double t = 0.0; t < s_tEnd; t += perSample * c.dt) {
-        f.setAerationActive(t > LiquidPatch::kAerationSettleS);
+        f.setAerationActive(t > WaterMaterial::kAerationSettleS);
         const int stride = gameFeed ? std::max(1, (int)std::lround(1.0 / c.dx)) : 1;
         for (int kz = 0; kz < c.nz; ++kz) for (int i = 0; i < c.nx; ++i) {
             // Los nodos de muestreo (cada `stride`, el último en nx-1) y la mezcla lineal entre ellos, como `sampleSea`.
@@ -881,8 +914,8 @@ CalmFoamRun runCalmFoam(double a, double T, float spray, float gain, bool resamp
 
 void testApicFluidCalmFoam() {
     BEGIN("liquido APIC: la franja del juego con una ola que NO rompe no pinta espuma (ni una columna con aireacion >= 0,3)");
-    using Haruka::World::Water::LiquidPatch;
-    const float S = LiquidPatch::kWaterAerationSpray, G = LiquidPatch::kWaterAerationGain;
+    using Haruka::World::Water::WaterMaterial;
+    const float S = WaterMaterial::kAerationSpray, G = WaterMaterial::kAerationGain;
     // `repeats` > 1: caso MARGINAL (20-11: el mar de fondo de 20 cm llega a 0,6 m de fondo con H 0,4 m, al borde de romper; un
     // cambio pequeño de la entrada hace espuma en cualquiera de los dos remuestreos). Se corre N veces (las ejecuciones ya varían:
     // atómicos) y se pide lo ESTADÍSTICO: espuma, burbujas o secas en como mucho 1 de cada 5, y la MEDIANA de la aireación máxima
@@ -893,7 +926,10 @@ void testApicFluidCalmFoam() {
         { "ola de 3 cm, T 3 s",             0.03, 3.0, S,    G,    true,  true  },
         { "ola de 10 cm, T 4 s (H/h 0,13)", 0.10, 4.0, S,    G,    true,  true  },
         { "mar de fondo 20 cm, T 6,8 s",    0.20, 6.8, S,    G,    true,  true  },
-        { "37x1 m, mar de fondo 20 cm",     0.20, 6.8, S,    G,    true,  true,  true, false, 5 },
+        // (27-11) Era 20 cm: desde las celdas cortadas (22-11) el agua ve la playa 1:56 sin escalones y esa ola ROMPE en x 31-35 m (H 0,65 a
+        // 0,72 m de fondo, H/h 0,9 = Weggel 0,91 con T 6,8 s) en 5 de 5 — física, no espuma de más. "Una ola que NO rompe" en esta franja:
+        // 12 cm (H 0,24; con el asomeramiento + reflexión medidos, ×1,6, ~0,39 m en el fondo de 0,61 m, ~70 % de Weggel, Hb 0,55 m).
+        { "37x1 m, mar de fondo 12 cm",     0.12, 6.8, S,    G,    true,  true,  true, false, 5 },
         { "37x1 m, ola de 10 cm, T 4 s",    0.10, 4.0, S,    G,    true,  true,  true },
         { "37x1 m, 20 cm, entrada del juego", 0.20, 6.8, S,  G,    true,  true,  true, true, 5 },
         { "37x1 m, 10 cm, entrada del juego", 0.10, 4.0, S,  G,    true,  true,  true, true },
@@ -901,7 +937,7 @@ void testApicFluidCalmFoam() {
         { "  10 cm sin desgarro",           0.10, 4.0, S,    0.0f, true,  false },
         { "  10 cm sin remuestreo",         0.10, 4.0, S,    G,    false, false },
     };
-    // `APIC_FOAM_CASE=<texto>`: solo los casos cuyo nombre lo contiene (y sin la rompiente).
+    // `APIC_FOAM_CASE=<texto>`: solo los casos cuyo nombre lo contiene (y sin la rompiente; `rompiente`: solo ella).
     static const char* s_case = std::getenv("APIC_FOAM_CASE");
     for (const Case& cs : cases) {
         if (s_case && !std::strstr(cs.name, s_case)) continue;
@@ -945,7 +981,7 @@ void testApicFluidCalmFoam() {
         if (cs.checked) CHECK(r.reads > 0 && r.dryMax == 0, (std::string("sin columnas secas: ") + cs.name).c_str());
         if (cs.checked) CHECK(r.reads > 0 && r.aerMax <= 0.15f, (std::string("aireacion con margen (<= 0,15, se pinta desde 0,3): ") + cs.name).c_str());
     }
-    if (s_case) return;
+    if (s_case && std::strcmp(s_case, "rompiente") != 0) return;   // (`APIC_FOAM_CASE=rompiente`: solo ella)
     // Y LO CONTRARIO: donde SÍ rompe (la solitaria del banco del rollo, H/h 0,4 en la playa 1:15, a la escala de la franja:
     // celdas de 0,12 m), la espuma sale, y sale DESPUÉS del vuelco, no antes.
     const double lam = 0.12 / 0.025;
@@ -995,9 +1031,9 @@ void testApicFluidRollo() {
         const double lam = 0.5 / (Hrel * 0.5), h = 0.5 * lam, beachX0 = 2.5 * lam, shoreX = beachX0 + h / s;
         const double S0 = 1.521 * s / std::sqrt(Hrel), idx = 0.841 * std::exp(6.421 * S0);
         const double hb = std::pow(0.5 * std::pow(h, 0.25) / idx, 0.8), xb = beachX0 + (h - hb) / s;
-        const RolloRun r = runRollo(Hrel, 7.0, "0p5m_zona", lam, Haruka::World::Water::LiquidPatch::kZoneRelaxPerPeriod);
+        const RolloRun r = runRollo(Hrel, 7.0, "0p5m_zona", lam, kStripZoneRelaxPerPeriod);
         std::printf("    CON LA ZONA ATADA (%.0f por periodo): primer vuelco en x %.1f m (teoria %.1f, %+.1f %% de la playa) · tubo %.2f m de largo, %.2f m de alto, en x %.1f m · %.1f s de GPU\n",
-                    Haruka::World::Water::LiquidPatch::kZoneRelaxPerPeriod, r.firstX, xb, 100.0 * (r.firstX - xb) / (shoreX - beachX0), r.best.lengthM, r.best.gapM, r.best.xM, r.secs);
+                    kStripZoneRelaxPerPeriod, r.firstX, xb, 100.0 * (r.firstX - xb) / (shoreX - beachX0), r.best.lengthM, r.best.gapM, r.best.xM, r.secs);
         CHECK(r.lost == 0, "zona atada: nada se escapa ni se vuelve NaN");
         CHECK(r.best.lengthM >= 0.075 * lam, "zona atada: SIGUE habiendo tubo (la rotura es suya)");
         CHECK(r.firstX > 0.0 && std::abs(r.firstX - xb) < 0.1 * (shoreX - beachX0), "zona atada: el primer vuelco sale donde dice la teoria (10 % de la playa)");
@@ -1212,7 +1248,8 @@ void testApicFluidDraw() {
             iso.extract(ctx, f.field(), g);
             ClearValues cv; cv.color[0] = 0.8f; cv.color[1] = 0.1f; cv.color[2] = 0.1f; cv.color[3] = 1.0f; cv.depth = 0.0f;
             ctx->beginRenderPass({}, cv);
-            if (valid(drawIt)) iso.draw(ctx, drawIt, ubo);
+            Haruka::Renderer::IsoSurface::Binding sea[3]; Haruka::World::Water::WaterMaterial::seaBindings({}, {}, {}, sea);   // sin mar abierto
+            if (valid(drawIt)) iso.draw(ctx, drawIt, ubo, {}, {}, {}, sea, 3);
             ctx->endRenderPass();
             if (!isVk) g_dev->readPixels(0, 0, cw, ch, Format::RGBA8, px.data());
             g_dev->endFrame();
@@ -1385,7 +1422,7 @@ void testApicFluidBodyInStrip() {
 // bordes en x) y el parche del cuerpo (abierto: bordes en x y z), con la celda, el lecho y la zona del juego.
 void testApicFluidEdgeCover() {
     BEGIN("liquido APIC: el agua fina llega hasta su borde (sin hueco entre la fina y la gruesa)");
-    using Haruka::World::Water::LiquidPatch;
+    using Haruka::World::Water::WaterMaterial;
     for (int mode = 0; mode < 2; ++mode) {
         ApicFluid::Config c;
         c.dx = 0.12f; c.ny = 21;
@@ -1393,7 +1430,7 @@ void testApicFluidEdgeCover() {
         c.periodicZ = mode == 0;
         c.dt = 1.0f / 60.0f; c.pressureIters = 4; c.pressureMgCycles = 3;
         const double rest = 1.52, kPi = 3.141592653589793;
-        c.zoneRelaxRate = (float)(LiquidPatch::kZoneRelaxPerPeriod / std::sqrt(2.0 * kPi * 70.0 / 9.81));
+        c.zoneRelaxRate = (float)(kStripZoneRelaxPerPeriod / std::sqrt(2.0 * kPi * 70.0 / 9.81));
         c.fillLevel = (float)rest;
         c.bed.assign((size_t)c.nx * c.nz, 0.0f);
         for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) c.bed[(size_t)k * c.nx + i] = 0.23f + 0.66f * (i + 0.5f) / 308.0f;
@@ -1487,7 +1524,8 @@ void testApicFluidEdgeDraw() {
             iso.extract(ctx, f.field(), g);
             ClearValues cv; cv.color[0] = 0.8f; cv.color[1] = 0.1f; cv.color[2] = 0.1f; cv.color[3] = 1.0f; cv.depth = 0.0f;
             ctx->beginRenderPass({}, cv);
-            iso.draw(ctx, pipe, ubo, withField ? hbuf : BufferHandle{});
+            Haruka::Renderer::IsoSurface::Binding sea[3]; Haruka::World::Water::WaterMaterial::seaBindings({}, {}, {}, sea);   // sin mar abierto
+            iso.draw(ctx, pipe, ubo, withField ? hbuf : BufferHandle{}, {}, {}, sea, 3);
             ctx->endRenderPass();
             if (!isVk) g_dev->readPixels(0, 0, cw, ch, Format::RGBA8, px.data());
             g_dev->endFrame();
@@ -1511,6 +1549,127 @@ void testApicFluidEdgeDraw() {
     CHECK(std::abs(rowsField - rowsFor(H)) <= 4.0, "con la rejilla, el borde dibujado llega a la altura de fuera (0,8 m)");
     resetTestSkyLight();
     g_dev->destroy(pipe); g_dev->destroy(hbuf);
+}
+
+// ── EL AGUA DIBUJADA CUBRE DONDE HAY AGUA, A SU COTA (27-11) ─────────────────────────────────────────────────────────────────────
+// En el juego, sobre una llanura de marea (fondo a −1,6 m) con niveles integrados de celdas gruesas, NO se veía agua: `iso_mesh.vert`
+// interpolaba la cota del dibujo entre las 4 columnas del nivel sin mirar cuáles tienen agua, y una seca vale `lecho − 2·celda` ("no pone
+// nada", `P_FORM`) — junto a la orilla la superficie se hundía bajo el terreno. Los tests miraban el DATO (la cota leída), no lo DIBUJADO.
+// Aquí lo dibujado: un nivel integrado de celdas de 64 m sobre mar hondo, llanura de marea (−1,6 m) y tierra que sube (la orilla dentro
+// de celdas gruesas), visto desde arriba con el material en modo COTA (`water_surface.frag`, `uMisc.y` = 2: rojo = la altura de cada
+// fragmento). Lo que debe salir, en calma: (1) agua dibujada en TODO píxel cuyo fondo queda bajo el reposo; (2) cada píxel de agua a la
+// cota del reposo (±0,3 m): ninguno hundido.
+void testLiquidDrawnCoverage() {
+    BEGIN("liquido: lo DIBUJADO cubre donde hay agua y a su cota (nivel integrado grueso sobre costa con llanura de marea)");
+    ApicFluid::Config c;
+    c.nx = 24; c.ny = 8; c.nz = 24; c.dx = 64.0f; c.dt = 0.5f;
+    c.pressureIters = 4; c.pressureMgCycles = 3;
+    c.integratedOnly = true;
+    const float rest = 300.0f;   // la cota de reposo, local
+    auto bedAt = [&](float x) {   // mar hondo · llanura de marea a −1,6 m · tierra que sube (5 %)
+        if (x < 500.0f) return rest - 20.0f;
+        if (x < 1000.0f) return rest - 1.6f;
+        return rest - 1.6f + (x - 1000.0f) * 0.05f;
+    };
+    c.bed.assign((size_t)c.nx * c.nz, 0.0f); c.bedMin.assign(c.bed.size(), 0.0f); c.fill.assign(c.bed.size(), rest);
+    for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) {
+        const float x = (i + 0.5f) * c.dx;
+        c.bed[(size_t)k * c.nx + i] = bedAt(x);
+        float lo = 1e30f;   // el más bajo de la celda (3 muestras, como `LiquidLevels::makeLevel`)
+        for (int q = 0; q < 3; ++q) lo = std::min(lo, bedAt((i + (q + 0.5f) / 3.0f) * c.dx));
+        c.bedMin[(size_t)k * c.nx + i] = lo;
+        c.fill[(size_t)k * c.nx + i] = std::max(rest, bedAt(x));
+    }
+    ApicFluid f;
+    Haruka::Renderer::IsoSurface iso;
+    bool ok = f.init(g_dev, c) && iso.init(g_dev, (uint32_t)(c.nx * c.nz * 12 / 3 * 3));
+    const std::string base = Haruka::Renderer::Shader::baseDir();
+    const std::string vs = base + "shaders/iso_mesh.vert", fs = base + "shaders/water_surface.frag";
+    PipelineDesc pd; pd.vertexPath = vs.c_str(); pd.fragmentPath = fs.c_str(); pd.cull = CullMode::None;
+    PipelineHandle pipe = g_dev->createPipeline(pd);
+    ok = ok && valid(pipe);
+    CHECK(ok, "nivel, extractor y pipeline creados");
+    if (!ok) { if (valid(pipe)) g_dev->destroy(pipe); return; }
+    for (int s = 0; s < 40; ++s) { if (Context* x = g_dev->beginFrame()) { f.step(x, 1); g_dev->endFrame(); } }   // calma: que la forma (`P_FORM`: la cota del dibujo y la máscara) y su orilla (de columna en columna) se asienten
+    if (std::getenv("LDC_WHERE")) {   // (diagnóstico: lo que deja el solver en una fila, de mar a tierra)
+        std::vector<float> sf;
+        if (f.readSurface(sf, ApicFluid::kSurfParts)) {
+            const int N = c.nx * c.nz, k = c.nz / 2;
+            for (int i = 12; i < c.nx; ++i) {
+                const int q = k * c.nx + i;
+                std::printf("        col %2d x %5.0f · lecho %+6.2f (min %+6.2f) · cota %+7.2f · dibujo %+8.2f · mascara %.0f · prof %.2f\n", i, (i + 0.5f) * c.dx,
+                            c.bed[q] - rest, c.bedMin[q] - rest, sf[q] - rest, sf[ApicFluid::kPartDrawEta * N + q] - rest, sf[ApicFluid::kPartDrawMask * N + q],
+                            sf[ApicFluid::kPartDepth * N + q]);
+            }
+        }
+    }
+    const int cw = 256, ch = 256;   // (el framebuffer de los tests)
+    const float side = c.nx * c.dx;
+    const glm::vec3 eye(0.5f * side, rest + 1400.0f, 0.5f * side);
+    const double R = 6371000.0;
+    setTestSkyLight(glm::dvec3(0.0, -(R + 1400.0), 0.0), R, glm::normalize(glm::dvec3(0.3, 0.9, 0.2)));
+    const glm::mat4 proj = Haruka::Core::Camera(Haruka::Tools::WorldPos(0.0, 0.0, 0.0)).getProjectionMatrix(1.0f);
+    const glm::mat4 view = glm::lookAt(glm::vec3(0.0f), glm::vec3(0.0f, -1.0f, 0.0f), glm::vec3(0.0f, 0.0f, 1.0f));
+    const glm::mat4 inv = glm::inverse(proj * view);
+    Haruka::Renderer::IsoSurface::Grid g;
+    g.nodes = f.fieldDims(); g.periodicZ = false; g.cell = c.dx; g.iso = 0.5f; g.openSides = true; g.openBottom = true;
+    Haruka::Renderer::IsoSurface::DrawUBO du;
+    du.viewProj = proj * view;
+    du.originEye = glm::vec4(-eye, 0.0f);
+    du.misc = glm::vec4(10.0f, 2.0f, 0.0f, rest);   // modo COTA respecto al reposo
+    du.level = glm::vec4((float)c.nx, (float)c.nz, c.dx, 1.0f);
+    BufferHandle ubo = g_dev->createBuffer(BufferUsage::Uniform, sizeof(du), &du, BufferMemory::Static);
+    const bool isVk = (g_dev->backend() == Backend::Vulkan);
+    std::vector<uint8_t> px((size_t)cw * ch * 4, 0);
+    for (int pass = 0; pass < 2; ++pass) {   // (la primera, de calentamiento: extracción y lectura)
+        if (Context* ctx = g_dev->beginFrame()) {
+            f.buildField(ctx);
+            iso.extract(ctx, f.field(), g);
+            ClearValues cv; cv.color[0] = 0.0f; cv.color[1] = 0.0f; cv.color[2] = 1.0f; cv.color[3] = 1.0f; cv.depth = 0.0f;
+            ctx->beginRenderPass({}, cv);
+            Haruka::Renderer::IsoSurface::Binding sea[3]; Haruka::World::Water::WaterMaterial::seaBindings({}, {}, {}, sea);
+            iso.draw(ctx, pipe, ubo, {}, {}, f.surface(), sea, 3);
+            ctx->endRenderPass();
+            if (!isVk) g_dev->readPixels(0, 0, cw, ch, Format::RGBA8, px.data());
+            g_dev->endFrame();
+            pumpWindowEvents();
+            if (isVk) g_dev->readPixels(0, 0, cw, ch, Format::RGBA8, px.data());
+        }
+    }
+    // Cada píxel: dónde cae en el plano del reposo (el rayo desde el ojo), su fondo, y lo dibujado.
+    int wetPx = 0, wetDrawn = 0, drawn = 0, sunk = 0, off = 0; double worst = 0.0;
+    for (int y = 0; y < ch; ++y) for (int x = 0; x < cw; ++x) {
+        const glm::vec4 a = inv * glm::vec4((x + 0.5f) / cw * 2.0f - 1.0f, (y + 0.5f) / ch * 2.0f - 1.0f, 0.5f, 1.0f);
+        const glm::vec3 d = glm::normalize(glm::vec3(a) / a.w);
+        if (d.y >= -1e-4f) continue;
+        const float t = (rest - eye.y) / d.y;
+        const glm::vec3 p = eye + d * t;
+        if (p.x < 2.0f * c.dx || p.x > side - 2.0f * c.dx || p.z < 2.0f * c.dx || p.z > side - 2.0f * c.dx) continue;   // sin el borde
+        const uint8_t* q = &px[((size_t)y * cw + x) * 4];
+        const bool isWater = q[1] > 128 && q[2] < 128;
+        const double dy = (q[0] / 255.0 - 0.5) * 4.0;
+        const bool wet = bedAt(p.x) < rest - 0.5f;
+        if (wet) { ++wetPx; if (isWater) ++wetDrawn; }
+        if (isWater) {
+            ++drawn;
+            if (q[0] == 0) ++sunk;                                   // 2 m o más bajo el reposo
+            if (std::abs(dy) > 0.3) {
+                ++off;
+                static const bool s_where = std::getenv("LDC_WHERE") != nullptr;   // (diagnóstico: dónde)
+                static int s_n = 0;
+                if (s_where && (s_n++ % 997) == 0) std::printf("        fuera: x %.0f z %.0f · fondo %+.2f · cota dibujada %+.2f\n", p.x, p.z, bedAt(p.x) - rest, dy);
+            }
+            worst = std::max(worst, std::abs(dy));
+        }
+    }
+    std::printf("    pixeles con fondo bajo el reposo %d, con agua dibujada %d (%.1f %%) · agua dibujada %d: hundidos %d, fuera de +-0,3 m %d (el peor %.2f m)\n",
+                wetPx, wetDrawn, wetPx ? 100.0 * wetDrawn / wetPx : 0.0, drawn, sunk, off, worst);
+    CHECK(wetPx > 1000, "(la vista cubre mar, llanura de marea y tierra)");
+    CHECK(wetDrawn >= wetPx * 0.995, "agua dibujada en todo lo que tiene el fondo bajo el reposo");
+    CHECK(sunk == 0, "ningun pixel de agua hundido (2 m o mas bajo la cota)");
+    CHECK(off <= drawn / 200, "el agua dibujada a la cota del reposo (+-0,3 m)");
+    resetTestSkyLight();
+    g_dev->destroy(ubo); g_dev->destroy(pipe);
 }
 
 // ── EL REMUESTREO NO CREA NI DESTRUYE AGUA (19-11, punto 8: partículas con volumen que se parten y se juntan) ─────────────────
@@ -1615,6 +1774,528 @@ void testApicFluidMassConserved() {
             CHECK(m0 > 0 && m1 / m0 - 1.0 < -0.01, "contraprueba: el remuestreo de serie pierde agua (> 1 %)");
         }
     }
+}
+
+// ── LA REJILLA DE CELDAS ALTAS SE VE IGUAL QUE LA UNIFORME (20-11, paso 1 del agua fina en todas partes) ───────────────────
+// Mar HONDO (16 m, periódico, celdas de 12 cm) con una ola de 8 m y H 0,5 m que parte de la superficie desplazada. Con
+// `Config::tallCellBand` (banda fina alrededor de la superficie + una celda alta hasta el lecho) tiene que salir LO MISMO que con
+// la rejilla uniforme — "igual o mejor que ahora" (Andoni) — y mucho más barato: (1) la η de una estación en 60 s (rms de la
+// diferencia ≤ 5 % de la de la ola), (2) el campo DIBUJADO a los 10 s (nodos que cambian de lado del umbral 0,5 ≤ 1 % de los de
+// la superficie), (3) la energía de la altura a 60 s (±5 %), (4) sin burbujas, (5) coste ≤ 30 % del uniforme.
+// `APIC_TALL_BAND` (celdas de la banda, 16), `APIC_TALL_T` (s, 60).
+namespace {
+struct TallRun { int shifted = 0; std::vector<double> eta, level; std::vector<float> field; glm::ivec3 fd{0}; double var0 = 0.0, var60 = 0.0, ms = 0.0; int bubbles = -1; bool ok = false; };
+/// `layerCells` > 0: la CELDA ALTA COLAPSADA (fase 1b) — la rejilla 3D solo cubre los 7,2 m de arriba (60 filas) y debajo, por
+/// columna, una celda alta de `layerCells` celdas (lecho negativo). El dibujo se compara desplazado esas filas.
+TallRun runTallTank(int band, double seconds, int layerCells = 0, int nzOver = 0) {
+    TallRun r;
+    ApicFluid::Config c;
+    c.periodicX = c.periodicZ = true;
+    static const int s_nz = std::getenv("APIC_TALL_NZ") ? std::atoi(std::getenv("APIC_TALL_NZ")) : 4;   // A/B: un tanque más ancho (coste)
+    c.dx = 0.12f; c.nx = 67; c.nz = nzOver > 0 ? nzOver : s_nz; c.ny = layerCells > 0 ? 146 - layerCells : 146;   // 8,04 m × 0,48 m; 16 m de agua + 1,5 m de aire
+    c.dt = 1.0f / 60.0f; c.pressureIters = 4; c.pressureMgCycles = 3;
+    c.tallCellBand = band;
+    static const double s_A = std::getenv("APIC_TALL_A") ? std::atof(std::getenv("APIC_TALL_A")) : 0.25;   // depuración: 0 = en calma
+    const double off = layerCells * c.dx, depth = 16.0 - off, A = s_A, L = c.nx * c.dx, kPi = 3.141592653589793;
+    c.bed.assign((size_t)c.nx * c.nz, (float)-off);
+    c.fill.assign((size_t)c.nx * c.nz, 0.0f);
+    for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i)
+        c.fill[(size_t)k * c.nx + i] = (float)(depth + A * std::cos(2.0 * kPi * (i + 0.5) * c.dx / L));
+    ApicFluid f;
+    if (!f.init(g_dev, c)) return r;
+    std::vector<float> surf;
+    const int per = 15;   // 0,25 s
+    double msSum = 0.0; int msN = 0;
+    for (double t = 0.0; t < seconds; t += per * c.dt) {
+        for (int s1 = 0; s1 < per; ++s1) {   // un paso por frame: los tiempos de GPU (`gpuScopes`) son del último frame
+            Context* x = g_dev->beginFrame();
+            if (!x) break;
+            f.step(x, 1);
+            g_dev->endFrame();
+            if ((s1 & 15) == 0) pumpWindowEvents();
+            if (t < 1.0) continue;   // sin el arranque
+            for (const auto& sc : g_dev->gpuScopes()) if (sc.name.rfind("apic", 0) == 0) msSum += sc.ms;
+            ++msN;
+        }
+        if (!f.readSurface(surf) || surf.empty()) continue;
+        double e = 0.0; for (int k = 0; k < c.nz; ++k) e += surf[(size_t)k * c.nx + 0];   // el VIENTRE (x = 0; en L/4 hay un nodo)
+        // Menos el NIVEL MEDIO de esta corrida en ese instante: la ola (forma y fase), sin cuánto se hunde el agua por compresión — eso
+        // va aparte (la uniforme se hunde MÁS: −3,8 cm a 20 s contra −2,3; contado dentro de la ola castigaba verse mejor).
+        double lvl = 0.0; for (float v : surf) lvl += v; lvl /= surf.size();
+        r.eta.push_back(e / c.nz - lvl);
+        r.level.push_back(lvl + f.baseY() - depth);   // en el MUNDO: la rejilla puede haberse movido
+        // EL FONDO SE MUEVE (20-11, "todo tiene que ser móvil"): con la capa, la rejilla sube 6 filas a los 20 s y baja 6 a los 40 s
+        // en mitad de la ola; todo lo que el test pide vale también así. `APIC_TALL_NOSHIFT=1` lo quita.
+        static const bool s_noShift = std::getenv("APIC_TALL_NOSHIFT") != nullptr;
+        const double tn = t + per * c.dt;
+        if (layerCells > 0 && !s_noShift && seconds > 25.0) {
+            if (std::abs(tn - 20.0) < 0.5 * per * c.dt) r.shifted += f.shiftGrid(6) ? 1 : 0;
+            if (std::abs(tn - 40.0) < 0.5 * per * c.dt) r.shifted += f.shiftGrid(-6) ? 1 : 0;
+        }
+        static const bool s_diag = std::getenv("APIC_TALL_DIAG") != nullptr;
+        if (s_diag && r.eta.size() % 8 == 1) {
+            std::vector<ApicFluid::ParticleState> ps; f.readParticles(ps);
+            ApicFluid::MassCounters mc; f.readMassCounters(mc);
+            double mn = 1e9, mx = -1e9, mean = 0.0; for (float v : surf) { mn = std::min(mn, (double)v); mx = std::max(mx, (double)v); mean += v; }
+            mean /= surf.size();
+            double var = 0.0; for (float v : surf) var += (v - mean) * (v - mean); var /= surf.size();
+            std::vector<float> all12; f.readSurface(all12, 12);
+            const size_t NC = (size_t)c.nx * c.nz;
+            double uMax = 0.0, vMax = 0.0, gDev = 0.0;
+            if (layerCells > 0 && all12.size() >= 12 * NC) {
+                const double gHydro = c.gravity * c.dt * c.dx;   // pb − pt por fila, hidrostático
+                for (size_t q = 0; q < NC; ++q) {
+                    for (int pp = 6; pp < 10; ++pp) uMax = std::max(uMax, (double)std::abs(all12[pp * NC + q]));
+                    for (int pp = 10; pp < 12; ++pp) vMax = std::max(vMax, (double)std::abs(all12[pp * NC + q]));
+                    gDev = std::max(gDev, std::abs((all12[5 * NC + q] - all12[4 * NC + q]) / (layerCells - 1) - gHydro) / gHydro);
+                }
+            }
+            std::printf("      [nivel] t %5.1f s · medio %+.4f m · energia (var) %.5f m2%s\n", t + per * c.dt, mean - depth, var,
+                        layerCells > 0 ? (" · capa: |u| max " + std::to_string(uMax) + " m/s · |v interior| max " + std::to_string(vMax)
+                                          + " m/s · gradiente vs hidrostatico " + std::to_string(100.0 * gDev) + " %").c_str() : "");
+            std::vector<float> all; f.readSurface(all, 4);
+            const size_t N = (size_t)c.nx * c.nz;
+            std::printf("      [banda %d] t %5.1f s · vivas %zu · remuestreo +%lld -%lld · superficie %.2f..%.2f m · columna 0: suelo %.0f (%.2f m) lenta %.2f m\n",
+                        band, t + per * c.dt, ps.size(), (long long)mc.resampleAdd, (long long)mc.resampleRemove, mn, mx,
+                        all.size() >= 4 * N ? all[2 * N] : -1.0f, all.size() >= 4 * N ? all[2 * N] * c.dx : -1.0f, all.size() >= 4 * N ? all[3 * N] : -1.0f);
+        }
+        if (std::abs(t + per * c.dt - 10.0) < 0.5 * per * c.dt && f.readField(r.field) && f.readField(r.field)) r.fd = f.fieldDims();
+        {   // LA ENVOLVENTE de la energía de la altura: la ola es ESTACIONARIA y su varianza va de máxima (desplazada) a ~0 (plana, todo
+            // movimiento) dos veces por periodo — en un instante no dice nada (20-11: salían 0,03-5,0 en corridas parecidas). Máximo en los
+            // primeros 5 s y en los últimos 5 s (más de dos periodos, T ≈ 2,3 s).
+            double m = 0.0; for (float v : surf) m += v; m /= surf.size();
+            double v2 = 0.0; for (float v : surf) v2 += (v - m) * (v - m);
+            const double tn = t + per * c.dt;
+            if (tn <= 5.0) r.var0 = std::max(r.var0, v2 / surf.size());
+            if (tn >= seconds - 5.0) r.var60 = std::max(r.var60, v2 / surf.size());
+        }
+    }
+    std::vector<float> faces; std::vector<uint32_t> types;
+    r.bubbles = f.readGrid(faces, types) ? countFalseBubbles(types, c) : -1;
+    r.ms = msN ? msSum / msN : 0.0;
+    r.ok = !r.eta.empty();
+    return r;
+}
+}
+void testApicFluidTallCell() {
+    BEGIN("liquido APIC: la rejilla de celdas altas se ve IGUAL que la uniforme en mar hondo, y cuesta mucho menos");
+    // Banda de 24 (20-11): con 16 la energía variaba 0,87-1,06 entre corridas; con 24, 1,03-1,05 (más partículas bajo los senos).
+    static const int s_band = std::getenv("APIC_TALL_BAND") ? std::atoi(std::getenv("APIC_TALL_BAND")) : 24;
+    static const double s_t = std::getenv("APIC_TALL_T") ? std::atof(std::getenv("APIC_TALL_T")) : 60.0;
+    // Dos uniformes: entre ellas, lo que ya cambia de una corrida a otra (no son deterministas: atómicos del remuestreo). Las
+    // celdas altas no pueden cambiar el dibujo MÁS que eso (+ un margen).
+    // `APIC_TALL_LAYER` (celdas, 85): la celda alta COLAPSADA debajo de una rejilla de 60 filas (fase 1b); 0 = la banda dentro de la
+    // rejilla entera (fase 1a, `APIC_TALL_BAND`).
+    static const int s_layer = std::getenv("APIC_TALL_LAYER") ? std::atoi(std::getenv("APIC_TALL_LAYER")) : 85;
+    const TallRun u = runTallTank(0, s_t), u2 = runTallTank(0, s_t),
+                  b = s_layer > 0 ? runTallTank(s_band, s_t, s_layer) : runTallTank(s_band, s_t);   // la capa Y la banda (partículas solo arriba)
+    const int off = s_layer > 0 ? s_layer : 0;   // filas de nodos que la rejilla de la capa no tiene abajo
+    CHECK(u.ok && b.ok, "las dos corridas dan superficie");
+    if (!u.ok || !b.ok) return;
+    const size_t n = std::min(u.eta.size(), b.eta.size());
+    // La misma ola en los primeros 20 s (~9 periodos): después la uniforme se APAGA antes (amortiguación numérica en lo hondo,
+    // medido 20-11: a 60 s le queda 1/3 de la energía de las celdas altas) y la diferencia castigaría que se vea MEJOR.
+    const size_t nCmp = std::min(n, (size_t)(20.0 / 0.25));
+    // EL RUIDO entre dos corridas iguales (uniforme contra uniforme): no son deterministas (atómicos) y una ola estacionaria de 60 s
+    // amplifica cualquier diferencia de fase. Lo que se pide a las celdas altas es no apartarse MÁS que eso (+ un margen).
+    double dUU = 0.0;
+    for (size_t q = 0; q < std::min(nCmp, u2.eta.size()); ++q) dUU += (u.eta[q] - u2.eta[q]) * (u.eta[q] - u2.eta[q]);
+    double d2 = 0.0, r2 = 0.0;
+    for (size_t q = 0; q < nCmp; ++q) { d2 += (u.eta[q] - b.eta[q]) * (u.eta[q] - b.eta[q]); r2 += u.eta[q] * u.eta[q]; }
+    const double rmsRel = std::sqrt(d2 / std::max(r2, 1e-12)), rmsUU = std::sqrt(dUU / std::max(r2, 1e-12));
+    const double eUU = u.var60 > 0.0 ? u2.var60 / u.var60 : 0.0;
+    int surfNodes = 0, flips = 0, flipsUU = 0;
+    if (!u.field.empty() && !b.field.empty() && u.field.size() == u2.field.size() && b.fd.y == u.fd.y - off) {
+        const glm::ivec3 d = u.fd, db = b.fd;
+        for (int k = 0; k < d.z; ++k) for (int j = std::max(1, off + 1); j + 1 < d.y; ++j) for (int i = 0; i < d.x; ++i) {
+            const size_t q = ((size_t)k * d.y + j) * d.x + i, qb = ((size_t)k * db.y + (j - off)) * db.x + i;
+            const bool nearSurf = (u.field[q] >= 0.5f) != (u.field[q + d.x] >= 0.5f) || (u.field[q] >= 0.5f) != (u.field[q - d.x] >= 0.5f);
+            if (!nearSurf) continue;
+            ++surfNodes;
+            flips += (u.field[q] >= 0.5f) != (b.field[qb] >= 0.5f);
+            flipsUU += (u.field[q] >= 0.5f) != (u2.field[q] >= 0.5f);
+        }
+    }
+    const double eRatio = u.var60 > 0.0 ? b.var60 / u.var60 : 0.0, eKeep = b.var0 > 0.0 ? b.var60 / b.var0 : 0.0;
+    // EL COSTE, en un tanque ANCHO (64 celdas en z, 3 s): en el estrecho manda el coste fijo de los ~150 dispatches por paso (medido
+    // 20-11: 45-71 % en el estrecho, 17 % en el ancho) y el reparto del trabajo no se ve.
+    const TallRun cu = runTallTank(0, 3.0, 0, 64), cb = s_layer > 0 ? runTallTank(s_band, 3.0, s_layer, 64) : runTallTank(s_band, 3.0, 0, 64);
+    // EL PERIODO contra AIRY (la referencia de verdad: la uniforme tampoco es exacta con 16 m y pocas iteraciones): onda estacionaria
+    // lineal, ω² = g·k·tanh(k·h). Por los cruces por cero ascendentes de la estación (interpolados), con la media de los primeros 20 s.
+    auto period = [](const std::vector<double>& e, double dtS, double tMax) {
+        double m = 0.0; size_t n0 = std::min(e.size(), (size_t)(tMax / dtS)); for (size_t q = 0; q < n0; ++q) m += e[q]; m /= std::max(n0, (size_t)1);
+        std::vector<double> ups;
+        for (size_t q = 1; q < n0; ++q) if (e[q - 1] - m < 0.0 && e[q] - m >= 0.0) ups.push_back((q - 1 + (m - e[q - 1]) / (e[q] - e[q - 1])) * dtS);
+        return ups.size() >= 2 ? (ups.back() - ups.front()) / (ups.size() - 1) : 0.0;
+    };
+    const double kW = 2.0 * 3.141592653589793 / (67 * 0.12), TAiry = 2.0 * 3.141592653589793 / std::sqrt(9.81 * kW * std::tanh(kW * 16.0));
+    const double Tu = period(u.eta, 0.25, 20.0), Tb = period(b.eta, 0.25, 20.0);
+    const double lvU = u.level.empty() ? 0.0 : u.level.back(), lvB = b.level.empty() ? 0.0 : b.level.back();
+    if (s_layer > 0 && s_t > 25.0) {
+        std::printf("    FONDO MOVIL: la rejilla se movio %d veces (+6 filas a 20 s, -6 a 40 s)\n", b.shifted);
+        CHECK(std::getenv("APIC_TALL_NOSHIFT") || b.shifted == 2, "el fondo de la rejilla se mueve (sube y baja) en mitad de la ola");
+    }
+    std::printf("    NIVEL MEDIO al final: uniforme %+.3f m · celdas altas %+.3f m (lo que se hunde por compresion)\n", lvU, lvB);
+    CHECK(std::abs(lvB) <= std::abs(lvU) + 0.01, "el nivel medio no se va mas que con la uniforme (+1 cm)");
+    std::printf("    PERIODO (20 s): Airy %.3f s · uniforme %.3f (%+.1f %%) · celdas altas %.3f (%+.1f %%)\n", TAiry, Tu, 100.0 * (Tu / TAiry - 1.0),
+                Tb, 100.0 * (Tb / TAiry - 1.0));
+    for (size_t q = 0; q < n; q += 20) std::printf("      t %5.1f s · eta uniforme %+.3f · celdas altas %+.3f m\n", (q + 1) * 0.25, u.eta[q], b.eta[q]);
+    std::printf("    ruido entre dos uniformes: ola rms %.1f %% · energia %.3f\n", 100.0 * rmsUU, eUU);
+    std::printf("    uniforme: %.2f ms/paso · celdas altas (%s %d, banda %d): %.2f ms/paso (%.0f %%) · eta en la estacion: rms de la diferencia %.1f %% "
+                "· dibujo a 10 s: %d de %d nodos de superficie cambian (%.2f %%; entre dos uniformes %d) · energia (envolvente) a %.0f s %.3f del uniforme (%.3f de la suya inicial) · burbujas %d / %d\n",
+                u.ms, s_layer > 0 ? "capa colapsada de" : "banda", s_layer > 0 ? s_layer : s_band, s_band, b.ms, u.ms > 0.0 ? 100.0 * b.ms / u.ms : 0.0, 100.0 * rmsRel, flips, surfNodes,
+                surfNodes ? 100.0 * flips / surfNodes : 0.0, flipsUU, s_t, eRatio, eKeep, u.bubbles, b.bubbles);
+    CHECK(rmsRel <= std::max(0.05, 1.5 * rmsUU), "la misma ola en la estacion en los primeros 20 s (rms <= max(5 %, 1,5 x el ruido entre uniformes))");
+    CHECK(Tb > 0.0 && std::abs(Tb / TAiry - 1.0) <= std::max(std::abs(Tu / TAiry - 1.0), 0.01) + 0.005,
+          "el PERIODO no se aparta de Airy mas que el de la uniforme (o del 1 %) — igual o mejor");
+    // El ruido sale de UN par de uniformes y él mismo varía (4-16 nodos de 536 en corridas iguales): x2 + 2 % de margen.
+    CHECK(surfNodes > 0 && flips <= 2 * flipsUU + surfNodes / 50, "el mismo DIBUJO: no cambia mas nodos de superficie que dos uniformes entre si (x2 + 2 %)");
+    // IGUAL O MEJOR (Andoni): la uniforme pierde energía de la ola por amortiguación numérica (el solver amortigua más que el agua
+    // real, ver `ApicFluidSeaTile`); las celdas altas no pueden perder MÁS, ni crearla de la nada.
+    CHECK(eRatio >= std::min(0.95, 0.95 * std::min(eUU, 1.0 / std::max(eUU, 1e-9))), "la ola no pierde mas energia que con la rejilla uniforme (>= 0,95, o lo que ya varia entre uniformes)");
+    CHECK(eKeep <= 1.02, "y no la crea de la nada (<= 1,02 de su energia inicial)");
+    CHECK(b.bubbles == 0, "sin burbujas falsas");
+    std::printf("    COSTE en el tanque ancho (67 x 64 columnas): uniforme %.2f ms/paso · celdas altas %.2f (%.0f %%)\n", cu.ms, cb.ms,
+                cu.ms > 0.0 ? 100.0 * cb.ms / cu.ms : 0.0);
+    CHECK(cu.ms > 0.0 && cb.ms <= 0.30 * cu.ms, "y cuesta <= 30 % del uniforme en un tanque ancho (16 m de agua: la banda es ~1/8 de la columna)");
+}
+
+// ── LA FRANJA DEL JUEGO CON CELDAS ALTAS (20-11, `LiquidPatch` con `HARUKA_LIQUID_TALL=1`) ──────────────────────────────────────
+// Como la coloca el juego: celdas de 0,12 m, 37 m × 0,96 m (periódica de través), rejilla de 4,8 m sobre el reposo; el lecho de
+// VERDAD (23 m de hondo en el extremo de mar, subiendo hasta la playa) con la celda alta debajo, banda de partículas y el fondo de
+// la rejilla siguiendo a ~λ/2 (`followSurface` cada segundo, lo que hace `LiquidPatch`). Entra un mar de fondo de 20 cm, T 6,8 s.
+// Contra lo de hoy (fondo FALSO a la altura de la rejilla): sin burbujas, el nivel no se va, menos partículas, la ola llega.
+namespace {
+struct StripRun { double levelDrift = 0.0, waveNear = 0.0, ms = 0.0; size_t particles = 0; int bubbles = 0, shifts = 0; bool ok = false; };
+StripRun runTallStrip(bool tall, double seconds) {
+    StripRun r;
+    ApicFluid::Config c;
+    c.periodicZ = true; c.dx = 0.12f; c.nx = 308; c.nz = 8; c.ny = 40;
+    c.dt = 1.0f / 60.0f; c.pressureIters = 4; c.pressureMgCycles = 3;
+    const double rest = 3.3, a = 0.2, T = 6.8, g = 9.81, kPi = 3.141592653589793, om = 2.0 * kPi / T, deep = 23.3;
+    if (tall) c.tallCellBand = 24;
+    c.fillLevel = (float)rest;
+    c.bed.assign((size_t)c.nx * c.nz, 0.0f);
+    for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) {
+        const double x = (i + 0.5) * c.dx, depth = deep * (1.0 - x / (c.nx * c.dx)) - 0.4;   // a la playa (algo de orilla seca)
+        const double b = rest - depth;
+        c.bed[(size_t)k * c.nx + i] = (float)std::clamp(b, tall ? -1e9 : 0.0, c.ny * (double)c.dx);
+    }
+    double kk = om * om / g; for (int it = 0; it < 60; ++it) kk = om * om / (g * std::tanh(kk * deep));
+    const double lambda = 2.0 * kPi / kk;
+    ApicFluid f;
+    if (!f.init(g_dev, c)) return r;
+    const float bandW = (float)(c.nx * c.dx * 0.15);
+    f.setInflowColumns(bandW);
+    std::vector<float> eta((size_t)c.nx * c.nz, (float)rest), surf;
+    std::vector<glm::vec3> vel((size_t)c.nx * c.nz, glm::vec3(0.0f));
+    const int per = 3;
+    double l0 = 0.0, l1 = 0.0; int n0 = 0, n1 = 0; double msSum = 0.0; int msN = 0;
+    double nearMax = -1e9, nearMin = 1e9;
+    ApicFluid::LevelLoop loop;
+    for (double t = 0.0; t < seconds; t += per * c.dt) {
+        const double base = f.baseY();   // el mar de fuera, en y LOCAL de la rejilla (se mueve)
+        for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) {
+            const double x = (i + 0.5) * c.dx, ramp = std::min(1.0, t / (2.0 * T)), ph = om * t - kk * x;
+            const size_t q = (size_t)k * c.nx + i;
+            eta[q] = (float)(rest - base + ramp * a * std::sin(ph));
+            vel[q] = glm::vec3((float)(ramp * a * om / std::tanh(kk * deep) * std::sin(ph)), 0.0f, 0.0f);
+        }
+        f.updateInflowColumns(eta, vel);
+        for (int s1 = 0; s1 < per; ++s1) {
+            Context* x = g_dev->beginFrame(); if (!x) break;
+            f.step(x, 1); g_dev->endFrame();
+            if (t > 2.0) { for (const auto& sc : g_dev->gpuScopes()) if (sc.name.rfind("apic", 0) == 0) msSum += sc.ms; ++msN; }
+        }
+        pumpWindowEvents();
+        if (!f.readSurface(surf) || surf.empty()) continue;
+        double m = 0.0; int mn = 0;
+        for (int k = 0; k < c.nz; ++k) for (int i = (int)(0.2 * c.nx); i < (int)(0.5 * c.nx); ++i) { m += surf[(size_t)k * c.nx + i] + f.baseY() - rest; ++mn; }
+        m /= std::max(mn, 1);
+        loop.drive(f, m, per * c.dt);
+        if (t > 15.0 && t < 25.0) { l0 += m; ++n0; }
+        if (t > seconds - 10.0) { l1 += m; ++n1; }
+        if (t > seconds - 2.0 * T) {   // la ola cerca de la orilla (x ≈ 30 m)
+            double e = 0.0; for (int k = 0; k < c.nz; ++k) e += surf[(size_t)k * c.nx + (int)(30.0 / c.dx)]; e /= c.nz;
+            nearMax = std::max(nearMax, e); nearMin = std::min(nearMin, e);
+        }
+        // EL FONDO MÓVIL, como `LiquidPatch`: ~λ/2 bajo la superficie media de fuera, cada segundo.
+        if (tall && std::fmod(t, 1.0) < per * c.dt) {
+            const double need = std::clamp(0.5 * lambda, (24 * 2 / 3 + 4) * (double)c.dx, c.ny * c.dx - 1.5);
+            if (f.followSurface(rest - f.baseY(), need, 4) != 0) ++r.shifts;
+        }
+    }
+    std::vector<float> faces; std::vector<uint32_t> types;
+    r.bubbles = f.readGrid(faces, types) ? countFalseBubbles(types, c) : -1;
+    std::vector<ApicFluid::ParticleState> ps; f.readParticles(ps); r.particles = ps.size();
+    r.levelDrift = (n0 && n1) ? l1 / n1 - l0 / n0 : 0.0;
+    r.waveNear = nearMax - nearMin;
+    r.ms = msN ? msSum / msN : 0.0;
+    r.ok = n0 > 0 && n1 > 0;
+    return r;
+}
+}
+void testApicFluidTallStrip() {
+    BEGIN("liquido APIC: la franja del juego con celdas altas (lecho de verdad, banda, fondo movil) frente al fondo falso de hoy");
+    static const double s_t = std::getenv("APIC_STRIP_T") ? std::atof(std::getenv("APIC_STRIP_T")) : 90.0;
+    const StripRun u = runTallStrip(false, s_t), b = runTallStrip(true, s_t);
+    std::printf("    fondo falso: %.2f ms/paso · %zu particulas · deriva del nivel %+.3f m · ola cerca de la orilla %.2f m · burbujas %d\n",
+                u.ms, u.particles, u.levelDrift, u.waveNear, u.bubbles);
+    std::printf("    celdas altas: %.2f ms/paso · %zu particulas · deriva del nivel %+.3f m · ola cerca de la orilla %.2f m · burbujas %d · el fondo se movio %d veces\n",
+                b.ms, b.particles, b.levelDrift, b.waveNear, b.bubbles, b.shifts);
+    CHECK(u.ok && b.ok, "las dos franjas corren");
+    CHECK(b.bubbles == 0, "sin burbujas falsas");
+    CHECK(std::abs(b.levelDrift) <= std::max(0.02, std::abs(u.levelDrift) + 0.01), "el nivel no se va (+-2 cm, o no mas que con el fondo falso)");
+    CHECK(b.waveNear >= 0.7 * u.waveNear, "la ola llega a la orilla (al menos el 70 % de la de hoy)");
+    CHECK(b.particles < u.particles, "con menos particulas");
+    CHECK(b.shifts >= 1, "el fondo de la rejilla se mueve (sigue a la ola)");
+}
+
+// ── LOS NIVELES ANIDADOS: UN FINO DENTRO DE UN GRUESO (20-11, paso 2 del agua fina en todas partes) ─────────────────────────
+// Una PLAYA de 37 m (lecho 0,23 → reposo + 0,30 m: la línea de agua en x ≈ 30 m; la banda de entrada del extremo de tierra queda
+// SECA, así que solo fuerza el de mar), ola de 10 cm T 4 s por el extremo de mar (5,5 m, analítica), periódica de través y ANCHA
+// (`APIC_NEST_NZ`, de serie 48 celdas finas = 5,8 m: en una franja de 1 m manda el coste fijo de los dispatches, no el trabajo).
+// REFERENCIA: todo a 0,12 m (dt 1/60), DOS veces (la segunda da el RUIDO entre corridas iguales). ANIDADO: un GRUESO de 0,24 m
+// (dt 1/30) y dentro un FINO de 0,12 m de x 12,5 a 30,7 m (con la orilla y la rotura dentro), 2 pasos por cada uno del grueso,
+// alimentado en la GPU (`ApicFluid::feedFrom`, sus columnas de entrada, en sus dos extremos).
+// Los tres con el remuestreo que CONSERVA y el nivel en lazo cerrado como el juego (`LevelLoop::drive`): en el modo de serie el lazo
+// solo sabe subir el nivel, y el fino (dos bordes, poca área) se llenaba +2 cm (medido 20-11).
+// Lo que fija: (1) el feed entrega el grueso tal cual (contra la CPU); (2) en 5 estaciones mojadas del interior del parche, la cota
+// (sin su media) del fino se parece a la referencia MÁS que la del grueso solo, y (3) se aparta de ella como mucho el doble del
+// ruido entre dos referencias (mín. 10 %): "igual o mejor que ahora"; (4) el nivel medio, a ±1 cm del de la referencia; (5) sin
+// burbujas; (6) el par cuesta menos que todo fino.
+// Diagnóstico: `APIC_NEST_T` (s), `APIC_NEST_NZ`, `APIC_NEST_BAND` (m, banda del fino), `APIC_NEST_LEVEL=0` (sin lazo),
+// `APIC_NEST_CSV=<ruta>` (las series de las estaciones).
+namespace {
+struct NestSeries { std::vector<std::vector<double>> eta; double ms = 0.0; int bubbles = -1; bool ok = false; };
+}
+void testApicFluidNested() {
+    BEGIN("liquido APIC: niveles anidados — un fino (0,12 m) dentro de un grueso (0,24 m), alimentado en la GPU y con su propio paso");
+    static const double s_t = std::getenv("APIC_NEST_T") ? std::atof(std::getenv("APIC_NEST_T")) : 60.0;
+    static const int s_nz = std::getenv("APIC_NEST_NZ") ? std::max(2, std::atoi(std::getenv("APIC_NEST_NZ")) & ~1) : 48;
+    static const float s_band = std::getenv("APIC_NEST_BAND") ? (float)std::atof(std::getenv("APIC_NEST_BAND")) : 0.5f;   // 20-11: 1,5 m → 21,8 % con fuente perfecta, 0,5 m → 9,9 %
+    static const bool s_level = !(std::getenv("APIC_NEST_LEVEL") && std::getenv("APIC_NEST_LEVEL")[0] == '0');
+    static const char* s_csv = std::getenv("APIC_NEST_CSV");
+    const double rest = 1.52, a = 0.10, T = 4.0, g = 9.81, kPi = 3.141592653589793, om = 2.0 * kPi / T, Lx = 36.96;
+    static const double s_x0 = std::getenv("APIC_NEST_X0") ? std::atof(std::getenv("APIC_NEST_X0")) : 12.48;   // dónde empieza el fino
+    const double bed0 = 0.23, bed1 = rest + 0.30, seaBand = Lx * 0.15, x0 = s_x0, tSample = 20.0;
+    auto bedAt = [&](double x) { return bed0 + (bed1 - bed0) * x / Lx; };
+    double kk = om * om / g; for (int it = 0; it < 60; ++it) kk = om * om / (g * std::tanh(kk * (rest - bed0)));
+    const double xs[] = { 15.0, 18.0, 21.0, 24.0, 27.0 };   // mojadas, dentro del parche y fuera de su banda
+    const int nSt = (int)(sizeof(xs) / sizeof(xs[0]));
+    auto makeCfg = [&](float dx, int nx, int ny, int nz, float dt, double xOff) {
+        ApicFluid::Config c;
+        c.periodicZ = true; c.dx = dx; c.nx = nx; c.ny = ny; c.nz = nz; c.dt = dt; c.pressureIters = 4; c.pressureMgCycles = 3;
+        c.fillLevel = (float)rest; c.resampleConserve = true;
+        c.bed.assign((size_t)nx * nz, 0.0f);
+        for (int k = 0; k < nz; ++k) for (int i = 0; i < nx; ++i) c.bed[(size_t)k * nx + i] = (float)bedAt(xOff + (i + 0.5) * dx);
+        return c;
+    };
+    // EL MAR, solo en su extremo (x < seaBand): la ola lineal con rampa de 2 periodos. Más allá, reposo (donde hay agua) o el lecho
+    // (seco): la banda de tierra no fuerza nada.
+    auto feedSea = [&](ApicFluid& f, const ApicFluid::Config& c, double t, std::vector<float>& eta, std::vector<glm::vec3>& vel) {
+        for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) {
+            const double x = (i + 0.5) * c.dx, b = bedAt(x), ramp = std::min(1.0, t / (2.0 * T)), ph = om * t - kk * x;
+            const size_t q = (size_t)k * c.nx + i;
+            if (x < seaBand) {
+                eta[q] = (float)(rest + ramp * a * std::sin(ph));
+                vel[q] = glm::vec3((float)(ramp * a * om / std::tanh(kk * (rest - b)) * std::sin(ph)), 0.0f, 0.0f);
+            } else { eta[q] = (float)std::max(rest, b); vel[q] = glm::vec3(0.0f); }
+        }
+        f.updateInflowColumns(eta, vel);
+    };
+    // La cota en la estación (media de través, − reposo).
+    auto stationEta = [&](const std::vector<float>& sf, const ApicFluid::Config& c, double xOff, double x) {
+        const int i = std::clamp((int)std::floor((x - xOff) / c.dx), 0, c.nx - 1);
+        double e = 0.0; for (int k = 0; k < c.nz; ++k) e += sf[(size_t)k * c.nx + i];
+        return e / c.nz - rest;
+    };
+    // El error de nivel del lazo: su media − la de su fuente, en sus columnas HONDAS del interior (sin bandas ni orilla, donde la
+    // sobreelevación de la rotura es física). Fuente = el reposo (referencia, grueso) o lo que le da el grueso (fino).
+    auto levelErr = [&](const std::vector<float>& own, const std::vector<float>* in, const ApicFluid::Config& c, double xOff, double band) {
+        double so = 0.0, si = 0.0; int n = 0;
+        for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) {
+            const double x = xOff + (i + 0.5) * c.dx;
+            if ((i + 0.5) * c.dx < band || (c.nx - i - 0.5) * c.dx < band || bedAt(x) > rest - 0.3) continue;
+            const size_t q = (size_t)k * c.nx + i;
+            so += own[q]; si += in ? (*in)[q] : rest; ++n;
+        }
+        return n ? (so - si) / n : 0.0;
+    };
+    // La media de la superficie de un líquido en sus columnas HONDAS con x en [xa, xb] (m sobre el reposo).
+    auto meanSpan = [&](const std::vector<float>& own, const ApicFluid::Config& c, double xOff, double xa, double xb) {
+        double so = 0.0; int n = 0;
+        for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) {
+            const double x = xOff + (i + 0.5) * c.dx;
+            if (x < xa || x > xb || bedAt(x) > rest - 0.3) continue;
+            so += own[(size_t)k * c.nx + i]; ++n;
+        }
+        return n ? so / n - rest : 0.0;
+    };
+    auto gpuMs = [&]() { double ms = 0.0; for (const auto& sc : g_dev->gpuScopes()) if (sc.name.rfind("apic", 0) == 0) ms += sc.ms; return ms; };
+    std::vector<float> surf;
+
+    // 1. LA REFERENCIA (dos veces): todo fino.
+    auto runRef = [&]() {
+        NestSeries r;
+        ApicFluid::Config c = makeCfg(0.12f, 308, 21, s_nz, 1.0f / 60.0f, 0.0);
+        ApicFluid f; if (!f.init(g_dev, c)) return r;
+        f.setInflowColumns((float)seaBand);
+        std::vector<float> eta((size_t)c.nx * c.nz); std::vector<glm::vec3> vel(eta.size());
+        ApicFluid::LevelLoop loop;
+        double ms = 0.0; int msN = 0;
+        for (double t = 0.0; t < s_t; t += 2.0 / 60.0) {
+            feedSea(f, c, t, eta, vel);
+            if (s_level && f.readSurface(surf)) loop.drive(f, levelErr(surf, nullptr, c, 0.0, seaBand), 2.0 / 60.0);
+            for (int s = 0; s < 2; ++s) {
+                Context* x = g_dev->beginFrame(); if (!x) return r;
+                f.step(x, 1); g_dev->endFrame();
+                if (t > 2.0) { ms += gpuMs(); ++msN; }
+            }
+            if (t > tSample && f.readSurface(surf)) { std::vector<double> e; for (double xq : xs) e.push_back(stationEta(surf, c, 0.0, xq)); r.eta.push_back(e); }
+            if (((int)(t * 30.0)) % 30 == 0) pumpWindowEvents();
+        }
+        r.ms = msN ? 2.0 * ms / msN : 0.0;   // por 1/30 s (2 pasos)
+        std::vector<float> fv; std::vector<uint32_t> ty; r.bubbles = f.readGrid(fv, ty) ? countFalseBubbles(ty, c) : -1;
+        r.ok = true;
+        return r;
+    };
+    const NestSeries ref = runRef(), ref2 = runRef();
+    CHECK(ref.ok && ref2.ok, "las dos referencias corren");
+
+    // 2. ANIDADO.
+    NestSeries coarseOnly, fine;
+    {
+        // `APIC_NEST_FEEDREF=1` (diagnóstico): el "grueso" es otra referencia de 0,12 m (2 pasos): separa lo que pone el BORDE del fino
+        // de lo que le llega del grueso.
+        static const bool s_feedRef = std::getenv("APIC_NEST_FEEDREF") != nullptr;
+        ApicFluid::Config cc = s_feedRef ? makeCfg(0.12f, 308, 21, s_nz, 1.0f / 60.0f, 0.0) : makeCfg(0.24f, 154, 11, s_nz / 2, 1.0f / 30.0f, 0.0);
+        // Dónde acaba el fino (`APIC_NEST_X1`): con la orilla y TODO el lavado dentro (la ola sube por la playa más allá de la línea de
+        // agua de reposo, ~30 m; cortarlo en 30,7 m era una pared en el lavado: 30 % de error en x 27 m con fuente perfecta).
+        static const double s_x1 = std::getenv("APIC_NEST_X1") ? std::atof(std::getenv("APIC_NEST_X1")) : Lx;
+        ApicFluid::Config cf = makeCfg(0.12f, (int)std::lround((s_x1 - x0) / 0.12), 21, s_nz, 1.0f / 60.0f, x0);
+        ApicFluid fc, ff;
+        if (!fc.init(g_dev, cc) || !ff.init(g_dev, cf)) { CHECK(false, "grueso y fino creados"); return; }
+        fc.setInflowColumns((float)seaBand);
+        // CÓMO le llega el grueso al fino: `APIC_NEST_SRC=1` su campo 3D tal cual en la franja (`setInflow`, la fuente 3D: el mismo
+        // camino que el azulejo de mar) · de serie, por columnas (`feedFrom` → `setInflowColumns`, una u por columna).
+        static const bool s_src = std::getenv("APIC_NEST_SRC") && std::getenv("APIC_NEST_SRC")[0] == '1';
+        if (s_src) { ApicFluid::Inflow in; in.width = s_band; in.offset = glm::vec2((float)x0, 0.0f); ff.setInflow(&fc, in); }
+        else ff.setInflowColumns(s_band, true);   // sus dos bordes, del grueso (en la GPU)
+        const double fx1 = x0 + cf.nx * cf.dx;
+        std::vector<float> eta((size_t)cc.nx * cc.nz); std::vector<glm::vec3> vel(eta.size());
+        ApicFluid::LevelLoop loopC, loopF;
+        double ms = 0.0; int msN = 0;
+        bool feedChecked = false;
+        for (double t = 0.0; t < s_t; t += 2.0 / 60.0) {
+            // EL FEED, A MITAD (t ≈ 10 s, ola llena): lo que dejó en las columnas del fino = el grueso interpolado en la CPU.
+            if (!feedChecked && !s_src && t > 10.0) {
+                feedChecked = true;
+                std::vector<float> cs, cFaces, ie, iv; std::vector<uint32_t> ct;
+                if (fc.readSurface(cs) && fc.readGrid(cFaces, ct) && ff.readInflowColumns(ie, iv)) {
+                    const int nxU = cc.nx + 1;
+                    auto surfC = [&](double x, double z) {
+                        const double gx = x / cc.dx - 0.5, gz = z / cc.dx - 0.5;
+                        const int i0 = (int)std::floor(gx), k0 = (int)std::floor(gz);
+                        double r = 0.0;
+                        for (int q = 0; q < 4; ++q) {
+                            const int i = std::clamp(i0 + (q & 1), 0, cc.nx - 1), k = ((k0 + (q >> 1)) % cc.nz + cc.nz) % cc.nz;
+                            r += ((q & 1) ? gx - i0 : 1.0 - (gx - i0)) * ((q >> 1) ? gz - k0 : 1.0 - (gz - k0)) * cs[(size_t)k * cc.nx + i];
+                        }
+                        return r;
+                    };
+                    auto uC = [&](double x, double y, double z) {   // caras u: (i, j+0,5, k+0,5)·dx
+                        const double gx = x / cc.dx, gy = y / cc.dx - 0.5, gz = z / cc.dx - 0.5;
+                        const int i0 = (int)std::floor(gx), j0 = (int)std::floor(gy), k0 = (int)std::floor(gz);
+                        double r = 0.0;
+                        for (int q = 0; q < 8; ++q) {
+                            const int i = std::clamp(i0 + (q & 1), 0, nxU - 1), j = std::clamp(j0 + ((q >> 1) & 1), 0, cc.ny - 1);
+                            const int k = ((k0 + (q >> 2)) % cc.nz + cc.nz) % cc.nz;
+                            const double w = ((q & 1) ? gx - i0 : 1.0 - (gx - i0)) * (((q >> 1) & 1) ? gy - j0 : 1.0 - (gy - j0))
+                                           * ((q >> 2) ? gz - k0 : 1.0 - (gz - k0));
+                            r += w * cFaces[(size_t)(k * cc.ny + j) * nxU + i];
+                        }
+                        return r;
+                    };
+                    double eWorst = 0.0, uWorst = 0.0, uMax = 0.0;
+                    for (int k = 0; k < cf.nz; ++k) for (int i = 0; i < cf.nx; ++i) {
+                        const double x = x0 + (i + 0.5) * cf.dx, z = (k + 0.5) * cf.dx, e = surfC(x, z);
+                        const size_t c = (size_t)k * cf.nx + i;
+                        eWorst = std::max(eWorst, std::abs(ie[c] - e));
+                        // La u MEDIA de la columna (8 muestras del lecho a la superficie), como `fluid_nest_feed.comp`.
+                        const double b = bedAt(x);
+                        double u = 0.0; for (int q = 0; q < 8; ++q) u += uC(x, b + (q + 0.5) / 8.0 * std::max(e - b, 0.0), z) / 8.0;
+                        uWorst = std::max(uWorst, std::abs(iv[3 * c] - u)); uMax = std::max(uMax, std::abs(u));
+                    }
+                    std::printf("    el feed a t %.1f s: |cota − grueso| max %.2e m · |u − grueso| max %.2e m/s (|u| max %.3f)\n", t, eWorst, uWorst, uMax);
+                    CHECK(eWorst < 1e-4 && uWorst < 1e-3 + 1e-3 * uMax, "el feed entrega al fino la cota y la velocidad del grueso (contra la CPU)");
+                } else CHECK(false, "lecturas del feed");
+            }
+            feedSea(fc, cc, t, eta, vel);
+            if (s_level) {
+                if (fc.readSurface(surf)) loopC.drive(fc, levelErr(surf, nullptr, cc, 0.0, seaBand), 2.0 / 60.0);
+                std::vector<float> cs;
+                if (fc.readSurface(cs) && ff.readSurface(surf))
+                    loopF.drive(ff, meanSpan(surf, cf, x0, x0 + s_band, fx1 - s_band) - meanSpan(cs, cc, 0.0, x0 + s_band, fx1 - s_band), 2.0 / 60.0);
+            }
+            Context* x = g_dev->beginFrame(); if (!x) break;
+            fc.step(x, s_feedRef ? 2 : 1);                           // el grueso: un paso (dt 1/30)
+            if (!s_src) ff.feedFrom(x, fc, glm::vec3((float)x0, 0.0f, 0.0f));   // su estado, a los bordes del fino
+            ff.step(x, 2);                                           // el fino: dos (dt 1/60)
+            g_dev->endFrame();
+            if (t > 2.0) { ms += gpuMs(); ++msN; }
+            if (t > tSample) {
+                std::vector<double> ec, ef;
+                if (fc.readSurface(surf)) for (double xq : xs) ec.push_back(stationEta(surf, cc, 0.0, xq));
+                if (ff.readSurface(surf)) for (double xq : xs) ef.push_back(stationEta(surf, cf, x0, xq));
+                if ((int)ec.size() == nSt && (int)ef.size() == nSt) { coarseOnly.eta.push_back(ec); fine.eta.push_back(ef); }
+            }
+            if (((int)(t * 30.0)) % 30 == 0) pumpWindowEvents();
+        }
+        fine.ms = msN ? ms / msN : 0.0;
+        std::vector<float> fv; std::vector<uint32_t> ty; fine.bubbles = ff.readGrid(fv, ty) ? countFalseBubbles(ty, cf) : -1;
+        coarseOnly.ok = fine.ok = !fine.eta.empty();
+    }
+
+    // 3. LAS CIFRAS. rms de la diferencia SIN la media de cada uno (lo que se ve: la ola), sumada en las estaciones, relativa a la
+    // ola de la referencia; el nivel, aparte (media en las estaciones y en el tiempo).
+    auto mean = [&](const NestSeries& s, int st) { double m = 0.0; for (const auto& r : s.eta) m += r[(size_t)st]; return s.eta.empty() ? 0.0 : m / s.eta.size(); };
+    auto rmsRel = [&](const NestSeries& s) {
+        double d2 = 0.0, r2 = 0.0;
+        for (int st = 0; st < nSt; ++st) {
+            const double ms = mean(s, st), mr = mean(ref, st);
+            const size_t n = std::min(s.eta.size(), ref.eta.size());
+            for (size_t q = 0; q < n; ++q) {
+                const double d = (s.eta[q][(size_t)st] - ms) - (ref.eta[q][(size_t)st] - mr), r = ref.eta[q][(size_t)st] - mr;
+                d2 += d * d; r2 += r * r;
+            }
+        }
+        return std::sqrt(d2 / std::max(r2, 1e-12));
+    };
+    auto level = [&](const NestSeries& s) { double m = 0.0; for (int st = 0; st < nSt; ++st) m += mean(s, st); return m / nSt; };
+    const double noise = rmsRel(ref2), rC = rmsRel(coarseOnly), rF = rmsRel(fine);
+    std::printf("    %d estaciones (x 15-27 m), %.0f-%.0f s: rms de la ola frente a la referencia · ruido (2.ª referencia) %.1f %% · grueso solo %.1f %% · fino anidado %.1f %%\n",
+                nSt, tSample, s_t, 100.0 * noise, 100.0 * rC, 100.0 * rF);
+    std::printf("    nivel medio (m sobre el reposo): referencia %+.4f · 2.ª %+.4f · grueso %+.4f · fino %+.4f\n", level(ref), level(ref2), level(coarseOnly), level(fine));
+    std::printf("    coste por 1/30 s (nz %d): referencia %.2f ms · grueso + fino anidado %.2f ms (%.0f %%) · burbujas: referencia %d, fino %d\n",
+                s_nz, ref.ms, fine.ms, ref.ms > 0.0 ? 100.0 * fine.ms / ref.ms : 0.0, ref.bubbles, fine.bubbles);
+    if (s_csv) if (FILE* fo = std::fopen(s_csv, "w")) {
+        std::fprintf(fo, "q");
+        for (const char* w : { "ref", "ref2", "coarse", "fine" }) for (double xq : xs) std::fprintf(fo, ",%s_%.1f", w, xq);
+        std::fprintf(fo, "\n");
+        const size_t n = std::min({ ref.eta.size(), ref2.eta.size(), fine.eta.size() });
+        for (size_t q = 0; q < n; ++q) {
+            std::fprintf(fo, "%zu", q);
+            for (const NestSeries* s : std::initializer_list<const NestSeries*>{ &ref, &ref2, &coarseOnly, &fine }) for (int st = 0; st < nSt; ++st) std::fprintf(fo, ",%.5f", s->eta[q][(size_t)st]);
+            std::fprintf(fo, "\n");
+        }
+        std::fclose(fo);
+    }
+    CHECK(fine.ok && rF < rC, "dentro del parche, el fino da la ola de la referencia MEJOR que el grueso solo");
+    CHECK(rF <= std::max(2.0 * noise, 0.10), "y se aparta de ella como mucho el doble del ruido entre dos referencias (min. 10 %)");
+    CHECK(std::abs(level(fine) - level(ref)) <= 0.01, "el nivel medio del fino, a +-1 cm del de la referencia");
+    CHECK(fine.bubbles == 0, "sin burbujas en el fino");
+    CHECK(fine.ms > 0.0 && fine.ms < ref.ms, "el par cuesta menos que todo fino");
 }
 
 // ── EL AZULEJO DE MAR ABIERTO: calma, giro y semejanza de Froude ────────────────────────────────
@@ -2124,7 +2805,7 @@ void testApicFluidGameSolitary() {
 // Lo esperado: el nivel medio dentro de ±2 cm del de fuera todo el rato y el lazo sin saturarse. `APIC_LEVEL_T` (s, 240).
 void testApicFluidGameLevel() {
     BEGIN("liquido APIC: la franja del juego no se hunde con el tiempo (nivel medio +-2 cm, lazo sin saturar)");
-    using Haruka::World::Water::LiquidPatch;
+    using Haruka::World::Water::WaterMaterial;
     static const double s_tEnd = std::getenv("APIC_LEVEL_T") ? std::atof(std::getenv("APIC_LEVEL_T")) : 240.0;
     static const char* s_only = std::getenv("APIC_LEVEL_CASE");   // "0", "1" o "2": solo ese caso
     const char* names[3] = { "agua quieta", "mar de Airy (con su velocidad)", "como el juego (cota sin velocidad horizontal)" };
@@ -2134,11 +2815,11 @@ void testApicFluidGameLevel() {
         c.periodicZ = true; c.dx = 0.12f; c.nx = 308; c.ny = 21; c.nz = 17;
         c.dt = std::min(1.0f / 60.0f, 0.5f * c.dx / 3.0f);
         c.pressureIters = 4; c.pressureMgCycles = 3;   // los de `LiquidPatch` (kPressureIt, kPressureMg)
-        c.aerationShear = LiquidPatch::kWaterAerationShear; c.aerationGain = LiquidPatch::kWaterAerationGain;
-        c.aerationSpray = LiquidPatch::kWaterAerationSpray; c.aerationLife = LiquidPatch::kWaterAerationLife;
-        c.aerationSprayV = LiquidPatch::kWaterAerationSprayV;
+        c.aerationShear = WaterMaterial::kAerationShear; c.aerationGain = WaterMaterial::kAerationGain;
+        c.aerationSpray = WaterMaterial::kAerationSpray; c.aerationLife = WaterMaterial::kAerationLife;
+        c.aerationSprayV = WaterMaterial::kAerationSprayV;
         const double rest = 1.52, g = 9.81, kPi = 3.141592653589793, lambdaP = 70.0;   // ola de pico del juego ahí (69-73 m)
-        c.zoneRelaxRate = (float)(LiquidPatch::kZoneRelaxPerPeriod / std::sqrt(2.0 * kPi * lambdaP / g));
+        c.zoneRelaxRate = (float)(kStripZoneRelaxPerPeriod / std::sqrt(2.0 * kPi * lambdaP / g));
         c.fillLevel = (float)rest;
         c.bed.assign((size_t)c.nx * c.nz, 0.0f);
         for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) c.bed[(size_t)k * c.nx + i] = 0.23f + 0.66f * (i + 0.5f) / c.nx;
@@ -2180,7 +2861,7 @@ void testApicFluidGameLevel() {
                 eta[cc] = (float)(rest + e); vel[cc] = v;
             }
             f.updateInflowColumns(eta, vel);
-            f.setAerationActive(t > LiquidPatch::kAerationSettleS);
+            f.setAerationActive(t > WaterMaterial::kAerationSettleS);
             advance(f, perSample);
             if (!f.readSurface(surf) || surf.size() != eta.size()) continue;
             double sIn = 0.0, sSea = 0.0; int nIn = 0, nSea = 0;
@@ -2516,4 +3197,1957 @@ void testApicFluidP2GExact() {
     std::printf("    %zu partículas (memoria compartida) frente a %zu (global) · %zu distintas · mayor diferencia: posición %.2e m, velocidad %.2e m/s\n",
                 a.size(), b.size(), diff, dx, dv);
     CHECK(a.size() == b.size() && diff == 0, "las mismas partículas, bit a bit");
+}
+
+// ================================================================================================================================
+// EL AGUA FINA EN TODAS PARTES (20-11, Andoni opción b: niveles de más de 2 m hasta el horizonte). Escritos el 20-11 SIN CORRERLOS
+// (Andoni: "no corras los test ni una vez, solo compila y después mira"): las cifras de los CHECK son lo que tiene que salir.
+// ================================================================================================================================
+#include "Haruka/Physics/Fluid/LiquidLevels.h"
+using Haruka::Physics::Fluid::LiquidLevels;
+
+namespace {
+/// La cota media de través de la columna `i` (m, y local), o NaN.
+double columnMean(const std::vector<float>& s, int nx, int nz, int i) {
+    if (s.empty() || i < 0 || i >= nx) return std::nan("");
+    double e = 0.0; for (int k = 0; k < nz; ++k) e += s[(size_t)k * nx + i];
+    return e / nz;
+}
+} // namespace
+
+// ── PUNTOS 1 Y 3: UN NIVEL GRUESO LLEVA EL MAR DE FONDO ─────────────────────────────────────────────────────────────────────────
+// Lo más arriesgado del plan (si un APIC de 2-8 m no lleva bien el oleaje, la opción b no vale y se vuelve a la a). Un tanque
+// periódico de UNA longitud de onda (λ = 40 celdas: el doble de lo que pide la regla λ/20), agua honda (h = λ/2) con CELDAS ALTAS
+// (la rejilla solo cubre el aire y ~λ/4 bajo el reposo; debajo, la celda alta), y una ola estacionaria lineal (ka 0,08) soltada.
+// Celdas de 2 m (λ 80 m, T ≈ 7,2 s) y de 8 m (λ 320 m, T ≈ 14,3 s), con el paso que da `LiquidLevels::allowedDt`. Lo que fija:
+//   1. el PERIODO es el de Airy (±3 %);
+//   2. la AMPLITUD se conserva (envolvente al final ≥ 70 % de la del principio: el oleaje cruza cientos de km);
+//   3. el NIVEL no se va (±5 % de la amplitud) y no hay burbujas falsas.
+void testApicFluidCoarseSwell() {
+    BEGIN("liquido APIC: niveles gruesos (2 m y 8 m, celdas altas) llevan el mar de fondo — periodo de Airy, amplitud y nivel");
+    const double g = 9.81, kPi = 3.141592653589793;
+    struct Case { double dx, secs; };
+    static const bool s_only2 = std::getenv("SWELL_ONLY2") != nullptr;   // diagnóstico: solo la de 2 m
+    for (const Case cs : { Case{ 2.0, 120.0 }, Case{ 8.0, 240.0 } }) {
+        if (s_only2 && cs.dx > 2.0) continue;
+        // Agua honda (h = λ) y la rejilla hasta λ/2 bajo el reposo (la regla medida 20-11: con menos, la ola se aparta; con λ/4 el
+        // periodo salía +4 %); debajo, la celda alta.
+        static const int s_cells = std::getenv("SWELL_CELLS") ? std::atoi(std::getenv("SWELL_CELLS")) : 40;   // diagnóstico: celdas por λ
+        const double dxRun = cs.dx * 40.0 / s_cells;
+        static const double s_amp = std::getenv("SWELL_AMP") ? std::atof(std::getenv("SWELL_AMP")) : 1.0;   // diagnóstico
+        static const double s_h = std::getenv("SWELL_H") ? std::atof(std::getenv("SWELL_H")) : 1.0;   // diagnóstico: calado (en λ)
+        const double lambda = 40.0 * cs.dx, k = 2.0 * kPi / lambda, h = s_h * lambda, a = s_amp * lambda / 80.0;
+        const double Tairy = 2.0 * kPi / std::sqrt(g * k * std::tanh(k * h));
+        ApicFluid::Config c;
+        c.nx = s_cells; c.nz = 4; c.periodicX = true; c.periodicZ = true; c.dx = (float)dxRun;
+        static const double s_grid = std::getenv("SWELL_GRID") ? std::atof(std::getenv("SWELL_GRID")) : 0.5;   // diagnóstico (en λ)
+        const double headroom = 2.0 * a + 2.0 * dxRun, gridDepth = s_grid * lambda;
+        c.ny = (int)std::ceil((headroom + gridDepth) / dxRun);
+        const double y0 = -gridDepth;                       // y local 0 = reposo − gridDepth
+        const double rest = -y0;                            // el reposo en y local
+        static const double s_dtScale = std::getenv("SWELL_DT") ? std::atof(std::getenv("SWELL_DT")) : 1.0;   // diagnóstico
+        c.dt = (float)(LiquidLevels::allowedDt(dxRun, g, 3.0) * s_dtScale);
+        c.pressureIters = 4; c.pressureMgCycles = 3;
+        static const bool s_tall = !(std::getenv("SWELL_TALL") && std::getenv("SWELL_TALL")[0] == '0');   // diagnóstico: uniforme
+        c.tallCellBand = s_tall ? std::min(c.ny - 4, 12) : 0;
+        c.resampleConserve = true;   // como cada nivel de `LiquidLevels`
+        static const bool s_resid = std::getenv("SWELL_RESID") != nullptr;   // diagnóstico: el residuo de la presión cada 100 pasos
+        c.measureResidual = s_resid;
+        if (const char* e = std::getenv("SWELL_FLIP")) c.flip = (float)std::atof(e);   // diagnóstico
+        if (const char* e = std::getenv("SWELL_THMIN")) c.surfaceThetaMin = (float)std::atof(e);   // diagnóstico
+        c.bed.assign((size_t)c.nx * c.nz, (float)(-(h - gridDepth)));   // el lecho de verdad, BAJO la rejilla (celda alta)
+        c.fill.assign((size_t)c.nx * c.nz, 0.0f);
+        for (int kk = 0; kk < c.nz; ++kk) for (int i = 0; i < c.nx; ++i)
+            c.fill[(size_t)kk * c.nx + i] = (float)(rest + a * std::cos(k * (i + 0.5) * dxRun));
+        c.fillLevel = (float)rest;
+        // `SWELL_PROG=1` (diagnóstico): una ola PROGRESIVA (hacia +x) en vez de la estacionaria: la cota igual y la velocidad lineal.
+        if (std::getenv("SWELL_PROG")) {
+            const double om = 2.0 * kPi / Tairy, yBed = rest - h;
+            c.seedVelocity = [=](const glm::vec3& p) {
+                const double z = std::min((double)p.y, rest) - yBed, den = std::sinh(k * h), ph = k * p.x;
+                return glm::vec3((float)(a * om * std::cosh(k * z) / den * std::cos(ph)), (float)(a * om * std::sinh(k * z) / den * std::sin(ph)), 0.0f);
+            };
+        }
+        ApicFluid f;
+        if (!f.init(g_dev, c)) { CHECK(false, "nivel grueso creado"); continue; }
+        // EL NIVEL EN LAZO CERRADO, como en `LiquidLevels` (un líquido de partículas se comprime despacio; el lazo lo lleva).
+        ApicFluid::LevelLoop loop;
+        std::vector<double> eta, tt;
+        std::vector<double> modes[3];
+        std::vector<float> surf;
+        const int steps = (int)std::ceil(cs.secs / c.dt);
+        auto totalMass = [&]() { std::vector<ApicFluid::ParticleState> ps; double m = 0.0; if (f.readParticles(ps)) for (const auto& q : ps) m += q.m; return m; };
+        const double mass0 = totalMass();
+        // `SWELL_HIST=1` (diagnóstico): partículas por franja de dx/4 en altura (y local), al principio y cada 1/4 del tiempo.
+        auto hist = [&](const char* tag) {
+            std::vector<ApicFluid::ParticleState> ps;
+            if (!f.readParticles(ps)) return;
+            const int nb = (int)std::ceil(c.ny * 4.0);
+            std::vector<double> hb((size_t)nb, 0.0);
+            double mt = 0.0, mlo = 0.0, mhi = 0.0;
+            for (const auto& q : ps) { const int b = (int)std::floor(q.x.y / (0.25 * dxRun)); mt += q.m; if (b < 0) mlo += q.m; if (b >= nb) mhi += q.m; if (b >= 0 && b < nb) hb[(size_t)b] += q.m; }
+            ApicFluid::MassCounters mcH; f.readMassCounters(mcH);
+            std::printf("      %s: masa %.0f + credito %.1f · quitado sin credito %.1f · sembrado %.1f · remuestreo +%lld -%lld (bajo la rejilla %.0f, encima %.0f, %zu particulas)\n", tag, mt, mcH.tallCredit, mcH.tallLost, mcH.tallSeeded, (long long)mcH.resampleAdd, (long long)mcH.resampleRemove, mlo, mhi, ps.size());
+            std::printf("      %s por celda desde la fila 0 (x100 = llena):", tag);
+            for (int j = 0; j < c.ny; ++j) std::printf(" %.0f", 100.0 * (hb[(size_t)4 * j] + hb[(size_t)4 * j + 1] + hb[(size_t)4 * j + 2] + hb[(size_t)4 * j + 3]) / (4.0 * (double)c.nx * c.nz * c.perCell / 4.0));
+            std::printf("\n");
+            const double per = (double)c.nx * c.nz * c.perCell / 4.0;   // lo de una franja llena
+            const int b0 = std::max(0, (int)std::floor(rest / (0.25 * dxRun)) - 20);
+            std::printf("      %s (franjas de dx/4 desde la celda %.2f, el reposo en la franja 20; x100 = llena):", tag, b0 * 0.25);
+            for (int b = b0; b < std::min(nb, b0 + 28); ++b) std::printf(" %.0f", 100.0 * hb[(size_t)b] / per);
+            std::printf("\n");
+        };
+        static const bool s_hist = std::getenv("SWELL_HIST") != nullptr;
+        if (s_hist) hist("inicio");
+        for (int s = 0; s < steps; ++s) {
+            if (s_hist && s > 0 && s % (steps / 4) == 0) hist("paso");
+            if (Context* x = g_dev->beginFrame()) { f.step(x, 1); g_dev->endFrame(); }
+            if (f.readSurface(surf)) {
+                eta.push_back(columnMean(surf, c.nx, c.nz, 0) - rest); tt.push_back((s + 1) * (double)c.dt);
+                if (std::getenv("SWELL_TRACE")) {   // diagnóstico: |modo de Fourier| 1..3 de la superficie entera
+                    for (int m = 1; m <= 3; ++m) {
+                        double re = 0.0, im = 0.0;
+                        for (int i = 0; i < c.nx; ++i) { const double e = columnMean(surf, c.nx, c.nz, i) - rest, ph = 2.0 * kPi * m * i / c.nx; re += e * std::cos(ph); im += e * std::sin(ph); }
+                        modes[(size_t)m - 1].push_back(2.0 * std::hypot(re, im) / c.nx);
+                    }
+                }
+                double m = 0.0; for (float e : surf) m += e; m /= (double)surf.size();
+                static const bool s_loop = !(std::getenv("SWELL_LOOP") && std::getenv("SWELL_LOOP")[0] == '0');   // diagnóstico
+                if (s_loop) loop.drive(f, m - rest, c.dt);
+            }
+            if (s % 30 == 0) pumpWindowEvents();
+            if (s_resid && s % 100 == 50) {
+                ApicFluid::PressureResidual r;
+                if (f.readPressureResidual(r)) std::printf("      paso %d: residuo peor %.2e medio %.2e (antes %.2e) en %u celdas\n", s, r.worst, r.mean, r.rhsWorst, r.cells);
+            }
+        }
+        // Periodo: cruces hacia arriba de (η − su media).
+        double mean = 0.0; for (double e : eta) mean += e; mean /= std::max<size_t>(eta.size(), 1);
+        std::vector<double> ups;
+        for (size_t q = 1; q < eta.size(); ++q)
+            if (eta[q - 1] - mean < 0.0 && eta[q] - mean >= 0.0) {
+                const double fr = (mean - eta[q - 1]) / (eta[q] - eta[q - 1]);
+                ups.push_back(tt[q - 1] + fr * (tt[q] - tt[q - 1]));
+            }
+        const double T = ups.size() >= 2 ? (ups.back() - ups.front()) / (ups.size() - 1) : 0.0;
+        // Envolvente: lo más alto en los primeros y los últimos 2 periodos.
+        double e0 = 0.0, e1 = 0.0, m1 = 0.0; int n1 = 0;
+        for (size_t q = 0; q < eta.size(); ++q) {
+            if (tt[q] < 2.0 * Tairy) e0 = std::max(e0, std::abs(eta[q] - mean));
+            if (tt[q] > cs.secs - 2.0 * Tairy) { e1 = std::max(e1, std::abs(eta[q] - mean)); m1 += eta[q]; ++n1; }
+        }
+        m1 = n1 ? m1 / n1 : 0.0;
+        if (std::getenv("SWELL_TRACE")) {   // diagnóstico: la amplitud (pico de |η − media local|) en cada periodo de Airy
+            std::printf("      por periodo:");
+            for (double t0 = 0.0; t0 + Tairy <= cs.secs; t0 += Tairy) {
+                double lo = 1e9, hi = -1e9;
+                for (size_t q = 0; q < eta.size(); ++q) if (tt[q] >= t0 && tt[q] < t0 + Tairy) { lo = std::min(lo, eta[q]); hi = std::max(hi, eta[q]); }
+                std::printf(" %.0f", 100.0 * 0.5 * (hi - lo) / a);
+            }
+            std::printf("\n");
+            for (int m = 0; m < 3 && !modes[m].empty(); ++m) {
+                std::printf("      modo %d (pico/periodo):", m + 1);
+                for (double t0 = 0.0; t0 + Tairy <= cs.secs; t0 += Tairy) {
+                    double hi = 0.0;
+                    for (size_t q = 0; q < modes[m].size() && q < tt.size(); ++q) if (tt[q] >= t0 && tt[q] < t0 + Tairy) hi = std::max(hi, modes[m][q]);
+                    std::printf(" %.0f", 100.0 * hi / a);
+                }
+                std::printf("\n");
+            }
+        }
+        std::vector<float> fv; std::vector<uint32_t> ty;
+        const int bub = f.readGrid(fv, ty) ? countFalseBubbles(ty, c) : -1;
+        ApicFluid::MassCounters mc; f.readMassCounters(mc);
+        std::printf("    masa de las particulas: %.0f -> %.0f (%+.2f %%) · borde +%lld -%lld · remuestreo +%lld -%lld\n", mass0, totalMass(),
+                    100.0 * (totalMass() / std::max(mass0, 1.0) - 1.0), (long long)mc.edgeIn, (long long)mc.edgeOut, (long long)mc.resampleAdd, (long long)mc.resampleRemove);
+        std::printf("    celda %.0f m (λ %.0f m, %d x %d celdas, celda alta debajo, dt %.3f s): periodo %.3f s (Airy %.3f, %+.1f %%) · envolvente %.0f %% · nivel %+.3f m (a %.2f m) · burbujas %d\n",
+                    cs.dx, lambda, c.nx, c.ny, c.dt, T, Tairy, 100.0 * (T / Tairy - 1.0), 100.0 * e1 / std::max(e0, 1e-9), m1, a, bub);
+        CHECK(T > 0.0 && std::abs(T / Tairy - 1.0) <= 0.03, "el periodo es el de Airy (3 %)");
+        CHECK(e1 >= 0.7 * e0, "la amplitud se conserva (envolvente al final >= 70 %)");
+        CHECK(std::abs(m1) <= 0.05 * a, "el nivel no se va (5 % de la amplitud)");
+        CHECK(bub == 0, "sin burbujas falsas");
+    }
+}
+
+// ── LAS PARTÍCULAS NO SE QUEDAN DENTRO DEL LECHO (22-11, punto 5 de `wave-decay-3d`) ───────────────────────────────────────────────────
+// Una celda es SÓLIDA si su centro queda bajo el lecho (`P_MARK`); `P_G2P` solo sube la partícula hasta el lecho (bed + ε), así que con
+// el lecho por ENCIMA de media celda la partícula se queda dentro de la celda sólida: sus caras son de sólido (velocidad 0) y no se
+// mueve. Agua QUIETA sobre una rampa suave que corta las celdas a todas las fracciones (0 → 2 celdas en 16 m), 10 s. Lo que fija:
+//   1. ninguna partícula viva en una celda SÓLIDA (≤ 0,1 %: las del paso en curso);
+//   2. el agua sigue quieta (velocidad de partícula ≤ 5 cm/s en el 99 %) y su nivel no se va (±1 cm).
+void testApicFluidSolidTrap() {
+    BEGIN("liquido APIC: sobre un lecho que corta las celdas, ninguna particula se queda dentro de una celda solida");
+    for (int run = 0; run < 2; ++run) {
+    const bool slosh = run == 1;   // la segunda: un seiche de 15 cm (el agua se mueve sobre el lecho)
+    ApicFluid::Config c;
+    c.nx = 64; c.ny = 16; c.nz = 4; c.dx = 0.25f; c.periodicZ = true;
+    c.dt = 1.0f / 60.0f; c.pressureIters = 4; c.pressureMgCycles = 3;
+    c.fillLevel = 2.0f; c.resampleConserve = true;
+    c.bed.assign((size_t)c.nx * c.nz, 0.0f);
+    for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) c.bed[(size_t)k * c.nx + i] = 0.1f + 0.5f * (i + 0.5f) / c.nx;
+    if (slosh) {
+        c.fill.assign((size_t)c.nx * c.nz, 0.0f);
+        for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) c.fill[(size_t)k * c.nx + i] = 2.0f + 0.15f * std::cos(3.14159265f * (i + 0.5f) / c.nx);
+    }
+    ApicFluid f;
+    if (!f.init(g_dev, c)) { CHECK(false, "cuenca creada"); return; }
+    ApicFluid::LevelLoop loop;
+    std::vector<float> surf;
+    double level0 = 0.0;
+    auto countTrapped = [&](int& trapped, int& live, double& v99) {
+        std::vector<ApicFluid::ParticleState> ps; std::vector<float> fv; std::vector<uint32_t> ty;
+        trapped = live = 0; v99 = 0.0;
+        if (!f.readParticles(ps) || !f.readGrid(fv, ty)) return;
+        std::vector<float> sp;
+        for (const auto& q : ps) {
+            if (q.m <= 0.0f) continue;
+            ++live; sp.push_back(glm::length(q.v));
+            const int i = std::clamp((int)std::floor(q.x.x / c.dx), 0, c.nx - 1), j = std::clamp((int)std::floor(q.x.y / c.dx), 0, c.ny - 1);
+            const int k = std::clamp((int)std::floor(q.x.z / c.dx), 0, c.nz - 1);
+            if (ty[((size_t)k * c.ny + j) * c.nx + i] == 2u) ++trapped;
+        }
+        if (!sp.empty()) { std::sort(sp.begin(), sp.end()); v99 = sp[(size_t)(0.99 * (sp.size() - 1))]; }
+    };
+    int tr0 = 0, lv0 = 0, trMax = 0; double v0 = 0.0;
+    for (int s = 0; s < 600; ++s) {
+        if (Context* x = g_dev->beginFrame()) { f.step(x, 1); g_dev->endFrame(); }
+        if (f.readSurface(surf)) {
+            double m = 0.0; for (float e : surf) m += e; m /= (double)surf.size();
+            if (s == 30) level0 = m;
+            loop.drive(f, m - c.fillLevel, c.dt);
+        }
+        if (s == 30) countTrapped(tr0, lv0, v0);
+        if (slosh && s % 60 == 45) { int t, l; double v; countTrapped(t, l, v); trMax = std::max(trMax, t); }
+        if (s % 60 == 0) pumpWindowEvents();
+    }
+    int tr, lv; double v99;
+    countTrapped(tr, lv, v99);
+    trMax = std::max(trMax, tr);
+    double m = 0.0; if (f.readSurface(surf)) { for (float e : surf) m += e; m /= (double)surf.size(); }
+    std::printf("    %s: a 0,5 s %d de %d particulas en celdas solidas · a 10 s %d de %d (peor %d), velocidad p99 %.3f m/s, nivel %+.1f mm (desde 0,5 s)\n",
+                slosh ? "seiche de 15 cm" : "quieta", tr0, lv0, tr, lv, trMax, v99, 1000.0 * (m - level0));
+    CHECK(lv > 0 && trMax <= lv / 1000, slosh ? "seiche: ninguna particula dentro de una celda solida (<= 0,1 %)" : "quieta: ninguna particula dentro de una celda solida (<= 0,1 %)");
+    if (!slosh) CHECK(v99 <= 0.05, "quieta: el agua sigue quieta (p99 de la velocidad <= 5 cm/s)");
+    CHECK(std::abs(m - level0) <= 0.01, slosh ? "seiche: el nivel no se va (+-1 cm)" : "quieta: el nivel no se va (+-1 cm)");
+    }
+}
+
+// ── PUNTO 12: LA MAREA SALE DEL PROPIO LÍQUIDO ──────────────────────────────────────────────────────────────────────────────────
+// Una cuenca cerrada (paredes en x) con una aceleración de cuerpo horizontal uniforme (`ApicFluid::setBodyAccel`, lo que pone
+// `tideAccelAt`): en equilibrio la superficie se inclina a/g, subiendo hacia donde empuja. La cuenca oscila (seiche, ~7 s): se mide la
+// pendiente MEDIA de los últimos 30 s (ajuste lineal de la cota de cada columna, sin las 2 junto a cada pared). ±15 %.
+void testApicFluidTideTilt() {
+    BEGIN("liquido APIC: la marea como aceleracion de cuerpo inclina el agua a/g (sube hacia donde empuja)");
+    ApicFluid::Config c;
+    c.nx = 64; c.ny = 16; c.nz = 4; c.dx = 0.25f; c.periodicZ = true;
+    c.dt = 1.0f / 60.0f; c.pressureIters = 4; c.pressureMgCycles = 3;
+    c.fillLevel = 2.0f; c.bed.assign((size_t)c.nx * c.nz, 0.0f);
+    ApicFluid f;
+    if (!f.init(g_dev, c)) { CHECK(false, "cuenca creada"); return; }
+    const float aTide = 0.05f;   // exagerada (la de verdad, ~1e-6 m/s²): la inclinación tiene que medirse en 16 m
+    f.setBodyAccel(glm::vec3(aTide, 0.0f, 0.0f));
+    std::vector<float> surf;
+    double slopeSum = 0.0; int slopeN = 0;
+    for (int s = 0; s < 60 * 60; ++s) {
+        if (Context* x = g_dev->beginFrame()) { f.step(x, 1); g_dev->endFrame(); }
+        if (s >= 30 * 60 && s % 6 == 0 && f.readSurface(surf)) {
+            double sx = 0, sy = 0, sxx = 0, sxy = 0; int n = 0;
+            for (int i = 2; i < c.nx - 2; ++i) {
+                const double x = (i + 0.5) * c.dx, y = columnMean(surf, c.nx, c.nz, i);
+                sx += x; sy += y; sxx += x * x; sxy += x * y; ++n;
+            }
+            slopeSum += (n * sxy - sx * sy) / (n * sxx - sx * sx); ++slopeN;
+        }
+        if (s % 60 == 0) pumpWindowEvents();
+    }
+    const double slope = slopeN ? slopeSum / slopeN : 0.0, want = aTide / c.gravity;
+    std::printf("    pendiente media %.5f (a/g %.5f, %+.0f %%)\n", slope, want, 100.0 * (slope / want - 1.0));
+    CHECK(slope > 0.0, "sube hacia donde empuja");
+    CHECK(std::abs(slope / want - 1.0) <= 0.15, "la pendiente de equilibrio es a/g (15 %)");
+}
+
+// ── PUNTO 14: DOS CORRIDAS IGUALES DAN LO MISMO ─────────────────────────────────────────────────────────────────────────────────
+// La franja del juego (37×1 m, lecho en rampa) con una ola que entra por su borde de mar (columnas) y el remuestreo que conserva
+// (partir, juntar, el borde que mete y saca: todo lo que reparte huecos): 600 pasos DOS veces con lo mismo. Fijado 20-11 tras quitar
+// los hashes por ÍNDICE (`posKey`); quedan cupos repartidos por carrera atómica (permisos del remuestreo, lo que una celda da a su
+// vecina) — si esto falla, son ellos. Lo que fija: la superficie BIT A BIT, el número de partículas y los contadores de masa.
+void testApicFluidDeterministic() {
+    BEGIN("liquido APIC: determinista — la misma franja con ola dos veces da la misma superficie bit a bit");
+    auto run = [&](std::vector<float>& surf, ApicFluid::MassCounters& mc) {
+        ApicFluid::Config c;
+        c.nx = 308; c.ny = 21; c.nz = 8; c.dx = 0.12f; c.periodicZ = true; c.dt = 1.0f / 60.0f;
+        c.pressureIters = 4; c.pressureMgCycles = 3; c.fillLevel = 1.52f;
+        c.bed.assign((size_t)c.nx * c.nz, 0.0f);
+        for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) c.bed[(size_t)k * c.nx + i] = 0.23f + 0.66f * (i + 0.5f) / c.nx;
+        ApicFluid f;
+        if (!f.init(g_dev, c)) return false;
+        f.setInflowColumns(0.5f);
+        std::vector<float> eta((size_t)c.nx * c.nz); std::vector<glm::vec3> vel(eta.size());
+        for (int s = 0; s < 600; ++s) {
+            const double t = s * (double)c.dt, om = 2.0 * 3.141592653589793 / 4.0;
+            for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) {
+                const double x = (i + 0.5) * c.dx, ph = om * t - 0.4 * x, ramp = std::min(1.0, t / 8.0);
+                eta[(size_t)k * c.nx + i] = (float)(1.52 + ramp * 0.1 * std::sin(ph));
+                vel[(size_t)k * c.nx + i] = glm::vec3((float)(ramp * 0.3 * std::sin(ph)), 0.0f, 0.0f);
+            }
+            f.updateInflowColumns(eta, vel);
+            if (Context* x = g_dev->beginFrame()) { f.step(x, 1); g_dev->endFrame(); }
+            if (s % 60 == 0) pumpWindowEvents();
+        }
+        return f.readSurface(surf) && f.readMassCounters(mc);
+    };
+    std::vector<float> s1, s2; ApicFluid::MassCounters m1, m2;
+    const bool ok = run(s1, m1) && run(s2, m2);
+    size_t diff = 0; double worst = 0.0;
+    for (size_t q = 0; q < std::min(s1.size(), s2.size()); ++q)
+        if (std::memcmp(&s1[q], &s2[q], sizeof(float)) != 0) { ++diff; worst = std::max(worst, (double)std::abs(s1[q] - s2[q])); }
+    std::printf("    superficie: %zu de %zu columnas distintas (la peor %.2e m) · masa: borde +%lld/+%lld −%lld/−%lld · remuestreo +%lld/+%lld −%lld/−%lld\n",
+                diff, s1.size(), worst, (long long)m1.edgeIn, (long long)m2.edgeIn, (long long)m1.edgeOut, (long long)m2.edgeOut,
+                (long long)m1.resampleAdd, (long long)m2.resampleAdd, (long long)m1.resampleRemove, (long long)m2.resampleRemove);
+    CHECK(ok, "las dos corridas acaban");
+    CHECK(ok && s1.size() == s2.size() && diff == 0, "la misma superficie, bit a bit");
+    CHECK(ok && m1.edgeIn == m2.edgeIn && m1.edgeOut == m2.edgeOut && m1.resampleAdd == m2.resampleAdd && m1.resampleRemove == m2.resampleRemove,
+          "los mismos contadores de masa");
+}
+
+// ── PUNTOS 4 A 7 Y 18: TRES NIVELES ANIDADOS CON EL MAR POR EL BORDE DE LA RAÍZ ─────────────────────────────────────────────────
+// La playa de `ApicFluidNested` (lecho de 0,23 m a reposo + 0,30 m en 38,4 m, ola de 10 cm T 4 s por el extremo de mar) como
+// `LiquidLevels`: RAÍZ de 0,48 m (38,4 × 11,5 m) alimentada por COLUMNAS (el camino del estado del mar en el juego), un nivel de
+// 0,24 m dentro y otro de 0,12 m dentro de éste, con el subciclado, la banda estrecha (4 celdas), el retorno y los lazos de nivel.
+// REFERENCIA: todo a 0,12 m (periódica de través: la ola es 2D). CONTRAPRUEBA: la raíz sola. Lo que fija:
+//   1. en 5 estaciones del nivel más fino (x 15-27 m, en medio de través), la ola (sin su media) se parece a la referencia MÁS que
+//      la de la raíz sola;
+//   2. el nivel medio del fino a ±1 cm del de la referencia;
+//   3. UN SOLO DUEÑO: la raíz, en el interior del fino, lleva la ola del fino (rms de la diferencia ≤ 25 % de la ola);
+//   4. sin burbujas en el fino; cada hijo da 2 pasos por cada uno de su padre (el subciclado).
+namespace {
+struct LvSetup {
+    /// La playa de `ApicFluidNested` escalada por Froude ×`scale` (largos ×s, tiempos ×√s): con s = 3, la raíz de 0,48 m RESUELVE la ola
+    /// (a/dx 0,63; h/6 en las estaciones ≥ 0,48), que es lo que pide el criterio (`LiquidLevels::neededDx`). Con s = 1 no (a/dx 0,2).
+    double scale = 1.0;
+    double rest, a, T, Lx, Lz = 11.52, bed0, bed1, band = 1.92;
+    explicit LvSetup(double s = 1.0) : scale(s), rest(1.52 * s), a(0.10 * s), T(4.0 * std::sqrt(s)), Lx(38.4 * s), bed0(0.23 * s), bed1(1.82 * s) {}
+    double bedAt(double x) const { return bed0 + (bed1 - bed0) * x / Lx; }
+    double headroom() const { return 0.5 + 3.0 * a; }
+};
+// ×scale. `LV_DEEP=1` (diagnóstico): en lo HONDO (x 10-21 ×scale), donde la raíz resuelve la ola, en vez de en la subida a la orilla.
+const double kLvStationsShore[] = { 15.0, 18.0, 21.0, 24.0, 27.0 };
+const double kLvStationsDeep[] = { 10.0, 12.0, 15.0, 18.0, 21.0 };
+const double* const kLvStations = (std::getenv("LV_DEEP") && std::getenv("LV_DEEP")[0] == '1') ? kLvStationsDeep : kLvStationsShore;
+LiquidLevels::Config lvConfig(const LvSetup& s) {
+    LiquidLevels::Config c;
+    c.dxRoot = 0.48; c.nxRoot = (int)std::lround(s.Lx / 0.48); c.nzRoot = 24; c.maxLevels = 3;
+    c.restY = s.rest; c.headroomM = std::max(1.0, s.headroom()); c.depthM = std::max(1.6, s.rest - s.bed0 + 0.1);
+    c.bandCells = 4; c.tallBand = 0; c.maxNy = 64;
+    c.base.pressureIters = 4; c.base.pressureMgCycles = 3;
+    c.bedY = [s](double x, double) { return s.bedAt(x); };
+    c.rootOriginSea = glm::dvec2(0.0);
+    return c;
+}
+/// El mar por el borde de la raíz: la ola lineal en la banda del extremo de mar; el reposo (o seco) en el resto.
+void lvFeed(LiquidLevels& lv, const LvSetup& s, double t) {
+    const LiquidLevels::View v = lv.view(0);
+    const auto& c = v.sim->config();
+    const double om = 2.0 * 3.141592653589793 / s.T;
+    double kk = om * om / 9.81; for (int it = 0; it < 60; ++it) kk = om * om / (9.81 * std::tanh(kk * (s.rest - s.bed0)));
+    std::vector<float> eta((size_t)c.nx * c.nz); std::vector<glm::vec3> vel(eta.size(), glm::vec3(0.0f));
+    for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) {
+        const double x = (i + 0.5) * v.dx, ph = om * t - kk * x, ramp = std::min(1.0, t / (2.0 * s.T));
+        const size_t q = (size_t)k * c.nx + i;
+        if (x < s.band + v.dx) {
+            eta[q] = (float)(s.rest + ramp * s.a * std::sin(ph) - v.y0);
+            vel[q] = glm::vec3((float)(ramp * s.a * om / std::tanh(kk * (s.rest - s.bedAt(x))) * std::sin(ph)), 0.0f, 0.0f);
+        } else eta[q] = (float)(std::max(s.rest, s.bedAt(x)) - v.y0);
+    }
+    lv.setRootColumns(eta, vel, s.rest);
+}
+/// La disposición de tres niveles, alineada (×scale en x; de través, la misma).
+std::vector<std::vector<LiquidLevels::Rect>> lvLayout3(double sc) {
+    return { { LiquidLevels::Rect{ 0.0, 0.0, 38.4 * sc, 11.52 } },
+             { LiquidLevels::Rect{ 6.72 * sc, 2.88, 35.04 * sc, 8.64 } },
+             { LiquidLevels::Rect{ 8.16 * sc, 4.08, 33.6 * sc, 7.44 } } };
+}
+} // namespace
+
+void testLiquidLevels3() {
+    BEGIN("liquido APIC: tres niveles anidados (0,48 / 0,24 / 0,12 m) con el mar por el borde de la raiz — frente a todo fino");
+    static const double s_t = std::getenv("LV_T") ? std::atof(std::getenv("LV_T")) : 75.0;
+    static const double s_scale = std::getenv("LV_SCALE") ? std::atof(std::getenv("LV_SCALE")) : 3.0;
+    const LvSetup S(s_scale);
+    const int nSt = 5;
+    const double tSample = 30.0, dtFrame = 1.0 / 30.0;
+    // 1. LA REFERENCIA (dos veces: la segunda da el RUIDO): todo a 0,12 m, periódica de través (la ola es 2D).
+    auto runRef = [&](std::vector<std::vector<double>>& ref, double& refLevel) {
+        ApicFluid::Config c;
+        c.nx = (int)std::lround(S.Lx / 0.12); c.ny = (int)std::ceil((S.rest + S.headroom()) / 0.12); c.nz = 8;
+        c.dx = 0.12f; c.periodicZ = true; c.dt = 1.0f / 60.0f;
+        c.pressureIters = 4; c.pressureMgCycles = 3; c.fillLevel = (float)S.rest; c.resampleConserve = true;
+        c.bed.assign((size_t)c.nx * c.nz, 0.0f);
+        for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) c.bed[(size_t)k * c.nx + i] = (float)S.bedAt((i + 0.5) * c.dx);
+        ApicFluid f;
+        if (!f.init(g_dev, c)) return false;
+        f.setInflowColumns((float)S.band);
+        ApicFluid::LevelLoop loop;
+        std::vector<float> eta((size_t)c.nx * c.nz), surf; std::vector<glm::vec3> vel(eta.size());
+        const double om = 2.0 * 3.141592653589793 / S.T;
+        double kk = om * om / 9.81; for (int it = 0; it < 60; ++it) kk = om * om / (9.81 * std::tanh(kk * (S.rest - S.bed0)));
+        int nl = 0; refLevel = 0.0;
+        for (double t = 0.0; t < s_t; t += dtFrame) {
+            for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) {
+                const double x = (i + 0.5) * c.dx, ph = om * t - kk * x, ramp = std::min(1.0, t / (2.0 * S.T));
+                const size_t q = (size_t)k * c.nx + i;
+                if (x < S.band + c.dx) { eta[q] = (float)(S.rest + ramp * S.a * std::sin(ph));
+                    vel[q] = glm::vec3((float)(ramp * S.a * om / std::tanh(kk * (S.rest - S.bedAt(x))) * std::sin(ph)), 0.0f, 0.0f); }
+                else { eta[q] = (float)std::max(S.rest, S.bedAt(x)); vel[q] = glm::vec3(0.0f); }
+            }
+            f.updateInflowColumns(eta, vel);
+            if (f.readSurface(surf)) {
+                double so = 0.0; int n = 0;
+                for (int i = (int)(0.1 * c.nx); i < (int)(0.6 * c.nx); ++i) { so += columnMean(surf, c.nx, c.nz, i); ++n; }
+                loop.drive(f, so / n - S.rest, dtFrame);
+                if (t > tSample) {
+                    std::vector<double> r; for (int st = 0; st < 5; ++st) { const double xs = kLvStations[st]; r.push_back(columnMean(surf, c.nx, c.nz, (int)(xs * S.scale / c.dx)) - S.rest); }
+                    ref.push_back(r);
+                    for (double e : r) refLevel += e; nl += nSt;
+                }
+            }
+            if (Context* x = g_dev->beginFrame()) { f.step(x, 2); g_dev->endFrame(); }
+            if (((int)(t * 30.0)) % 30 == 0) pumpWindowEvents();
+        }
+        refLevel = nl ? refLevel / nl : 0.0;
+        return true;
+    };
+    std::vector<std::vector<double>> ref, ref2;
+    double refLevel = 0.0, refLevel2 = 0.0;
+    if (!runRef(ref, refLevel) || !runRef(ref2, refLevel2)) { CHECK(false, "referencias creadas"); return; }
+    // 2. LOS NIVELES (con la disposición de tres) y la RAÍZ SOLA.
+    auto runLevels = [&](bool three, std::vector<std::vector<double>>& out, std::vector<std::vector<double>>& rootAt, double& level,
+                         int& bubbles, int& ratioOk, double& ms) {
+        LiquidLevels lv;
+        if (!lv.init(g_dev, lvConfig(S))) return false;
+        if (Context* x = g_dev->beginFrame()) { lv.setLayout(x, three ? lvLayout3(S.scale) : std::vector<std::vector<LiquidLevels::Rect>>{}); g_dev->endFrame(); }
+        const int fine = lv.levelCount() - 1;
+        const LiquidLevels::View vf = lv.view(fine);
+        ratioOk = 1;
+        for (int i = 1; i < lv.levelCount(); ++i)
+            if (std::abs(lv.view(i).sim->config().dt * 2.0f - lv.view(lv.view(i).parent).sim->config().dt) > 1e-6f) ratioOk = 0;
+        double sumL = 0.0; int nL = 0; double msSum = 0.0; int msN = 0;
+        std::vector<float> sf, sr;
+        for (double t = 0.0; t < s_t; t += dtFrame) {
+            lvFeed(lv, S, t);
+            if (Context* x = g_dev->beginFrame()) { lv.step(x, dtFrame); g_dev->endFrame(); }
+            if (t > 2.0) { msSum += lv.lastMs(); ++msN; }
+            if (t > tSample && lv.readSurfaceNow(fine, sf)) {
+                const auto& c = vf.sim->config();
+                const int kMid = c.nz / 2;
+                std::vector<double> r;
+                for (int st = 0; st < 5; ++st) { const double xs0 = kLvStations[st];
+                    const double xs = xs0 * S.scale;
+                    const int i = std::clamp((int)((xs - vf.originSea.x) / vf.dx), 0, c.nx - 1);
+                    double e = 0.0; for (int k = kMid - 1; k <= kMid + 1; ++k) e += sf[(size_t)k * c.nx + i];
+                    r.push_back(e / 3.0 + vf.y0 - S.rest);
+                }
+                out.push_back(r);
+                for (double e : r) { sumL += e; ++nL; }
+                if (three && lv.readSurfaceNow(0, sr)) {   // la raíz en las mismas estaciones (un solo dueño)
+                    const LiquidLevels::View v0 = lv.view(0);
+                    const auto& c0 = v0.sim->config();
+                    std::vector<double> q;
+                    for (int st = 0; st < 5; ++st) { const double xs0 = kLvStations[st];
+                        const int i0 = (int)(xs0 * S.scale / v0.dx), k0 = (int)(0.5 * S.Lz / v0.dx);
+                        q.push_back(sr[(size_t)k0 * c0.nx + i0] + v0.y0 - S.rest);
+                    }
+                    rootAt.push_back(q);
+                }
+            }
+            if (((int)(t * 30.0)) % 30 == 0) pumpWindowEvents();
+        }
+        level = nL ? sumL / nL : 0.0;
+        ms = msN ? msSum / msN : 0.0;
+        std::vector<float> fv; std::vector<uint32_t> ty;
+        bubbles = lv.level(fine)->readGrid(fv, ty) ? countFalseBubbles(ty, vf.sim->config()) : -1;
+        return true;
+    };
+    std::vector<std::vector<double>> fine3, root3, rootOnly, dummy;
+    double lvl3 = 0, lvl1 = 0, ms3 = 0, ms1 = 0; int bub3 = -1, bub1 = -1, ratio3 = 0, ratio1 = 0;
+    const bool ok3 = runLevels(true, fine3, root3, lvl3, bub3, ratio3, ms3);
+    const bool ok1 = runLevels(false, rootOnly, dummy, lvl1, bub1, ratio1, ms1);
+    // rms de la ola (sin la media de cada uno) de `s` frente a `r`, sumada en las estaciones, relativa a la de `r`.
+    auto rmsRel = [&](const std::vector<std::vector<double>>& sv, const std::vector<std::vector<double>>& rv) {
+        double d2 = 0.0, r2 = 0.0;
+        const size_t n = std::min(sv.size(), rv.size());
+        for (int st = 0; st < nSt; ++st) {
+            double ms = 0.0, mr = 0.0;
+            for (size_t q = 0; q < n; ++q) { ms += sv[q][(size_t)st]; mr += rv[q][(size_t)st]; }
+            ms /= std::max<size_t>(n, 1); mr /= std::max<size_t>(n, 1);
+            for (size_t q = 0; q < n; ++q) {
+                const double d = (sv[q][(size_t)st] - ms) - (rv[q][(size_t)st] - mr), r = rv[q][(size_t)st] - mr;
+                d2 += d * d; r2 += r * r;
+            }
+        }
+        return std::sqrt(d2 / std::max(r2, 1e-12));
+    };
+    const double noise = rmsRel(ref2, ref), r3 = rmsRel(fine3, ref), r1 = rmsRel(rootOnly, ref), own = rmsRel(root3, fine3);
+    std::printf("    playa x%.0f (ola %.2f m, T %.1f s, %.0f m): ruido %.1f %% · raiz sola %.1f %% · tres niveles %.1f %% · nivel: referencia %+.4f (2.a %+.4f), tres %+.4f, raiz %+.4f m\n",
+                S.scale, S.a, S.T, S.Lx, 100.0 * noise, 100.0 * r1, 100.0 * r3, refLevel, refLevel2, lvl3, lvl1);
+    std::printf("    un solo dueño (raiz frente al fino en su interior, sin media) %.0f %% · burbujas en el fino %d · subciclado x2 %s · GPU %.2f ms (raiz sola %.2f)\n",
+                100.0 * own, bub3, ratio3 ? "si" : "NO", ms3, ms1);
+    CHECK(ok3 && ok1, "los niveles corren");
+    CHECK(ok3 && r3 <= r1 + noise, "en el nivel mas fino la ola se parece a la referencia al menos como la raiz sola");
+    CHECK(ok3 && r3 <= std::max(2.0 * noise, 0.15), "y se aparta de la referencia como mucho el doble del ruido (min. 15 %)");
+    CHECK(ok3 && std::abs(lvl3 - refLevel) <= 0.01 * S.scale, "el nivel medio del fino a +-1 cm (x escala) del de la referencia");
+    CHECK(ok3 && own <= 0.25, "un solo dueño: la raiz lleva la ola del fino en su interior (25 %)");
+    CHECK(ok3 && bub3 == 0, "sin burbujas en el fino");
+    CHECK(ok3 && ratio3 == 1, "cada hijo da 2 pasos por cada uno de su padre");
+}
+
+// ── PUNTO 8: UN PARCHE QUE SE MUEVE NO PIERDE EL AGUA QUE LLEVA ─────────────────────────────────────────────────────────────────
+// La misma raíz con UN hijo (0,24 m). A los 12 s, con la ola entera, el hijo se mueve 2,88 m (`setLayout` con su rectángulo corrido):
+// el nuevo nace SEMBRADO de la raíz (su cota en las partículas, su velocidad con `relaxTo`). Lo que fija:
+//   1. al nacer, su superficie es la de la raíz en el mismo sitio (rms de la diferencia ≤ máx(2 cm, 30 % de la ola));
+//   2. a los 5 s sigue sin burbujas y con el nivel de la raíz (±1 cm).
+void testLiquidLevelsMove() {
+    BEGIN("liquido APIC: un parche que se mueve nace con el agua de su padre (cota y velocidad), sin burbujas");
+    const LvSetup S(1.0);
+    LiquidLevels lv;
+    if (!lv.init(g_dev, lvConfig(S))) { CHECK(false, "niveles creados"); return; }
+    auto layout = [&](double shift) {
+        return std::vector<std::vector<LiquidLevels::Rect>>{ { LiquidLevels::Rect{ 0.0, 0.0, 38.4, 11.52 } },
+                                                             { LiquidLevels::Rect{ 6.72 + shift, 2.88, 26.88 + shift, 8.64 } } };
+    };
+    if (Context* x = g_dev->beginFrame()) { lv.setLayout(x, layout(0.0)); g_dev->endFrame(); }
+    const double dtFrame = 1.0 / 30.0;
+    double t = 0.0;
+    for (; t < 12.0; t += dtFrame) {
+        lvFeed(lv, S, t);
+        if (Context* x = g_dev->beginFrame()) { lv.step(x, dtFrame); g_dev->endFrame(); }
+        if (((int)(t * 30.0)) % 30 == 0) pumpWindowEvents();
+    }
+    auto compare = [&](double& rms, double& wave, double& meanDiff) {
+        std::vector<float> sc, sr;
+        rms = wave = meanDiff = 0.0;
+        if (lv.levelCount() < 2 || !lv.readSurfaceNow(1, sc) || !lv.readSurfaceNow(0, sr)) return false;
+        const LiquidLevels::View vc = lv.view(1), v0 = lv.view(0);
+        const auto& cc = vc.sim->config(); const auto& c0 = v0.sim->config();
+        double d2 = 0.0, w2 = 0.0, dm = 0.0; int n = 0;
+        for (int k = 6; k < cc.nz - 6; ++k) for (int i = 6; i < cc.nx - 6; ++i) {
+            const double xs = vc.originSea.x + (i + 0.5) * vc.dx, zs = vc.originSea.y + (k + 0.5) * vc.dx;
+            if (S.bedAt(xs) > S.rest - 0.1) continue;   // la orilla, fuera
+            const int i0 = std::clamp((int)(xs / v0.dx), 0, c0.nx - 1), k0 = std::clamp((int)(zs / v0.dx), 0, c0.nz - 1);
+            const double ec = sc[(size_t)k * cc.nx + i] + vc.y0, e0 = sr[(size_t)k0 * c0.nx + i0] + v0.y0;
+            d2 += (ec - e0) * (ec - e0); w2 += (e0 - S.rest) * (e0 - S.rest); dm += ec - e0; ++n;
+        }
+        if (!n) return false;
+        rms = std::sqrt(d2 / n); wave = std::sqrt(w2 / n); meanDiff = dm / n;
+        return true;
+    };
+    std::vector<float> s0; lv.readSurfaceNow(0, s0);   // que la siembra lea la raíz de AHORA
+    if (Context* x = g_dev->beginFrame()) { lv.setLayout(x, layout(2.88)); g_dev->endFrame(); }
+    lvFeed(lv, S, t);
+    if (Context* x = g_dev->beginFrame()) { lv.step(x, dtFrame); g_dev->endFrame(); }
+    t += dtFrame;
+    double rms0 = 0, wave0 = 0, md0 = 0;
+    const bool c0ok = compare(rms0, wave0, md0);
+    static const bool s_trace = std::getenv("MOVE_TRACE") != nullptr;   // diagnóstico: cómo evoluciona tras nacer
+    double nextTrace = t + 0.25;
+    for (double t1 = t + 5.0; t < t1; t += dtFrame) {
+        if (s_trace && t >= nextTrace && t < t1 - 3.0) {
+            double r = 0, w = 0, m = 0; compare(r, w, m);
+            std::printf("      +%.2f s: rms %.3f m (ola %.3f) nivel %+.4f m\n", t - (t1 - 5.0), r, w, m);
+            nextTrace += 0.25;
+        }
+        lvFeed(lv, S, t);
+        if (Context* x = g_dev->beginFrame()) { lv.step(x, dtFrame); g_dev->endFrame(); }
+        if (((int)(t * 30.0)) % 30 == 0) pumpWindowEvents();
+    }
+    double rms1 = 0, wave1 = 0, md1 = 0;
+    const bool c1ok = compare(rms1, wave1, md1);
+    std::vector<float> fv; std::vector<uint32_t> ty;
+    const int bub = lv.levelCount() > 1 && lv.level(1)->readGrid(fv, ty) ? countFalseBubbles(ty, lv.view(1).sim->config()) : -1;
+    std::printf("    al nacer movido: rms frente a la raiz %.3f m (ola %.3f m) · a los 5 s: rms %.3f m, nivel %+.4f m · burbujas %d\n",
+                rms0, wave0, rms1, md1, bub);
+    CHECK(c0ok && rms0 <= std::max(0.02, 0.3 * wave0), "al nacer movido, su superficie es la de su padre");
+    CHECK(c1ok && std::abs(md1) <= 0.01, "a los 5 s, con el nivel de su padre (1 cm)");
+    CHECK(bub == 0, "sin burbujas");
+}
+
+// ── LA GENERACIÓN DE LA OLA EN EL BORDE (20-11, tras `LiquidLevels3`: la raíz de 0,48 m se apartaba un 89 % de la referencia fina
+// INCLUSO donde resolvía la ola, porque las dos generaban olas distintas con la misma banda). Banco limpio: fondo PLANO (4,56 m), ola
+// lineal PROGRESIVA analítica (a 0,3 m, T 6,9 s) forzada por las columnas en los DOS extremos (el de salida, coherente con la que sale:
+// no refleja), y en las estaciones de en medio la componente a ω de la cota (ajuste a cos + sen, de 30 a 60 s) frente a la analítica:
+// AMPLITUD y FASE. Celdas de 0,48 / 0,24 / 0,12 m. Lo que fija: con cualquier celda que resuelva la ola, la amplitud a ±10 % y la fase a
+// ±15° de la analítica. Diagnóstico: `WM_BAND` (m; de serie 4 celdas), `WM_DX` (solo esa celda).
+void testApicFluidWaveMaker() {
+    BEGIN("liquido APIC: el borde GENERA la ola que le dan (fondo plano, ola progresiva analitica) con celdas de 0,48 / 0,24 / 0,12 m");
+    const double h = 4.56, a = 0.3, T = 6.93, g = 9.81, kPi = 3.141592653589793, om = 2.0 * kPi / T;
+    double k = om * om / g; for (int it = 0; it < 60; ++it) k = om * om / (g * std::tanh(k * h));
+    // LA BANDA DE 2λ (20-11): una de 4 celdas RADIA lo que no casa con la analítica (estacionaria R ≈ 0,3 a todas las celdas); 2λ lo
+    // absorbe. Tanque: las dos bandas y 60 m entre ellas. `WM_L` (m) y `WM_BAND` (m) para medir otros.
+    const double lambdaW = 2.0 * kPi / k;
+    static const double s_L = std::getenv("WM_L") ? std::atof(std::getenv("WM_L")) : -1.0;
+    static const double s_band = std::getenv("WM_BAND") ? std::atof(std::getenv("WM_BAND")) : -1.0;
+    static const double s_dx = std::getenv("WM_DX") ? std::atof(std::getenv("WM_DX")) : -1.0;
+    for (double dx : { 0.48, 0.24, 0.12 }) {
+        if (s_dx > 0.0 && std::abs(dx - s_dx) > 1e-6) continue;
+        ApicFluid::Config c;
+        const double bandW = s_band > 0.0 ? s_band : 2.0 * lambdaW;
+        const double L = s_L > 0.0 ? s_L : 2.0 * bandW + 60.0;
+        c.nx = (int)std::lround(L / dx); c.ny = (int)std::ceil((h + 4.0 * a + 0.5) / dx); c.nz = std::max(4, (int)std::lround(0.96 / dx));
+        c.dx = (float)dx; c.periodicZ = true; c.dt = (float)std::min(1.0 / 60.0, LiquidLevels::allowedDt(dx, g, 3.0));
+        c.pressureIters = 4; c.pressureMgCycles = 3; c.fillLevel = (float)h; c.resampleConserve = true;
+        c.bed.assign((size_t)c.nx * c.nz, 0.0f);
+        ApicFluid f;
+        if (!f.init(g_dev, c)) { CHECK(false, "tanque creado"); continue; }
+        const double band = bandW;
+        // Las estaciones, fuera de la banda de entrada (a 10, 20, 30 y 40 m de ella; con banda estrecha, en 40-70 m como siempre).
+        const double st0 = std::max(30.0, band);
+        const double stations[] = { st0 + 10.0, st0 + 20.0, st0 + 30.0, st0 + 40.0 };
+        f.setInflowColumns((float)band);
+        ApicFluid::LevelLoop loop;
+        std::vector<float> eta((size_t)c.nx * c.nz), surf; std::vector<glm::vec3> vel(eta.size());
+        // Ajuste por estación: Σ η·cos(ωt), Σ η·sin(ωt), y lo mismo de la analítica.
+        double sc[4] = {}, ss[4] = {}, n = 0; double t = 0.0;
+        // La horizontal que va a las columnas: la MEDIA de la columna (caudal / h = aω/(kh)), porque las columnas la ponen igual en toda
+        // la vertical. Con la de SUPERFICIE (aω/tanh kh, lo que se pasaba) el borde metía kh/tanh(kh) de más (×1,16 con kh 0,69): la ola
+        // salía ~15 % más alta y rebotaba (estacionaria con R ≈ 0,35 a todas las celdas, 20-11). `WM_USURF=1`: la de antes (A/B).
+        static const bool s_usurf = std::getenv("WM_USURF") != nullptr;
+        const double uAmp = s_usurf ? a * om / std::tanh(k * h) : a * om / (k * h);
+        while (t < 60.0) {
+            const double ramp = std::min(1.0, t / (2.0 * T));
+            for (int kk = 0; kk < c.nz; ++kk) for (int i = 0; i < c.nx; ++i) {
+                const double x = (i + 0.5) * dx, ph = om * t - k * x;
+                eta[(size_t)kk * c.nx + i] = (float)(h + ramp * a * std::sin(ph));
+                // (u media de la columna, VERTICAL EN LA SUPERFICIE = ∂η/∂t, w): con la vertical a 0 la banda frenaba lo que levanta la ola.
+                vel[(size_t)kk * c.nx + i] = glm::vec3((float)(ramp * uAmp * std::sin(ph)), (float)(ramp * a * om * std::cos(ph)), 0.0f);
+            }
+            f.updateInflowColumns(eta, vel);
+            if (f.readSurface(surf)) {
+                double m = 0.0; for (float e : surf) m += e; m /= (double)surf.size();
+                loop.drive(f, m - h, c.dt);
+                if (t > 30.0) {
+                    for (int st = 0; st < 4; ++st) {
+                        const double e = columnMean(surf, c.nx, c.nz, (int)(stations[st] / dx)) - h;
+                        sc[st] += e * std::cos(om * t); ss[st] += e * std::sin(om * t);
+                    }
+                    n += 1.0;
+                }
+            }
+            if (Context* x = g_dev->beginFrame()) { f.step(x, 1); g_dev->endFrame(); }
+            t += c.dt;
+            if (((int)(t * 30.0)) % 30 == 0) pumpWindowEvents();
+        }
+        double worstA = 0.0, worstP = 0.0;
+        std::printf("    celda %.2f m (banda %.2f m = %.0f celdas, dt %.4f s):", dx, band, band / dx, c.dt);
+        for (int st = 0; st < 4; ++st) {
+            // η = A·sin(ωt − kx + φ) → componentes: η·cos ωt → (A/2)·sin(φ − kx), η·sin ωt → (A/2)·cos(φ − kx).
+            const double A = 2.0 * std::hypot(sc[st], ss[st]) / std::max(n, 1.0);
+            const double ph = std::atan2(sc[st], ss[st]) + k * stations[st];   // φ medido (0 = la analítica)
+            const double phDeg = std::remainder(ph, 2.0 * kPi) * 180.0 / kPi;
+            worstA = std::max(worstA, std::abs(A / a - 1.0)); worstP = std::max(worstP, std::abs(phDeg));
+            std::printf(" x%.0f %.0f%%/%+.0f°", stations[st], 100.0 * A / a, phDeg);
+        }
+        std::printf("\n");
+        CHECK(worstA <= 0.10, "la amplitud generada, a +-10 % de la analitica");
+        CHECK(worstP <= 15.0, "y su fase, a +-15 grados");
+    }
+}
+
+// ── EL COSTE DE LOS NIVELES (21-11, Andoni: "hay que reducir el 150 ms a 5 ms max") ───────────────────────────────────────────
+// La disposición de `LiquidLevels3` (playa ×3: raíz 0,48 m de 115 × 11,5 m, 0,24 m dentro, 0,12 m de 76 × 3,4 m dentro de éste), con
+// la ola entrando, 12 s de mar (8 para entrar y 4 medidos). Frame del juego (1/60 s). Lo que imprime: ms de GPU por frame y por NIVEL
+// (tramos `liquido.L*`), celdas de cada uno y pasos por frame. Lo que fija: el total ≤ 5 ms por frame (el presupuesto del agua en High).
+// Diagnóstico: `LVC_TALL=<banda>` (celdas altas en los niveles; de serie, lo que diga `lvConfig`), `LVC_T` (s).
+void testLiquidLevelsCost() {
+    BEGIN("liquido APIC: coste de tres niveles anidados por frame del juego (1/60 s) — presupuesto 5 ms");
+    static const double s_t = std::getenv("LVC_T") ? std::atof(std::getenv("LVC_T")) : 12.0;
+    const LvSetup S(3.0);
+    LiquidLevels::Config cfg = lvConfig(S);
+    if (const char* e = std::getenv("LVC_TALL")) cfg.tallBand = std::atoi(e);
+    LiquidLevels lv;
+    if (!lv.init(g_dev, cfg)) { CHECK(false, "niveles creados"); return; }
+    if (Context* x = g_dev->beginFrame()) { lv.setLayout(x, lvLayout3(S.scale)); g_dev->endFrame(); }
+    // `LVC_FRAME` (s, diagnóstico): otro frame (p. ej. el paso de la raíz, para que todos los frames tengan trabajo).
+    static const double s_frame = std::getenv("LVC_FRAME") ? std::atof(std::getenv("LVC_FRAME")) : 1.0 / 60.0;
+    const double dtFrame = s_frame;
+    double msLevel[8] = {}, msTotal = 0.0, msMax = 0.0; int frames = 0;
+    std::map<std::string, double> passMs;
+    uint64_t lastScopeFrame = g_dev->gpuScopesFrame();
+    for (double t = 0.0; t < s_t; t += dtFrame) {
+        lvFeed(lv, S, t);
+        if (Context* x = g_dev->beginFrame()) { lv.step(x, dtFrame); g_dev->endFrame(); }
+        if (t > s_t - 4.0) {
+            const char* names[8] = { "liquido.L0", "liquido.L1", "liquido.L2", "liquido.L3", "liquido.L4", "liquido.L5", "liquido.L6", "liquido.L7" };
+            // Cada frame MEDIDO una sola vez (`gpuScopesFrame`): los pasos van a ráfagas y la lista se queda en los frames vacíos.
+            if (g_dev->gpuScopesFrame() != lastScopeFrame) {
+                lastScopeFrame = g_dev->gpuScopesFrame();
+                double fr = 0.0;
+                for (const auto& sc : g_dev->gpuScopes())
+                    for (int l = 0; l < 8; ++l) if (sc.name == names[l]) { msLevel[l] += sc.ms; fr += sc.ms; }
+                msTotal += fr; msMax = std::max(msMax, fr);
+                for (const auto& sc : g_dev->gpuScopes()) passMs[sc.name] += sc.ms;   // (con `APIC_PASS_SCOPES=1`, cada pase)
+            }
+            ++frames;
+        }
+        if (((int)(t * 60.0)) % 60 == 0) pumpWindowEvents();
+    }
+    const double total = frames ? msTotal / frames : 0.0;
+    {   // los tramos (por FASE `apic.*` de serie; con `APIC_PASS_SCOPES=1` por pase, pero ⚠️ con 3 niveles desbordan las 256 marcas)
+        std::vector<std::pair<double, std::string>> v;
+        for (const auto& kv : passMs) v.push_back({ kv.second / std::max(frames, 1), kv.first });
+        std::sort(v.rbegin(), v.rend());
+        std::printf("    tramos por frame:");
+        for (size_t q = 0; q < std::min<size_t>(v.size(), 18); ++q) std::printf(" %s %.2f ·", v[q].second.c_str(), v[q].first);
+        std::printf("\n");
+    }
+    std::printf("    total %.2f ms por frame (1/60 s), el peor frame %.2f ms · ", total, msMax);
+    for (int i = 0; i < lv.levelCount(); ++i) {
+        const LiquidLevels::View v = lv.view(i);
+        const auto& c = v.sim->config();
+        const double stepsPerFrame = dtFrame / c.dt;
+        std::printf("nivel %d (%.2f m, %d x %d x %d = %ld celdas, %.2f pasos/frame, banda alta %d): %.2f ms · ", v.depth, v.dx, c.nx, c.ny, c.nz,
+                    (long)c.nx * c.ny * c.nz, stepsPerFrame, c.tallCellBand, frames ? msLevel[v.depth] / frames : 0.0);
+    }
+    std::printf("\n");
+    for (int i = 0; i < lv.levelCount(); ++i) {   // partículas vivas frente a huecos (lo que recorren los pases por partícula)
+        std::vector<ApicFluid::ParticleState> ps;
+        if (lv.level(i)->readParticles(ps)) {
+            size_t alive = 0; for (const auto& q : ps) if (q.m > 0.0f) ++alive;
+            std::printf("    nivel %d: %zu particulas vivas de %d huecos (%.0f %%)\n", i, alive, lv.level(i)->particleCount(),
+                        100.0 * alive / std::max(1, lv.level(i)->particleCount()));
+        }
+    }
+    CHECK(total > 0.0, "se midio");
+    CHECK(total <= 5.0, "tres niveles en 5 ms por frame (media)");
+    CHECK(msMax <= 7.5, "y sin picos: el peor frame <= 1,5 x el presupuesto");
+}
+
+// ── EL PRESUPUESTO DECIDE LA DISPOSICIÓN (21-11, Andoni: "hay que reducir el 150 ms a 5 ms max") ─────────────────────────────────
+// La playa ×3 con lo que pide la física (12 cm en la rompiente: x 70-95 m; 24 cm en la subida: x 40-95 m) y el lazo del presupuesto:
+// cada segundo, `LiquidLevels::plan` con `cellBudget` (los ms del agua entre lo que cuesta una celda·paso, corregido con lo medido).
+// 16 s; se miden los últimos 6 (frame del juego, 1/60 s). Lo que fija: la media ≤ 5 ms, el peor frame ≤ 7,5 ms, y que haya nivel fino.
+// LOS HANDLES DE CADA NIVEL TRAS CAMBIAR LA DISPOSICIÓN (21-11): `applyLayout` movía el nivel reutilizado y destruía después los `rb` del
+// viejo (copiados por el move = los suyos) → otro buffer reciclaba el id → la copia de la superficie escribía fuera → page fault del CP y
+// la sesión entera al suelo (`LiquidLevelsBudget`). Aquí: uno sigue, otro se va, otro nace MÁS PEQUEÑO (recicla ids), varias vueltas.
+void testLiquidLevelsRelayout() {
+    BEGIN("liquido APIC: cambiar la disposicion de los niveles no comparte ni pierde los buffers de lectura de ninguno");
+    const LvSetup S(1.0);
+    LiquidLevels lv;
+    if (!lv.init(g_dev, lvConfig(S))) { CHECK(false, "niveles creados"); return; }
+    using R = LiquidLevels::Rect;
+    const R root{ 0.0, 0.0, 38.4, 11.52 }, keep{ 2.88, 2.88, 12.48, 8.64 }, gone{ 19.2, 2.88, 28.8, 8.64 }, born{ 15.36, 3.84, 19.2, 7.68 };
+    const std::vector<std::vector<R>> A{ { root }, { keep, gone } }, B{ { root }, { keep, born } };
+    const double dtFrame = 1.0 / 30.0;
+    double t = 0.0;
+    auto run = [&](double secs) {
+        for (const double t1 = t + secs; t < t1; t += dtFrame) {
+            lvFeed(lv, S, t);
+            if (Context* x = g_dev->beginFrame()) { lv.step(x, dtFrame); g_dev->endFrame(); }
+            if (((int)(t * 30.0)) % 30 == 0) pumpWindowEvents();
+        }
+    };
+    auto findLevel = [&](const R& r) {
+        for (int i = 1; i < lv.levelCount(); ++i) {
+            const R q = lv.view(i).rect;
+            if (std::abs(q.x0 - r.x0) < 1e-3 && std::abs(q.z0 - r.z0) < 1e-3) return i;
+        }
+        return -1;
+    };
+    bool distinct = true, kept = true, sizes = true, finite = true, counts = true, alive = true;
+    if (Context* x = g_dev->beginFrame()) { lv.setLayout(x, A); g_dev->endFrame(); }
+    run(1.0);
+    for (int cycle = 0; cycle < 6; ++cycle) {
+        const int ik = findLevel(keep);
+        const auto before = lv.readbackIds();
+        const std::pair<uint32_t, uint32_t> keepIds = ik >= 0 ? before[(size_t)ik] : std::pair<uint32_t, uint32_t>{ 0, 0 };
+        const auto& L = (cycle % 2 == 0) ? B : A;
+        if (Context* x = g_dev->beginFrame()) { lv.setLayout(x, L); g_dev->endFrame(); }
+        run(1.0);
+        if (lv.levelCount() != 3) counts = false;
+        const auto ids = lv.readbackIds();
+        std::vector<uint32_t> all;
+        for (const auto& p : ids) { if (p.first) all.push_back(p.first); if (p.second) all.push_back(p.second); }
+        // Vivos: un buffer de lectura destruido deja su hueco sin mapear (aunque nadie haya reciclado aún el id).
+        for (uint32_t id : all) { BufferHandle h; h.id = id; if (!g_dev->mappedData(h)) alive = false; }
+        std::sort(all.begin(), all.end());
+        if (std::adjacent_find(all.begin(), all.end()) != all.end() || all.size() != 2 * ids.size()) distinct = false;
+        const int ik2 = findLevel(keep);
+        if (ik < 0 || ik2 < 0 || ids[(size_t)ik2] != keepIds) kept = false;
+        for (int i = 0; i < lv.levelCount(); ++i) {
+            const LiquidLevels::View v = lv.view(i);
+            const auto& c = v.sim->config();
+            if (!v.surface || v.surface->size() != (size_t)c.nx * c.nz) { sizes = false; continue; }
+            for (float e : *v.surface) if (!std::isfinite(e) || std::abs(e + v.y0 - S.rest) > 2.0) { finite = false; break; }
+        }
+        std::printf("    vuelta %d: %d niveles, ids lectura:", cycle, lv.levelCount());
+        for (const auto& p : ids) std::printf(" (%u,%u)", p.first, p.second);
+        std::printf("\n");
+    }
+    CHECK(counts, "cada disposicion queda con la raiz y sus dos parches");
+    CHECK(distinct, "ningun buffer de lectura compartido entre dos niveles");
+    CHECK(kept, "el parche que sigue conserva sus buffers de lectura");
+    CHECK(alive, "y siguen VIVOS (mapeados): nadie los destruyo al cambiar la disposicion");
+    CHECK(sizes, "cada superficie leida tiene el tamano de su nivel");
+    CHECK(finite, "y valores sanos (cota dentro de 2 m del reposo)");
+}
+
+void testLiquidLevelsBudget() {
+    BEGIN("liquido APIC: el presupuesto decide la disposicion de los niveles — 5 ms por frame, sin picos, con nivel fino en la rompiente");
+    const LvSetup S(3.0);
+    LiquidLevels lv;
+    if (!lv.init(g_dev, lvConfig(S))) { CHECK(false, "niveles creados"); return; }
+    const double dtFrame = 1.0 / 60.0, Lx = S.Lx, zc = 0.5 * S.Lz;
+    std::vector<LiquidLevels::Need> needs;
+    for (double x = 72.0; x <= 93.0; x += 6.0) needs.push_back({ glm::dvec2(x, zc), 3.0, 0.12, 3 });   // la rompiente
+    for (double x = 42.0; x <= 93.0; x += 12.0) needs.push_back({ glm::dvec2(x, zc), 4.0, 0.24, 1 });  // la subida
+    const LiquidLevels::Rect root{ 0.0, 0.0, Lx, S.Lz };
+    double msTotal = 0.0, msMax = 0.0; int frames = 0; uint64_t lastScope = g_dev->gpuScopesFrame();
+    double lastPlan = -1e9; long cellsFine = 0;
+    for (double t = 0.0; t < 16.0; t += dtFrame) {
+        if (t - lastPlan >= 1.0) {
+            const auto rects = LiquidLevels::plan(needs, root, 0.48, 3, 4, 32, lv.cellBudget(dtFrame));
+            static const bool s_trace = std::getenv("LVB_TRACE") != nullptr;   // diagnóstico: lo que pide el plan frente al presupuesto
+            if (s_trace) {
+                const auto full = LiquidLevels::plan(needs, root, 0.48, 3, 4, 32, 1L << 50);   // sin presupuesto: lo que pediría
+                auto cellsOf = [](const std::vector<std::vector<LiquidLevels::Rect>>& rs) {
+                    long c = 0;
+                    for (size_t L = 0; L < rs.size(); ++L) for (const auto& r : rs[L]) {
+                        const double d = 0.48 / std::pow(2.0, (double)L);
+                        c += std::lround(r.w() / d) * std::lround(r.h() / d) * 32L * (1L << L);
+                    }
+                    return c;
+                };
+                std::printf("      t %.0f s: presupuesto %ld celdas-paso (escala %.2f) · plan %ld en %zu niveles · sin presupuesto %ld en %zu niveles\n", t,
+                            lv.cellBudget(dtFrame), lv.budgetScale(), cellsOf(rects), rects.size(), cellsOf(full), full.size());
+            }
+            if (Context* x = g_dev->beginFrame()) { lv.replan(x, needs, dtFrame); g_dev->endFrame(); }
+            lastPlan = t;
+        }
+        lvFeed(lv, S, t);
+        if (Context* x = g_dev->beginFrame()) { lv.step(x, dtFrame); g_dev->endFrame(); }
+        if (t > 10.0) {
+            if (g_dev->gpuScopesFrame() != lastScope) {
+                lastScope = g_dev->gpuScopesFrame();
+                double fr = 0.0;
+                for (const auto& sc : g_dev->gpuScopes()) if (sc.name.rfind("liquido.L", 0) == 0) fr += sc.ms;
+                msTotal += fr; msMax = std::max(msMax, fr);
+                static const bool s_trace2 = std::getenv("LVB_TRACE") != nullptr;
+                if (s_trace2 && fr > 7.5) {
+                    std::printf("      pico t %.3f s: %.2f ms ·", t, fr);
+                    for (const auto& sc : g_dev->gpuScopes()) if (sc.ms > 0.3) std::printf(" %s %.2f", sc.name.c_str(), sc.ms);
+                    std::printf("\n");
+                }
+            }
+            ++frames;
+        }
+        if (((int)(t * 60.0)) % 60 == 0) pumpWindowEvents();
+    }
+    std::printf("    media %.2f ms por frame, el peor %.2f ms · escala del presupuesto %.2f · niveles %d:", frames ? msTotal / frames : 0.0, msMax,
+                lv.budgetScale(), lv.levelCount());
+    for (int i = 0; i < lv.levelCount(); ++i) {
+        const LiquidLevels::View v = lv.view(i);
+        const auto& c = v.sim->config();
+        if (v.depth == 2) cellsFine += (long)c.nx * c.nz;
+        std::printf(" [%d: %.2f m, %.1f x %.1f m]", v.depth, v.dx, v.rect.w(), v.rect.h());
+    }
+    std::printf("\n");
+    // Con un 3 % de ruido de medida (21-11, aceptado por el usuario: 5,02-5,06 de media y 7,49-7,52 el peor con histéresis).
+    CHECK(frames > 0 && msTotal / frames <= 5.0 * 1.03, "la media, dentro de 5 ms por frame (+3 % de ruido)");
+    CHECK(msMax <= 7.5 * 1.03, "y sin picos (el peor frame <= 7,5 ms, +3 % de ruido)");
+    CHECK(cellsFine > 0, "con nivel fino (12 cm) en la rompiente");
+}
+
+// ── LA FORMA INTEGRADA (21-11; opción C de Andoni: un nivel es entero 3D o entero integrado, `ApicFluid::Config::integratedOnly`) ──
+// (La mezcla por columna dentro de un nivel se probó y se quitó: la frontera 3D ↔ integrada no aguantó. Sus tests se fueron con ella.)
+namespace {
+/// El agua de un nivel integrado (m³): h · dx² por columna; y sus columnas integradas.
+struct IntVolume { double vol = 0.0; int colsInt = 0; };
+IntVolume intVolume(ApicFluid& f) {
+    IntVolume r;
+    const auto& c = f.config();
+    const int N = c.nx * c.nz;
+    std::vector<float> s;
+    if (!f.readSurface(s, ApicFluid::kSurfParts)) return r;
+    for (int q = 0; q < N; ++q) {
+        if (s[(size_t)ApicFluid::kPartForm * N + q] <= 0.5f) continue;
+        ++r.colsInt;
+        r.vol += std::max((double)s[(size_t)q] - (double)c.bed[(size_t)q], 0.0) * c.dx * c.dx;
+    }
+    return r;
+}
+void stepFrames(ApicFluid& f, int steps) {
+    for (int s = 0; s < steps; ++s) {
+        if (Context* x = g_dev->beginFrame()) { f.step(x, 1); g_dev->endFrame(); }
+        if (s % 60 == 0) pumpWindowEvents();
+    }
+}
+} // namespace
+
+// EL MAR SOMERO CON CELDAS DE 120 m (lo que el juego no pintaba, 21-11: 13,4 m de agua en celdas de 122,88 m = 0,1 celda, sin superficie, el
+// jugador se hundía). Cuenca cerrada de 3,84 km, nivel integrado, con una joroba gaussiana de 0,5 m: la cota leída es la del agua (no el
+// lecho), el campo dibujado cruza 0,5 en la cota (±¼ de celda, antes de que el dibujo la ajuste), el agua se conserva y la joroba llega a
+// 1,2 km a √(g·h) (±20 %).
+void testApicFluidFormsShallowCoarse() {
+    BEGIN("liquido integrado: mar de 13,4 m con celdas de 120 m — se ve, se nada y la ola va a sqrt(g h)");
+    ApicFluid::Config c;
+    c.nx = 32; c.ny = 8; c.nz = 32; c.dx = 120.0f; c.dt = 1.0f;
+    c.pressureIters = 4; c.pressureMgCycles = 3;
+    const float bed = 100.0f, rest = 113.4f, A = 0.5f, sigma = 300.0f;
+    c.bed.assign((size_t)c.nx * c.nz, bed);
+    c.fill.assign(c.bed.size(), rest);
+    const float cx = 0.5f * c.nx * c.dx, cz = 0.5f * c.nz * c.dx;
+    for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) {
+        const float x = (i + 0.5f) * c.dx - cx, z = (k + 0.5f) * c.dx - cz;
+        c.fill[(size_t)k * c.nx + i] = rest + A * std::exp(-(x * x + z * z) / (2.0f * sigma * sigma));
+    }
+    c.integratedOnly = true;
+    ApicFluid f;
+    const bool made = f.init(g_dev, c);
+    CHECK(made, "creado aunque ninguna columna tenga una celda de agua");
+    if (!made) return;
+    const IntVolume v0 = intVolume(f);
+    std::vector<float> surf;
+    f.readSurface(surf);
+    const int ic = c.nx / 2, kc = c.nz / 2;
+    const float eta0 = surf.empty() ? 0.0f : surf[(size_t)kc * c.nx + ic];
+    std::vector<float> field;
+    f.readField(field);
+    const glm::ivec3 fd = f.fieldDims();
+    double isoY = -1.0;
+    for (int j = 0; j + 1 < fd.y && !field.empty(); ++j) {
+        const float a0 = field[((size_t)kc * fd.y + j) * fd.x + ic], a1 = field[((size_t)kc * fd.y + j + 1) * fd.x + ic];
+        if (a0 >= 0.5f && a1 < 0.5f) { isoY = (j + (a0 - 0.5f) / (a0 - a1)) * c.dx; break; }
+    }
+    std::printf("    %d columnas integradas de %d · cota del centro %.3f m (el agua %.3f, el lecho %.1f) · el campo cruza 0,5 a %.1f m\n",
+                v0.colsInt, c.nx * c.nz, eta0, c.fill[(size_t)kc * c.nx + ic], bed, isoY);
+    CHECK(v0.colsInt == c.nx * c.nz, "todas integradas");
+    CHECK(std::abs(eta0 - c.fill[(size_t)kc * c.nx + ic]) < 0.01f, "la cota leida es la del agua (lo que se nada), no el lecho");
+    CHECK(isoY > 0.0 && std::abs(isoY - rest) <= 0.25 * c.dx, "hay superficie dibujada, en la cota (+-1/4 de celda)");
+    const double cw = std::sqrt(9.81 * (rest - bed)), r = 1200.0;
+    const int is = ic + (int)std::lround(r / c.dx);
+    double best = -1e9, tBest = 0.0;
+    for (int s = 1; s <= 200; ++s) {
+        stepFrames(f, 1);
+        if (f.readSurface(surf)) {
+            const double e = surf[(size_t)kc * c.nx + is] - rest;
+            if (e > best) { best = e; tBest = s * (double)c.dt; }
+        }
+    }
+    const IntVolume v1 = intVolume(f);
+    std::printf("    máximo en x+%.0f m a los %.0f s (r/sqrt(gh) = %.0f s), %.3f m · agua %.6e -> %.6e m3\n", r, tBest, r / cw, best, v0.vol, v1.vol);
+    CHECK(std::abs(tBest / (r / cw) - 1.0) <= 0.2, "la joroba llega a sqrt(g h) (20 %)");
+    CHECK(std::abs(v1.vol / v0.vol - 1.0) <= 1e-4, "el agua se conserva (1e-4)");
+}
+
+// LA FORMA INTEGRADA ES ESTABLE con el fondo hondo para la celda (21-11): azulejo periódico de 12 × 12 m, 2 m de fondo en celdas de 0,25 m
+// (h = 8 celdas: la no hidrostática muy acoplada), nivel integrado, con ruido de ±3 cm por columna y una corriente: la desviación máxima
+// no crece en 20 s y el agua se conserva. (Antes del 21-11 crecía: la advección del caudal sin limitar con Euler explícito.)
+void testApicFluidFormsIntegratedStable() {
+    BEGIN("liquido integrado: estable (h = 8 celdas, ruido de 3 cm, corriente, 20 s) y conserva el agua");
+    ApicFluid::Config c;
+    c.nx = 48; c.ny = 12; c.nz = 48; c.dx = 0.25f; c.periodicX = true; c.periodicZ = true; c.dt = 1.0f / 60.0f;
+    c.bed.assign((size_t)c.nx * c.nz, 0.0f);
+    c.fill.assign(c.bed.size(), 2.0f);
+    uint32_t h = 777u;
+    for (float& f : c.fill) { h = h * 1664525u + 1013904223u; f += 0.03f * ((float)(h >> 8) / 8388608.0f - 1.0f); }
+    c.integratedOnly = true;
+    ApicFluid f;
+    if (!f.init(g_dev, c)) { CHECK(false, "azulejo creado"); return; }
+    f.setBodyAccel(glm::vec3(0.3f, 0.0f, 0.0f));
+    auto dev = [&](double& mean) {
+        std::vector<float> s; if (!f.readSurface(s)) return -1.0;
+        mean = 0.0; for (float e : s) mean += e; mean /= (double)s.size();
+        double m = 0.0; for (float e : s) m = std::max(m, std::abs((double)e - mean)); return m;
+    };
+    double mean0 = 0.0; const double d0 = dev(mean0);
+    double worst = d0, mean = 0.0, dEnd = 0.0;
+    for (int sec = 1; sec <= 20; ++sec) {
+        stepFrames(f, 60);
+        if (sec == 1) f.setBodyAccel(glm::vec3(0.0f));
+        dEnd = dev(mean); worst = std::max(worst, dEnd);
+        if (sec % 5 == 0) std::printf("    t %2d s: desviación máx %.4f m, media %.5f m\n", sec, dEnd, mean);
+    }
+    std::printf("    al principio %.4f m (media %.5f) · peor %.4f · al final %.4f\n", d0, mean0, worst, dEnd);
+    CHECK(worst <= 1.5 * d0 && std::isfinite(worst), "la desviación no crece (<= 1,5 x la inicial)");
+    CHECK(std::abs(mean - mean0) < 1e-3, "el agua se conserva (media +-1 mm)");
+}
+
+// LA ONDA DE LA FORMA INTEGRADA, SOLA (22-11): en `LiquidLevelsSlope` todo integrado la ola libre se apagaba ~30 %/λ con la no hidrostática (y no
+// sin ella). Aquí sin bandas ni niveles: un tanque periódico de UNA longitud de onda (λ 16 m, celdas de 0,5 m = 32 por λ), fondo plano, onda
+// ESTACIONARIA lineal (a = 1 % de h; cota h + a·cos(kx), caudal 0) a kh 0,5, 1 y 2. Lo que debe salir: el periodo de Airy (ω² = g·k·tanh kh;
+// la no hidrostática de una capa — Stelling y Zijlema 2003 — lo da a ±3 % hasta kh ~1 y a ±8 % en kh 2) y la amplitud tras 8 periodos ≥ 90 %
+// (un esquema conservativo apenas pierde; FLIP/APIC 3D pierden 1-3 % por periodo). A/B `APIC_INT_NH=0`: hidrostática.
+void testApicFluidIntegratedStanding() {
+    BEGIN("liquido integrado: onda estacionaria en tanque periodico (kh 0,5 / 1 / 2) — periodo de Airy y sin perder amplitud");
+    // Diagnóstico (22-11, lo que tiene la raíz de `LiquidLevelsSlope` y no este tanque): `LVIS_LAM` λ (m), `LVIS_DX` celda, `LVIS_DT` paso,
+    // `LVIS_A` amplitud (fracción de h), `LVIS_KH` un solo kh.
+    auto envD = [](const char* n, double d) { const char* e = std::getenv(n); return e ? std::atof(e) : d; };
+    const double lam = envD("LVIS_LAM", 16.0), g = 9.81, kPi = 3.141592653589793, k = 2.0 * kPi / lam;
+    const double khOnly = envD("LVIS_KH", 0.0);
+    std::vector<double> khs = khOnly > 0.0 ? std::vector<double>{ khOnly } : std::vector<double>{ 0.5, 1.0, 2.0 };
+    for (double kh : khs) {
+        const double h = kh / k, a = envD("LVIS_A", 0.01) * h, om = std::sqrt(g * k * std::tanh(kh)), T = 2.0 * kPi / om;
+        ApicFluid::Config c;
+        c.dx = (float)envD("LVIS_DX", 0.5); c.nx = (int)std::lround(lam / c.dx); c.nz = 4; c.ny = 8; c.periodicX = true; c.periodicZ = true;
+        c.dt = (float)envD("LVIS_DT", std::min(1.0 / 60.0, 0.4 * c.dx / std::sqrt(g * h)));
+        c.bed.assign((size_t)c.nx * c.nz, 0.0f);
+        c.fill.assign(c.bed.size(), 0.0f);
+        for (int kz = 0; kz < c.nz; ++kz) for (int i = 0; i < c.nx; ++i) c.fill[(size_t)kz * c.nx + i] = (float)(h + a * std::cos(k * (i + 0.5) * c.dx));
+        c.integratedOnly = true;
+        ApicFluid f;
+        if (!f.init(g_dev, c)) { CHECK(false, "tanque creado"); return; }
+        const int steps = (int)std::ceil(8.0 * T / c.dt);
+        std::vector<double> e0; e0.reserve((size_t)steps);
+        std::vector<float> s;
+        for (int st = 0; st < steps; ++st) {
+            stepFrames(f, 1);
+            if (!f.readSurface(s)) { CHECK(false, "superficie leída"); return; }
+            e0.push_back((double)s[0] - h);   // la columna 0 (vientre en x = dx/2)
+        }
+        // Periodo por los cruces de subida; amplitud: el máximo de |η| en el primer y en el último periodo.
+        std::vector<double> ups;
+        for (size_t q = 1; q < e0.size(); ++q) if (e0[q - 1] < 0.0 && e0[q] >= 0.0) ups.push_back((double)q - e0[q] / (e0[q] - e0[q - 1]));
+        const double Tm = ups.size() >= 2 ? (ups.back() - ups.front()) / (ups.size() - 1) * c.dt : 0.0;
+        const int per = (int)std::lround(T / c.dt);
+        double aFirst = 0.0, aLast = 0.0;
+        for (int q = 0; q < per && q < (int)e0.size(); ++q) aFirst = std::max(aFirst, std::abs(e0[(size_t)q]));
+        for (int q = std::max(0, (int)e0.size() - per); q < (int)e0.size(); ++q) aLast = std::max(aLast, std::abs(e0[(size_t)q]));
+        const double keep = aLast / std::max(aFirst, 1e-9), perStep = std::pow(keep, 1.0 / 7.0);
+        std::printf("    kh %.1f (h %.2f m, dt %.4f s): periodo %.3f s (Airy %.3f, %+.1f %%) · amplitud %.4f -> %.4f m tras 8 periodos (%.0f %%, %.1f %% por periodo)\n",
+                    kh, h, c.dt, Tm, T, 100.0 * (Tm / T - 1.0), aFirst, aLast, 100.0 * keep, 100.0 * (1.0 - perStep));
+        CHECK(std::abs(Tm / T - 1.0) <= (kh <= 1.0 ? 0.03 : 0.08), (std::string("kh ") + std::to_string(kh).substr(0, 3) + ": el periodo de Airy").c_str());
+        CHECK(keep >= 0.90, (std::string("kh ") + std::to_string(kh).substr(0, 3) + ": la amplitud tras 8 periodos >= 90 %").c_str());
+    }
+}
+
+// ── LA OPCIÓN C (21-11, Andoni): UN NIVEL ES ENTERO 3D O ENTERO INTEGRADO ───────────────────────────────────────────────────────────
+// Canal de fondo plano (2 m) con la raíz ENTERA INTEGRADA (celdas de 1 m: 2 celdas de fondo, el 3D no la resolvería) y un hijo 3D de 0,25 m
+// en medio (25 m). La ola lineal (a 10 cm, T 4 s, λ ≈ 16,5 m = 16 celdas de la raíz) entra por el borde de la raíz (estado del mar, banda de
+// 2λ), cruza al hijo 3D (alimentado por las caras de la raíz, que llevan el perfil de la columna) y sigue por la raíz (con el retorno del
+// hijo en el solape). Estaciones en el hijo y detrás de él: amplitud ±15 % y fase ±25° de la analítica; el nivel medio de los dos ±1 cm.
+void testLiquidLevelsIntegratedRoot() {
+    BEGIN("liquido opcion C: raiz integrada + hijo 3D — la ola entra, cruza el 3D y sigue (amplitud 15 %, fase 25 grados)");
+    // a 10 cm = 0,4 celdas del hijo (con 5 cm, 0,2 celdas, el 3D perdía su 17 %: la ola sub-celda, no la frontera; el criterio no pondría ahí
+    // un hijo 3D). Sigue lineal (ka 0,04).
+    static const double s_a = std::getenv("LVIR_A") ? std::atof(std::getenv("LVIR_A")) : 0.10;   // diagnóstico: otra amplitud (0 = calma)
+    const double h = 2.0, a = s_a, T = 4.0, g = 9.81, kPi = 3.141592653589793, om = 2.0 * kPi / T;
+    double k = om * om / g; for (int it = 0; it < 60; ++it) k = om * om / (g * std::tanh(k * h));
+    const double lam = 2.0 * kPi / k, band = std::ceil(2.0 * lam), L = 2.0 * band + 60.0, Lz = 8.0;
+    LiquidLevels::Config cfg;
+    cfg.dxRoot = 1.0; cfg.nxRoot = (int)L; cfg.nzRoot = (int)Lz; cfg.maxLevels = 3;
+    cfg.restY = h; cfg.headroomM = 1.0; cfg.depthM = h + 0.5; cfg.bandCells = 4; cfg.tallBand = 0; cfg.maxNy = 64;
+    cfg.rootBandM = band;
+    cfg.base.pressureIters = 4; cfg.base.pressureMgCycles = 3;
+    cfg.bedY = [](double, double) { return 0.0; };
+    cfg.integratedRoot = true;
+    LiquidLevels lv;
+    if (!lv.init(g_dev, cfg)) { CHECK(false, "niveles creados"); return; }
+    const double cx0 = band + 5.0, cx1 = band + 30.0;   // el hijo 3D
+    std::vector<std::vector<LiquidLevels::Rect>> layout(2);
+    layout[0] = { lv.view(0).rect };
+    layout[1] = { LiquidLevels::Rect{ cx0, 1.0, cx1, Lz - 1.0 } };
+    if (Context* x = g_dev->beginFrame()) { lv.setLayout(x, layout); g_dev->endFrame(); }
+    CHECK(lv.levelCount() == 2, "raíz y un hijo");
+    if (lv.levelCount() != 2) return;
+    CHECK(lv.view(0).integrated && !lv.view(1).integrated, "la raíz integrada, el hijo 3D");
+    const double uAmp = a * om / (k * h);
+    const double stChild[2] = { cx0 + 8.0, cx0 + 17.0 }, stAfter[2] = { cx1 + 8.0, cx1 + 16.0 };
+    double sc[4] = {}, ss[4] = {}, n = 0.0, meanRoot = 0.0, meanChild = 0.0; int nm = 0;
+    const double frame = 1.0 / 60.0;
+    double t = 0.0; int f = 0;
+    while (t < 50.0) {
+        const LiquidLevels::View v = lv.view(0);
+        const auto& c = v.sim->config();
+        std::vector<float> eta((size_t)c.nx * c.nz); std::vector<glm::vec3> vel(eta.size());
+        const double ramp = std::min(1.0, t / (2.0 * T));
+        for (int kk = 0; kk < c.nz; ++kk) for (int i = 0; i < c.nx; ++i) {
+            const double x = (i + 0.5) * v.dx, ph = om * t - k * x;
+            eta[(size_t)kk * c.nx + i] = (float)(h + ramp * a * std::sin(ph) - v.y0);
+            vel[(size_t)kk * c.nx + i] = glm::vec3((float)(ramp * uAmp * std::sin(ph)), (float)(ramp * a * om * std::cos(ph)), 0.0f);
+        }
+        lv.setRootColumns(eta, vel, h);
+        if (Context* x = g_dev->beginFrame()) { lv.step(x, frame); g_dev->endFrame(); }
+        t += frame; ++f;
+        if (f % 60 == 0) pumpWindowEvents();
+        if (std::getenv("LVIR_TRACE") && f % 300 == 0) {   // diagnóstico: el nivel medio del hijo con el tiempo
+            std::vector<float> sC; if (lv.readSurfaceNow(1, sC)) { double m = 0; for (float x : sC) m += x; std::printf("    [t %4.1f s] hijo %+.1f mm\n", t, 1000.0 * (m / sC.size() + lv.view(1).y0 - h)); }
+        }
+        if (t > 25.0 && f % 6 == 0) {
+            std::vector<float> sR, sC;
+            if (!lv.readSurfaceNow(0, sR) || !lv.readSurfaceNow(1, sC)) continue;
+            const LiquidLevels::View vr = lv.view(0), vc = lv.view(1);
+            const auto& cr = vr.sim->config(); const auto& cc = vc.sim->config();
+            auto rootAt = [&](double xs) { return columnMean(sR, cr.nx, cr.nz, (int)((xs - vr.originSea.x) / vr.dx)) + vr.y0 - h; };
+            auto childAt = [&](double xs) { return columnMean(sC, cc.nx, cc.nz, (int)((xs - vc.originSea.x) / vc.dx)) + vc.y0 - h; };
+            const double e[4] = { childAt(stChild[0]), childAt(stChild[1]), rootAt(stAfter[0]), rootAt(stAfter[1]) };
+            const double xs[4] = { stChild[0], stChild[1], stAfter[0], stAfter[1] };
+            for (int q = 0; q < 4; ++q) { sc[q] += e[q] * std::cos(om * t); ss[q] += e[q] * std::sin(om * t); (void)xs; }
+            n += 1.0;
+            double sr = 0.0; for (float x : sR) sr += x; meanRoot += sr / sR.size() + vr.y0 - h;
+            double s2 = 0.0; for (float x : sC) s2 += x; meanChild += s2 / sC.size() + vc.y0 - h; ++nm;
+        }
+    }
+    const double xsAll[4] = { stChild[0], stChild[1], stAfter[0], stAfter[1] };
+    double worstA = 0.0, worstP = 0.0;
+    std::printf("   ");
+    for (int q = 0; q < 4; ++q) {
+        const double A = 2.0 * std::hypot(sc[q], ss[q]) / std::max(n, 1.0);
+        const double ph = std::remainder(std::atan2(sc[q], ss[q]) + k * xsAll[q], 2.0 * kPi) * 180.0 / kPi;
+        worstA = std::max(worstA, std::abs(A / a - 1.0)); worstP = std::max(worstP, std::abs(ph));
+        std::printf(" x%.0f%s %.0f%%/%+.0f°", xsAll[q], q < 2 ? "(3D)" : "(int)", 100.0 * A / a, ph);
+    }
+    meanRoot /= std::max(nm, 1); meanChild /= std::max(nm, 1);
+    std::printf(" · nivel medio raíz %+.1f mm, hijo %+.1f mm · %.2f ms/frame\n", 1000.0 * meanRoot, 1000.0 * meanChild, lv.lastMs());
+    CHECK(worstA <= 0.15, "la amplitud en el hijo 3D y detras, a +-15 % de la analitica");
+    CHECK(worstP <= 25.0, "y la fase, a +-25 grados");
+    CHECK(std::abs(meanRoot) <= 0.01 && std::abs(meanChild) <= 0.01, "el nivel medio de los dos, a +-1 cm");
+}
+
+// LAS OLAS DEL MAR ENTRAN COMO FÍSICA POR EL BORDE DE UN HIJO (21-11, Andoni: "olas y rollos iguales o mejores en funcionamiento"): raíz
+// integrada de 8 m en calma (una ola de 40 m no la resuelve: λ < 8 celdas), hijo de 2 m (sí: su octava es [16, 64) m). La ola llega solo por
+// `setSeaWaves` (la lista del estado del mar, ejes del mar) y la física del hijo la lleva: dentro, la amplitud y la fase de la teoría lineal.
+// Dos veces: hijo integrado y hijo 3D (`LVSW_FORM`: 0 los dos, 1 solo integrado, 2 solo 3D).
+static void seaWavesEnterOnce(bool child3D) {
+    // El 3D como junto al ojo en el juego: hijo 3D de 1 m (10 celdas en el calado) bajo un padre 3D de 2 m; con 20 celdas por λ su octava es
+    // [20, 40) m: una ola de 30 m. El integrado: hijo de 4 m bajo raíz de 8 m, octava [32, 64) m con 8 por λ: una de 40 m.
+    static const double s_a = std::getenv("LVSW_A") ? std::atof(std::getenv("LVSW_A")) : 0.3;   // diagnóstico: otra amplitud (0 = calma)
+    const double h = 10.0, a = s_a, lam = child3D ? 30.0 : 40.0, g = 9.81, kPi = 3.141592653589793;
+    const double k = 2.0 * kPi / lam, om = std::sqrt(g * k * std::tanh(k * h));
+    LiquidLevels::Config cfg;
+    // `LVSW_W` (diagnóstico): ancho del hijo en z (m, 32 de serie): ¿las bandas de los costados se comen la ola?
+    static const double s_w = std::getenv("LVSW_W") ? std::atof(std::getenv("LVSW_W")) : 32.0;
+    cfg.dxRoot = child3D ? 2.0 : 8.0; cfg.nxRoot = child3D ? 90 : 40; cfg.nzRoot = child3D ? (int)std::ceil((s_w + 16.0) / 2.0) : (int)std::ceil((s_w + 64.0) / 8.0);
+    cfg.maxLevels = 2;
+    cfg.restY = 0.0; cfg.headroomM = 2.0; cfg.depthM = h + 1.0; cfg.bandCells = 4; cfg.tallBand = 0; cfg.maxNy = 64;
+    cfg.base.pressureIters = 4; cfg.base.pressureMgCycles = 3;
+    // diagnóstico: otra presión (`LVSW_PI` iteraciones, `LVSW_MG` ciclos) o FLIP (`LVSW_FLIP`)
+    if (const char* e = std::getenv("LVSW_PI")) cfg.base.pressureIters = std::atoi(e);
+    if (const char* e = std::getenv("LVSW_MG")) cfg.base.pressureMgCycles = std::atoi(e);
+    if (const char* e = std::getenv("LVSW_FLIP")) cfg.base.flip = (float)std::atof(e);
+    if (const char* e = std::getenv("LVSW_BAND")) cfg.bandCells = std::atoi(e);   // diagnóstico: ancho de la banda del hijo (celdas)
+    cfg.bedY = [h](double, double) { return -h; };
+    cfg.integratedRoot = !child3D; cfg.integratedShallow = !child3D;
+    LiquidLevels lv;
+    if (!lv.init(g_dev, cfg)) { CHECK(false, "niveles creados"); return; }
+    const LiquidLevels::Rect rr = lv.view(0).rect;
+    const double cl = child3D ? 100.0 : 160.0;
+    const double cx0 = rr.x0 + (child3D ? 40.0 : 80.0), cx1 = cx0 + cl, cz0 = rr.z0 + (child3D ? 8.0 : 24.0), cz1 = cz0 + s_w;
+    std::vector<std::vector<LiquidLevels::Rect>> layout(2);
+    layout[0] = { rr };
+    layout[1] = { LiquidLevels::Rect{ cx0, cz0, cx1, cz1 } };
+    if (Context* x = g_dev->beginFrame()) { lv.setLayout(x, layout); g_dev->endFrame(); }
+    if (lv.levelCount() != 2) { CHECK(false, "raíz y un hijo"); return; }
+    std::printf("    hijo %s, dx %.2f m\n", lv.view(1).integrated ? "INTEGRADO" : "3D", lv.view(1).dx);
+    // La ola, hacia +x, con su k a este calado (la fase); amplitud de aguas hondas: la de aquí es a·Ks.
+    const double kh = k * h, cg = 0.5 * (om / k) * (1.0 + 2.0 * kh / std::sinh(2.0 * kh)), Ks = std::sqrt((0.5 * g / om) / cg);
+    std::vector<glm::vec4> packed = { glm::vec4((float)k, 0.0f, (float)om, (float)a), glm::vec4(0.0f, (float)lam, 0.0f, 0.0f) };
+    const double frame = 1.0 / 60.0, T = 2.0 * kPi / om;
+    const double st[3] = { cx0 + 0.3 * cl, cx0 + 0.5 * cl, cx0 + 0.7 * cl };   // dentro, lejos de la banda (4 celdas)
+    double sc[3] = {}, ss[3] = {}, n = 0.0, mean = 0.0; int nm = 0;
+    // `LVSW_PROFILE=1` (diagnóstico): la amplitud cada 5 m a lo largo del hijo (¿onda estacionaria — reflexión — o amortiguamiento?).
+    static const bool s_prof = std::getenv("LVSW_PROFILE") != nullptr;
+    const int np = (int)(cl / 5.0) - 1;
+    std::vector<double> pc((size_t)std::max(np, 0), 0.0), ps((size_t)std::max(np, 0), 0.0), pm((size_t)std::max(np, 0), 0.0);
+    std::vector<double> parentProf((size_t)((cl + 40.0) / 5.0) + 1, 0.0); int parentN = 0;
+    std::vector<double> uChild((size_t)std::max(np, 0), 0.0), uParent(parentProf.size(), 0.0); int uN = 0;
+    // u media (x) a media profundidad de una línea en z de un nivel, en x de mar `xs` (0 si fuera)
+    auto uMid = [&](int L, const std::vector<float>& fv, double xs) {
+        const LiquidLevels::View vv = lv.view(L); const auto& cc = vv.sim->config();
+        const int nxU = cc.nx + (cc.periodicX ? 0 : 1);
+        const int i = (int)std::lround((xs - vv.originSea.x) / vv.dx), k = std::clamp((int)((0.5 * (cz0 + cz1) - vv.originSea.y) / vv.dx), 0, cc.nz - 1);
+        const int j = std::clamp((int)((-0.5 * h - vv.y0) / vv.dx), 0, cc.ny - 1);
+        if (i < 0 || i >= nxU) return 0.0;
+        return (double)fv[((size_t)k * cc.ny + j) * nxU + i];
+    };
+    // LA VENTANA DE MEDIDA, CUANDO EL FRENTE YA CRUZÓ EL HIJO (22-11): la ola nace en el borde con su rampa (2T) y el frente va a la
+    // velocidad de grupo; con 40 s y la segunda mitad, la punta de x+70 solo tenía ola la mitad de la ventana y salía "amortiguada"
+    // (perfil 115 → 71 % que se tomó por pérdida del 3D; con 80 s, 112 → 92-100 %). Se mide 20 s (≥ 4 T) desde que el frente pasa
+    // la punta lejana + 2T. `LVSW_T` (diagnóstico): fin de la corrida (s), midiendo su segunda mitad.
+    const double tFront = 2.0 * T + cl / cg + 2.0 * T;
+    static const double s_tEnv = std::getenv("LVSW_T") ? std::atof(std::getenv("LVSW_T")) : -1.0;
+    const double s_tEnd = s_tEnv > 0.0 ? s_tEnv : tFront + std::max(20.0, 4.0 * T);
+    const double tMeas = s_tEnv > 0.0 ? 0.5 * s_tEnv : tFront;
+    double t = 0.0; int f = 0;
+    while (t < s_tEnd) {
+        const LiquidLevels::View v = lv.view(0);
+        const auto& c = v.sim->config();
+        std::vector<float> eta((size_t)c.nx * c.nz, (float)(0.0 - v.y0)); std::vector<glm::vec3> vel(eta.size(), glm::vec3(0.0f));
+        lv.setRootColumns(eta, vel, 0.0);
+        const double ramp = std::min(1.0, t / (2.0 * T));
+        std::vector<glm::vec4> pk = packed; pk[0].w = (float)(a * ramp);
+        lv.setSeaWaves(pk, 1, t, g);
+        if (Context* x = g_dev->beginFrame()) { lv.step(x, frame); g_dev->endFrame(); }
+        t += frame; ++f;
+        if (f % 60 == 0) pumpWindowEvents();
+        static const bool s_mass = std::getenv("LVSW_MASS") != nullptr;   // diagnóstico: masa del hijo y su borde cada 5 s (entre frames)
+        if (s_mass && f % 300 == 1) {
+            std::vector<ApicFluid::ParticleState> ps; double mt = 0.0;
+            const auto& c1 = lv.view(1).sim->config();
+            std::vector<double> rows((size_t)c1.ny, 0.0), band((size_t)c1.ny, 0.0); std::vector<double> byEdge(8, 0.0);
+            if (lv.level(1)->readParticles(ps)) for (const auto& q : ps) if (q.m > 0.0f) {
+                mt += q.m;
+                const int i = (int)(q.x.x / c1.dx), k = (int)(q.x.z / c1.dx), j = (int)std::floor(q.x.y / c1.dx);
+                if (j < 0 || j >= c1.ny) continue;
+                const bool inner = i >= 6 && i < c1.nx - 6 && k >= 6 && k < c1.nz - 6;
+                (inner ? rows : band)[(size_t)j] += q.m;
+                const int dEdge = std::min(std::min(i, c1.nx - 1 - i), std::min(k, c1.nz - 1 - k));
+                if (dEdge >= 0 && dEdge < 8 && j >= 1 && j <= 8) byEdge[(size_t)dEdge] += q.m;
+            }
+            std::printf("        llenado por distancia al borde (celdas 0..7, filas 1-8):");
+            for (int d = 0; d < 8; ++d) {
+                const double cells = 8.0 * (2.0 * (c1.nx - 2 * d) + 2.0 * (c1.nz - 2 * d) - 4.0);
+                std::printf(" %d:%.0f", d, 100.0 * byEdge[(size_t)d] / (cells * c1.perCell));
+            }
+            std::printf("\n");
+            const double nIn = (double)(c1.nx - 12) * (c1.nz - 12), nBand = (double)c1.nx * c1.nz - nIn;
+            std::printf("        filas (x100 = llena) dentro / banda, desde la 0:");
+            for (int j = 0; j < c1.ny; ++j) if (rows[(size_t)j] > 0 || band[(size_t)j] > 0) std::printf(" %d:%.0f/%.0f", j, 100.0 * rows[(size_t)j] / (nIn * c1.perCell), 100.0 * band[(size_t)j] / (nBand * c1.perCell));
+            std::printf("\n");
+            ApicFluid::MassCounters mc; lv.level(1)->readMassCounters(mc);
+            std::vector<float> sC; double m = 0.0;
+            if (lv.readSurfaceNow(1, sC)) { const LiquidLevels::View vc = lv.view(1); for (float e : sC) m += e; m = m / std::max<size_t>(sC.size(), 1) + vc.y0; }
+            std::printf("      [t %5.1f s] hijo: masa %.0f · borde +%lld -%lld · remuestreo +%lld -%lld · cota media %+.4f m\n", t, mt,
+                        (long long)mc.edgeIn, (long long)mc.edgeOut, (long long)mc.resampleAdd, (long long)mc.resampleRemove, m);
+        }
+        if (t > tMeas && f % 4 == 0) {
+            std::vector<float> sC;
+            if (!lv.readSurfaceNow(1, sC)) continue;
+            const LiquidLevels::View vc = lv.view(1); const auto& cc = vc.sim->config();
+            // LA HORA DE LO LEÍDO (22-11): la del estado del hijo (su tiempo simulado: todos nacen en t = 0), no la del reloj del test — el
+            // hijo va hasta un paso de raíz por detrás (0,13 s ≈ 10° con esta ola) y la fase medida lo llevaba dentro.
+            const double ts = vc.sim->simTime();
+            for (int q = 0; q < 3; ++q) {
+                const double e = columnMean(sC, cc.nx, cc.nz, (int)((st[q] - vc.originSea.x) / vc.dx)) + vc.y0;
+                sc[q] += e * std::cos(om * ts); ss[q] += e * std::sin(om * ts);
+            }
+            if (s_prof) for (int q = 0; q < np; ++q) {
+                const double e = columnMean(sC, cc.nx, cc.nz, (int)((cx0 + 5.0 * (q + 1) - vc.originSea.x) / vc.dx)) + vc.y0;
+                pc[(size_t)q] += e * std::cos(om * ts); ps[(size_t)q] += e * std::sin(om * ts); pm[(size_t)q] += e;
+            }
+            n += 1.0;
+            double m = 0.0; for (float x : sC) m += x; mean += m / sC.size() + vc.y0; ++nm;
+            if (s_prof && f % 16 == 0) {   // la u media a media profundidad, hijo y padre
+                std::vector<float> fc, fp; std::vector<uint32_t> tc, tp;
+                if (lv.level(1)->readGrid(fc, tc) && lv.level(0)->readGrid(fp, tp)) {
+                    for (int q = 0; q < np; ++q) uChild[(size_t)q] += uMid(1, fc, cx0 + 5.0 * (q + 1));
+                    for (int q = 0; q < (int)uParent.size(); ++q) uParent[(size_t)q] += uMid(0, fp, cx0 - 20.0 + 5.0 * q);
+                    ++uN;
+                }
+            }
+            if (s_prof) {   // la cota media del PADRE por x en la línea central del hijo (desde 20 m antes hasta 20 m después)
+                std::vector<float> sP;
+                if (lv.readSurfaceNow(0, sP)) {
+                    const LiquidLevels::View vp = lv.view(0); const auto& cp = vp.sim->config();
+                    const int k = std::clamp((int)((0.5 * (cz0 + cz1) - vp.originSea.y) / vp.dx), 0, cp.nz - 1);
+                    for (int q = 0; q < (int)parentProf.size(); ++q) {
+                        const int i = std::clamp((int)((cx0 - 20.0 + 5.0 * q - vp.originSea.x) / vp.dx), 0, cp.nx - 1);
+                        parentProf[(size_t)q] += sP[(size_t)k * cp.nx + i] + vp.y0;
+                    }
+                    ++parentN;
+                }
+            }
+        }
+    }
+    double worstA = 0.0, worstP = 0.0;
+    std::printf("   ");
+    for (int q = 0; q < 3; ++q) {
+        // η = A cos(kx − ωt + φ) = A cos(ωt − kx): con las sumas de cos(ωt) y sin(ωt), fase de (ωt − kx).
+        const double A = 2.0 * std::hypot(sc[q], ss[q]) / std::max(n, 1.0);
+        const double ph = std::remainder(std::atan2(ss[q], sc[q]) - k * st[q], 2.0 * kPi) * 180.0 / kPi;
+        worstA = std::max(worstA, std::abs(A / (a * Ks) - 1.0)); worstP = std::max(worstP, std::abs(ph));
+        std::printf(" x+%.0f %.0f%%/%+.0f°", st[q] - cx0, 100.0 * A / (a * Ks), ph);
+    }
+    if (s_prof) {
+        std::printf("\n    perfil (cada 5 m):");
+        for (int q = 0; q < np; ++q) std::printf(" %.0f", 100.0 * 2.0 * std::hypot(pc[(size_t)q], ps[(size_t)q]) / std::max(n, 1.0) / (a * Ks));
+        std::printf("\n    padre, nivel medio (mm, cada 5 m desde x−20):");
+        for (double v : parentProf) std::printf(" %+.0f", 1000.0 * v / std::max(parentN, 1));
+        std::printf("\n    padre, u media a media profundidad (mm/s, cada 5 m desde x−20):");
+        for (double v : uParent) std::printf(" %+.0f", 1000.0 * v / std::max(uN, 1));
+        std::printf("\n    hijo, u media a media profundidad (mm/s, cada 5 m):");
+        for (double v : uChild) std::printf(" %+.0f", 1000.0 * v / std::max(uN, 1));
+        std::printf("\n    nivel medio (mm, cada 5 m):");
+        for (int q = 0; q < np; ++q) std::printf(" %+.0f", 1000.0 * pm[(size_t)q] / std::max(n, 1.0));
+        {   // y el del PADRE alrededor (su superficie justo fuera del hijo, al oeste, este, sur y norte)
+            std::vector<float> sP;
+            if (lv.readSurfaceNow(0, sP)) {
+                const LiquidLevels::View vp = lv.view(0); const auto& cp = vp.sim->config();
+                auto at = [&](double x, double z) { const int i = std::clamp((int)((x - vp.originSea.x) / vp.dx), 0, cp.nx - 1), k = std::clamp((int)((z - vp.originSea.y) / vp.dx), 0, cp.nz - 1); return 1000.0 * (sP[(size_t)k * cp.nx + i] + vp.y0); };
+                const double zm = 0.5 * (cz0 + cz1), xm = 0.5 * (cx0 + cx1);
+                std::printf(" · padre (mm, al final): O %+.0f E %+.0f S %+.0f N %+.0f, dentro %+.0f", at(cx0 - 3.0, zm), at(cx1 + 3.0, zm), at(xm, cz0 - 3.0), at(xm, cz1 + 3.0), at(xm, zm));
+            }
+        }
+        std::printf("\n   ");
+    }
+    mean /= std::max(nm, 1);
+    std::printf(" · reloj %.2f s, raíz %.2f s, hijo %.2f s (dt %.4f / %.4f)", t, lv.view(0).sim->simTime(), lv.view(1).sim->simTime(),
+                lv.view(0).sim->config().dt, lv.view(1).sim->config().dt);
+    std::printf(" · nivel medio del hijo %+.1f mm · %.2f ms/frame\n", 1000.0 * mean, lv.lastMs());
+    CHECK(worstA <= 0.20, child3D ? "hijo 3D: la amplitud dentro, a +-20 % de la lineal" : "hijo integrado: la amplitud dentro, a +-20 % de la lineal");
+    CHECK(worstP <= 30.0, child3D ? "hijo 3D: y la fase, a +-30 grados" : "hijo integrado: y la fase, a +-30 grados");
+    CHECK(std::abs(mean) <= 0.02, child3D ? "hijo 3D: el nivel medio, a +-2 cm" : "hijo integrado: el nivel medio, a +-2 cm");
+}
+void testLiquidLevelsSeaWaves() {
+    BEGIN("liquido: las olas del estado del mar entran como FISICA por el borde de un hijo (a 0,3 m, calado 10 m; integrado 40 m, 3D 30 m)");
+    static const int s_form = std::getenv("LVSW_FORM") ? std::atoi(std::getenv("LVSW_FORM")) : 0;
+    if (s_form != 2) seaWavesEnterOnce(false);
+    if (s_form != 1) seaWavesEnterOnce(true);
+}
+
+// EN PENDIENTE, POR EL CAMINO DEL JUEGO (22-11, punto 6 de `wave-decay-3d`): la ola del estado del mar entra por el borde de un hijo 3D
+// (1 m bajo raíz 3D de 2 m, como `LiquidLevelsSeaWaves`), pasa 40 m de fondo plano (10 m) y sube una playa 1:15 hasta la orilla. La física
+// del hijo la asomera y la rompe; nadie le dice dónde. Como en el juego (`neededDx`: la rotura pide la celda más fina), niveles más finos
+// sobre la rompiente: nieto de 0,5 m y bisnieto de 0,25 m (con solo 0,5 m la ola moría a 2 m de fondo, 4 celdas, sin llegar a romper).
+// Lo que fija, con la altura H(x) = máx − mín de la cota (media de través) en los últimos 25 s:
+//   1. el ASOMERAMIENTO lineal (H = 2a·Ks(h), ±25 %), con H media en tramos de fondo de 8, 6 y 4 ± 1 m (30 m de x cada uno, más que media
+//      λ: la reflexión de la orilla hace nodos de onda estacionaria que un punto suelto confunde con pérdida — −25 % siempre a 4 m);
+//   2. ROMPE donde dice Weggel (1972) para olas periódicas en pendiente (γb = b − a·Hb/gT²): la rotura es donde EMPIEZA a disipar —
+//      desde ahí hasta la orilla H (media de 2,5 m de x) se queda por debajo del 80 % del asomeramiento lineal; a ±10 % del largo de la
+//      playa de donde dice Weggel (el criterio de `ApicFluidRollo`);
+//   3. la superficie siempre finita, y el nivel medio sobre el fondo plano a ±3 cm.
+void testLiquidLevelsSlope() {
+    BEGIN("liquido: la ola del estado del mar se asomera y ROMPE en una playa 1:15 dentro de un hijo 3D (camino del juego)");
+    const double h0 = 10.0, slope = 1.0 / 15.0, a = 0.5, lam = 30.0, g = 9.81, kPi = 3.141592653589793;
+    const double xs0 = 80.0, shore = xs0 + h0 / slope;   // en coordenadas del mar (la raíz empieza en 0)
+    LiquidLevels::Config cfg;
+    // `LVSL_L3=1` (diagnóstico): sin el bisnieto de 0,25 m (la rompiente con 0,5 m).
+    static const bool s_l4 = std::getenv("LVSL_L3") == nullptr;
+    cfg.dxRoot = 2.0; cfg.nxRoot = 120; cfg.nzRoot = 28; cfg.maxLevels = s_l4 ? 4 : 3;
+    cfg.restY = 0.0; cfg.headroomM = 2.0; cfg.depthM = h0 + 1.0; cfg.bandCells = 4; cfg.tallBand = 0; cfg.maxNy = 64;
+    if (std::getenv("LVSL_BAND")) cfg.bandCells = std::atoi(std::getenv("LVSL_BAND"));   // (diagnóstico 27-11: la banda de entrada de los hijos)
+    cfg.base.pressureIters = 4; cfg.base.pressureMgCycles = 3;
+    cfg.bedY = [=](double x, double) { return std::min(-h0 + std::max(x - xs0, 0.0) * slope, 2.0); };
+    cfg.integratedRoot = false; cfg.integratedShallow = false;
+    if (std::getenv("LVSL_VMAX")) cfg.vmax = std::atof(std::getenv("LVSL_VMAX"));   // (diagnóstico 26-11: el paso de los niveles finos)
+    // `LVSL_INT=1` (22-11): la MISMA playa con todos los niveles INTEGRADOS — la rompiente del juego cuando no hay 3D: ¿asomera y rompe (disipa)
+    // donde Weggel, o se afila en picos? (la rotura de la forma integrada, `intBreakNu` en el shader)
+    static const bool s_int = std::getenv("LVSL_INT") != nullptr;
+    // (La banda de la raíz, ~2λ como en `IntegratedRoot` y en el juego: con la de 4 celdas — 8 m, λ/4 — la entrada reflejaba la mayor parte.)
+    static const double s_rootBand = std::getenv("LVSL_ROOTBAND") ? std::atof(std::getenv("LVSL_ROOTBAND")) : 2.0 * lam;
+    // ⚠️ La banda de la forma integrada va en los CUATRO bordes (distancia al más cercano): con la raíz de 56 m de través y la banda de 60 m TODA la
+    // raíz era banda (atada a sus columnas: la ola donde se le daba, plana donde no) y la del borde derecho caía en la playa. Con `LVSL_INT`, la
+    // raíz más ancha (200 m, los hijos a ≥ 80 m de los bordes en z) y más larga (320 m: su banda derecha, en tierra seca).
+    if (s_int) { cfg.integratedRoot = true; cfg.forceIntegrated = true; cfg.rootBandM = s_rootBand; cfg.nxRoot = 160; cfg.nzRoot = 100; }
+    cfg.rootOriginSea = glm::dvec2(0.0, s_int ? -76.0 : 0.0);
+    LiquidLevels lv;
+    if (!lv.init(g_dev, cfg)) { CHECK(false, "niveles creados"); return; }
+    // El hijo de 1 m, 32 m de través (con 16 m las bandas de los costados — 4 celdas, hacia un padre sin esta ola — dejaban 8 m de
+    // interior y se comían la ola: −25 % en 30 m). Y como en el juego, la rompiente pide su celda: un nieto de 0,5 m sobre ella.
+    const double cx0 = 40.0, cx1 = 236.0, cz0 = 12.0, cz1 = 44.0, gx0 = 168.0, gx1 = 232.0, gz0 = 16.0, gz1 = 40.0;
+    const double fx0 = 196.0, fx1 = 228.0, fz0 = 22.0, fz1 = 34.0;
+    // `LVSL_ROOTONLY=1` (diagnóstico, con `LVSL_INT`): SOLO la raíz — ¿la ola se pierde en la raíz o en los hijos (su banda, el retorno)? Imprime
+    // el perfil de H de la raíz y sale.
+    static const bool s_rootOnly = s_int && std::getenv("LVSL_ROOTONLY") != nullptr;
+    if (s_rootOnly) {
+        const double kk = 2.0 * kPi / lam, omR = std::sqrt(g * kk * std::tanh(kk * h0)), TR = 2.0 * kPi / omR, uAmp = a * omR / (kk * h0);
+        std::vector<double> rHi, rLo;
+        for (double t = 0.0; t < 90.0; t += 1.0 / 60.0) {
+            const LiquidLevels::View v = lv.view(0); const auto& c = v.sim->config();
+            std::vector<float> eta((size_t)c.nx * c.nz, (float)(0.0 - v.y0)); std::vector<glm::vec3> vel(eta.size(), glm::vec3(0.0f));
+            const double ramp = std::min(1.0, t / (2.0 * TR));
+            for (int kz = 0; kz < c.nz; ++kz) for (int i = 0; i < c.nx; ++i) {
+                const double xsea = v.originSea.x + (i + 0.5) * v.dx;
+                if (xsea >= xs0) continue;
+                const double ph = omR * t - kk * xsea;
+                eta[(size_t)kz * c.nx + i] = (float)(ramp * a * std::sin(ph) - v.y0);
+                vel[(size_t)kz * c.nx + i] = glm::vec3((float)(ramp * uAmp * std::sin(ph)), (float)(ramp * a * omR * std::cos(ph)), 0.0f);
+            }
+            lv.setRootColumns(eta, vel, 0.0);
+            if (Context* x = g_dev->beginFrame()) { lv.step(x, 1.0 / 60.0); g_dev->endFrame(); }
+            if (t > 65.0) {
+                std::vector<float> s0;
+                if (lv.readSurfaceNow(0, s0)) {
+                    if (rHi.empty()) { rHi.assign((size_t)c.nx, -1e9); rLo.assign((size_t)c.nx, 1e9); }
+                    for (int i = 0; i < c.nx; ++i) { const double e = s0[(size_t)(c.nz / 2) * c.nx + i] + v.y0; rHi[(size_t)i] = std::max(rHi[(size_t)i], e); rLo[(size_t)i] = std::min(rLo[(size_t)i], e); }
+                }
+            }
+        }
+        const LiquidLevels::View v0 = lv.view(0);
+        std::printf("    SOLO RAÍZ (dx %.2f m), H por x:", v0.dx);
+        for (double xs = 4.0; xs < shore; xs += 10.0) { const int i = (int)((xs - v0.originSea.x) / v0.dx); if (i >= 0 && i < (int)rHi.size()) std::printf(" x%.0f %.2f", xs, rHi[(size_t)i] - rLo[(size_t)i]); }
+        std::printf("\n");
+        return;
+    }
+    std::vector<std::vector<LiquidLevels::Rect>> layout(s_l4 ? 4 : 3);
+    layout[0] = { lv.view(0).rect };
+    layout[1] = { LiquidLevels::Rect{ cx0, cz0, cx1, cz1 } };
+    layout[2] = { LiquidLevels::Rect{ gx0, gz0, gx1, gz1 } };
+    if (s_l4) layout[3] = { LiquidLevels::Rect{ fx0, fz0, fx1, fz1 } };
+    if (Context* x = g_dev->beginFrame()) { lv.setLayout(x, layout); g_dev->endFrame(); }
+    const int finestL = s_l4 ? 3 : 2;
+    if (lv.levelCount() != finestL + 1 || (!s_int && (lv.view(1).integrated || lv.view(2).integrated))) { CHECK(false, "raíz, hijo 3D y nieto 3D"); return; }
+    std::printf("    hijo dx %.2f m, nieto dx %.2f m (x %.0f-%.0f)\n", lv.view(1).dx, lv.view(2).dx, gx0, gx1);
+    const double om = std::sqrt(g * (2.0 * kPi / lam) * std::tanh(2.0 * kPi / lam * h0)), T = 2.0 * kPi / om;
+    auto Ks = [&](double h) {   // asomeramiento lineal desde aguas hondas, con la k de ese fondo
+        double k = om * om / g; for (int it = 0; it < 50; ++it) k = om * om / (g * std::tanh(k * h));
+        const double kh = k * h, cg = 0.5 * (om / k) * (1.0 + 2.0 * kh / std::sinh(2.0 * kh));
+        return std::sqrt((0.5 * g / om) / cg);
+    };
+    // Weggel (1972): γb = b − aW·Hb/(g·T²), aW = 43,8·(1 − e^(−19m)), b = 1,56/(1 + e^(−19,5m)); Hb = 2a·Ks(hb) = γb·hb.
+    const double aW = 43.8 * (1.0 - std::exp(-19.0 * slope)), bW = 1.56 / (1.0 + std::exp(-19.5 * slope));
+    double hb = 2.0;
+    for (int it = 0; it < 60; ++it) { const double Hb = 2.0 * a * Ks(hb), gam = bW - aW * Hb / (g * T * T); hb = 0.5 * hb + 0.5 * Hb / gam; }
+    const double xb = xs0 + (h0 - hb) / slope;
+    std::printf("    ola %.0f m (T %.2f s), H en hondo %.2f m · Weggel: rompe a %.2f m de fondo (H %.2f m), x %.1f m · orilla x %.1f m\n",
+                lam, T, 2.0 * a, hb, 2.0 * a * Ks(hb), xb, shore);
+    const double k = 2.0 * kPi / lam;
+    std::vector<glm::vec4> packed = { glm::vec4((float)k, 0.0f, (float)om, (float)a), glm::vec4(0.0f, (float)lam, 0.0f, 0.0f) };
+    const double frame = 1.0 / 60.0, tEnd = 90.0, tMeas = tEnd - 25.0;
+    // H por x cada 0,5 m (en coordenadas del mar), del nivel más fino que lo tiene lejos de su banda.
+    const double xr0 = cx0, dxr = 0.5; const int cnx = (int)((cx1 - cx0) / dxr);
+    std::vector<double> hi((size_t)cnx, -1e9), lo((size_t)cnx, 1e9);
+    const double band = (cfg.bandCells + 1) * 0.5;   // la banda del nieto (m)
+    double mean = 0.0; int nm = 0; bool finite = true;
+    std::vector<std::vector<double>> lvHi, lvLo;   // (`LVSL_ROOTPROF`, por nivel)
+    double t = 0.0; int f = 0;
+    while (t < tEnd) {
+        const LiquidLevels::View v = lv.view(0);
+        const auto& c = v.sim->config();
+        std::vector<float> eta((size_t)c.nx * c.nz, (float)(0.0 - v.y0)); std::vector<glm::vec3> vel(eta.size(), glm::vec3(0.0f));
+        if (s_int) {   // todo integrado: la ola (λ > el corte de los hijos) es de la RAÍZ — entra por sus columnas, en lo hondo (como `IntegratedRoot`)
+            const double ramp = std::min(1.0, t / (2.0 * T)), kk = 2.0 * kPi / lam, uAmp = a * om / (kk * h0);
+            for (int kz = 0; kz < c.nz; ++kz) for (int i = 0; i < c.nx; ++i) {
+                const double xsea = v.originSea.x + (i + 0.5) * v.dx;
+                if (xsea >= xs0) continue;
+                const double ph = om * t - kk * xsea;
+                eta[(size_t)kz * c.nx + i] = (float)(ramp * a * std::sin(ph) - v.y0);
+                vel[(size_t)kz * c.nx + i] = glm::vec3((float)(ramp * uAmp * std::sin(ph)), (float)(ramp * a * om * std::cos(ph)), 0.0f);
+            }
+        }
+        lv.setRootColumns(eta, vel, 0.0);
+        std::vector<glm::vec4> pk = packed; pk[0].w = (float)(a * std::min(1.0, t / (2.0 * T)));
+        lv.setSeaWaves(pk, 1, t, g);
+        if (Context* x = g_dev->beginFrame()) { lv.step(x, frame); g_dev->endFrame(); }
+        t += frame; ++f;
+        if (f % 60 == 0) pumpWindowEvents();
+        // (`LVSL_ROOTPROF`, 26-11) Lo que se SALE, desde los 5 s: |η| > 1,5 m en cualquier columna mojada de un nivel, las primeras 40 veces.
+        if (std::getenv("LVSL_ROOTPROF") && t > 5.0 && f % 3 == 0) {
+            for (int L = 0; L < lv.levelCount(); ++L) {
+                std::vector<float> s0;
+                if (!lv.readSurfaceNow(L, s0)) continue;
+                const LiquidLevels::View vL = lv.view(L); const auto& cL = vL.sim->config();
+                // (Y lo que se sale: |η| > 1,5 m en cualquier columna del nivel, las primeras 40 veces — cuándo, dónde, cuánto.)
+                static int s_wild = 0;
+                for (int kq = 0; kq < cL.nz && s_wild < 40; ++kq) for (int i = 0; i < cL.nx && s_wild < 40; ++i) {
+                    const double e = s0[(size_t)kq * cL.nx + i] + vL.y0;
+                    const double xw = vL.originSea.x + (i + 0.5) * vL.dx, zw = vL.originSea.y + (kq + 0.5) * vL.dx;
+                    if (cfg.bedY(xw, zw) > -0.3) continue;   // (seca o casi: su "cota" es el lecho)
+                    if (std::abs(e) > 1.5) { std::printf("      [salvaje] t %.2f L%d x %.2f z %.2f eta %+.2f\n", t, L, xw, zw, e); ++s_wild; kq = cL.nz; break; }
+                }
+            }
+        }
+        if (t > tMeas && f % 3 == 0) {
+            // `LVSL_ROOTPROF=1` (diagnóstico, 22-11): H por x EN LA RAÍZ (su fila central): ¿la ola se pierde en la raíz o al pasar a los hijos?
+            static const bool s_rootProf = std::getenv("LVSL_ROOTPROF") != nullptr;
+            // (26-11: CADA nivel por separado, en la fila de z del mar 28 — el centro del hijo —, también bajo sus hijos: ¿qué nivel hace el pico?)
+            if (s_rootProf) {
+                if (lvHi.empty()) { lvHi.resize((size_t)lv.levelCount()); lvLo.resize((size_t)lv.levelCount()); }
+                for (int L = 0; L < lv.levelCount(); ++L) {
+                    std::vector<float> s0;
+                    if (!lv.readSurfaceNow(L, s0)) continue;
+                    const LiquidLevels::View vL = lv.view(L); const auto& cL = vL.sim->config();
+                    if (lvHi[(size_t)L].empty()) { lvHi[(size_t)L].assign((size_t)cL.nx, -1e9); lvLo[(size_t)L].assign((size_t)cL.nx, 1e9); }
+                    const int kc = std::clamp((int)((28.0 - vL.originSea.y) / vL.dx), 0, cL.nz - 1);
+                    for (int i = 0; i < cL.nx; ++i) {
+                        const double e = s0[(size_t)kc * cL.nx + i] + vL.y0;
+                        lvHi[(size_t)L][(size_t)i] = std::max(lvHi[(size_t)L][(size_t)i], e); lvLo[(size_t)L][(size_t)i] = std::min(lvLo[(size_t)L][(size_t)i], e);
+                    }
+                }
+            }
+            std::vector<float> s1, s2, s3;
+            if (!lv.readSurfaceNow(1, s1) || !lv.readSurfaceNow(2, s2) || (s_l4 && !lv.readSurfaceNow(3, s3))) continue;
+            const LiquidLevels::View v1 = lv.view(1), v2 = lv.view(2), v3 = lv.view(finestL);
+            for (int q = 0; q < cnx; ++q) {
+                const double xsea = xr0 + (q + 0.5) * dxr;
+                const bool fine = xsea > gx0 + band && xsea < gx1 - band;
+                const bool finer = s_l4 && xsea > fx0 + 0.5 * band && xsea < fx1 - 0.5 * band;
+                const LiquidLevels::View& vv = finer ? v3 : fine ? v2 : v1; const auto& cc = vv.sim->config();
+                const auto& sv = finer ? s3 : fine ? s2 : s1;
+                const int i = (int)((xsea - vv.originSea.x) / vv.dx);
+                if (i < 0 || i >= cc.nx) continue;
+                const double e = columnMean(sv, cc.nx, cc.nz, i) + vv.y0;
+                if (!std::isfinite(e)) { finite = false; continue; }
+                hi[(size_t)q] = std::max(hi[(size_t)q], e); lo[(size_t)q] = std::min(lo[(size_t)q], e);
+                if (xsea > cx0 + 8.0 && xsea < xs0) { mean += e; ++nm; }
+            }
+        }
+    }
+    auto Hat = [&](double depth) {
+        const double xsea = xs0 + (h0 - depth) / slope;
+        const int i = std::clamp((int)((xsea - xr0) / dxr), 0, cnx - 1);
+        return hi[(size_t)i] - lo[(size_t)i];
+    };
+    // H media en un tramo de fondo [d0, d1] (y la lineal media en el mismo).
+    auto Hband = [&](double d0, double d1, double& want) {
+        double sH = 0.0, sW = 0.0; int n = 0;
+        for (int i = 0; i < cnx; ++i) {
+            const double xsea = xr0 + (i + 0.5) * dxr, depth = -cfg.bedY(xsea, 0.0);
+            if (xsea < xs0 || depth < d0 || depth > d1) continue;
+            sH += hi[(size_t)i] - lo[(size_t)i]; sW += 2.0 * a * Ks(depth); ++n;
+        }
+        want = n ? sW / n : 0.0;
+        return n ? sH / n : 0.0;
+    };
+    if (!lvHi.empty()) {
+        for (int L = 0; L < (int)lvHi.size(); ++L) {
+            if (lvHi[(size_t)L].empty()) continue;
+            const LiquidLevels::View vL = lv.view(L);
+            std::printf("    L%d (dx %.2f m, x %.0f-%.0f), H por x:", L, vL.dx, vL.rect.x0, vL.rect.x1);
+            const double step = L == 0 ? 10.0 : std::max(2.0, 4.0 * vL.dx);
+            for (double xs = std::max(4.0, vL.rect.x0 + 0.5 * vL.dx); xs < std::min(shore, vL.rect.x1); xs += step) {
+                const int i = (int)((xs - vL.originSea.x) / vL.dx);
+                if (i >= 0 && i < (int)lvHi[(size_t)L].size()) std::printf(" x%.0f %.2f", xs, lvHi[(size_t)L][(size_t)i] - lvLo[(size_t)L][(size_t)i]);
+            }
+            std::printf("\n");
+        }
+        std::printf("    HIJOS, H por x:");
+        for (double xs = cx0 + 4.0; xs < shore; xs += 10.0) {
+            const int q = std::clamp((int)((xs - xr0) / dxr), 0, cnx - 1);
+            std::printf(" x%.0f %.2f", xs, hi[(size_t)q] - lo[(size_t)q]);
+        }
+        std::printf("\n");
+    }
+    double worstShoal = 0.0;
+    std::printf("   ");
+    for (double d : { 8.0, 6.0, 4.0 }) {
+        double want = 0.0; const double H = Hband(d - 1.0, d + 1.0, want);
+        worstShoal = std::max(worstShoal, std::abs(H / std::max(want, 1e-6) - 1.0));
+        std::printf(" fondo %.0f+-1 m: H %.2f (lineal %.2f, %+.0f %%)", d, H, want, 100.0 * (H / std::max(want, 1e-6) - 1.0));
+    }
+    std::printf("\n   ");
+    for (double d : { 4.0, 3.0, 2.0, 1.5, 1.0, 0.5 }) std::printf(" fondo %.1f m: H %.2f (lineal %.2f)", d, Hat(d), 2.0 * a * Ks(d));
+    // DONDE ROMPE: desde la orilla (0,3 m de fondo) hacia el mar, mientras H media (5 columnas, 2,5 m) siga bajo el 80 % de la lineal; el
+    // último punto que lo cumple es donde empieza a disipar.
+    double hBreak = -1.0, xBreak = -1.0;
+    for (int i = cnx - 3; i >= 2; --i) {
+        const double xsea = xr0 + (i + 0.5) * dxr, depth = -cfg.bedY(xsea, 0.0);
+        if (depth < 0.3) continue;
+        if (xsea < xs0) break;
+        double Hm = 0.0; for (int q = -2; q <= 2; ++q) Hm += hi[(size_t)(i + q)] - lo[(size_t)(i + q)];
+        if (Hm / 5.0 >= 0.8 * 2.0 * a * Ks(depth)) break;
+        hBreak = depth; xBreak = xsea;
+    }
+    mean = nm ? mean / nm : 0.0;
+    std::printf("\n    empieza a disipar en x %.1f m, fondo %.2f m (Weggel: x %.1f m, fondo %.2f m; %+.1f %% de la playa) · nivel medio en lo plano %+.1f mm · %.2f ms/frame\n",
+                xBreak, hBreak, xb, hb, 100.0 * (xBreak - xb) / (shore - xs0), 1000.0 * mean, lv.lastMs());
+    std::printf("    reloj %.2f s, tiempo simulado por nivel:", t);
+    for (int L = 0; L < lv.levelCount(); ++L) std::printf(" L%d %.2f s (dt %.4f)", L, lv.view(L).sim->simTime(), lv.view(L).sim->config().dt);
+    std::printf("\n");
+    std::printf("    perfil H cada 10 m (x desde %.0f):", cx0);
+    for (double x = cx0 + 5.0; x < cx1; x += 10.0) { const int i = std::clamp((int)((x - xr0) / dxr), 0, cnx - 1); std::printf(" %.2f", hi[(size_t)i] - lo[(size_t)i]); }
+    std::printf("\n");
+    CHECK(finite, "la superficie siempre finita");
+    CHECK(worstShoal <= 0.25, "el asomeramiento lineal a 8, 6 y 4 m de fondo (H media del tramo, +-25 %)");
+    CHECK(xBreak > 0.0 && std::abs(xBreak - xb) < 0.1 * (shore - xs0), "rompe donde dice Weggel (empieza a disipar a +-10 % de la playa)");
+    CHECK(std::abs(mean) <= 0.03, "el nivel medio sobre lo plano, a +-3 cm");
+}
+
+// LA COSTA NO SE CORTA (22-11, Andoni con una captura: "¿el agua en la costa con el agua nueva está cortada?"): en el juego, con
+// `HARUKA_WATER_LEVELS=1`, la arena bajo el nivel del mar junto a la orilla se veía SECA, con un borde recto. Raíz integrada de 16 m (como
+// en el juego, gruesa) y niveles de 8, 4 y 2 m sobre la orilla; lecho 1:10 con la orilla 2 m antes del centro de una celda de la raíz (esa
+// celda, seca por su centro, tiene parte bajo el mar). Lo que fija a los 20 s: toda columna del nivel más fino con el lecho > 15 cm bajo el
+// reposo tiene al menos la MITAD de su calado de agua (nada de columnas secas bajo el mar).
+// ── LA LLUVIA EN TIERRA CONSERVA EL AGUA (27-11) ──────────────────────────────────────────────────────────────────────────────────
+// El líquido sustituye a las aguas someras: la lluvia (`LiquidLevels::setSources`) cae en las columnas sobre el reposo. En el juego, tierra
+// adentro, el agua crecía MUCHO más deprisa de lo que llovía (×7-13): hijos que nacían con la COTA del padre (su lecho grueso), bordes que
+// tomaban la cota de una columna seca, el retorno con la cota de un punto. Aquí: una CUENCA CERRADA en tierra (un cuenco, todo sobre el
+// reposo: el agua no se escapa), 60 s de lluvia de 1 mm/s; el agua total frente a lluvia · área · tiempo. Dos montajes: la raíz sola, y la
+// raíz con un hijo integrado en el centro (el nacimiento, la banda y el retorno en tierra).
+void testLiquidRainConserved() {
+    BEGIN("liquido: la lluvia en tierra conserva el agua (cuenca cerrada, raiz sola y con un hijo; lisa y con relieve)");
+    const double rain = 1.0e-3, T = 60.0;
+    // 0 raíz sola · 1 raíz + hijo · 2 raíz sola sobre RELIEVE (27-11: en el juego, terreno de verdad con desniveles de decenas de metros
+    // entre columnas, cada nivel creaba agua — 25× la lluvia — y el cuenco liso no lo veía).
+    // 3 raíz + hijo con relieve · 4 lo mismo con el hijo REHECHO cada 5 s (en el juego el plan cambia y los niveles nacen heredando).
+    // 5 lo mismo con el paso de raíz REPARTIDO en muchos frames (presupuesto mínimo): la disposición nueva espera y se aplica DENTRO de
+    // `step`, como en el juego — el nivel nuevo sembraba antes de saber su reposo y copiaba la cota del padre (27-11).
+    // 6/7 una LADERA con hoyas (pendiente 1:20 hacia x = 0 + relieve corto): raíz sola y raíz + hijo. El hijo junta agua en sus hoyas
+    // y la ladera la lleva FUERA de él (en el cuenco iba hacia dentro): con el retorno en tierra el padre la recibía como montículos que
+    // corrían ladera abajo sin quitársela al hijo — agua creada en cada retorno (27-11, en el juego 2-3× la lluvia). Raíz + hijo ≤ raíz sola.
+    double slopeAlone = 0.0;
+    for (int nested = 0; nested < 8; ++nested) {
+        const bool slope = nested >= 6;
+        const bool rough = nested >= 2;
+        const bool child = nested == 1 || (nested >= 3 && nested != 6);
+        const bool relayout = nested >= 4;
+        static const char* kName[8] = { "raiz sola", "raiz + hijo", "raiz sola con relieve", "raiz + hijo con relieve", "raiz + hijo rehecho con relieve",
+                                        "raiz + hijo rehecho a mitad de paso", "raiz sola en ladera", "raiz + hijo en ladera" };
+        LiquidLevels::Config cfg;
+        static const double s_dx = std::getenv("LRC_DX") ? std::atof(std::getenv("LRC_DX")) : 8.0;   // (diagnóstico: la celda de la raíz)
+        // (diagnóstico, 27-11) A LA ESCALA DEL JUEGO: `LRC_SCALE` = cuánto más grande en horizontal (celdas, cuenco, relieve, hijo) y
+        // `LRC_RELIEF` = cuánto más alto el relieve y el cuenco (en el juego: celdas de 245-491 m y desniveles de decenas de metros).
+        static const double S = std::getenv("LRC_SCALE") ? std::atof(std::getenv("LRC_SCALE")) : 1.0;
+        static const double H = std::getenv("LRC_RELIEF") ? std::atof(std::getenv("LRC_RELIEF")) : 1.0;
+        cfg.dxRoot = s_dx * S; cfg.nxRoot = (int)std::lround(256.0 / s_dx); cfg.nzRoot = cfg.nxRoot; cfg.maxLevels = 2;
+        cfg.restY = 0.0; cfg.headroomM = 2.0; cfg.depthM = 4.0; cfg.bandCells = 4; cfg.tallBand = 0; cfg.maxNy = 32;
+        cfg.base.pressureIters = 4; cfg.base.pressureMgCycles = 3;
+        const double c0 = 128.0;
+        cfg.bedY = [=](double xw, double zw) {
+            const double x = xw / S, z = zw / S, r2 = (x - c0) * (x - c0) + (z - c0) * (z - c0);
+            // (el 5: relieve MÁS CORTO que dos celdas de la raíz, como el terreno de verdad bajo celdas de cientos de metros: dentro de una
+            // celda gruesa hay hoyas y lomas — la cota gruesa interpolada queda muy por encima del lecho fino de las hoyas)
+            const double wl = nested >= 5 ? 2.5 : 9.0, wl2 = nested >= 5 ? 3.1 : 11.0;
+            if (slope) return 5.0 + H * (0.05 * x + 3.0 * (1.0 + std::sin(x / wl) * std::sin(z / wl2)));
+            return 5.0 + H * (0.001 * r2 + (rough ? 12.0 * (1.0 + std::sin(x / wl) * std::sin(z / wl2)) : 0.0));
+        };
+        cfg.integratedRoot = true; cfg.integratedShallow = true; cfg.forceIntegrated = true;
+        cfg.rootOriginSea = glm::dvec2(0.0, 0.0);
+
+        LiquidLevels lv;
+        if (!lv.init(g_dev, cfg)) { CHECK(false, "niveles creados"); return; }
+        auto layoutChild = [&](double off) {
+            std::vector<std::vector<LiquidLevels::Rect>> layout(2);
+            layout[0] = { lv.view(0).rect };
+            // (el 5 cambia también de TAMAÑO: un nivel del mismo tamaño se reaprovecha con lo que sabía; en el juego nacen nuevos)
+            const double grow = (nested == 5 && off > 0.0) ? 16.0 : 0.0;
+            layout[1] = { LiquidLevels::Rect{ S * (64.0 + off - grow), S * (64.0 - grow), S * (192.0 + off + grow), S * (192.0 + grow) } };
+            if (Context* x = g_dev->beginFrame()) { lv.setLayout(x, layout); g_dev->endFrame(); }
+        };
+        if (child) layoutChild(0.0);
+        // (el 5, CON RETRASO — frames más largos que el paso de raíz, como el juego a 20-30 fps con el líquido detrás —: la cuota de
+        // recuperación hace muchos pasos en una llamada y el nivel nuevo nace y siembra en ella, antes del bucle que le daría su reposo)
+        const double dtF = nested == 5 ? 0.3 : 1.0 / 60.0;
+        int relayouts = 0;
+        for (double t = 0.0; t < T; t += dtF) {
+            if (relayout && t >= 5.0 * (relayouts + 1)) { ++relayouts; layoutChild((relayouts & 1) ? 16.0 : 0.0); }
+            const LiquidLevels::View v = lv.view(0); const auto& c = v.sim->config();
+            std::vector<float> eta((size_t)c.nx * c.nz, (float)(0.0 - v.y0)); std::vector<glm::vec3> vel(eta.size(), glm::vec3(0.0f));
+            lv.setRootColumns(eta, vel, 0.0);
+            lv.setSources((float)rain, 0.0f, {});
+            if (Context* x = g_dev->beginFrame()) { lv.step(x, dtF); g_dev->endFrame(); }
+        }
+        // El agua de la raíz (con un hijo, lo suyo le llega por el retorno), sin su banda: allí manda el borde.
+        std::vector<float> sR;
+        if (!lv.readSurfaceNow(0, sR)) { CHECK(false, "superficie leida"); return; }
+        const LiquidLevels::View v = lv.view(0); const auto& c = v.sim->config();
+        const int b = (int)std::ceil(cfg.bandCells) + 1;
+        double vol = 0.0, area = 0.0, hMax = 0.0;
+        for (int k = b; k < c.nz - b; ++k) for (int i = b; i < c.nx - b; ++i) {
+            const size_t q = (size_t)k * c.nx + i;
+            const double h = std::max((double)sR[q] - (double)c.bed[q], 0.0);
+            vol += h * v.dx * v.dx; area += v.dx * v.dx; hMax = std::max(hMax, h);
+        }
+        if (child && lv.levelCount() > 1) {   // (diagnóstico) el agua del hijo frente a la lluvia sobre él
+            std::vector<float> sC;
+            if (lv.readSurfaceNow(1, sC)) {
+                const LiquidLevels::View vc = lv.view(1); const auto& cc = vc.sim->config();
+                double vC = 0.0, vBand = 0.0;
+                for (size_t q = 0; q < sC.size() && q < cc.bed.size(); ++q) {
+                    const double hq = std::max((double)sC[q] - (double)cc.bed[q], 0.0) * vc.dx * vc.dx;
+                    const int ii = (int)(q % cc.nx), kk = (int)(q / cc.nx);
+                    const int dE = std::min(std::min(ii, cc.nx - 1 - ii), std::min(kk, cc.nz - 1 - kk));
+                    vC += hq; if (dE < cfg.bandCells) vBand += hq;
+                }
+                std::printf("    (hijo: en su banda %.0f m3, dentro %.0f m3)\n", vBand, vC - vBand);
+                // El hijo tampoco crea: como mucho, la lluvia de toda la cuenca (lo que baja de fuera le entra por la banda).
+                const double allRoot = rain * T * (lv.view(0).sim->config().nx * lv.view(0).dx) * (lv.view(0).sim->config().nz * lv.view(0).dx);
+                CHECK(vC <= 1.05 * allRoot, (std::string("el hijo no crea agua (como mucho la lluvia de toda la cuenca): ") + kName[nested]).c_str());
+                std::printf("    (hijo %.0f m: agua %.0f m3 · lluvia sobre el %.0f m3 · tiempo simulado raiz %.2f s, hijo %.2f s, dt %.4f / %.4f)\n", vc.dx, vC,
+                            rain * T * cc.nx * cc.nz * vc.dx * vc.dx, lv.view(0).sim->simTime(), vc.sim->simTime(), lv.view(0).sim->config().dt, cc.dt);
+            }
+        }
+        // El cuenco escurre hacia dentro: lo que llueve en la banda acaba en el interior. Arriba, la lluvia de TODA la raíz; abajo, la del interior.
+        const double all = rain * T * (c.nx * v.dx) * (c.nz * v.dx), inner = rain * T * area;
+        std::printf("    %s: agua %.0f m3 en el interior · lluvia en toda la raiz %.0f m3 (%.0f %%), en el interior %.0f m3 · lamina max %.2f m\n",
+                    kName[nested], vol, all, 100.0 * vol / all, inner, hMax);
+        CHECK(vol <= 1.05 * all, (std::string("no se crea agua (como mucho la lluvia de toda la raiz): ") + kName[nested]).c_str());
+        if (!rough) CHECK(vol >= 0.80 * inner, (std::string("la lluvia se queda en la cuenca: ") + kName[nested]).c_str());
+        if (nested == 6) slopeAlone = vol;
+        if (nested == 7) {
+            std::printf("    ladera: raiz + hijo %.0f m3 frente a raiz sola %.0f m3 (%.0f %%)\n", vol, slopeAlone, 100.0 * vol / std::max(slopeAlone, 1.0));
+            CHECK(vol <= 1.10 * slopeAlone, "en ladera, el hijo no anade agua a la raiz (raiz + hijo <= 1,1 x raiz sola)");
+        }
+    }
+}
+
+// (27-11) EL CLIMA POR SITIO: llueve BAJO LA NUBE (un mapa por celdas, no un valor en la cámara) y el SUELO TRAGA. Tierra llana (lecho a
+// 5 m sobre el reposo), solo la raíz integrada de 8 m, 60 s. (1) La mitad oeste bajo la nube y la este sin ella: lámina = lluvia·T en el oeste
+// y nada en el este. (2) Lluvia en todo y un suelo que traga la mitad: la lámina = lo que da la ecuación del suelo (capacidad `kSoilMax` 0,15 m,
+// drenaje 0,1 de la conductividad lleno) integrada aquí, y menos que sin suelo; helado (conductividad 0), toda la lluvia.
+void testLiquidRainWeatherMap() {
+    BEGIN("liquido: la lluvia cae bajo la nube (mapa del clima) y el suelo traga (infiltracion)");
+    const double rain = 1.0e-3, T = 60.0, dxR = 8.0, side = 256.0;
+    auto run = [&](const std::vector<glm::vec4>& map, int n, std::vector<float>& sOut, std::vector<float>& bedOut, int& nxOut) {
+        LiquidLevels::Config cfg;
+        cfg.dxRoot = dxR; cfg.nxRoot = (int)(side / dxR); cfg.nzRoot = cfg.nxRoot; cfg.maxLevels = 1;
+        cfg.restY = 0.0; cfg.headroomM = 2.0; cfg.depthM = 4.0; cfg.bandCells = 4; cfg.tallBand = 0; cfg.maxNy = 32;
+        cfg.base.pressureIters = 4; cfg.base.pressureMgCycles = 3;
+        cfg.bedY = [](double, double) { return 5.0; };
+        cfg.integratedRoot = true; cfg.integratedShallow = true; cfg.forceIntegrated = true;
+        cfg.rootOriginSea = glm::dvec2(0.0, 0.0);
+        LiquidLevels lv;
+        if (!lv.init(g_dev, cfg)) return false;
+        const double dtF = 1.0 / 60.0;
+        for (double t = 0.0; t < T; t += dtF) {
+            const LiquidLevels::View v = lv.view(0); const auto& c = v.sim->config();
+            std::vector<float> eta((size_t)c.nx * c.nz, (float)(0.0 - v.y0)); std::vector<glm::vec3> vel(eta.size(), glm::vec3(0.0f));
+            lv.setRootColumns(eta, vel, 0.0);
+            lv.setSources(0.0f, 0.0f, {});
+            lv.setWeatherMap(map, n, glm::dvec2(0.0), side / n);
+            if (Context* x = g_dev->beginFrame()) { lv.step(x, dtF); g_dev->endFrame(); }
+        }
+        if (!lv.readSurfaceNow(0, sOut)) return false;
+        const auto& c = lv.view(0).sim->config();
+        bedOut = c.bed; nxOut = c.nx;
+        for (auto& e : sOut) e += (float)lv.view(0).y0;
+        for (auto& b : bedOut) b += (float)lv.view(0).y0;
+        return true;
+    };
+    // La lámina media en las columnas con x en [x0, x1) y lejos del borde z (la banda del borde manda allí).
+    auto sheet = [&](const std::vector<float>& sR, const std::vector<float>& bed, int nx, double x0, double x1) {
+        double sum = 0.0; int cnt = 0;
+        for (int k = 6; k < nx - 6; ++k) for (int i = 0; i < nx; ++i) {
+            const double x = (i + 0.5) * dxR;
+            if (x < x0 || x >= x1) continue;
+            const size_t q = (size_t)k * nx + i;
+            sum += std::max((double)sR[q] - (double)bed[q], 0.0); ++cnt;
+        }
+        return cnt ? sum / cnt : 0.0;
+    };
+    const double want = rain * T;
+    {   // (1) media nube
+        std::vector<glm::vec4> map = { glm::vec4((float)rain, 0, 0, 15), glm::vec4(0, 0, 0, 15), glm::vec4((float)rain, 0, 0, 15), glm::vec4(0, 0, 0, 15) };
+        std::vector<float> sR, bed; int nx = 0;
+        if (!run(map, 2, sR, bed, nx)) { CHECK(false, "niveles creados y leidos"); return; }
+        const double west = sheet(sR, bed, nx, 48.0, 64.0), east = sheet(sR, bed, nx, 192.0, 208.0);
+        std::printf("    media nube: lamina bajo la nube (oeste) %.4f m · fuera (este) %.4f m · lluvia·T %.4f m\n", west, east, want);
+        CHECK(std::abs(west - want) <= 0.15 * want, "bajo la nube, la lamina = lluvia * tiempo (+-15 %)");
+        CHECK(east <= 0.05 * want, "fuera de la nube no llueve (< 5 % de la lluvia)");
+    }
+    {   // (2) suelo que traga la mitad de la lluvia; y helado
+        const double ks = 0.5 * rain, Wmax = 0.15, drain = 0.1;
+        double W = 0.0, h = 0.0;   // la misma ecuación, con el paso de la raíz no importa: dt pequeño
+        for (double t = 0.0; t < T; t += 0.01) {
+            h += rain * 0.01;
+            const double inf = std::min(h, 0.01 * ks * std::max(1.0 - W / Wmax, 0.0));
+            h -= inf; W += inf; W = std::max(W - 0.01 * drain * ks * W / Wmax, 0.0);
+        }
+        std::vector<glm::vec4> map(4, glm::vec4((float)rain, 0, (float)ks, 15));
+        std::vector<float> sR, bed; int nx = 0;
+        if (!run(map, 2, sR, bed, nx)) { CHECK(false, "niveles creados y leidos"); return; }
+        const double got = sheet(sR, bed, nx, 48.0, 208.0);
+        std::vector<glm::vec4> frozen(4, glm::vec4((float)rain, 0, 0.0f, -5));
+        std::vector<float> sF, bedF; int nxF = 0;
+        if (!run(frozen, 2, sF, bedF, nxF)) { CHECK(false, "niveles creados y leidos"); return; }
+        const double gotF = sheet(sF, bedF, nxF, 48.0, 208.0);
+        std::printf("    suelo que traga %.1e m/s: lamina %.4f m (la ecuacion %.4f m, en el suelo %.4f m) · helado %.4f m (lluvia·T %.4f m)\n",
+                    ks, got, h, W, gotF, want);
+        CHECK(std::abs(got - h) <= 0.15 * h + 1e-3, "con suelo, la lamina = la de la ecuacion del suelo (+-15 %)");
+        CHECK(got < 0.8 * gotF, "el suelo traga: menos lamina que helado");
+        CHECK(std::abs(gotF - want) <= 0.15 * want, "helado no traga: la lamina = lluvia * tiempo (+-15 %)");
+    }
+}
+
+void testLiquidLevelsCoastWet() {
+    BEGIN("liquido: la costa bajo el nivel del mar tiene agua en los niveles finos (no se corta por la celda gruesa)");
+    const double dxR = 16.0, xs = 8.0 + 16.0 * 6 - 2.0;   // la orilla, 2 m antes del centro de la celda 6 de la raíz (x 104)
+    LiquidLevels::Config cfg;
+    cfg.dxRoot = dxR; cfg.nxRoot = 16; cfg.nzRoot = 8; cfg.maxLevels = 4;
+    cfg.restY = 0.0; cfg.headroomM = 2.0; cfg.depthM = 12.0; cfg.bandCells = 4; cfg.tallBand = 0; cfg.maxNy = 48;
+    cfg.base.pressureIters = 4; cfg.base.pressureMgCycles = 3;
+    cfg.bedY = [=](double x, double) { return std::clamp((x - xs) / 10.0, -10.0, 3.0); };
+    cfg.integratedRoot = true; cfg.integratedShallow = true;
+    cfg.rootOriginSea = glm::dvec2(0.0, 0.0);
+    LiquidLevels lv;
+    if (!lv.init(g_dev, cfg)) { CHECK(false, "niveles creados"); return; }
+    // La raíz da unos pasos sola (en el juego los finos nacen cuando la raíz ya tiene su cota: de ella se siembran).
+    const double frame = 1.0 / 60.0;
+    auto stepFrames = [&](int n) {
+        for (int f = 0; f < n; ++f) {
+            const LiquidLevels::View v = lv.view(0); const auto& c = v.sim->config();
+            std::vector<float> eta((size_t)c.nx * c.nz, (float)(0.0 - v.y0)); std::vector<glm::vec3> vel(eta.size(), glm::vec3(0.0f));
+            lv.setRootColumns(eta, vel, 0.0);
+            if (Context* x = g_dev->beginFrame()) { lv.step(x, frame); g_dev->endFrame(); }
+            if (f % 60 == 0) pumpWindowEvents();
+        }
+    };
+    stepFrames(120);
+    std::vector<std::vector<LiquidLevels::Rect>> layout(4);
+    layout[0] = { lv.view(0).rect };
+    layout[1] = { LiquidLevels::Rect{ 32.0, 16.0, 224.0, 112.0 } };
+    layout[2] = { LiquidLevels::Rect{ 64.0, 32.0, 192.0, 96.0 } };
+    layout[3] = { LiquidLevels::Rect{ 80.0, 40.0, 128.0, 88.0 } };
+    if (Context* x = g_dev->beginFrame()) { lv.setLayout(x, layout); g_dev->endFrame(); }
+    if (lv.levelCount() != 4) { CHECK(false, "cuatro niveles"); return; }
+    for (int L = 0; L < 4; ++L) std::printf("    nivel %d: celda %.0f m, %s\n", L, lv.view(L).dx, lv.view(L).integrated ? "integrado" : "3D");
+    stepFrames(20 * 60);
+    int wet = 0, dry = 0; double worst = 1e9, worstX = 0.0;
+    for (int L = 1; L < 4; ++L) {
+        std::vector<float> sC;
+        if (!lv.readSurfaceNow(L, sC)) { CHECK(false, "superficie leída"); return; }
+        const LiquidLevels::View v = lv.view(L); const auto& c = v.sim->config();
+        const int k = c.nz / 2;
+        std::printf("    nivel %d, fila central, calado de agua / calado bajo el reposo (m) desde x %.0f:", L, v.originSea.x);
+        for (int i = 0; i < c.nx; ++i) {
+            const double x = v.originSea.x + (i + 0.5) * v.dx, bed = cfg.bedY(x, 0.0);
+            if (bed > 0.3 || bed < -3.0) continue;
+            const double surf = sC[(size_t)k * c.nx + i] + v.y0, h = std::max(surf - bed, 0.0), want = -bed;
+            std::printf(" %.0f:%.2f/%.2f", x, h, std::max(want, 0.0));
+            if (L == 3 && want > 0.15) {
+                if (h >= 0.5 * want) ++wet; else ++dry;
+                if (h / want < worst) { worst = h / want; worstX = x; }
+            }
+        }
+        std::printf("\n");
+    }
+    std::printf("    nivel más fino: %d columnas bajo el mar con agua, %d SECAS · la peor %.0f %% en x %.0f (orilla en x %.0f)\n", wet, dry, 100.0 * worst, worstX, xs);
+    CHECK(wet > 0 && dry == 0, "ninguna columna bajo el nivel del mar seca en el nivel más fino");
+    // PARTE 2 — LA ORILLA DENTRO DE LA CELDA (lo que se vio en el juego: borde recto con una pared y arena SECA bajo el nivel del mar). Solo
+    // la raíz integrada de 16 m, con un lecho = pendiente 1:40 + un rizado de arena de 16 m (±0,8 m) que deja el CENTRO de cada columna alto:
+    // columnas "secas" por su centro con la mayor parte de la celda bajo el mar. Lo que fija: donde la tendencia del lecho está > 0,3 m bajo el
+    // reposo, la cota que se DIBUJA y se nada (`View::drawSurface`) es la del mar (±5 cm), no "nada".
+    {
+        const double xs2 = 150.0, kPi = 3.141592653589793;
+        LiquidLevels::Config c2 = cfg;
+        c2.maxLevels = 1; c2.nxRoot = 16; c2.nzRoot = 8;
+        auto trend = [=](double x) { return (x - xs2) / 40.0; };
+        c2.bedY = [=](double x, double) { return std::clamp(trend(x) + 0.8 * std::cos(2.0 * kPi * (x - 8.0) / 16.0), -10.0, 3.0); };
+        LiquidLevels l2;
+        if (!l2.init(g_dev, c2)) { CHECK(false, "raíz sola creada"); return; }
+        for (int f = 0; f < 600; ++f) {
+            const LiquidLevels::View v = l2.view(0); const auto& c = v.sim->config();
+            std::vector<float> eta((size_t)c.nx * c.nz, (float)(0.0 - v.y0)); std::vector<glm::vec3> vel(eta.size(), glm::vec3(0.0f));
+            l2.setRootColumns(eta, vel, 0.0);
+            if (Context* x = g_dev->beginFrame()) { l2.step(x, frame); g_dev->endFrame(); }
+            if (f % 60 == 0) pumpWindowEvents();
+        }
+        const LiquidLevels::View v = l2.view(0); const auto& c = v.sim->config();
+        int good = 0, bad = 0;
+        std::printf("    raíz sola, fila central: x (tendencia del lecho, lecho en el centro) -> cota dibujada (m):");
+        if (!v.drawSurface || v.drawSurface->size() < (size_t)c.nx * c.nz) { CHECK(false, "cota del dibujo leída"); return; }
+        const int k = c.nz / 2;
+        for (int i = 0; i < c.nx; ++i) {
+            const double x = v.originSea.x + (i + 0.5) * v.dx, d = (*v.drawSurface)[(size_t)k * c.nx + i] + v.y0;
+            std::printf(" %.0f(%+.1f,%+.1f)->%+.2f", x, trend(x), c2.bedY(x, 0.0), d);
+            if (trend(x) < -0.3 && trend(x) > -3.0) { if (std::abs(d) <= 0.05) ++good; else ++bad; }
+        }
+        std::printf("\n    columnas con la celda mayormente bajo el mar: %d con la cota del mar, %d SIN agua dibujada\n", good, bad);
+        CHECK(good > 0 && bad == 0, "la orilla dentro de la celda: cota del mar donde la celda está mayormente bajo él");
+    }
+}
+
+// LA OPCIÓN C CON LOS NÚMEROS DEL JUEGO (21-11, en el juego los niveles 3D bajo uno integrado no pintaban agua y el jugador se hundía):
+// padre integrado de 7,68 m, hijo 3D de 3,84 m con CELDAS ALTAS (banda 24, fondo móvil), mar de 13,3 m en calma, `depthM` 36,5 y 3 m de aire
+// (lo que pone `LiquidSea` con λ 73 m). A los 10 s el hijo tiene agua en todas sus columnas y su cota media es la del reposo (±5 cm).
+void testLiquidLevelsIntegratedGameLike() {
+    BEGIN("liquido opcion C, numeros del juego: hijo 3D (3,84 m, celdas altas) bajo un padre integrado (7,68 m) tiene agua y su cota");
+    LiquidLevels::Config cfg;
+    // `LVG_ROOT_DX` (diagnóstico): otra celda de raíz (con 30,72 el hijo de 15,36 sale INTEGRADO por fondo: 13,3 m < 3 celdas).
+    static const double s_dxr = std::getenv("LVG_ROOT_DX") ? std::atof(std::getenv("LVG_ROOT_DX")) : 7.68;
+    cfg.dxRoot = s_dxr; cfg.nxRoot = 24; cfg.nzRoot = 24; cfg.maxLevels = 2;
+    cfg.restY = 0.0; cfg.headroomM = 3.0; cfg.depthM = 36.5; cfg.bandCells = 4; cfg.tallBand = 24; cfg.maxNy = 64;
+    cfg.base.pressureIters = 4; cfg.base.pressureMgCycles = 3;
+    cfg.bedY = [](double, double) { return -13.3; };
+    cfg.integratedRoot = true; cfg.integratedShallow = true;
+    cfg.rootOriginSea = glm::dvec2(-12.0 * s_dxr, -12.0 * s_dxr);
+    static const bool s_resid = std::getenv("LVG_RESID") != nullptr;   // diagnóstico: el residuo de la presión del hijo cada 2 s
+    cfg.base.measureResidual = s_resid;
+    if (const char* e = std::getenv("LVG_PI")) cfg.base.pressureIters = std::atoi(e);      // diagnóstico: más vueltas de presión
+    if (const char* e = std::getenv("LVG_MG")) cfg.base.pressureMgCycles = std::atoi(e);
+    LiquidLevels lv;
+    if (!lv.init(g_dev, cfg)) { CHECK(false, "niveles creados"); return; }
+    std::vector<std::vector<LiquidLevels::Rect>> layout(2);
+    layout[0] = { lv.view(0).rect };
+    layout[1] = { LiquidLevels::Rect{ -6.0 * s_dxr, -6.0 * s_dxr, 6.0 * s_dxr, 6.0 * s_dxr } };
+    if (Context* x = g_dev->beginFrame()) { lv.setLayout(x, layout); g_dev->endFrame(); }
+    CHECK(lv.levelCount() == 2 && lv.view(0).integrated, "raíz integrada y un hijo");
+    if (lv.levelCount() == 2) std::printf("    el hijo: %s\n", lv.view(1).integrated ? "INTEGRADO" : "3D");
+    if (lv.levelCount() != 2) return;
+    const double frame = 1.0 / 60.0;
+    for (int f = 0; f < 600; ++f) {
+        const LiquidLevels::View v = lv.view(0);
+        const auto& c = v.sim->config();
+        std::vector<float> eta((size_t)c.nx * c.nz, (float)(0.0 - v.y0)); std::vector<glm::vec3> vel(eta.size(), glm::vec3(0.0f));
+        lv.setRootColumns(eta, vel, 0.0);
+        if (Context* x = g_dev->beginFrame()) { lv.step(x, frame); g_dev->endFrame(); }
+        if (f % 60 == 0) pumpWindowEvents();
+        static const bool s_birth = std::getenv("LVG_BIRTH") != nullptr;   // diagnóstico: la masa del hijo cada 10 frames los 2 primeros s
+        if (s_birth && f < 120 && f % 10 == 0) {
+            std::vector<float> sC; ApicFluid::MassCounters mc; lv.level(1)->readMassCounters(mc);
+            double m = 0.0; const LiquidLevels::View vc = lv.view(1);
+            if (lv.readSurfaceNow(1, sC)) { for (float e : sC) m += e; m = m / std::max<size_t>(sC.size(), 1) + vc.y0; }
+            std::printf("      [f %3d] hijo: pasos %.2f s · y0 %.2f · cota media %+.3f · borde +%lld -%lld · sin credito %.0f\n", f, vc.sim->simTime(), vc.y0, m,
+                        (long long)mc.edgeIn, (long long)mc.edgeOut, mc.tallLost);
+            {   // las partículas por fila (x100 = llena) en el interior del hijo, y la cota leída en el mismo interior
+                const auto& cc = vc.sim->config();
+                std::vector<ApicFluid::ParticleState> ps; std::vector<double> rows((size_t)cc.ny * 4, 0.0); int cols = 0;
+                if (lv.level(1)->readParticles(ps)) for (const auto& q : ps) {
+                    if (q.m <= 0.0f) continue;
+                    const int i = (int)(q.x.x / cc.dx), k = (int)(q.x.z / cc.dx), b = (int)std::floor(q.x.y / (0.25 * cc.dx));
+                    if (i < 5 || i >= cc.nx - 5 || k < 5 || k >= cc.nz - 5 || b < 0 || b >= (int)rows.size()) continue;
+                    rows[(size_t)b] += q.m;
+                }
+                cols = (cc.nx - 10) * (cc.nz - 10);
+                double eIn = 0.0; int nIn = 0;
+                for (int k = 5; k < cc.nz - 5; ++k) for (int i = 5; i < cc.nx - 5; ++i) if ((size_t)(k * cc.nx + i) < sC.size()) { eIn += sC[(size_t)k * cc.nx + i]; ++nIn; }
+                std::printf("        fila central, cota por columna:");
+                for (int i = 0; i < cc.nx; ++i) std::printf(" %+.2f", sC.size() > (size_t)(cc.nz / 2 * cc.nx + i) ? sC[(size_t)(cc.nz / 2) * cc.nx + i] + vc.y0 : 0.0);
+                std::printf("\n");
+                std::printf("        interior: cota %+.3f · por cuarto de celda desde la fila 0 (x100 = lleno):", nIn ? eIn / nIn + vc.y0 : 0.0);
+                for (size_t b = 0; b < rows.size(); ++b) std::printf(" %.0f", 100.0 * rows[b] / (cols * cc.perCell / 4.0));
+                std::printf("\n");
+            }
+        }
+        if (f % 120 == 0) {
+            std::vector<float> sC;
+            if (lv.readSurfaceNow(1, sC)) {
+                const LiquidLevels::View vc = lv.view(1); const auto& cc = vc.sim->config();
+                double m = 0.0; int dry = 0;
+                for (size_t q = 0; q < sC.size(); ++q) { m += sC[q]; if (sC[q] < cc.bed[q] + 0.1f) ++dry; }
+                // Y el campo del DIBUJO en el centro del hijo: dónde cruza 0,5 (en y común).
+                std::vector<float> fld; double iso = 1e9; int multi = 0, cols = 0;
+                if (lv.level(1)->readField(fld)) {
+                    const glm::ivec3 fd = lv.level(1)->fieldDims(); const int ic = fd.x / 2, kc = fd.z / 2;
+                    for (int j = 0; j + 1 < fd.y; ++j) { const float a0 = fld[((size_t)kc * fd.y + j) * fd.x + ic], a1 = fld[((size_t)kc * fd.y + j + 1) * fd.x + ic];
+                        if (a0 >= 0.5f && a1 < 0.5f) { iso = (j + (a0 - 0.5f) / (a0 - a1)) * cc.dx + vc.y0; break; } }
+                    // ¿SUPERFICIES INTERNAS? columnas de nodos con más de un cruce de 0,5 en vertical (la de arriba es la de verdad).
+                    for (int k = 1; k + 1 < fd.z; ++k) for (int i = 1; i + 1 < fd.x; ++i) {
+                        int cross = 0;
+                        for (int j = 0; j + 1 < fd.y; ++j) { const bool u0 = fld[((size_t)k * fd.y + j) * fd.x + i] >= 0.5f, u1 = fld[((size_t)k * fd.y + j + 1) * fd.x + i] >= 0.5f; if (u0 != u1) ++cross; }
+                        ++cols; if (cross > 1) ++multi;
+                    }
+                    if (multi > 0) for (int j = 0; j < fd.y; ++j) std::printf("      [campo] j %2d (y %+.2f m): %.3f\n", j, j * cc.dx + vc.y0, fld[((size_t)kc * fd.y + j) * fd.x + ic]);
+                }
+                std::printf("    columnas de nodos con superficie interna: %d de %d\n", multi, cols);
+                std::printf("    [t %4.1f s] hijo: cota media %+.3f m · columnas sin agua %d de %zu · y0 %.2f · ny %d · lecho local %.2f · partículas %d · el campo cruza 0,5 a %+.2f m\n",
+                            f * frame, m / sC.size() + vc.y0, dry, sC.size(), vc.y0, cc.ny, cc.bed[0], vc.sim->particleCount(), iso);
+                {   // LA MASA DEL HIJO (22-11): partículas + crédito de las celdas altas, y por dónde entra/sale (entre frames: fuera del paso)
+                    std::vector<ApicFluid::ParticleState> ps; double mt = 0.0; int live = 0;
+                    if (lv.level(1)->readParticles(ps)) for (const auto& q : ps) if (q.m > 0.0f) { mt += q.m; ++live; }
+                    ApicFluid::MassCounters mc; lv.level(1)->readMassCounters(mc);
+                    std::vector<float> sP; double mp = 0.0, mpe = 0.0; int np0 = 0;
+                    if (lv.readSurfaceNow(0, sP)) {
+                        const LiquidLevels::View vp = lv.view(0); const auto& cp = vp.sim->config();
+                        for (float e : sP) mp += e; mp = mp / std::max<size_t>(sP.size(), 1) + vp.y0;
+                        // y el padre JUSTO en el borde del hijo (las columnas del padre que tocan su rectángulo)
+                        for (int k = 0; k < cp.nz; ++k) for (int i = 0; i < cp.nx; ++i) {
+                            const double xsP = vp.originSea.x + (i + 0.5) * vp.dx, zsP = vp.originSea.y + (k + 0.5) * vp.dx;
+                            const bool in = xsP > vc.rect.x0 - vp.dx && xsP < vc.rect.x1 + vp.dx && zsP > vc.rect.z0 - vp.dx && zsP < vc.rect.z1 + vp.dx;
+                            const bool inner = xsP > vc.rect.x0 + vp.dx && xsP < vc.rect.x1 - vp.dx && zsP > vc.rect.z0 + vp.dx && zsP < vc.rect.z1 - vp.dx;
+                            if (in && !inner) { mpe += sP[(size_t)k * cp.nx + i] + vp.y0; ++np0; }
+                        }
+                        mpe = np0 ? mpe / np0 : 0.0;
+                    }
+                    std::printf("      padre: cota media %+.3f m · en el borde del hijo %+.3f m (%d columnas)\n", mp, mpe, np0);
+                    if (s_resid) {
+                        ApicFluid::PressureResidual r;
+                        if (lv.level(1)->readPressureResidual(r))
+                            std::printf("      presión del hijo: residuo peor %.2e medio %.2e (lado derecho peor %.2e) en %u celdas · la peor en (i %d, j %d, k %d) de %dx%dx%d\n",
+                                        r.worst, r.mean, r.rhsWorst, r.cells, r.worstCell % cc.nx, (r.worstCell / cc.nx) % cc.ny, r.worstCell / (cc.nx * cc.ny), cc.nx, cc.ny, cc.nz);
+                    }
+                    std::printf("      masa %.0f (%d vivas) + credito %.1f · borde +%lld -%lld · remuestreo +%lld -%lld · sin credito %.1f · sembrado %.1f\n",
+                                mt, live, mc.tallCredit, (long long)mc.edgeIn, (long long)mc.edgeOut, (long long)mc.resampleAdd, (long long)mc.resampleRemove,
+                                mc.tallLost, mc.tallSeeded);
+                }
+            }
+        }
+    }
+    std::vector<float> sC;
+    const bool ok = lv.readSurfaceNow(1, sC);
+    const LiquidLevels::View vc = lv.view(1); const auto& cc = vc.sim->config();
+    double m = 0.0; int dry = 0;
+    for (size_t q = 0; ok && q < sC.size(); ++q) { m += sC[q]; if (sC[q] < cc.bed[q] + 0.1f) ++dry; }
+    m = ok && !sC.empty() ? m / sC.size() + vc.y0 : 1e9;
+    std::printf("    a los 10 s: cota media del hijo %+.3f m · columnas sin agua %d\n", m, dry);
+    CHECK(ok && dry == 0, "el hijo 3D tiene agua en todas sus columnas");
+    CHECK(std::abs(m) <= 0.05, "y su cota media es la del reposo (+-5 cm)");
 }

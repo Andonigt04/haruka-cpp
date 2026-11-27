@@ -5,6 +5,7 @@
 #include "Haruka/Renderer/Shader.h"
 
 #include <algorithm>
+#include <vector>
 #include <cstring>
 #include <string>
 
@@ -43,7 +44,7 @@ void IsoSurface::shutdown() {
     if (!m_dev) return;
     auto kill = [&](RHI::BufferHandle& b) { if (RHI::valid(b)) m_dev->destroy(b); b = {}; };
     kill(m_params); for (auto& b : m_pass) kill(b);
-    kill(m_cell); kill(m_out); kill(m_idx); kill(m_cmd); kill(m_cmdRb);
+    kill(m_cell); kill(m_out); kill(m_idx); kill(m_cmd); kill(m_cmdRb); kill(m_zeroUbo);
     m_polled = false;
     if (RHI::valid(m_pipe)) m_dev->destroy(m_pipe);
     m_pipe = {};
@@ -64,7 +65,7 @@ void IsoSurface::extract(RHI::Context* ctx, RHI::BufferHandle field, const Grid&
     const size_t cells = (size_t)(g.nodes.x - 1) * (g.nodes.y - 1) * (g.periodicZ ? g.nodes.z : g.nodes.z - 1);
     if (cells == 0) return;
     ensureCells(cells);
-    ParamsUBO pu{ glm::ivec4(g.nodes, g.periodicZ ? 1 : 0), glm::vec4(g.cell, g.iso, (float)m_capacity, g.openSides ? 1.0f : 0.0f),
+    ParamsUBO pu{ glm::ivec4(g.nodes, g.periodicZ ? 1 : 0), glm::vec4(g.cell, g.iso, (float)m_capacity, (float)((g.openSides ? 1 : 0) + (g.openBottom ? 2 : 0))),
                   glm::vec4(g.origin, (float)g.attributeOffset) };
     m_dev->updateBuffer(m_params, 0, sizeof(pu), &pu);
     ctx->bindPipeline(m_pipe);
@@ -84,12 +85,28 @@ void IsoSurface::extract(RHI::Context* ctx, RHI::BufferHandle field, const Grid&
     run(kFinish, 1);
 }
 
-void IsoSurface::draw(RHI::Context* ctx, RHI::PipelineHandle pipe, RHI::BufferHandle drawUBO, RHI::BufferHandle edgeHeights) const {
+void IsoSurface::draw(RHI::Context* ctx, RHI::PipelineHandle pipe, RHI::BufferHandle drawUBO, RHI::BufferHandle edgeHeights,
+                      RHI::BufferHandle subcellWaves, RHI::BufferHandle levelHeights, const Binding* extra, int nExtra) const {
     if (!ctx || !RHI::valid(pipe) || !RHI::valid(m_cmd)) return;
     ctx->bindPipeline(pipe);
     ctx->bindUniformBuffer(0, drawUBO);
     ctx->bindStorageBuffer(4, m_out);
     ctx->bindStorageBuffer(5, RHI::valid(edgeHeights) ? edgeHeights : m_out);   // sin rejilla, cualquiera válido (no se lee)
+    ctx->bindStorageBuffer(6, RHI::valid(subcellWaves) ? subcellWaves : m_out);   // sin olas sub-celda, ídem (`DrawUBO::subcell.x` = 0)
+    ctx->bindStorageBuffer(7, RHI::valid(levelHeights) ? levelHeights : m_out);   // sin cota por columna, ídem (`DrawUBO::level.w` = 0)
+    for (int i = 0; i < nExtra && extra; ++i) {
+        if (extra[i].slot < 0) continue;
+        RHI::BufferHandle b = extra[i].buffer;
+        if (!RHI::valid(b)) {
+            if (!RHI::valid(m_zeroUbo) && m_dev) {
+                const std::vector<uint8_t> zeros(4096, 0);
+                m_zeroUbo = m_dev->createBuffer(RHI::BufferUsage::Uniform, zeros.size(), zeros.data(), RHI::BufferMemory::Static);
+            }
+            b = extra[i].uniform ? m_zeroUbo : m_out;
+        }
+        if (extra[i].uniform) ctx->bindUniformBuffer(extra[i].slot, b);
+        else ctx->bindStorageBuffer(extra[i].slot, b);
+    }
     ctx->bindIndexBuffer(m_idx);
     ctx->drawIndexedIndirect(m_cmd, 1, kCommandStride);
 }

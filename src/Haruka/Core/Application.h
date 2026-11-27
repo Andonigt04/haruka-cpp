@@ -61,9 +61,8 @@
 #include "Haruka/World/Vox/VoxSystem.h"      // cuevas → Jolt y anillo del suelo cercano (modulo)
 #include "Haruka/Renderer/ShadowPass.h"      // sombra del sol + mascara cenital (modulo)
 #ifdef HARUKA_MOD_FLUIDS
-#include "Haruka/World/Water/FluidBridge.h"   // el enganche del agua dinamica al planeta
 #include "Haruka/Core/Modules.h"               // HARUKA_MOD_FLUIDS
-#include "Haruka/World/Water/LiquidPatch.h"   // el líquido 3D (APIC) bajo la cámara
+#include "Haruka/World/Water/LiquidSea.h"     // el mar entero como niveles de líquido (`HARUKA_WATER_LEVELS=1`, apagado de serie)
 #endif
 #include "Haruka/RHI/RHIDevice.h"
 #include "Haruka/Core/Scene/SceneManager.h"
@@ -84,7 +83,6 @@
 #include "Haruka/Renderer/GPUInstancing.h"
 #include "Haruka/Renderer/CascadedShadow.h"
 #ifdef HARUKA_MOD_FLUIDS
-#include "Haruka/Renderer/FluidHost.h"
 #endif
 #include "Haruka/Tools/ErrorReporter.h"
 #include "Haruka/IO/AssetStreamer.h"
@@ -135,7 +133,10 @@ public:
     /** @brief El host de fluidos del motor (ríos/lagos + splash). Es el ÚNICO dueño de la sim de
      *  aguas someras: el juego le pide la suya en vez de crear otra. Puede ser null antes del
      *  primer frame de render. */
-    Renderer::FluidHost* getFluidHost() { return _fluidHost.get(); }
+#ifdef HARUKA_MOD_FLUIDS
+    /// El líquido (mar, lagos, lluvia y manantiales: `World/Water/LiquidSea`).
+    World::Water::LiquidSea& liquidSea() { return m_liquidSea; }
+#endif
     /** @brief Vista de depuración del terreno (0=normal, 1=elevación, 2=zonas, 3=bioma,
      *  4=temperatura, 5=humedad, 6=capas, 10+i=máscara de capa i). La usa el editor. */
     void setPlanetDebugView(int view) {
@@ -740,7 +741,6 @@ private:
     std::unique_ptr<World::Planet::PlanetarySystem> _planetarySystem;
 #ifdef HARUKA_MOD_FLUIDS
     /** @brief Hito 2: host del stack de fluido (ríos/lagos/splash) frente al jugador. */
-    std::unique_ptr<Renderer::FluidHost> _fluidHost;
 #endif
     /** @brief The physics engine instance. */
 #ifdef HARUKA_MOD_PHYSICS
@@ -800,8 +800,8 @@ private:
     World::Props::GrassSystem m_grass;   ///< hermano de m_props (los dos heredan de PropSystemBase)
     World::ViewCull m_frameView;         ///< ver frameView()
 #ifdef HARUKA_MOD_FLUIDS
-    World::Water::LiquidPatch m_liquid;  ///< el líquido 3D bajo la cámara (física + superficie)
-    World::Water::LiquidPatch::Frame liquidFrame(int viewW, int viewH);
+    World::Water::LiquidSea   m_liquidSea;   ///< el mar como niveles anidados de líquido (de serie desde el 27-11)
+    World::Water::LiquidSea::Frame liquidFrame(int viewW, int viewH);
 #endif
     /// LAS NUBES VOLUMETRICAS (horneado del cielo, marcha reducida, composicion): Renderer/CloudPass.h.
     Haruka::Renderer::CloudPass     m_clouds;

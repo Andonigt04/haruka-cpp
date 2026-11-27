@@ -1,0 +1,111 @@
+#version 460 core
+/*
+ * fluid_nest_feed.comp — LOS NIVELES ANIDADOS (20-11, paso 2 del agua fina en todas partes): el líquido GRUESO alimenta al FINO
+ * que tiene dentro, sin pasar por la CPU. Por cada columna del fino: la cota de la superficie del grueso (bilineal entre sus
+ * columnas) y su velocidad justo BAJO la superficie (trilineal en sus caras escalonadas), a las columnas de entrada del fino
+ * (`ApicFluid::setInflowColumns`, lo mismo que le da el mar de fuera: borde y zona). GENÉRICO: cualquier par de líquidos de
+ * partículas con rejilla escalonada, el fino con su origen dentro del grueso (`uOff`, m, en y local del grueso).
+ */
+layout(local_size_x = 128) in;
+
+layout(std140, binding = 0) uniform NestFeed {
+    ivec4 uC;     // grueso: nx, ny, nz, periódico (bit 1 = x, bit 2 = z)
+    ivec4 uF;     // fino: nx, ny, nz, -
+    vec4  uDx;    // x = dx del grueso · y = dx del fino · z = la cota de REPOSO del grueso (local): solo columnas de MAR (lecho debajo)
+                  //   dan cota al borde (27-11: tierra adentro el agua es una lámina de lluvia; la lluvia ya cae sobre el fino)
+    vec4  uOff;   // xyz = origen del fino en coordenadas locales del grueso (m) · w = 1: u y w MEDIAS de la columna (si no, bajo la superficie)
+};
+layout(std430, binding = 1) readonly buffer CoarseSurf { float cSurf[]; };   // [superficie | ...] del grueso, una por columna
+layout(std430, binding = 2) readonly buffer CoarseVel  { float cVel[]; };    // sus caras: u | v | w
+layout(std430, binding = 3) buffer FineEta { float fEta[]; };                // columnas de entrada del fino: cota (y local del fino)
+layout(std430, binding = 4) buffer FineVel { float fVel[]; };                // y velocidad (3 floats por columna)
+layout(std430, binding = 5) readonly buffer CoarseBed { float cBed[]; };     // el lecho del grueso, uno por columna
+
+bool perX() { return (uC.w & 1) != 0; }
+bool perZ() { return (uC.w & 2) != 0; }
+int wrapI(int a, int n) { return ((a % n) + n) % n; }
+int nxU() { return uC.x + (perX() ? 0 : 1); }
+int nzW() { return uC.z + (perZ() ? 0 : 1); }
+int faceIdx(int comp, int i, int j, int k) {
+    if (comp == 0) {
+        i = perX() ? wrapI(i, uC.x) : clamp(i, 0, nxU() - 1); j = clamp(j, 0, uC.y - 1); k = perZ() ? wrapI(k, uC.z) : clamp(k, 0, uC.z - 1);
+        return (k * uC.y + j) * nxU() + i;
+    }
+    const int numU = nxU() * uC.y * uC.z;
+    if (comp == 1) {
+        i = perX() ? wrapI(i, uC.x) : clamp(i, 0, uC.x - 1); j = clamp(j, 0, uC.y); k = perZ() ? wrapI(k, uC.z) : clamp(k, 0, uC.z - 1);
+        return numU + (k * (uC.y + 1) + j) * uC.x + i;
+    }
+    const int numV = uC.x * (uC.y + 1) * uC.z;
+    i = perX() ? wrapI(i, uC.x) : clamp(i, 0, uC.x - 1); j = clamp(j, 0, uC.y - 1); k = perZ() ? wrapI(k, uC.z) : clamp(k, 0, nzW() - 1);
+    return numU + numV + (k * uC.y + j) * uC.x + i;
+}
+float colAt(float x, float z, bool bed) {   // bilineal entre centros de columna: la superficie o el lecho
+    const float gx = x / uDx.x - 0.5, gz = z / uDx.x - 0.5;
+    const int i0 = int(floor(gx)), k0 = int(floor(gz));
+    const float fx = gx - float(i0), fz = gz - float(k0);
+    float r = 0.0;
+    for (int q = 0; q < 4; ++q) {
+        int i = i0 + (q & 1), k = k0 + (q >> 1);
+        i = perX() ? wrapI(i, uC.x) : clamp(i, 0, uC.x - 1);
+        k = perZ() ? wrapI(k, uC.z) : clamp(k, 0, uC.z - 1);
+        r += ((q & 1) != 0 ? fx : 1.0 - fx) * ((q >> 1) != 0 ? fz : 1.0 - fz) * (bed ? cBed[k * uC.x + i] : cSurf[k * uC.x + i]);
+    }
+    return r;
+}
+float velAt(int comp, vec3 p) {    // trilineal en la retícula escalonada de la componente
+    const vec3 sh = comp == 0 ? vec3(0.0, 0.5, 0.5) : comp == 1 ? vec3(0.5, 0.0, 0.5) : vec3(0.5, 0.5, 0.0);
+    const vec3 g = p / uDx.x - sh;
+    const ivec3 b = ivec3(floor(g));
+    const vec3 f = g - vec3(b);
+    float r = 0.0;
+    for (int q = 0; q < 8; ++q) {
+        const ivec3 o = ivec3(q & 1, (q >> 1) & 1, q >> 2);
+        const vec3 w = mix(1.0 - f, f, vec3(o));
+        r += w.x * w.y * w.z * cVel[faceIdx(comp, b.x + o.x, b.y + o.y, b.z + o.z)];
+    }
+    return r;
+}
+
+/// LA COTA DE FUERA, SOLO DE COLUMNAS CON AGUA (27-11): la "superficie" de una columna SECA del grueso es su lecho (la media de una celda
+/// grande); bilineal con ella, en la banda del fino aparecía agua donde su terreno fino queda por debajo — una fuente sin fin en cada borde
+/// tierra adentro (la lluvia "crecía" 6× más deprisa que lo que llovía). Sin ninguna con agua: −1e6 (seco: la banda lo deja en su lecho).
+float wetEtaAt(float x, float z) {
+    const float fxg = x / uDx.x - 0.5, fzg = z / uDx.x - 0.5;
+    const int i0 = int(floor(fxg)), k0 = int(floor(fzg));
+    const float fx = fxg - float(i0), fz = fzg - float(k0);
+    float r = 0.0, w = 0.0;
+    for (int q = 0; q < 4; ++q) {
+        const int i = clamp(i0 + (q & 1), 0, uC.x - 1), k = clamp(k0 + (q >> 1), 0, uC.z - 1);
+        const float s = cSurf[k * uC.x + i];
+        if (s <= cBed[k * uC.x + i] + 1e-3 || cBed[k * uC.x + i] >= uDx.z) continue;   // seca, o tierra
+        const float wq = ((q & 1) != 0 ? fx : 1.0 - fx) * ((q >> 1) != 0 ? fz : 1.0 - fz);
+        r += wq * s; w += wq;
+    }
+    return w > 1e-6 ? r / w : -1e6;
+}
+
+void main() {
+    const int id = int(gl_GlobalInvocationID.x);
+    if (id >= uF.x * uF.z) return;
+    const int i = id % uF.x, k = id / uF.x;
+    const float x = uOff.x + (float(i) + 0.5) * uDx.y, z = uOff.z + (float(k) + 0.5) * uDx.y;
+    const float eta = wetEtaAt(x, z);
+    // La vertical: la del grueso justo BAJO su superficie (media celda) — las columnas la reparten lineal del lecho a la superficie.
+    const vec3 p = vec3(x, max(eta - 0.5 * uDx.x, 0.5 * uDx.x), z);
+    fEta[id] = eta - uOff.y;
+    fVel[3 * id + 1] = velAt(1, p);
+    // La horizontal: las columnas de entrada la ponen IGUAL en toda la columna (lo que sabe un nivel promediado en la vertical), así
+    // que lo que les toca es la MEDIA de la columna, no la de la superficie (20-11: con la de superficie, kh ≈ 0,5 y ola no lineal,
+    // la banda metía caudal de más).
+    if (uOff.w > 0.5) {
+        const float bed = colAt(x, z, true), h = eta - bed;
+        float su = 0.0, sw = 0.0;
+        const int n = 8;
+        for (int s = 0; s < n; ++s) {
+            const vec3 q = vec3(x, bed + (float(s) + 0.5) / float(n) * max(h, 0.0), z);
+            su += velAt(0, q); sw += velAt(2, q);
+        }
+        fVel[3 * id] = su / float(n); fVel[3 * id + 2] = sw / float(n);
+    } else { fVel[3 * id] = velAt(0, p); fVel[3 * id + 2] = velAt(2, p); }
+}

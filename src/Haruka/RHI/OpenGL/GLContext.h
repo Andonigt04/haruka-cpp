@@ -35,6 +35,7 @@ namespace Haruka::RHI::OpenGL
             void drawIndexedIndirect(BufferHandle cmds, uint32_t drawCount,
                                      uint32_t stride, size_t offset) override;
             void dispatch(uint32_t x, uint32_t y, uint32_t z) override;
+            void dispatchIndirect(BufferHandle args, size_t offset = 0) override;
 
             void copyBuffer(BufferHandle src, BufferHandle dst, size_t srcOffset, size_t dstOffset, size_t bytes) override;
             void copyBufferRegions(BufferHandle src, BufferHandle dst, const BufferCopyRegion* regions, uint32_t count) override;

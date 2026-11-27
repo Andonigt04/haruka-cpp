@@ -47,6 +47,14 @@ public:
     /// El OCÉANO a partir del lecho del planeta (`bed(dir)` = cota del suelo en m, la del juego): una celda es mar si
     /// la mayoría de 9 muestras repartidas en ella (`spreadRad`) está más honda que `minDepthM`. La tierra absorbe lo
     /// que le llega; una celda de 5° de media costa cuenta como lo que más tenga. La usan el juego y los tests.
+    /// EL MAR DE FONDO FIJO DE LOS TESTS (22-11, ver `HARUKA_SEA_FIXED` en el .cpp). Con un 4º campo `analitico` es además un MONTAJE DE
+    /// TEST analítico (regla de Andoni del 14-11: una ola fija solo como montaje de test): el mar abierto NO lo recibe y las ondas
+    /// lineales de abajo entran por las consultas de las que el agua dinámica toma su borde (`OpenSea::stateAt`/`elevationAt`).
+    struct FixedWave { glm::dvec2 dir{ 1.0, 0.0 }; double omega = 0.0, a = 0.0, phase = 0.0; };   ///< dir: hacia donde va (este, norte)
+    static bool fixedOn();
+    static bool fixedAnalytic();
+    static double fixedPeakPeriod();
+    static const std::vector<FixedWave>& fixedWaves();   ///< las ondas del modo analítico (vacía si no)
     static OceanFn oceanFromBed(std::function<double(const glm::dvec3&)> bed, double spreadRad = 0.03, double minDepthM = 20.0);
 
     PlanetSwell();

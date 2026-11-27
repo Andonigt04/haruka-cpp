@@ -332,7 +332,7 @@ public:
     /** @brief Returns body by name or null when missing. */
     std::shared_ptr<RigidBody> getBody(const std::string& name);
     /** @brief Todos los cuerpos, solo lectura: para quien los necesita como OBSTÁCULO (el líquido 3D
-     *  los mete como esferas sólidas que lo empujan, `World/Water/LiquidPatch`). */
+     *  los mete como esferas sólidas que lo empujan, `World/Water/LiquidSea`). */
     const std::vector<std::shared_ptr<RigidBody>>& getBodies() const { return bodies; }
 
     // ── RAÍLES: mecanismos con UN grado de libertad ─────────────────────────────────────────────

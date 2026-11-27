@@ -36,8 +36,10 @@ struct PresentParams {
     float fxaa;            // 12..16  >0.5 = on
     float bloom;           // 16..20  >0.5 = on
     float _pad[3];         // 20..32  (relleno std140)
+    float medium[4];       // 32..48  x = on · y = extinción (1/m) · z = plano cercano (m) · w = tan(fov/2) vertical
+    float mediumColor[4];  // 48..64  rgb = color del medio (pantalla) · a = aspecto
 };
-static_assert(sizeof(PresentParams) == 32, "PresentParams std140 size mismatch");
+static_assert(sizeof(PresentParams) == 64, "PresentParams std140 size mismatch");
 } // namespace
 
 bool PostPass::begin(int windowW, int windowH, bool editorTarget) {
@@ -78,6 +80,8 @@ void PostPass::shutdown() {
         for (auto& b : m_bloomUBOs) if (RHI::valid(b)) dev->destroy(b);
         for (int i = 0; i < 2; ++i) if (RHI::valid(m_bloomPass[i])) dev->destroy(m_bloomPass[i]);
         if (RHI::valid(m_presentPSO)) dev->destroy(m_presentPSO);
+        if (RHI::valid(m_depthCopy)) dev->destroy(m_depthCopy);
+        m_depthCopy = {}; m_depthCopyW = m_depthCopyH = 0;
         if (RHI::valid(m_presentUBO)) dev->destroy(m_presentUBO);
     }
     m_bloomExtractPSO = m_bloomBlurPSO = m_presentPSO = {};
@@ -206,6 +210,13 @@ RHI::TextureHandle PostPass::renderBloom(RHI::TextureHandle srcColorTex) {
     return m_bloomTexH[0];   // handle: el composite (también PSO) lo bindea por el Context
 }
 
+void PostPass::setMedium(bool on, float extinctionPerM, const float color[3], float nearPlane, float tanHalfFovY, float aspect) {
+    m_medium = on && extinctionPerM > 0.0f;
+    m_mediumExt = extinctionPerM;
+    if (color) { m_mediumColor[0] = color[0]; m_mediumColor[1] = color[1]; m_mediumColor[2] = color[2]; }
+    m_mediumNear = nearPlane; m_mediumTan = tanHalfFovY; m_mediumAspect = aspect;
+}
+
 void PostPass::composite(int width, int height) {
 if (m_active && m_scene) {
     HARUKA_PROFILE("post.composite(FXAA+bloom+upscale)"); HARUKA_GPU_SCOPE("post.composite(FXAA+bloom+upscale)");
@@ -238,9 +249,30 @@ if (m_active && m_scene) {
         p.bloomStrength = Settings::SettingsManager::get().graphics().bloomStrength;
         p.fxaa          = m_wantFXAA  ? 1.0f : 0.0f;
         p.bloom         = haveBloom ? 1.0f : 0.0f;
+        // EL MEDIO: la profundidad de la escena a una copia muestreable (solo con el ojo dentro: en seco, ni copia ni coste).
+        RHI::Context* ctx = dev->beginFrame();
+        bool medium = false;
+        if (m_medium && ctx) {
+            if (!RHI::valid(m_depthCopy) || m_depthCopyW != m_w || m_depthCopyH != m_h) {
+                if (RHI::valid(m_depthCopy)) dev->destroy(m_depthCopy);
+                RHI::RenderTargetDesc dd;
+                dd.width = m_w; dd.height = m_h;
+                dd.colorFormats = { RHI::Format::R32F };   // no se usa; el target necesita un color
+                dd.colorFilter = RHI::Filter::Nearest;
+                dd.hasDepth = true; dd.depthFormat = RHI::Format::D32F; dd.depthAsTexture = true;
+                m_depthCopy = dev->createRenderTarget(dd);
+                m_depthCopyW = m_w; m_depthCopyH = m_h;
+            }
+            if (RHI::valid(m_depthCopy) && RHI::valid(dev->getDepthTexture(m_depthCopy))) {
+                ctx->blitDepth(m_scene->getPass(), m_depthCopy, m_w, m_h);
+                medium = true;
+            }
+        }
+        p.medium[0] = medium ? 1.0f : 0.0f; p.medium[1] = m_mediumExt; p.medium[2] = m_mediumNear; p.medium[3] = m_mediumTan;
+        p.mediumColor[0] = m_mediumColor[0]; p.mediumColor[1] = m_mediumColor[1]; p.mediumColor[2] = m_mediumColor[2];
+        p.mediumColor[3] = m_mediumAspect;
         dev->updateBuffer(m_presentUBO, 0, sizeof(p), &p);
 
-        RHI::Context* ctx = dev->beginFrame();
         // ⚠️ SE LIMPIA, aunque el quad cubra la pantalla entera. Antes ponía `clearColor=false`
         // razonando justo eso, y en OpenGL es correcto. En Vulkan NO: desde que las render
         // passes tienen variante `loadOp LOAD` (necesaria para que el motor pueda reabrir un
@@ -262,6 +294,8 @@ if (m_active && m_scene) {
         // El sampler u_bloomTex se lee SIEMPRE en el shader aunque u_bloom sea 0; bindea algo
         // válido para no dejar la unidad 1 con basura de un pase anterior.
         ctx->bindTexture(1, haveBloom ? bloomTex : m_scene->getColorTextureHandle());
+        // La profundidad del medio (unidad 2): la copia si hay medio; si no, cualquier textura válida (el shader no la lee).
+        ctx->bindTexture(2, medium ? dev->getDepthTexture(m_depthCopy) : m_scene->getColorTextureHandle());
         ctx->draw(3);
         ctx->endRenderPass();
     }

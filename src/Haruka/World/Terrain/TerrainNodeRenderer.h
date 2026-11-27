@@ -43,7 +43,6 @@
 #include "Haruka/Core/Logger.h"
 #include "Haruka/Tools/Profiler.h"   // HARUKA_PROFILE: el reparto del CPU del pase v5 (select/stride/gen)
 #include "Haruka/World/Props/LoadController.h"   // el lazo de ms de la franja de rompiente
-#include "Haruka/World/Water/PlanetWater.h"       // el agua de columnas: su vista por nodo
 #include <chrono>
 
 namespace Haruka::World { namespace Terrain {
@@ -419,13 +418,7 @@ public:
                 m_craterUBO = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(cu), &cu,
                                                 RHI::BufferMemory::Dynamic);
             }
-            // `uInlandMisc.w = 0` -> `harukaInlandWaterAt` devuelve su centinela sin leer el SSBO.
-            const float inlandOff[16] = { 0.0f };
-            m_inlandDummyUBO = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(inlandOff),
-                                                 inlandOff, RHI::BufferMemory::Static);
             const float zero4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-            m_inlandDummySSBO = dev->createBuffer(RHI::BufferUsage::Storage, sizeof(zero4),
-                                                  zero4, RHI::BufferMemory::Static);
             // El recuadro de la ventana fina cuando no hay ninguna. Los `inv` a 0 mandan cualquier
             // punto al centro del UV, pero da igual: sin ventana el binding 19 lleva el 1x1 seco y
             // `harukaWindowLakeAt` sale por el `textureSize <= 1` sin llegar a mirar esto.
@@ -546,8 +539,6 @@ public:
         if (RHI::valid(m_voxCutUBO)) { m_dev->destroy(m_voxCutUBO); m_voxCutUBO = {}; }
         if (RHI::valid(m_craterUBO)) { m_dev->destroy(m_craterUBO); m_craterUBO = {}; }
         if (RHI::valid(m_waterDrawUBO)) { m_dev->destroy(m_waterDrawUBO); m_waterDrawUBO = {}; }
-        if (RHI::valid(m_colAtlas)) { m_dev->destroy(m_colAtlas); m_colAtlas = {}; }
-        m_colSlots.clear(); m_colFree.clear();
         for (uint32_t k = 0; k < kStrides; ++k) {
             if (RHI::valid(m_ibs[k]))      { m_dev->destroy(m_ibs[k]);      m_ibs[k] = {}; }
             if (RHI::valid(m_ibsSkirt[k])) { m_dev->destroy(m_ibsSkirt[k]); m_ibsSkirt[k] = {}; }
@@ -564,11 +555,6 @@ public:
     struct FrameStats {
         size_t drawn = 0, generated = 0, resident = 0, ancestors = 0, tris = 0;
         size_t waterNodes = 0;   ///< nodos que pasaron por el pase de agua (ver Water::lakeLevelFn)
-        size_t waterColumnViews = 0;   ///< nodos que leyeron su agua de las columnas
-        /// Con columnas mandando, nodos de agua que este frame NO se dibujaron (sin agua hasta que llegue su vista):
-        /// porque su vista aún no estaba hecha (presupuesto de `PlanetWater::view`) o el atlas estaba lleno.
-        size_t waterNoView = 0, waterSlotFull = 0;
-        size_t waterColumnUploads = 0; ///< vistas subidas al atlas este frame
         size_t waterCoarsened = 0; ///< de esos, los que el agua dibuja con MAS zancada que el terreno (Water::waveQuadMinM)
         size_t waterTris = 0;      ///< triangulos del pase de agua (los del terreno estan en `tris`)
         size_t waterByStride[8] = {}; ///< nodos de agua por indice de zancada (0 = zancada 1, 1 = 2, ...)
@@ -723,14 +709,12 @@ public:
         RHI::TextureHandle heightTex{};    ///< bake equirect de altura: da la PROFUNDIDAD
         RHI::TextureHandle lakeTex{};      ///< campo de lagos horneado (R = cota)
         RHI::BufferHandle  oceanParams{};  ///< trenes de olas + cota de la lámina con marea
-        RHI::BufferHandle  inlandUBO{};    ///< parche dinámico (lluvia/caudal), opcional
         /// ── LA VENTANA FINA DE LAGOS ────────────────────────────────────────────────────────────
         /// `lakeTex` es de 78 km/téxel y no puede tener lagos; esto es el recuadro de ±8 km alrededor
         /// del observador, a 62 m/téxel. Va SIEMPRE atado (dummy cuando no hay) porque en Vulkan un
         /// descriptor sin atar es INDEFINIDO, no ceros — ya costó que el agua no dibujara un píxel.
         RHI::TextureHandle lakeWinTex{};
         RHI::BufferHandle  lakeWinUBO{};
-        RHI::BufferHandle  inlandSSBO{};
         /// EL MAR ABIERTO (`World/Water/OpenSea`, `lib/open_sea.glsl`): UBO 27, cota del mar vivo (SSBO 22) y
         /// cotas de los niveles de la escalera (SSBO 23). Vacíos = sin mar abierto (se atan rellenos a cero).
         RHI::BufferHandle  openSeaUBO{}, openSeaSurface{}, openSeaWind{};
@@ -739,10 +723,6 @@ public:
         /// La zona que ya tiene otro dueño, relativa al ojo (ver `uOwner*` en terrain_node_water.frag). w del origen 0 = ninguna.
         glm::vec4 ownerOrigin{ 0.0f }, ownerX{ 0.0f }, ownerZ{ 0.0f };
         bool on = false;                   ///< false = este cuerpo no tiene agua (ver `hasWater`)
-        /// EL AGUA DE COLUMNAS (`PlanetWater`): si está, CADA nodo lee de ella si lleva agua y a qué
-        /// cota (su vista, en el atlas del binding 21). Un nodo cuya vista aún no está hecha sigue
-        /// con lo de abajo hasta que lo esté. Nulo = el agua de siempre.
-        ::Haruka::World::Water::PlanetWater* columns = nullptr;
         /// ── QUÉ NODOS LLEVAN AGUA ─────────────────────────────────────────────────────────────
         /// El pase de agua redibujaba TODOS los nodos con el shader de olas: medido con timestamps
         /// de GPU, 16 de los 27 ms del terreno, a 1 000 m de altitud y 50 km tierra adentro. Un nodo
@@ -763,11 +743,6 @@ public:
         /// o sobre la ventana (62 m/texel) hace falta el 9x9 (un lago de 100 m entre 9 puntos se
         /// perdería, ver `v5.water.filtro`). Lo pone el planeta (junto a `lakeEpoch`).
         glm::vec4 lakeWindowRect{0.0f, 0.0f, -1.0f, -1.0f};
-        /// El PARCHE de agua interior (lluvia, charcas, lagos sembrados) se dibuja sobre estos mismos
-        /// nodos (`inlandSSBO`), y no esta en el mapa de lagos: sin esto el filtro lo dejaba fuera y
-        /// el lago del spawn salia como arena. Centro relativo al ojo + radio; 0 = no hay parche.
-        glm::vec3 inlandRelEye{0.0f};
-        float     inlandRadiusM = 0.0f;
         /// ── EL AGUA CON SU PROPIA ZANCADA ─────────────────────────────────────────────────────
         /// El agua reusaba la zancada del TERRENO, que cerca del jugador la fija la colision (celda
         /// fina de 0,5 m) y en la costa la particion somera: quads de 0,5-2 m para una lamina cuyo
@@ -1351,7 +1326,6 @@ public:
         { HARUKA_PROFILE("v5.water.inst");
         fs.waterNodes = 0;
         fs.waterCoarsened = 0;
-        fs.waterNoView = fs.waterSlotFull = 0;
         // `HARUKA_WATER_ALLNODES=1`: sin filtro (A/B: si algo de agua falta, esto dice si es el filtro).
         static const bool s_allNodes = [] { const char* e = std::getenv("HARUKA_WATER_ALLNODES"); return e && e[0] == '1'; }();
         // El quad minimo del agua (ver `Water::waveQuadMinM`); el entorno gana para medir A/B.
@@ -1393,7 +1367,7 @@ public:
             waterBuckets[kW].push_back(gw);
         };
         if (m_water.on) {
-            ++m_colFrame; m_colUploads = 0;
+
             { HARUKA_PROFILE("v5.water.filtro");   // decidir que nodos llevan agua + repartirlos por zancada
             for (uint32_t k = 0; k < m_strideCount; ++k) {
                 for (size_t ii = m_group[k]; ii < m_group[k + 1]; ++ii) {
@@ -1402,41 +1376,8 @@ public:
                     n.i = (uint32_t)g.node[2]; n.j = (uint32_t)g.node[3];
                     const NodeRange r = m_pool.rangeOf(n);
                     if (s_allNodes) { pushWater(g, k, n, r.valid() ? (double)r.minM : (double)m_water.seaMarginM); continue; }
-                    // ── EL AGUA DE COLUMNAS: su vista dice si hay agua y a qué cota ─────────────
-                    if (m_water.columns) {
-                        uint64_t ver = 0; bool wet = false; float maxS = 0.0f;
-                        const uint32_t* cells = nullptr;
-                        const float* v = m_water.columns->view((uint8_t)n.face, (uint8_t)n.level, n.i, n.j,
-                                                               &ver, &wet, &maxS, &cells);
-                        if (v) {
-                            ++fs.waterColumnViews;
-                            // Sin agua en la vista, o el suelo entero por encima: nada que dibujar.
-                            if (!wet || (r.valid() && (double)r.minM > (double)maxS + (double)m_water.seaMarginM)) continue;
-                            const int slot = columnSlot(nodeKey(n), ver, v, cells);
-                            if (slot >= 0) {
-                                pushWater(g, k, n, (double)maxS + (double)m_water.seaMarginM, slot);
-                                continue;
-                            }
-                            ++fs.waterSlotFull;
-                        } else ++fs.waterNoView;
-                        // SIN VISTA (aún no hecha, o el atlas lleno): NADA hasta que llegue (Andoni 14-11). Antes se
-                        // dibujaba el agua vieja (Gerstner sobre el estado viejo) y salían parches lisos en el mar.
-                        continue;
-                    }
                     bool keep = !r.valid();
                     double surfM = (double)m_water.seaMarginM;   // unknown range: the sea, as before
-                    // Dentro del parche de agua interior (o tocandolo): se dibuja siempre.
-                    if (!keep && m_water.inlandRadiusM > 0.0f) {
-                        const double cells = (double)(1u << n.level);
-                        const double lxC = -1.0 + 2.0 * (((double)n.i + 0.5) / cells);
-                        const double lyC = -1.0 + 2.0 * (((double)n.j + 0.5) / cells);
-                        const glm::dvec3 cW = planetCenter + cubeFaceToDir(n.face, lxC, lyC)
-                                            * (planetRadiusM + 0.5 * (double)(r.minM + r.maxM));
-                        const double halfDiag = planetRadiusM * 1.5707963 / cells * 0.71;
-                        const double dist = glm::length(cW - (camPos + glm::dvec3(m_water.inlandRelEye)));
-                        keep = dist < (double)m_water.inlandRadiusM + halfDiag;
-                        if (keep) surfM = (double)r.minM;   // a puddle of the patch lies on the ground
-                    }
                     if (!keep) {
                         float waterMax = m_water.seaMarginM;
                         if (m_water.lakeLevelFn) {
@@ -1564,7 +1505,6 @@ public:
                 m_groupWater[k + 1] = m_instWater.size();
             }
             fs.waterNodes = m_instWater.size();
-            fs.waterColumnUploads = m_colUploads;
             for (uint32_t k = 0; k < m_strideCount; ++k) {
                 const size_t n = m_groupWater[k + 1] - m_groupWater[k];
                 if (n == 0) continue;
@@ -1713,19 +1653,12 @@ m_dev->updateBuffer(m_instWaterSSBO[k], 0, needB, m_instWater.data() + m_groupWa
                                                                       : m_lakeWinDummyUBO);
             ctx->bindUniformBuffer(29, RHI::valid(m_water.oceanParams) ? m_water.oceanParams
                                                                        : m_oceanDummyUBO);
-            ctx->bindUniformBuffer(24, RHI::valid(m_water.inlandUBO) ? m_water.inlandUBO
-                                                                     : m_inlandDummyUBO);
-            ctx->bindStorageBuffer(25, RHI::valid(m_water.inlandSSBO) ? m_water.inlandSSBO
-                                                                      : m_inlandDummySSBO);
             {   // El mar abierto: los tres a la vez o ninguno.
                 const bool sea = RHI::valid(m_water.openSeaUBO) && RHI::valid(m_water.openSeaSurface) && RHI::valid(m_water.openSeaWind);
                 ctx->bindUniformBuffer(27, sea ? m_water.openSeaUBO : m_openSeaDummyUBO);
                 ctx->bindStorageBuffer(22, sea ? m_water.openSeaSurface : m_openSeaDummySSBO);
                 ctx->bindStorageBuffer(23, sea ? m_water.openSeaWind : m_openSeaDummySSBO);
             }
-            // El atlas de vistas de columnas (binding 21). Siempre atado: sin columnas, el relleno.
-            ensureColumnAtlas();
-            ctx->bindStorageBuffer(21, m_colAtlas);
             {
                 // x: libre (eran las olas escritas por píxel, que se fueron el 14-11) · y: ¿el ojo bajo el agua?
                 const float wd[16] = { 0.0f, (float)m_water.eyeInWater, 0.0f, 0.0f,
@@ -1879,61 +1812,7 @@ private:
     RHI::BufferHandle m_craterUBO{};
     RHI::BufferHandle m_waterDrawUBO{};   ///< `WaterDraw` (binding 30): solo el pase de agua
 
-    // ── EL ATLAS DE VISTAS DE COLUMNAS (binding 21) ─────────────────────────────────────────────
-    // Un hueco por nodo de agua con vista: `kView`² floats. Se reutiliza el hueco mientras la vista
-    // no cambie de versión; sin hueco libre, se recicla el que menos tiempo lleva sin dibujarse.
-    // Detrás de las cotas de TODOS los huecos, la celda de columnas de cada muestra (medios floats de dos en dos,
-    // `kColCellWords` por hueco): el reparto con el mar abierto por punto. En el mismo buffer: GL tiene 16 SSBO.
-    // ⚠️ `HARUKA_VIEW_SLOTS` en lib/node_surface_view.glsl = kColSlots.
-    static constexpr int kColSlots = 4096;
-    static constexpr int kColViewFloats = ::Haruka::Physics::Fluid::WaterColumns::kView *
-                                          ::Haruka::Physics::Fluid::WaterColumns::kView;
-    static constexpr int kColCellWords = ::Haruka::World::Water::PlanetWater::kViewCellWords;
-    struct ColSlot { int slot = -1; uint64_t ver = 0, frame = 0; };
-    RHI::BufferHandle m_colAtlas{};
-    std::unordered_map<uint64_t, ColSlot> m_colSlots;
     std::unordered_map<uint64_t, uint32_t> m_waterStride;   ///< zancada (log2) del agua de cada nodo este frame: el cosido
-    std::vector<int> m_colFree;
-    uint64_t m_colFrame = 0;
-    size_t   m_colUploads = 0;
-    void ensureColumnAtlas() {
-        if (RHI::valid(m_colAtlas) || !m_dev) return;
-        m_colAtlas = m_dev->createBuffer(RHI::BufferUsage::Storage,
-                                         (size_t)kColSlots * (kColViewFloats + kColCellWords) * sizeof(float), nullptr,
-                                         RHI::BufferMemory::Dynamic);
-        m_colFree.clear();
-        for (int i = kColSlots - 1; i >= 0; --i) m_colFree.push_back(i);
-    }
-    /// El hueco del nodo `key` con la vista `v` (versión `ver`), subiéndola si cambió. −1 si no cabe.
-    int columnSlot(uint64_t key, uint64_t ver, const float* v, const uint32_t* cells) {
-        ensureColumnAtlas();
-        if (!RHI::valid(m_colAtlas)) return -1;
-        auto it = m_colSlots.find(key);
-        if (it == m_colSlots.end()) {
-            if (m_colFree.empty()) {
-                // Recicla el que más lleva sin dibujarse, si no es de este frame.
-                auto old = m_colSlots.end();
-                for (auto j = m_colSlots.begin(); j != m_colSlots.end(); ++j)
-                    if (j->second.frame != m_colFrame && (old == m_colSlots.end() || j->second.frame < old->second.frame)) old = j;
-                if (old == m_colSlots.end()) return -1;
-                m_colFree.push_back(old->second.slot);
-                m_colSlots.erase(old);
-            }
-            ColSlot cs; cs.slot = m_colFree.back(); m_colFree.pop_back(); cs.ver = ver - 1;   // fuerza la subida
-            it = m_colSlots.emplace(key, cs).first;
-        }
-        ColSlot& cs = it->second;
-        cs.frame = m_colFrame;
-        if (cs.ver != ver) {
-            m_dev->updateBuffer(m_colAtlas, (size_t)cs.slot * kColViewFloats * sizeof(float),
-                                (size_t)kColViewFloats * sizeof(float), v);
-            m_dev->updateBuffer(m_colAtlas, ((size_t)kColSlots * kColViewFloats + (size_t)cs.slot * kColCellWords) * sizeof(float),
-                                (size_t)kColCellWords * sizeof(uint32_t), cells);
-            cs.ver = ver;
-            ++m_colUploads;
-        }
-        return cs.slot;
-    }
 
     struct DrawUBO {
         glm::mat4 mvp{1.0f};
@@ -1959,7 +1838,7 @@ private:
     Water                    m_water;
     RHI::PipelineHandle      m_waterPipe{};
     RHI::TextureHandle       m_lakeDummy{};
-    RHI::BufferHandle        m_inlandDummyUBO{}, m_inlandDummySSBO{}, m_lakeWinDummyUBO{};
+    RHI::BufferHandle        m_lakeWinDummyUBO{};
     RHI::BufferHandle        m_oceanDummyUBO{};   ///< relleno a ceros del binding 29 (ver su creación)
     RHI::BufferHandle        m_openSeaDummyUBO{}, m_openSeaDummySSBO{};   ///< rellenos del mar abierto (27, 22, 23)
     RHI::TextureHandle       m_baseField{};
