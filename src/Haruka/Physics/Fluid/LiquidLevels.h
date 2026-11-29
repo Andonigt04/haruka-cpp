@@ -174,6 +174,8 @@ public:
     void setSources(float rain, float evap, const std::vector<glm::vec4>& sourcesSea);
     /// (27-11) EL CLIMA POR SITIO (ver `ApicFluid::setWeatherMap`), con su esquina en el marco del mar: cada nivel lo recibe en el suyo.
     void setWeatherMap(const std::vector<glm::vec4>& cells, int n, const glm::dvec2& originSea, double cell);
+    /// (27-11) LOS VÓRTICES del clima (ver `ApicFluid::setVortices`), con el eje en x, z del marco del mar.
+    void setVortices(const std::vector<glm::vec4>& vortSea, float reachCores);
     /// Avanza `frameDt` s: los pasos que toquen de la raíz y, por cada uno, los de sus hijos (subciclado), con la alimentación y el
     /// retorno. Graba en `ctx` (fuera de un render pass).
     void step(RHI::Context* ctx, double frameDt);
@@ -288,6 +290,8 @@ private:
     std::vector<ApicFluid::Sphere> m_spheresSea;
     float m_rain = 0.0f, m_evap = 0.0f;            ///< `setSources`
     std::vector<glm::vec4> m_sourcesSea;           ///< (x, z del marco del mar, radio, ritmo)
+    std::vector<glm::vec4> m_vortSea;              ///< `setVortices`
+    float      m_vortReach = 14.0f;
     std::vector<glm::vec4> m_wxCells;              ///< `setWeatherMap`
     int        m_wxN = 0;
     glm::dvec2 m_wxOrigin{0.0};

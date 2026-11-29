@@ -11,6 +11,7 @@
 // es la de esta caja. La forma real llega con la lista de piezas del barco.
 // ================================================================================================
 #include "Common/TestCommon.h"
+#include "Haruka/Physics/Machine/VehicleDef.h"
 
 #include <cmath>
 #include <cstdio>
@@ -181,6 +182,34 @@ void test_boat_launch() {
     CHECK(b.speed() < 0.5 * V, "sin gas, frena hasta la velocidad de ralenti");
 }
 
+// (28-11) LAS ARTICULACIONES de un barco (`VehiclePivot`, `pivotPose`): una torre gira alrededor de su eje vertical y el cañón se eleva
+// alrededor de sus muñones, que GIRAN CON LA TORRE (pivote con padre). Números exactos: la boca de un cañón de 11 m a +x de una torre en
+// x = 50; con la torre a +90° (de +x hacia −z) y el cañón a +30°, la boca va a (50 + ..., ...).
+void test_vessel_pivots() {
+    beginTest("vessel_pivots");
+    using namespace Haruka::Physics::Machine;
+    VehicleDef v;
+    VehiclePivot tr; tr.id = "giro"; tr.origin = glm::dvec3(50, 10, 0); tr.axis = glm::dvec3(0, 1, 0);
+    VehiclePivot el; el.id = "elev"; el.parent = 0; el.origin = glm::dvec3(53, 12, 0); el.axis = glm::dvec3(0, 0, 1);
+    v.pivots = { tr, el };
+    const glm::dvec3 muzzle(64, 12, 0);   // 11 m delante de los muñones
+    auto at = [&](double trDeg, double elDeg) {
+        glm::dquat q; glm::dvec3 t;
+        pivotPose(v, { glm::radians(trDeg), glm::radians(elDeg) }, 1, q, t);
+        return q * muzzle + t;
+    };
+    const glm::dvec3 a = at(0, 0), b = at(90, 0), c = at(0, 30), d = at(90, 30);
+    // A mano: elevación 30° sube la boca 11·sin30 = 5,5 y la acerca 11·(1 − cos30); el giro de 90° lleva +x a −z alrededor de x = 50.
+    const double e = 11.0 * std::sin(glm::radians(30.0)), f = 3.0 + 11.0 * std::cos(glm::radians(30.0));
+    std::printf("    boca: reposo (%.2f %.2f %.2f) · torre 90 (%.2f %.2f %.2f) · cañon 30 (%.2f %.2f %.2f) · los dos (%.2f %.2f %.2f)\n",
+                a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, d.x, d.y, d.z);
+    CHECK(glm::length(a - muzzle) < 1e-9, "en reposo, donde esta");
+    CHECK(glm::length(b - glm::dvec3(50, 12, -14)) < 1e-9, "la torre a +90: la boca va a -z alrededor de su eje");
+    CHECK(glm::length(c - glm::dvec3(50 + f, 12 + e, 0)) < 1e-9, "el cañon a +30: sube por sus muñones");
+    CHECK(glm::length(d - glm::dvec3(50, 12 + e, -f)) < 1e-9, "los dos: la elevacion va CON la torre (los muñones giran con ella)");
+}
+
 HARUKA_REGISTER_TESTS(
     { "boat_launch", test_boat_launch },
+    { "vessel_pivots", test_vessel_pivots },
 );

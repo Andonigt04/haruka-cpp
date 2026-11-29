@@ -1,6 +1,7 @@
 #include "Haruka/Audio/AudioLoader.h"
 
 #include <AL/al.h>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -88,7 +89,22 @@ uint32_t AudioLoader::synth(Audio::Sound s) {
     return buf;
 }
 
+uint32_t AudioLoader::transient(const std::vector<int16_t>& pcm, int rate, double lifeS) {
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    for (size_t i = 0; i < m_transient.size(); ) {   // los que ya sonaron
+        if (m_transient[i].second < now) { ALuint a = m_transient[i].first; alDeleteBuffers(1, &a); m_transient[i] = m_transient.back(); m_transient.pop_back(); }
+        else ++i;
+    }
+    if (pcm.empty()) return 0;
+    ALuint buf; alGenBuffers(1, &buf);
+    alBufferData(buf, AL_FORMAT_MONO16, pcm.data(), (ALsizei)(pcm.size() * sizeof(int16_t)), rate);
+    m_transient.emplace_back(buf, now + lifeS);
+    return buf;
+}
+
 void AudioLoader::clear() {
+    for (auto& [b, t] : m_transient) { ALuint a = b; alDeleteBuffers(1, &a); }
+    m_transient.clear();
     for (auto& [k, b] : m_cache) { ALuint a = b; alDeleteBuffers(1, &a); }
     for (auto& [k, b] : m_files) { ALuint a = b; alDeleteBuffers(1, &a); }
     for (auto& [k, b] : m_synth) { ALuint a = b; alDeleteBuffers(1, &a); }

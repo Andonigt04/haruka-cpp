@@ -1,4 +1,5 @@
 #include "MeshRendererComponent.h"
+#include <algorithm>
 #include <cstdio>
 #include "Haruka/Renderer/Shader.h"
 #include "Haruka/Renderer/SimpleMesh.h"
@@ -24,6 +25,8 @@ void MeshRendererComponent::setMesh(const std::vector<glm::vec3>& vertices,
     sourceIndices = indices;
     cachedVertexCount = static_cast<int>(vertices.size());
     cachedTriangleCount = static_cast<int>(indices.size() / 3);
+    cachedBoundsRadius = 0.0f;
+    for (const auto& v : vertices) cachedBoundsRadius = std::max(cachedBoundsRadius, glm::length(v));
 }
 
 // Libera sólo el recurso de malla residente.

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <iostream>
 #include <map>
 #include <stdexcept>
 
@@ -102,6 +103,48 @@ namespace DGS
         {
             if (buffer.size() < 1 + sizeof(uint32_t) + sizeof(uint64_t)) return false;
             readPos = 1; seq = read<uint32_t>(); tNs = read<uint64_t>(); return true;
+        }
+        /// ACK de un PKT_OBSERVE (la zona confirma o rechaza al observador). `accepted` 1 = suscrito
+        /// (y `leaseMs` dice cuanto vence), 0 = rechazado con `reason` ("no token"/"token"/"limit").
+        void packObserveAck(uint8_t accepted, uint32_t leaseMs, const std::string& reason)
+        {
+            clear();
+            write<PacketType>(PKT_OBSERVE_ACK);
+            write<uint8_t>(accepted);
+            write<uint32_t>(leaseMs);
+            writeString(reason);
+        }
+        bool tryUnpackObserveAck(uint8_t& accepted, uint32_t& leaseMs, std::string& reason)
+        {
+            try
+            {
+                if (buffer.size() < 1 + sizeof(uint8_t) + sizeof(uint32_t)) return false;
+                readPos = 1;
+                accepted = read<uint8_t>();
+                leaseMs  = read<uint32_t>();
+                reason   = readString();
+                return true;
+            } catch (const std::exception&) { return false; }
+        }
+        /// EL HEAD pide a la zona cubrir un chunk que nadie cubre (PKT_RELOCATE_ZONE). Payload:
+        /// chunkX/Y/Z. La zona ESTIRA su caja (min/max por eje) hasta incluir ese chunk; el head
+        /// aplica exactamente la misma aritmetica a su copia para poder rutar la consulta YA.
+        void packRelocateZone(int32_t chunkX, int32_t chunkY, int32_t chunkZ)
+        {
+            clear();
+            write<PacketType>(PKT_RELOCATE_ZONE);
+            write<int32_t>(chunkX);
+            write<int32_t>(chunkY);
+            write<int32_t>(chunkZ);
+        }
+        bool tryUnpackRelocateZone(int32_t& chunkX, int32_t& chunkY, int32_t& chunkZ)
+        {
+            if (buffer.size() < 1 + 3 * sizeof(int32_t)) return false;
+            readPos = 1;
+            chunkX = read<int32_t>();
+            chunkY = read<int32_t>();
+            chunkZ = read<int32_t>();
+            return true;
         }
         /// Ask persistence for one entity's last stored state. Payload is just the uuid — the answer is
         /// a PKT_ENTITY_TRANSFER, or a bare PKT_NONE when there is nothing stored for it.
@@ -324,15 +367,37 @@ namespace DGS
                 handlers[type] = handler;
             }
 
-            void dispatch(int fd, Packet& p) {
-                PacketType type = p.getType();
-                if (handlers.count(type)) {
-                    handlers[type](fd, p);
+            /// @return false if the handler REJECTED the packet (it threw while decoding it).
+            ///
+            /// ⚠️ A MALFORMED PACKET COSTS THAT PACKET, NEVER THE PROCESS. The decoders throw on a short
+            /// or lying buffer — correctly — and nothing here caught it, so the exception unwound out of
+            /// the head's epoll loop and `std::terminate` killed the orchestrator. Found by
+            /// `tools/fuzz/boofuzz_nodes.py` on its SECOND test case: a frame of length 1 holding the
+            /// single byte PKT_ZONE_QUERY (5 bytes on the wire, from anyone — zone queries are open to
+            /// clients, so node authentication does not stand in front of it) took the whole cluster's
+            /// head down. libFuzzer could not see it: in-process, the throw IS the correct outcome; the
+            /// bug was the caller that did not expect one.
+            bool dispatch(int fd, Packet& p) {
+                const PacketType type = p.getType();
+                auto it = handlers.find(type);
+                if (it == handlers.end()) return true;
+                try {
+                    it->second(fd, p);
+                    return true;
+                } catch (const std::exception& e) {
+                    ++m_rejected;
+                    std::cerr << "[PacketDispatcher] malformed packet type " << (int)type << " ("
+                              << p.getSize() << " B) from fd=" << fd << " dropped: " << e.what() << std::endl;
+                    return false;
                 }
             }
 
+            /// Packets dropped because their handler threw (a node can publish it as a metric).
+            uint64_t rejected() const { return m_rejected; }
+
         private:
             std::map<PacketType, PacketHandler> handlers;
+            uint64_t m_rejected = 0;
     };
 };
 

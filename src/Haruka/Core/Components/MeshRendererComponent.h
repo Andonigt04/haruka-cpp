@@ -33,6 +33,8 @@ public:
     void releaseMesh();
     /** @brief Returns true when a resident mesh is available. */
     bool isResident() const { return mesh != nullptr; }
+    /// (28-11) Lo más lejos que llega la malla desde su origen (m, en su escala 1): la esfera que la contiene, para el recorte por vista.
+    float boundsRadius() const { return cachedBoundsRadius; }
     
     /** @brief Issues a draw call when a resident mesh exists. */
     void render(Renderer::Shader& shader) const;
@@ -65,6 +67,7 @@ private:
     std::string meshPath;
     std::string materialPath;
     int cachedVertexCount = 0;
+    float cachedBoundsRadius = 0.0f;   ///< `boundsRadius`
     int cachedTriangleCount = 0;
     std::vector<glm::vec3> sourceVertices;
     std::vector<glm::vec3> sourceNormals;

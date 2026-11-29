@@ -4864,9 +4864,11 @@ void testLiquidRainConserved() {
 // y nada en el este. (2) Lluvia en todo y un suelo que traga la mitad: la lámina = lo que da la ecuación del suelo (capacidad `kSoilMax` 0,15 m,
 // drenaje 0,1 de la conductividad lleno) integrada aquí, y menos que sin suelo; helado (conductividad 0), toda la lluvia.
 void testLiquidRainWeatherMap() {
-    BEGIN("liquido: la lluvia cae bajo la nube (mapa del clima) y el suelo traga (infiltracion)");
+    BEGIN("liquido: la lluvia cae bajo la nube (mapa del clima), el suelo traga (infiltracion) y la nieve cuaja y funde");
     const double rain = 1.0e-3, T = 60.0, dxR = 8.0, side = 256.0;
-    auto run = [&](const std::vector<glm::vec4>& map, int n, std::vector<float>& sOut, std::vector<float>& bedOut, int& nxOut) {
+    // (`map2`, si lo hay: el mapa desde `tSwitch` — la nieve: primero nieva con frío, luego hace calor)
+    auto run = [&](const std::vector<glm::vec4>& map, int n, std::vector<float>& sOut, std::vector<float>& bedOut, int& nxOut,
+                   const std::vector<glm::vec4>* map2 = nullptr, double tSwitch = 1e30, std::vector<float>* atSwitch = nullptr) {
         LiquidLevels::Config cfg;
         cfg.dxRoot = dxR; cfg.nxRoot = (int)(side / dxR); cfg.nzRoot = cfg.nxRoot; cfg.maxLevels = 1;
         cfg.restY = 0.0; cfg.headroomM = 2.0; cfg.depthM = 4.0; cfg.bandCells = 4; cfg.tallBand = 0; cfg.maxNy = 32;
@@ -4882,7 +4884,11 @@ void testLiquidRainWeatherMap() {
             std::vector<float> eta((size_t)c.nx * c.nz, (float)(0.0 - v.y0)); std::vector<glm::vec3> vel(eta.size(), glm::vec3(0.0f));
             lv.setRootColumns(eta, vel, 0.0);
             lv.setSources(0.0f, 0.0f, {});
-            lv.setWeatherMap(map, n, glm::dvec2(0.0), side / n);
+            if (atSwitch && t < tSwitch && t + dtF >= tSwitch) {
+                lv.readSurfaceNow(0, *atSwitch);
+                for (auto& e : *atSwitch) e += (float)lv.view(0).y0;
+            }
+            lv.setWeatherMap(map2 && t >= tSwitch ? *map2 : map, n, glm::dvec2(0.0), side / n);
             if (Context* x = g_dev->beginFrame()) { lv.step(x, dtF); g_dev->endFrame(); }
         }
         if (!lv.readSurfaceNow(0, sOut)) return false;
@@ -4935,6 +4941,181 @@ void testLiquidRainWeatherMap() {
         CHECK(got < 0.8 * gotF, "el suelo traga: menos lamina que helado");
         CHECK(std::abs(gotF - want) <= 0.15 * want, "helado no traga: la lamina = lluvia * tiempo (+-15 %)");
     }
+    {   // (3) LA NIEVE: 30 s nevando 1 mm/s de agua a −5 °C (cuaja: sin lámina), luego 30 s a +20 °C sin nevar (funde por grados-día)
+        const double snow = 1.0e-3, tS = 30.0, Tw = 20.0, kMelt = 0.005 / 86400.0 * 36.0;
+        std::vector<glm::vec4> cold(4, glm::vec4(0, (float)snow, 0, -5)), warm(4, glm::vec4(0, 0, 0, (float)Tw));
+        std::vector<float> sR, bed, sMid; int nx = 0;
+        if (!run(cold, 2, sR, bed, nx, &warm, tS, &sMid)) { CHECK(false, "niveles creados y leidos"); return; }
+        const double during = sMid.empty() ? 1e9 : sheet(sMid, bed, nx, 48.0, 208.0), after = sheet(sR, bed, nx, 48.0, 208.0);
+        const double wantMelt = std::min(snow * tS, kMelt * Tw * (T - tS));
+        std::printf("    nieve: lamina nevando %.5f m (cuajada %.3f m de agua) · tras %.0f s a %+.0f C %.5f m (fusion esperada %.5f m)\n",
+                    during, snow * tS, T - tS, Tw, after, wantMelt);
+        CHECK(during <= 0.05 * snow * tS, "nevando con frio no hay lamina de agua (la nieve cuaja)");
+        CHECK(std::abs(after - wantMelt) <= 0.2 * wantMelt, "con calor la nieve funde por grados-dia (+-20 %)");
+    }
+}
+
+// (27-11) EL TORNADO, EN EL AIRE Y EN EL AGUA. (A) El aire: `WeatherSystem::vortexWindAt` es un Rankine — tangencial máximo = el del vórtice en
+// el radio del núcleo, la mitad a dos núcleos, nada en el eje; entra hacia el eje, sube en el núcleo y no existe sobre su techo. (B) El agua: el
+// líquido (raíz integrada de 8 m sobre un mar de 10 m, 512 m de lado) con un vórtice de 50 m/s y núcleo de 40 m en el centro, 90 s: el agua SUBE
+// en el núcleo lo que da el barómetro inverso (ρ_aire·v²/(ρ_agua·g) = 0,31 m, ±35 %: también gira y eso la baja algo), GIRA en el sentido del
+// vórtice, y lejos se queda en su nivel.
+#include "Haruka/World/WeatherSystem.h"
+void testLiquidTornado() {
+    BEGIN("tornado: el viento del aire es un Rankine y el agua sube y gira bajo el (tromba)");
+    {   // (A) el aire
+        using WS = Haruka::World::WeatherSystem;
+        WS::Vortex v;
+        v.dir = glm::dvec3(0, 1, 0); v.coreRadiusM = 60.0; v.windMS = 50.0f; v.spin = 1.0f; v.topM = 1500.0f;
+        const double R = 6.371e6;
+        auto at = [&](double r, float alt) {   // el punto a r metros del eje, hacia +x del polo
+            const double a = r / R;
+            return WS::vortexWindAt(v, glm::dvec3(std::sin(a), std::cos(a), 0.0), R, alt);
+        };
+        auto tang = [&](double r, float alt) { return std::abs(at(r, alt).z); };   // en +x desde el polo, el tangencial va en z
+        const double vc = tang(60.0, 100.0), v2 = tang(120.0, 100.0), v0 = tang(0.5, 100.0), vin = tang(30.0, 100.0);
+        const glm::dvec3 w60 = at(60.0, 10.0);
+        const double radial = w60.x;   // + = hacia fuera (+x)
+        const double up0 = at(0.5, 300.0).y, above = glm::length(at(60.0, 1600.0));
+        std::printf("    aire: tangencial en el nucleo %.1f m/s (del vortice %.0f) · a 2 nucleos %.1f · a medio nucleo %.1f · en el eje %.2f · radial a ras %.1f m/s · sube en el eje %.1f m/s · sobre el techo %.2f m/s\n",
+                    vc, (double)v.windMS, v2, vin, v0, radial, up0, above);
+        CHECK(std::abs(vc - v.windMS) <= 0.05 * v.windMS, "aire: el tangencial maximo es el del vortice en el radio del nucleo (+-5 %)");
+        CHECK(std::abs(v2 - 0.5 * v.windMS) <= 0.06 * v.windMS, "aire: a dos nucleos, la mitad (1/r)");
+        CHECK(std::abs(vin - 0.5 * v.windMS) <= 0.06 * v.windMS, "aire: dentro del nucleo, solido rigido (a medio nucleo, la mitad)");
+        CHECK(v0 < 1.0, "aire: en el eje no hay viento horizontal");
+        CHECK(radial < -1.0, "aire: a ras de suelo entra hacia el eje");
+        CHECK(up0 > 0.5 * v.windMS, "aire: en el nucleo sube");
+        CHECK(above < 1e-6, "aire: sobre el techo de la nube no hay vortice");
+    }
+    {   // (B) el agua
+        LiquidLevels::Config cfg;
+        cfg.dxRoot = 8.0; cfg.nxRoot = 64; cfg.nzRoot = 64; cfg.maxLevels = 1;
+        cfg.restY = 0.0; cfg.headroomM = 2.0; cfg.depthM = 10.0; cfg.bandCells = 4; cfg.tallBand = 0; cfg.maxNy = 32;
+        cfg.base.pressureIters = 4; cfg.base.pressureMgCycles = 3;
+        cfg.bedY = [](double, double) { return -10.0; };
+        cfg.integratedRoot = true; cfg.integratedShallow = true; cfg.forceIntegrated = true;
+        cfg.rootOriginSea = glm::dvec2(0.0, 0.0);
+        LiquidLevels lv;
+        if (!lv.init(g_dev, cfg)) { CHECK(false, "niveles creados"); return; }
+        const double c0 = 256.0, rc = 40.0, vm = 50.0, T = 90.0, dtF = 1.0 / 60.0;
+        const std::vector<glm::vec4> vort = { glm::vec4((float)c0, (float)c0, (float)rc, (float)vm) };   // + = de +x hacia −z
+        for (double t = 0.0; t < T; t += dtF) {
+            const LiquidLevels::View v = lv.view(0); const auto& c = v.sim->config();
+            std::vector<float> eta((size_t)c.nx * c.nz, (float)(0.0 - v.y0)); std::vector<glm::vec3> vel(eta.size(), glm::vec3(0.0f));
+            lv.setRootColumns(eta, vel, 0.0);
+            lv.setVortices(vort, 14.0f);
+            if (Context* x = g_dev->beginFrame()) { lv.step(x, dtF); g_dev->endFrame(); }
+            if (((int)(t / dtF)) % 120 == 0) pumpWindowEvents();
+        }
+        std::vector<float> sR;
+        if (!lv.readSurfaceNow(0, sR)) { CHECK(false, "superficie leida"); return; }
+        const LiquidLevels::View v = lv.view(0); const auto& c = v.sim->config();
+        auto ringMean = [&](double r0, double r1) {
+            double s = 0.0; int n = 0;
+            for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) {
+                const double r = std::hypot((i + 0.5) * v.dx - c0, (k + 0.5) * v.dx - c0);
+                if (r < r0 || r >= r1) continue;
+                s += sR[(size_t)k * c.nx + i] + v.y0; ++n;
+            }
+            return n ? s / n : 0.0;
+        };
+        const double center = ringMean(0.0, 12.0), far = ringMean(180.0, 220.0), rise = center - far;
+        const double want = 1.2 * vm * vm / (1000.0 * 9.81);   // Δp del eje (−ρ_aire·v²) en metros de agua
+        // El giro: el tangencial medio de la superficie a r = 1-3 núcleos, con el signo del shader (+ = de +x hacia −z).
+        double circ = 0.0; int nc = 0;
+        if (v.velocity && v.velocity->size() >= (size_t)2 * c.nx * c.nz)
+            for (int k = 0; k < c.nz; ++k) for (int i = 0; i < c.nx; ++i) {
+                const double dxp = (i + 0.5) * v.dx - c0, dzp = (k + 0.5) * v.dx - c0, r = std::hypot(dxp, dzp);
+                if (r < rc || r > 3.0 * rc) continue;
+                const size_t q = (size_t)k * c.nx + i;
+                const double ux = (*v.velocity)[2 * q], uz = (*v.velocity)[2 * q + 1];
+                circ += (ux * (dzp / r) - uz * (dxp / r)); ++nc;   // proyección sobre (r̂z, −r̂x)
+            }
+        circ = nc ? circ / nc : 0.0;
+        std::printf("    agua: cota en el eje %+.3f m, a 200 m %+.3f m · sube %.3f m (barometro inverso %.3f m) · giro medio a 1-3 nucleos %+.3f m/s (+ = el del vortice)\n",
+                    center, far, rise, want, circ);
+        CHECK(std::abs(rise - want) <= 0.35 * want, "agua: sube en el nucleo lo del barometro inverso (+-35 %)");
+        CHECK(circ > 0.005, "agua: gira en el sentido del vortice");
+        CHECK(std::abs(far) <= 0.05, "agua: lejos se queda en su nivel (+-5 cm)");
+    }
+}
+
+// (28-11) MAR PROFUNDO: la raíz como la pone `LiquidSea` en alta mar (54 × 54 columnas integradas de 245,76 m sobre 5 059 m de fondo,
+// celdas altas, el mar en reposo por el borde): 60 s y su nivel medio se queda en el reposo. En el juego, a 45,10, se iba a −370 m y el
+// acorazado se hundía (con el líquido apagado flotaba).
+void testLiquidDeepRoot() {
+    BEGIN("liquido: raiz integrada en mar profundo (5 km) se queda en su nivel");
+    LiquidLevels::Config cfg;
+    static const double s_dxR = std::getenv("LDR_DX") ? std::atof(std::getenv("LDR_DX")) : 245.76;   // (diagnóstico: la celda de la raíz)
+    cfg.dxRoot = s_dxR; cfg.nxRoot = 54; cfg.nzRoot = 54; cfg.maxLevels = 2;
+    cfg.restY = 0.0; cfg.headroomM = 3.0; cfg.depthM = 200.0; cfg.bandCells = 4; cfg.tallBand = 24; cfg.maxNy = 64;
+    cfg.base.pressureIters = 4; cfg.base.pressureMgCycles = 3;
+    static const double s_bed = std::getenv("LDR_BED") ? std::atof(std::getenv("LDR_BED")) : -5059.0;   // (diagnóstico)
+    cfg.bedY = [](double, double) { return s_bed; };
+    cfg.integratedRoot = true; cfg.integratedShallow = true;
+    cfg.rootBandM = std::min(2.0 * 50.0, 0.25 * 54 * s_dxR);
+    cfg.rootOriginSea = glm::dvec2(-0.5 * 54 * s_dxR, -0.5 * 54 * s_dxR);
+    LiquidLevels lv;
+    if (!lv.init(g_dev, cfg)) { CHECK(false, "niveles creados"); return; }
+    const double dtF = 1.0 / 60.0;
+    auto mean = [&](double& lo, double& hi) {
+        std::vector<float> sR;
+        if (!lv.readSurfaceNow(0, sR)) return 1e9;
+        const LiquidLevels::View v = lv.view(0); const auto& c = v.sim->config();
+        double s = 0.0; int n = 0; lo = 1e9; hi = -1e9;
+        for (int k = 6; k < c.nz - 6; ++k) for (int i = 6; i < c.nx - 6; ++i) {
+            const double e = sR[(size_t)k * c.nx + i] + v.y0; s += e; ++n; lo = std::min(lo, e); hi = std::max(hi, e);
+        }
+        return s / n;
+    };
+    for (int sec = 0; sec <= 60; ++sec) {
+        for (int f = 0; f < 60 && sec < 60; ++f) {
+            const LiquidLevels::View v = lv.view(0); const auto& c = v.sim->config();
+            // (diagnóstico: `LDR_BAND` = la cota de fuera, como la marea del juego; `LDR_TIDE` = la aceleración de marea m/s² en x)
+            static const double s_band = std::getenv("LDR_BAND") ? std::atof(std::getenv("LDR_BAND")) : 0.0;
+            static const double s_tide = std::getenv("LDR_TIDE") ? std::atof(std::getenv("LDR_TIDE")) : 0.0;
+            std::vector<float> eta((size_t)c.nx * c.nz, (float)(s_band - v.y0)); std::vector<glm::vec3> vel(eta.size(), glm::vec3(0.0f));
+            lv.setRootColumns(eta, vel, s_band);
+            if (s_tide != 0.0) lv.setBodyAccel(glm::vec3((float)s_tide, 0.0f, 0.0f));
+            if (Context* x = g_dev->beginFrame()) { lv.step(x, dtF); g_dev->endFrame(); }
+        }
+        pumpWindowEvents();
+        if (sec % 10 == 0) {
+            double lo, hi; const double m = mean(lo, hi);
+            std::printf("    t %2d s: nivel medio %+.3f m (min %+.3f, max %+.3f) · y0 %.1f · dt %.3f · simulado %.1f s\n", sec, m, lo, hi, lv.view(0).y0, lv.view(0).sim->config().dt, lv.view(0).sim->simTime());
+        }
+    }
+    // (28-11) Y UN HIJO 3D sobre ese fondo (el plan los pone 3D en alta mar: el fondo da de sobra): tiene que tener AGUA. En el juego
+    // nacían secos (su cota = su lecho recortado, −2 000 m) y su retorno vaciaba la raíz.
+    {
+        std::vector<std::vector<LiquidLevels::Rect>> layout(2);
+        layout[0] = { lv.view(0).rect };
+        const double cx = 0.0, half = 4 * s_dxR;
+        layout[1] = { LiquidLevels::Rect{ cx - half, cx - half, cx + half, cx + half } };
+        if (Context* x = g_dev->beginFrame()) { lv.setLayout(x, layout); g_dev->endFrame(); }
+        for (int f = 0; f < 60 * 20; ++f) {
+            const LiquidLevels::View v = lv.view(0); const auto& c = v.sim->config();
+            std::vector<float> eta((size_t)c.nx * c.nz, (float)(0.0 - v.y0)); std::vector<glm::vec3> vel(eta.size(), glm::vec3(0.0f));
+            lv.setRootColumns(eta, vel, 0.0);
+            if (Context* x = g_dev->beginFrame()) { lv.step(x, dtF); g_dev->endFrame(); }
+            if (f % 120 == 0) pumpWindowEvents();
+        }
+        if (lv.levelCount() > 1) {
+            std::vector<float> sC;
+            const LiquidLevels::View vc = lv.view(1); const auto& cc = vc.sim->config();
+            int wet = 0, n = 0; double sum = 0.0;
+            if (lv.readSurfaceNow(1, sC))
+                for (size_t q = 0; q < sC.size(); ++q) { ++n; if (sC[q] > cc.bed[q] + 0.05f) { ++wet; sum += sC[q] + vc.y0; } }
+            std::printf("    hijo %s de %.2f m (ny %d, banda alta %d, y0 %.1f): %d de %d columnas mojadas · cota media %+.3f m\n",
+                        vc.integrated ? "integrado" : "3D", vc.dx, cc.ny, cc.tallCellBand, vc.y0, wet, n, wet ? sum / wet : 0.0);
+            CHECK(wet > 0.9 * n, "el hijo en alta mar tiene agua (no nace seco)");
+            CHECK(wet && std::abs(sum / wet) < 0.3, "y a su nivel (+-0,3 m)");
+        } else CHECK(false, "hijo creado");
+    }
+    double lo, hi; const double m = mean(lo, hi);
+    static const double s_bandC = std::getenv("LDR_BAND") ? std::atof(std::getenv("LDR_BAND")) : 0.0;
+    CHECK(std::abs(m - s_bandC) < 0.05, "el nivel medio se queda en el de fuera (5 cm)");
+    CHECK(hi - lo < 0.5, "y plano (menos de 0,5 m entre el mas alto y el mas bajo)");
 }
 
 void testLiquidLevelsCoastWet() {

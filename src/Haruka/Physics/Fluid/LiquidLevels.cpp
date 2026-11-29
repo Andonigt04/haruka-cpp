@@ -300,6 +300,15 @@ bool LiquidLevels::makeLevel(Level& L, int parent, const Rect& r, int depth) {
             depths.push_back(m_cfg.restY - m_cfg.bedY(r.x0 + (i + 0.5) * dx, r.z0 + (k + 0.5) * dx));
         std::nth_element(depths.begin(), depths.begin() + (long)depths.size() / 2, depths.end());
         integrated = !depths.empty() && depths[depths.size() / 2] < ApicFluid::kMin3DCells * dx;
+        // ⚠️ PARCHE (28-11, hasta que las CELDAS ALTAS vuelvan a pasar `ApicFluidTallStrip` — hoy deriva −0,34 m, con burbujas, y con el fondo
+        // 5 km bajo la rejilla el interior se vacía entero, `LiquidDeepRoot`): si el fondo mediano queda BAJO la rejilla 3D de este nivel
+        // (haría falta la celda alta), el nivel nace INTEGRADO. En alta mar los hijos 3D nacían secos: sin agua alrededor del barco, la raíz
+        // vaciada por su retorno y el acorazado hundido. Se pierden los rizos 3D en agua honda; el agua está y es la buena.
+        if (!integrated && !depths.empty()) {
+            const int ny3 = std::clamp((int)std::ceil((m_cfg.headroomM + m_cfg.depthM) / dx), 8, std::max(m_cfg.maxNy, 8));
+            const double gridDepth = ny3 * dx - m_cfg.headroomM;
+            if (depths[depths.size() / 2] > gridDepth) integrated = true;
+        }
     }
     // La rejilla: el aire de encima y el agua que la ola mueve; más abajo, la celda alta (sus partículas solo en la banda).
     // UN NIVEL INTEGRADO no simula su rejilla 3D (solo la dibuja y deja en sus caras el perfil para los hijos): el reposo, en MEDIO de ella.
@@ -651,6 +660,10 @@ void LiquidLevels::setSources(float rain, float evap, const std::vector<glm::vec
     m_rain = rain; m_evap = evap; m_sourcesSea = sourcesSea;
 }
 
+void LiquidLevels::setVortices(const std::vector<glm::vec4>& vortSea, float reachCores) {
+    m_vortSea = vortSea; m_vortReach = reachCores;
+}
+
 void LiquidLevels::setWeatherMap(const std::vector<glm::vec4>& cells, int n, const glm::dvec2& originSea, double cell) {
     const bool ok = n > 0 && (size_t)(n * n) <= cells.size() && cell > 0.0;
     m_wxCells = ok ? cells : std::vector<glm::vec4>{};
@@ -914,6 +927,16 @@ void LiquidLevels::step(RHI::Context* ctx, double frameDt) {
                 src[ns++] = glm::vec4((float)(s.x - L.originSea.x), (float)(s.y - L.originSea.y), s.z, s.w);
             }
             L.sim->setSources(m_rain, m_evap, (float)(m_cfg.restY - y0(L)), src, ns);
+            {   // los vórtices que tocan este nivel, en sus coordenadas
+                glm::vec4 vv[4]; int nv = 0;
+                for (const auto& v : m_vortSea) {
+                    if (nv >= 4) break;
+                    const double reach = (double)v.z * m_vortReach;
+                    if (v.x + reach < L.rect.x0 || v.x - reach > L.rect.x1 || v.y + reach < L.rect.z0 || v.y - reach > L.rect.z1) continue;
+                    vv[nv++] = glm::vec4((float)(v.x - L.originSea.x), (float)(v.y - L.originSea.y), v.z, v.w);
+                }
+                L.sim->setVortices(vv, nv, m_vortReach);
+            }
             L.sim->setWeatherMap(m_wxN > 0 ? m_wxCells.data() : nullptr, m_wxN,
                                  glm::vec2((float)(m_wxOrigin.x - L.originSea.x), (float)(m_wxOrigin.y - L.originSea.y)), (float)m_wxCell);
         }

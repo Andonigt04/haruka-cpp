@@ -361,6 +361,8 @@ void testLiquidLevelsCoastWet();
 void testLiquidDrawnCoverage();
 void testLiquidRainConserved();
 void testLiquidRainWeatherMap();
+void testLiquidTornado();
+void testLiquidDeepRoot();
 void testApicFluidTideTilt();
 void testApicFluidDeterministic();
 void testLiquidLevels3();

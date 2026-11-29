@@ -165,6 +165,15 @@ void SkyLight::update(const Input& in) {
     u.sunAtMoon   = glm::vec4(glm::vec3(sunAtMoon * kw), 0.0f);
     u.skyZenith   = glm::vec4(glm::vec3(m_skyZen * kw), 0.0f);
     u.skyHorizon  = glm::vec4(glm::vec3(m_skyHor * kw), 0.0f);
+    // EL DESTELLO (27-11): blanco azulado (el canal a ~30 000 K, tras el aire), difuso: de arriba entero, del suelo lo que devuelve, el
+    // cielo encendido desde dentro de las nubes. Después de la exposición: no la mueve.
+    if (in.flashWm2 > 0.0) {
+        const glm::dvec3 fl = in.flashWm2 * glm::dvec3(0.85, 0.90, 1.0) * kw;
+        u.ambientUp   += glm::vec4(glm::vec3(fl), 0.0f);
+        u.ambientDown += glm::vec4(glm::vec3(0.3 * fl), 0.0f);
+        u.skyZenith   += glm::vec4(glm::vec3(fl), 0.0f);
+        u.skyHorizon  += glm::vec4(glm::vec3(0.6 * fl), 0.0f);
+    }
     m_ubo = u;
 }
 

@@ -4,6 +4,7 @@
 #include "Haruka/RHI/RHIContext.h"
 #include "Haruka/Renderer/Shader.h"
 #include <cstdlib>
+#include <algorithm>
 #include <cmath>
 
 namespace Haruka::Renderer {
@@ -43,13 +44,21 @@ void ParticleSystem::emit(const glm::dvec3& pos, int n, const glm::vec3& color,
     }
 }
 
+void ParticleSystem::spawn(const glm::dvec3& pos, const glm::dvec3& vel, const glm::vec3& color, float life, float size) {
+    P p;
+    p.pos = pos; p.vel = vel; p.color = color; p.maxLife = p.life = std::max(life, 1e-3f); p.size = size;
+    m_parts.push_back(p);
+}
+
 void ParticleSystem::update(double dt, const glm::dvec3& up) {
     glm::dvec3 g = -((glm::length(up) > 1e-6) ? glm::normalize(up) : glm::dvec3(0, 1, 0)) * 13.0;
-    for (auto it = m_parts.begin(); it != m_parts.end(); ) {
-        it->vel += g * dt;
-        it->pos += it->vel * dt;
-        it->life -= (float)dt;
-        if (it->life <= 0.0f) it = m_parts.erase(it); else ++it;
+    // (27-11) Quitar las muertas CAMBIANDO por la última, no `erase` una a una (O(n²): un rayo emite miles de una vez).
+    for (size_t i = 0; i < m_parts.size(); ) {
+        P& p = m_parts[i];
+        p.vel += g * dt;
+        p.pos += p.vel * dt;
+        p.life -= (float)dt;
+        if (p.life <= 0.0f) { p = m_parts.back(); m_parts.pop_back(); } else ++i;
     }
 }
 
@@ -77,7 +86,10 @@ void ParticleSystem::render(const glm::dvec3& camPos) {
             { 3, 7 * sizeof(float), RHI::Format::R32F   },
         };
         pd.topology     = RHI::PrimitiveTopology::Points;
-        pd.depth.test   = true;  pd.depth.write = false;      // no ocluyen entre sí
+        // ESCRIBEN PROFUNDIDAD (27-11): las nubes y la neblina se componen DESPUÉS con la profundidad de la escena; sin ella, una partícula
+        // con solo cielo detrás (el canal de un rayo) quedaba bajo toda la nube del rayo de vista — solo se veía donde había terreno detrás.
+        // Con ella, la nube que la tapa es la que está delante de verdad.
+        pd.depth.test   = true;  pd.depth.write = true;
         pd.blend.enable = true;  pd.blend.mode  = RHI::BlendMode::Additive;
         m_pso  = dev->createPipeline(pd);
         m_vboH = dev->createBuffer(RHI::BufferUsage::Vertex, 0, nullptr, RHI::BufferMemory::Stream);

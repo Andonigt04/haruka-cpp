@@ -98,12 +98,13 @@ void ScenePass::shutdown() {
     if (RHI::Device* dev = RHI::device()) {
         if (RHI::valid(m_scenePSO))       dev->destroy(m_scenePSO);
         if (RHI::valid(m_skyBodyPSO))     dev->destroy(m_skyBodyPSO);
+        if (RHI::valid(m_glassPSO))       dev->destroy(m_glassPSO);
         if (RHI::valid(m_perObjectUBO))   dev->destroy(m_perObjectUBO);
         for (RHI::BufferHandle b : m_objectUBOs) if (RHI::valid(b)) dev->destroy(b);
         if (RHI::valid(m_constInstPSO))   dev->destroy(m_constInstPSO);
         if (RHI::valid(m_constParamsUBO)) dev->destroy(m_constParamsUBO);
     }
-    m_scenePSO = m_constInstPSO = m_skyBodyPSO = {}; m_perObjectUBO = m_constParamsUBO = {};
+    m_scenePSO = m_constInstPSO = m_skyBodyPSO = m_glassPSO = {}; m_perObjectUBO = m_constParamsUBO = {};
     m_objectUBOs.clear();
     m_instancing.reset();
 }
@@ -165,6 +166,13 @@ void ScenePass::begin(RHI::Context* ctx, const Frame& f, bool useFinalLook) {
         pd.depth.write  = false;
         pd.blend.enable = true; pd.blend.mode = RHI::BlendMode::Additive;
         m_skyBodyPSO = dev->createPipeline(pd);
+        // (29-11) EL CRISTAL (un parabrisas, la cúpula de una nave): se mezcla con lo de detrás por su alfa (el `w` del color del
+        // objeto), no escribe profundidad (lo de detrás sigue viéndose) y se ve por las dos caras. Va DESPUÉS de lo opaco, de lejos a cerca.
+        if (RHI::valid(m_glassPSO)) dev->destroy(m_glassPSO);
+        pd.depth.write  = false;
+        pd.blend.enable = true; pd.blend.mode = RHI::BlendMode::Alpha;
+        pd.cull         = RHI::CullMode::None;
+        m_glassPSO = dev->createPipeline(pd);
         m_scenePSOFinalLook = useFinalLook;
     }
 
@@ -205,6 +213,8 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
 
     { HARUKA_PROFILE("scene.objects.draw"); HARUKA_GPU_SCOPE("scene.objects.draw");
     size_t objSlot = 0;   // UBO por objeto: ver `objectUBO`
+    struct GlassItem { const Core::Scene::SceneObject* obj; PerObjectUBOData data; double dist; };
+    std::vector<GlassItem> glassQueue;   // (29-11) lo transparente, para después de lo opaco
     for (const auto& command : queue) {
         const auto* obj = command.object;
         if (!obj) continue;
@@ -224,6 +234,11 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
             if (command.kind == Core::Scene::RenderKind::Model && !obj->modelPath.empty())
                 if (const Model* m = Haruka::Core::AppInternal::getOrLoadModelCached(obj->modelPath); m && m->hasBounds())
                     extent = std::max(glm::length(m->boundsMin()), glm::length(m->boundsMax()));
+            // (28-11) Y una MALLA PROPIA, su caja de verdad (el vértice más lejano a su origen): con 0,87 m, las de un barco —su origen en la
+            // quilla— eran una esfera metida en el casco que la oclusión daba por tapada por el propio forro (torres, casetas, chimenea
+            // invisibles).
+            if (command.kind == Core::Scene::RenderKind::MeshComponent && obj->meshRenderer)
+                extent = std::max(extent, (double)obj->meshRenderer->boundsRadius());
             const double r = maxScale * extent;
             const glm::dvec3 pos(obj->position);
             if (f.view.sphereOutsideFrustum(pos, r)) continue;
@@ -331,6 +346,14 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
             objData.materialPBR = glm::vec4(mat.metallic, mat.roughness, mat.ao, (float)texMask);
         }
 
+        // (29-11) CRISTAL: una malla con `glass` (su alfa, < 1) no se dibuja aquí: va a la cola de lo transparente.
+        if (command.kind == Core::Scene::RenderKind::MeshComponent && obj->properties.is_object() && obj->properties.contains("glass")) {
+            const float a = std::clamp(obj->properties.value("glass", 0.35f), 0.02f, 1.0f);
+            objData.baseColorAndPlanetRadius.w = a;
+            glassQueue.push_back({ obj, objData, glm::length(glm::dvec3(obj->position) - f.view.camPos) });
+            continue;
+        }
+
         const RHI::BufferHandle objUBO = objectUBO(objSlot++);
         dev->updateBuffer(objUBO, 0, sizeof(PerObjectUBOData), &objData);
         ctx->bindUniformBuffer(1, objUBO);
@@ -383,6 +406,19 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
             }
             case Core::Scene::RenderKind::None:
                 break;
+        }
+    }
+    // (29-11) LO TRANSPARENTE, de lejos a cerca (sin escribir profundidad: cada cristal deja ver lo que tiene detrás).
+    if (!glassQueue.empty() && RHI::valid(m_glassPSO)) {
+        std::sort(glassQueue.begin(), glassQueue.end(), [](const GlassItem& a, const GlassItem& b) { return a.dist > b.dist; });
+        ctx->bindPipeline(m_glassPSO);
+        for (const auto& g : glassQueue) {
+            if (!g.obj->meshRenderer || !g.obj->meshRenderer->isResident()) continue;
+            const RHI::BufferHandle objUBO = objectUBO(objSlot++);
+            dev->updateBuffer(objUBO, 0, sizeof(PerObjectUBOData), &g.data);
+            ctx->bindUniformBuffer(1, objUBO);
+            g.obj->meshRenderer->renderRHI(*ctx);
+            ++st.renderedDrawCalls; ++st.totalDrawCalls;
         }
     }
     } // scene.objects.draw

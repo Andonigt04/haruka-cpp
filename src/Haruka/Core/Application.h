@@ -42,6 +42,7 @@
 #ifdef HARUKA_NETWORK
     #include "include/dgs/client.h"
     #include "Haruka/Network/EntitySync.h"
+    #include "Haruka/Network/DebugClient.h"
 #endif
 
 #include "Haruka/Tools/MathTypes.h"
@@ -54,6 +55,7 @@
 #include "Haruka/Renderer/DepthPyramid.h"   // la oclusión (Hi-Z) del recorte único
 #include "Haruka/Renderer/PostPass.h"    // el post-proceso (modulo)
 #include "Haruka/Renderer/CollisionWire.h"   // alambre de la malla de colision (modulo)
+#include "Haruka/Renderer/DebugLines.h"      // líneas de depuración genéricas (--debug-client)
 #include "Haruka/Renderer/SkyPass.h"         // cielo + clima del frame (modulo)
 #include "Haruka/Renderer/ScenePass.h"       // objetos de la escena + construccion (modulo)
 #include "Haruka/Renderer/SkyLight.h"       // la luz del frame por fisica (binding 31)
@@ -77,6 +79,7 @@
 #include "Haruka/Renderer/IBL.h"
 #include "Haruka/Renderer/PointShadow.h"
 #include "Haruka/Renderer/PrecipitationRenderer.h"  // lluvia/nieve EN EL MUNDO (con depth)
+#include "Haruka/World/Lightning.h"                 // los rayos: canal, descargas, trueno
 #include "Haruka/World/GroundLayer.h"                // la capa granular en sí (GL-free)
 #include "Haruka/Renderer/RenderTarget.h"
 #include "Haruka/Renderer/SimpleMesh.h"
@@ -225,6 +228,8 @@ public:
     /** @brief Espesor de NIEVE acumulada [0,1] aquí y ahora. El juego lo usa para decidir si una
      *  pisada deja marca, cuánto te hundes y cuánto frena. */
     float getSnowAccum() const { return m_sky.weather().snowAccum; }
+    /** @brief (27-11) Los rayos junto al jugador: `lightning().recent()` = los que han caído este frame (daño, fuego). */
+    const World::Lightning& lightning() const { return m_lightning; }
     /** @brief Agua acumulada en el suelo [0,1] (mojado; baja el agarre). */
     float getGroundWetness() const { return m_sky.weather().groundWetness; }
 #ifdef HARUKA_MOD_PHYSICS
@@ -533,6 +538,9 @@ public:
     /// Pide al cluster tirar un objeto al mundo (ver `Haruka::Network::sendDropItem`).
     /// @return el `requestId` con el que reconocer el veredicto, o 0 si no se pudo pedir.
     uint32_t sendDropItem(uint32_t actor, const Tools::WorldPos& pos, const std::string& kind);
+    /// Una acción sobre objetos que YA existen (JOIN/SPLIT/CONTROL/RELEASE, DGS group.h): `target` y,
+    /// si la acción la lleva, la otra entidad. El actor es esta sesión. Devuelve el requestId.
+    uint32_t sendEntityAction(uint16_t action, uint32_t target, uint32_t other);
     /// Los veredictos de acciones que han llegado desde la ultima vez. Un juego que coloca al
     /// instante necesita esto para poder DESHACERLO cuando el servidor dice que no.
     std::vector<DGS::ActionAck> pollActionResults();
@@ -574,6 +582,8 @@ public:
     void sendPlayerChat(uint32_t uuid, const std::string& username, const std::string& text,
                         uint8_t channel = DGS::CHAT_GLOBAL);
     std::vector<DGS::ChatMessage> pollPlayerChats();
+    /// Lo que el personaje solo OYE (DGS perception.h): puntos anónimos, el último conjunto entero.
+    std::vector<DGS::SoundPoint> networkSoundPoints() { return m_dgs.soundPoints(); }
     bool connectDGS(const std::string& headHost, int headPort,
                     const std::string& email,    const std::string& password,
                     const std::string& apiHost = "", int apiPort = 0);
@@ -590,6 +600,11 @@ public:
 
     /** @brief Starts runtime using a scene path bootstrap. */
     void run(const std::string& startScenePath, bool headless = false);
+    /// EL CLIENTE DE DEPURACIÓN (`--debug-client [host[:port]]`, Network/DebugClient.h): si está en
+    /// `argv`, arranca el motor SIN juego y sin escena, mostrando el clúster DGS como cajas y puntos,
+    /// y devuelve true cuando se cierra. Si no se pidió, devuelve false y no hace nada. El `main` de
+    /// un juego lo llama primero: `if (app.runDebugClientIfRequested(argc, argv)) return 0;`.
+    bool runDebugClientIfRequested(int argc, char** argv);
     /** @brief Initializes systems from a scene instance. */
     void init(Scene::SceneManager& scene);
     /** @brief Recreates all size-dependent FBOs when the viewport is resized. */
@@ -623,6 +638,7 @@ public:
     void passPlanet(RenderFrame& f);
     void passGameWorld(RenderFrame& f);
     void passPrecipitation(RenderFrame& f);
+    void passLightning(RenderFrame& f);
     void passFluid(RenderFrame& f);
     void passClouds(RenderFrame& f);
     void frameEnd(RenderFrame& f);
@@ -637,6 +653,10 @@ private:
     /// Las entidades remotas en la escena (crear/mover/caducar): Network/EntitySync.h.
     Haruka::Network::EntitySync m_entitySync;
     std::vector<Scene::SceneObject> m_ghostObjects;
+    std::unique_ptr<Haruka::Network::DebugClient> m_debugClient;   ///< --debug-client (null = juego normal)
+    /// Regenera el planeta hogar con la descripción del world_node (ApplicationNetwork.cpp).
+    void applyWorldInfo();
+    uint64_t m_worldInfoApplied = 0;   ///< `WorldInfo::version` ya aplicada (0 = ninguna)
 
     enum class LoginState { Idle, Show, Connecting, Failed, Done };
     LoginState  m_loginState   = LoginState::Idle;
@@ -673,6 +693,7 @@ private:
     }();
     /** @brief Lluvia/nieve como GEOMETRÍA en el pase de escena (con depth), no como filtro de pantalla. */
     Renderer::PrecipitationRenderer m_precip;
+    World::Lightning m_lightning;   ///< (27-11) los rayos junto al jugador: canal, descargas, trueno (`World/Lightning.h`)
 
     /** @brief MÁSCARA DE EXPOSICIÓN AL CIELO: un shadow map con la "luz" en el CÉNIT → dice qué
      *  tienes ENCIMA. El depth de la escena descarta lo que tiene algo DELANTE; esto descarta lo que
@@ -822,6 +843,10 @@ private:
 
     /// ALAMBRE DE LA MALLA DE COLISION (diagnostico): Renderer/CollisionWire.h.
     Haruka::Renderer::CollisionWire m_wire;
+    /// Líneas de depuración del --debug-client (Renderer/DebugLines.h) y su frame: SOLO líneas, sin
+    /// planeta, cielo, agua ni nubes (ApplicationRender.cpp).
+    Haruka::Renderer::DebugLines m_debugLines;
+    void renderDebugClientFrame();
 public:
     /** @brief Activa el alambre de la malla de colisión (F-tecla del juego / editor). */
     void setCollisionWireframe(bool on) { m_wire.setEnabled(on, getPhysicsEngineOrNull()); }

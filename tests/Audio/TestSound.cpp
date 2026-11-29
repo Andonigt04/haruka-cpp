@@ -213,8 +213,12 @@ void test_sound_points_grouping() {
         CHECK(sp.groupsBeforeBudget() == 1, "el flojo forma grupo pero no pasa el umbral; el lejano ni grupo");
     }
     // ── Presupuesto: 72 grupos → 24 voces, las mas fuertes ─────────────────────────────────────
+    // (El tope POR SONIDO se abre aqui: lo que se mide es el presupuesto GLOBAL, con dos sonidos;
+    // el tope por sonido tiene su propio caso en `sound_points_occlusion`.)
     {
-        SoundPoints sp(cfg);
+        SoundPoints::Config wide = cfg;
+        wide.maxVoicesPerSound = wide.maxVoices;
+        SoundPoints sp(wide);
         int k = 0;
         for (int ring = 0; ring < 3; ++ring)
             for (int s = 0; s < 12; ++s) {
@@ -291,6 +295,91 @@ void test_sound_points_grouping() {
 }
 
 // ── El panel de depuracion: percentiles y tx/rx (Tools/DebugOverlay.h), sin ImGui ────────────
+// OCLUSION y presupuesto por sonido: lo que hay en medio (la funcion de oclusion, que en el juego es
+// `Core::Propagation::through`) atenua a cada GRUPO, y ningun sonido se queda con todas las voces.
+void test_sound_points_occlusion() {
+    beginTest("sound_points_occlusion");
+    const glm::dvec3 L(0.0);
+    const glm::vec3  up(0, 1, 0);
+    // Un "muro" en z = 0: lo que esta en z > 0 llega al 1 %.
+    auto wall = [](const glm::dvec3& from, const glm::dvec3& to) {
+        return (from.z > 0.0) != (to.z > 0.0) ? 0.01f : 1.0f;
+    };
+
+    // ── un arbol a cada lado del muro, a la misma distancia ──────────────────────────────────
+    {
+        SoundPoints sp;
+        sp.setOcclusion(wall);
+        sp.add(L + glm::dvec3(0, 0, 10), Sound::Leaves, 1.0f);    // detras del muro
+        sp.add(L + glm::dvec3(0, 0, -10), Sound::Leaves, 1.0f);   // a la vista
+        settle(sp, L, up, 1.0f);
+        float behind = 0.0f, front = 0.0f;
+        for (const auto& v : sp.voices()) {
+            if (!v.active) continue;
+            if (v.relPos.z > 0.0f) behind = v.gain; else front = v.gain;
+        }
+        std::printf("    arbol detras del muro %.4f · a la vista %.4f\n", behind, front);
+        CHECK(front > 0.0f && behind > 0.0f, "los dos arboles suenan (el muro no es un cero)");
+        CHECK(std::fabs(behind / front - 0.01f) < 0.002f, "el de detras del muro llega con la oclusion (1 %)");
+    }
+    // ── sin funcion de oclusion todo es campo abierto (lo de antes) ──────────────────────────
+    {
+        SoundPoints sp;
+        sp.add(L + glm::dvec3(0, 0, 10), Sound::Leaves, 1.0f);
+        sp.add(L + glm::dvec3(0, 0, -10), Sound::Leaves, 1.0f);
+        settle(sp, L, up, 1.0f);
+        float g[2] = {0, 0}; int k = 0;
+        for (const auto& v : sp.voices()) if (v.active && k < 2) g[k++] = v.gain;
+        CHECK(k == 2 && std::fabs(g[0] - g[1]) < 1e-4f, "sin oclusion, iguales a igual distancia");
+    }
+    // ── un disparo (rama) detras del muro tambien se ocluye ──────────────────────────────────
+    {
+        SoundPoints sp;
+        sp.setOcclusion(wall);
+        sp.emit(L + glm::dvec3(0, 0, 10), Sound::Crack, 1.0f);
+        sp.emit(L + glm::dvec3(10, 0, -10), Sound::Crack, 1.0f);
+        sp.update(L, up, 1.0f / 60.0f);
+        float behind = 0.0f, front = 0.0f;
+        for (const auto& v : sp.oneShots()) { if (v.relPos.z > 0.0f) behind = v.gain; else front = v.gain; }
+        CHECK(front > 0.0f && behind < front * 0.02f, "un crujido detras del muro suena al 1 % (disparos tambien)");
+    }
+    // ── tope por SONIDO: el mar no se come las voces ─────────────────────────────────────────
+    {
+        SoundPoints sp;
+        for (int ring = 0; ring < 3; ++ring)
+            for (int az = 0; az < 12; ++az) {
+                const double a = (az + 0.5) / 12.0 * 6.283185307, r = (ring == 0 ? 10.0 : ring == 1 ? 30.0 : 90.0);
+                sp.add(L + glm::dvec3(std::cos(a) * r, 0, std::sin(a) * r), Sound::Surf, 1.0f);
+                sp.add(L + glm::dvec3(std::cos(a) * r, 0, std::sin(a) * r), Sound::Lapping, 1.0f);
+            }
+        sp.add(L + glm::dvec3(5, 0, 5), Sound::Leaves, 0.3f);      // un arbol, mas flojo que el mar
+        settle(sp, L, up, 1.0f);
+        const int surf = activeVoices(sp, Sound::Surf), lap = activeVoices(sp, Sound::Lapping);
+        const int leaves = activeVoices(sp, Sound::Leaves);
+        std::printf("    mar abierto (72 puntos de agua): %d voces de espuma, %d de chapoteo, %d de hojas (grupos %d)\n",
+                    surf, lap, leaves, sp.groupsBeforeBudget());
+        CHECK(surf <= sp.config().maxVoicesPerSound && lap <= sp.config().maxVoicesPerSound,
+              "ningun sonido pasa de maxVoicesPerSound");
+        CHECK(leaves == 1, "y el arbol conserva su voz aunque el mar sea mas fuerte");
+    }
+    // ── presupuesto de consultas: la oclusion no es gratis ──────────────────────────────────
+    {
+        SoundPoints sp;
+        int calls = 0;
+        sp.setOcclusion([&](const glm::dvec3&, const glm::dvec3&) { ++calls; return 1.0f; });
+        for (int az = 0; az < 12; ++az)
+            for (int sn = 0; sn < 4; ++sn) {
+                const double a = (az + 0.5) / 12.0 * 6.283185307;
+                sp.add(L + glm::dvec3(std::cos(a) * 20, 0, std::sin(a) * 20), (Sound)(1 + sn), 1.0f);
+            }
+        int worst = 0;
+        for (int i = 0; i < 120; ++i) { sp.update(L, up, 1.0f / 60.0f); worst = std::max(worst, sp.occlusionQueries()); }
+        std::printf("    48 grupos, 2 s: %d consultas (peor update %d)\n", calls, worst);
+        CHECK(worst <= sp.config().occlusionMaxPerUpdate, "nunca mas de occlusionMaxPerUpdate consultas por update");
+        CHECK(calls < 48 * 120 / 4, "y la cache evita consultar cada grupo en cada frame");
+    }
+}
+
 void test_debug_overlay_stats() {
     beginTest("debug_overlay_stats");
     auto& ov = Haruka::Tools::DebugOverlay::get();
@@ -323,4 +412,5 @@ void test_debug_overlay_stats() {
 HARUKA_REGISTER_TESTS(
     { "sound_synth", test_sound_synth },
     { "sound_points_grouping", test_sound_points_grouping },
+    { "sound_points_occlusion", test_sound_points_occlusion },
     { "debug_overlay_stats", test_debug_overlay_stats });

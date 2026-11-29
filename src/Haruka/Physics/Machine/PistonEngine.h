@@ -64,6 +64,9 @@ struct Fuel {
     double stoichAFR  = 14.7;
     static Fuel gasoline() { return { 43.4e6, 14.7 }; }
     static Fuel diesel()   { return { 42.8e6, 14.5 }; }
+    /// (28-11) EL ACEITE DE MANÁ de la magitecnia: un aceite pesado destilado con maná — arde como un gasóleo (la misma química de
+    /// la llama), con algo más de energía por kilo (el maná ligado). Lo quema cualquier motor de compresión o de chispa.
+    static Fuel manaOil()  { return { 45.5e6, 14.3 }; }
 };
 
 /** @brief Lo que el modelo necesita, YA DEDUCIDO de las piezas (o escrito a mano en un test). */
@@ -125,6 +128,10 @@ struct EngineSpec {
 
     // ── diésel: la carga la manda la CREMALLERA, no una mariposa ──
     double   lambdaMin = 2.0;             ///< exceso de aire a cremallera llena (límite de humos)
+    /// (29-11) ENTREGA MÁXIMA de la bomba por cilindro y ciclo (kg; 0 = sin tope): lo que el fabricante calibra para no pasar de la
+    /// presión de pico ni del par del tren. Con solo el límite de humos, a plena presión de turbo la entrega crecía con el aire (un
+    /// 12,9 L daba 650 kW, 30 bar de presión media). Dato de la pieza `fuel_pump` (dims maxFuelMg, mg por embolada).
+    double   maxFuelPerCycle = 0.0;
     /// Presión de barrido/sobrealimentación que da el SOPLANTE (pieza `scavenge_blower`, `boost`, Pa).
     /// 0 = la del mando (`EngineControl::boostP`). Soplante roto: atmosférica.
     double   boostP = 0.0;

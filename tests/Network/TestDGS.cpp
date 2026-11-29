@@ -23,6 +23,8 @@
 #include "Haruka/World/Terrain/TerrainDetail.h"
 #include "Haruka/World/Terrain/TerrainLOD.h"
 #include "Haruka/Network/HeightField.h"
+#include "include/dgs/perception.h"
+#include <glm/gtc/quaternion.hpp>
 #include <cstdio>
 #include <string>
 #include <memory>
@@ -1221,9 +1223,116 @@ void test_weather_replicated() {
     CHECK(otherWorld > 0, "and a different seed is a different world");
 }
 
+// ---------------------------------- TEST: percepción del módulo real (DGS perception.h)
+// El servidor solo manda a cada jugador lo que su personaje PERCIBE. Esto prueba la regla de verdad
+// —rayos contra piezas colocadas y terreno— cargando el .so como lo hace el host. Cada caso con su
+// contraprueba, porque un módulo que dijera siempre NADA pasaría los de "no se ve":
+//   (1) sin pared, a 30 m → VISTO                       (contraprueba de todo lo demás)
+//   (2) con un muro en medio → NO visto, pero OÍDO      (y más bajo que sin muro)
+//   (3) el mismo muro, objetivo a 300 m → NADA          (el oído cae con la distancia)
+//   (4) un OBJETO tras el muro → NADA                   (un objeto quieto no suena)
+//   (5) asomando por el borde: margen 0 → no visto; margen 2 m → VISTO (revelar antes)
+//   (6) al otro lado del PLANETA → no visto             (el terreno tapa)
+void test_dgs_perception() {
+    beginTest("dgs_perception");
+    void* h = openRulesModule();
+    CHECK(h != nullptr, "carga libharuka_rules.so");
+    if (!h) return;
+    auto entry = (const DGS::GameModule* (*)())dlsym(h, "dgs_game_module_v1");
+    auto pentry = (const DGS::PerceptionModule* (*)())dlsym(h, "dgs_game_perception_v1");
+    CHECK(pentry != nullptr, "el módulo exporta dgs_game_perception_v1 (símbolo OPCIONAL del DGS)");
+    if (!entry || !pentry) { dlclose(h); return; }
+    const DGS::GameModule* m = entry();
+    const DGS::PerceptionModule* pm = pentry();
+    CHECK(pm && pm->abiVersion == DGS::PERCEPTION_ABI && pm->perceive, "tabla de percepción válida");
+    if (!m || !pm || !pm->perceive || !m->setPieceCatalog || !m->validateAction) { dlclose(h); return; }
+
+    const double R = 5000.0;
+    const glm::dvec3 up   = glm::normalize(glm::dvec3(0.3, 0.9, 0.2));
+    const glm::dvec3 tan  = glm::normalize(glm::cross(up, glm::dvec3(0, 0, 1)));   // hacia el objetivo
+    const glm::dvec3 bit  = glm::normalize(glm::cross(tan, up));                     // de lado
+    DGS::WorldQuery w{};
+    w.chunkSizeX = w.chunkSizeY = w.chunkSizeZ = 1.0f;
+    w.planetRadius = R; w.seed = 1234u; w.reliefStrength = 1.0f; w.profile = 0;
+
+    auto ent = [](glm::dvec3 g, uint32_t uuid, const DGS::EntityTransfer* full) {
+        DGS::PerceiveEntity e; e.uuid = uuid; e.g[0] = g.x; e.g[1] = g.y; e.g[2] = g.z; e.full = full; return e;
+    };
+    DGS::EntityTransfer player{}; player.type = DGS::ENT_PLAYER;
+    DGS::EntityTransfer item{};   item.type   = DGS::ENT_ITEM;
+    const glm::dvec3 A = up * R;
+    auto ask = [&](DGS::ZoneHandle z, glm::dvec3 tg, const DGS::EntityTransfer* full, float margin) {
+        DGS::PerceiveResult r;
+        const DGS::PerceiveEntity o = ent(A, 1, &player), t = ent(tg, 2, full);
+        if (!pm->perceive(z, &o, &t, margin, &w, &r)) r.level = 0xEE;
+        return r;
+    };
+
+    // (1) Sin pared.
+    DGS::ZoneHandle open = m->createZone(&w);
+    const glm::dvec3 B = up * R + tan * 30.0;
+    const DGS::PerceiveResult r1 = ask(open, B, &player, 0.0f);
+    CHECK(r1.level == DGS::PERCEIVE_SEEN, "(1) sin pared, a 30 m → VISTO");
+
+    // (6) Al otro lado del planeta.
+    const DGS::PerceiveResult r6 = ask(open, -up * R, &player, 2.0f);
+    CHECK(r6.level != DGS::PERCEIVE_SEEN, "(6) al otro lado del planeta → NO visto (el terreno tapa)");
+
+    // Un muro a medio camino: fino hacia el objetivo (0,25), 3 m de alto y 3 m de ancho a cada lado,
+    // orientado con la superficie y metido 2 m en el suelo (anclado).
+    DGS::ZoneHandle walled = m->createZone(&w);
+    DGS::PieceDesc pd{};
+    pd.typeId = 7; pd.supports = 1 | 2; pd.needsFlat = 0;
+    pd.half[0] = 0.25f; pd.half[1] = 3.0f; pd.half[2] = 3.0f;
+    m->setPieceCatalog(walled, &pd, 1);
+    const glm::dquat q = glm::quat_cast(glm::dmat3(tan, up, bit));
+    struct PlaceBlob { DGS::ActionHeader h; DGS::PlaceAction p; } b{};
+    const glm::dvec3 wallAt = up * (R + 1.0) + tan * 15.0;
+    b.h.verb = DGS::ACT_PLACE; b.h.amount = 1.0f;
+    b.h.at[0] = (float)wallAt.x; b.h.at[1] = (float)wallAt.y; b.h.at[2] = (float)wallAt.z;
+    b.p.typeId = 7;
+    b.p.pos[0] = wallAt.x; b.p.pos[1] = wallAt.y; b.p.pos[2] = wallAt.z;
+    b.p.quat[0] = q.x; b.p.quat[1] = q.y; b.p.quat[2] = q.z; b.p.quat[3] = q.w;
+    const bool placed = m->validateAction(walled, 1u, (const uint8_t*)&b, sizeof(b), &w) == 1;
+    CHECK(placed, "el muro se coloca (anclado al terreno)");
+
+    // (2) Detrás del muro.
+    const DGS::PerceiveResult r2 = ask(walled, B, &player, 2.0f);
+    CHECK(r2.level == DGS::PERCEIVE_HEARD, "(2) con un muro en medio → NO visto, pero OÍDO");
+    std::printf("    loudness tras el muro a 30 m: %.4f\n", r2.loudness);
+    // En abierto a 30 m sonaría 1/(1+30/10)^2 = 1/16 (pero en abierto se VE, así que el módulo no da
+    // volumen): el muro tiene que dejarlo por debajo.
+    CHECK(r2.loudness > 0.0f && r2.loudness < 1.0f / 16.0f, "(2) ...y más BAJO que en abierto (el muro atenúa)");
+
+    // (3) Lejos tras el muro.
+    const DGS::PerceiveResult r3 = ask(walled, up * R + tan * 300.0, &player, 2.0f);
+    CHECK(r3.level == DGS::PERCEIVE_NONE, "(3) tras el muro a 300 m → NADA (el oído cae con la distancia)");
+
+    // (4) Un objeto tras el muro.
+    const DGS::PerceiveResult r4 = ask(walled, B, &item, 2.0f);
+    CHECK(r4.level == DGS::PERCEIVE_NONE, "(4) un OBJETO tras el muro → NADA (no suena)");
+
+    // (5) Asomando: a 5 m de lado el rayo central cruza el muro a 2,5 m de su eje (dentro: ±3);
+    //     el rayo de margen, 2 m más allá en el objetivo, lo cruza a ~3,5 m (fuera).
+    const glm::dvec3 peek = up * R + tan * 30.0 + bit * 5.0;
+    const DGS::PerceiveResult r5a = ask(walled, peek, &player, 0.0f);
+    const DGS::PerceiveResult r5b = ask(walled, peek, &player, 2.0f);
+    CHECK(r5a.level != DGS::PERCEIVE_SEEN, "(5) asomando por el borde, margen 0 → NO visto");
+    CHECK(r5b.level == DGS::PERCEIVE_SEEN, "(5) el mismo, margen 2 m → VISTO (se revela un poco antes)");
+
+    // Y lejos del muro por el lado, se ve sin margen: el muro tiene borde (no es "todo tapado").
+    const DGS::PerceiveResult rSide = ask(walled, up * R + tan * 30.0 + bit * 12.0, &player, 0.0f);
+    CHECK(rSide.level == DGS::PERCEIVE_SEEN, "a 12 m de lado el muro ya no tapa (contraprueba de (2)-(5))");
+
+    m->destroyZone(open);
+    m->destroyZone(walled);
+    dlclose(h);
+}
+
 // Registro: el grupo sale de la carpeta de este archivo (ver Common/TestCommon.h).
 HARUKA_REGISTER_TESTS(
     { "dgs_rules_module", test_dgs_rules_module },
+    { "dgs_perception", test_dgs_perception },
     { "dgs_wire_format", test_dgs_wire_format },
     { "dgs_robust", test_dgs_robust },
     { "dgs_server_simulates", test_dgs_server_simulates },

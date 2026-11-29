@@ -9,7 +9,9 @@
 // PlaceAction / ActionHeader: el payload que el modulo de reglas lee detras de la cabecera.
 #include "include/dgs/game_module.h"
 
+#include <algorithm>
 #include <cmath>
+#include <memory>
 
 namespace Haruka { namespace Core {
 
@@ -72,6 +74,13 @@ uint32_t Application::sendDropItem(uint32_t actor, const Haruka::Tools::WorldPos
 }
 
 
+uint32_t Application::sendEntityAction(uint16_t action, uint32_t target, uint32_t other) {
+    if (!m_dgs.isConnected()) return 0;
+    const float local[3] = { 0.0f, 0.0f, 0.0f };   // sobre algo que existe: la zona lo busca por uuid
+    return m_dgs.sendAction(m_dgs.sessionId(), action, target, 0, 0, 0, local, 0,
+                            other ? (const uint8_t*)&other : nullptr, other ? (uint16_t)sizeof(other) : (uint16_t)0);
+}
+
 std::vector<DGS::ActionAck> Application::pollActionResults() {
     return m_dgs.pollActionResults();
 }
@@ -127,6 +136,69 @@ bool Application::connectDGS(const std::string& headHost, int headPort,
     return m_dgs.connect(headHost, headPort, email, password,
                          apiHost.empty() ? headHost : apiHost,
                          apiPort <= 0   ? headPort + 1 : apiPort);
+}
+
+// EL MUNDO LO DESCRIBE EL SERVIDOR (PKT_WORLD_INFO del world_node). El planeta de la escena trae su
+// propia seed (o ninguna → hash del nombre), y las zonas/el validador evalúan terreno y clima con la
+// del world_node: dos fuentes para el mismo mundo = el cliente pisa un suelo que el servidor no ve y
+// mira una tormenta que el servidor no tiene. Así que con sesión manda el servidor: se escribe su
+// descripción en el objeto planeta de la escena y se regenera por el MISMO camino que el editor
+// (`updatePlanetFromScene`), para que el planeta salga idéntico a uno que ya trajera esos valores.
+// Se aplica una vez por `version` (hash de la descripción): reconectar con el mismo mundo no regenera.
+void Application::applyWorldInfo() {
+    const DGS::WorldInfo wi = m_dgs.worldInfo();
+    if (wi.version == 0 || wi.version == m_worldInfoApplied) return;
+    if (!_planetarySystem || !_currentScene) return;   // sin escena aún: se reintenta el próximo frame
+    m_worldInfoApplied = wi.version;   // antes de aplicar: un fallo no se repite cada frame
+
+    // El clima toma la seed de `m_planets` (idempotente por seed, ver WeatherSystem::configure),
+    // así que basta con regenerar el planeta; el ritmo va aparte.
+    _planetarySystem->weatherMut().setTimeScale(wi.weatherTimeScale);
+
+    std::shared_ptr<Scene::SceneObject> home;
+    for (auto& o : _currentScene->getObjectsMutable())
+        if (o && o->flags.originShiftingTarget && o->surfaceConfig.is_object() && !o->surfaceConfig.empty()) {
+            home = o; break;
+        }
+    if (!home) {
+        HARUKA_LOGW("Network", "world_node describe un planeta (seed %u, r=%.0f m) pero la escena no tiene "
+                    "planeta hogar: no hay nada que regenerar", wi.seed, wi.radius);
+        return;
+    }
+
+    bool changed = false;
+    const uint32_t sceneSeed = home->surfaceConfig.value("seed", 0u);
+    if (wi.seed == 0) {
+        // seed 0 en el servidor = deriveWorldParams(0); en el motor = hash(nombre). Nunca coinciden.
+        HARUKA_LOGW("Network", "world_node manda seed 0: el motor usaría hash('%s') — se deja la de la escena "
+                    "y cliente/servidor NO verán el mismo terreno. Fija la seed en el world_node.",
+                    home->name.c_str());
+    } else if (sceneSeed != wi.seed) {
+        HARUKA_LOGW("Network", "'%s': seed de la escena %u -> la del servidor %u (regenerando)",
+                    home->name.c_str(), sceneSeed, wi.seed);
+        home->surfaceConfig["seed"] = wi.seed;
+        changed = true;
+    }
+    if (wi.radius > 0.0) {
+        const double cur = std::max({ home->scale.x, home->scale.y, home->scale.z });
+        if (std::abs(cur - wi.radius) > 0.5) {
+            HARUKA_LOGW("Network", "'%s': radio de la escena %.0f m -> el del servidor %.0f m (regenerando)",
+                        home->name.c_str(), cur, wi.radius);
+            home->scale = Tools::DScale(wi.radius);
+            changed = true;
+        }
+    }
+    // ⚠️ RELIEF Y PROFILE NO DECIDEN NADA EN ESTA RAMA, ni aquí ni en el servidor. Solo los lee el
+    // muestreador analítico (`sampleTerrainV2`, World/Terrain/TerrainSample.h), que es un STUB que
+    // devuelve 0; el terreno real sale del BAKE del planeta (geología del seed + mapa/rango de elevación
+    // de la escena). Lo que hace que cliente y servidor pisen el mismo suelo es: seed + radio (arriba) +
+    // el CAMPO DE ALTURA horneado entregado al módulo de reglas (`haruka_rules_set_height_field`,
+    // Network/HeightField.h). Atar relief/profile a la geología cambiaría el bake y rompería esa paridad.
+    if (wi.relief != 1.0f || wi.profile != 0)
+        HARUKA_LOGI("Network", "world_node manda relief=%.2f profile=%d: el terreno de este motor no los usa "
+                    "(lo deciden seed, radio y el campo de altura horneado)", wi.relief, wi.profile);
+
+    if (changed) _planetarySystem->updatePlanetFromScene(*_currentScene, home->name);
 }
 
 bool Application::isNetworkConnected() const { return m_dgs.isConnected(); }

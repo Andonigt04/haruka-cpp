@@ -52,9 +52,15 @@ DriveOutput MarineDrive::step(double dt, const DriveCommand& cmd, const RigidBod
     // ── HÉLICE ──
     const glm::dvec3 pp = hull.position + R * m_shaft.propLocal;
     const double Va = glm::dot(vAt(pp) - world.waterVelocityAt(pp), axis);
-    const int gear = cmd.gear > 0 ? 1 : (cmd.gear < 0 ? -1 : 0);
+    // (28-11) LO CORTADO EN SU RED: el inversor sin mando se queda donde estaba; sin cadena hasta la hélice (o sin motor que le llegue),
+    // la hélice no recibe par; cada motor, su combustible, su gas y su eje.
+    auto cut = [](const std::vector<char>& v, size_t k) { return k < v.size() && v[k]; };
+    if (!m_cuts.gear) m_gearHeld = cmd.gear > 0 ? 1 : (cmd.gear < 0 ? -1 : 0);
+    int nLinked = 0; size_t first = 0;
+    for (size_t k = 0; k < m_engines.size(); ++k) if (!cut(m_cuts.engineLoose, k)) { if (!nLinked) first = k; ++nLinked; }
+    const int gear = (m_cuts.shaft || noEngine || nLinked == 0) ? 0 : m_gearHeld;
     const double i = std::max(m_shaft.gearRatio, 1e-3);
-    out.propRps = gear * engine().omega() / (2.0 * kPi) / i;
+    out.propRps = gear * m_engines[first].omega() / (2.0 * kPi) / i;
     out.propWet = wetAt(world, pp);
     if (out.propWet && gear != 0) out.prop = propellerForces(m_shaft.prop, Va, out.propRps, rho);
     else out.prop.slipstream = Va;
@@ -69,19 +75,25 @@ DriveOutput MarineDrive::step(double dt, const DriveCommand& cmd, const RigidBod
     const EngineSpec& es = engine().spec();
     const double starterCut = es.governorIdleRpm > 0.0 ? 1.2 * es.governorIdleRpm : 400.0;
     ctl.starterTorque = (cmd.starter && engine().rpm() < starterCut) ? m_shaft.starterTorque : 0.0;
-    const double w0 = engine().omega();
-    const double Qeng0 = gear != 0 ? gear * out.prop.torque / (i * m_shaft.gearEff) / m_engines.size() : 0.0;
-    for (auto& e : m_engines)
-        e.step(dt, ctl, [&](double om) {
-            if (w0 < 1.0) return 0.0;
+    if (m_cuts.starter) ctl.starterTorque = 0.0;
+    const double w0 = m_engines[first].omega();
+    const double Qeng0 = gear != 0 ? gear * out.prop.torque / (i * m_shaft.gearEff) / std::max(nLinked, 1) : 0.0;
+    for (size_t k = 0; k < m_engines.size(); ++k) {
+        EngineControl c = ctl;
+        if (cut(m_cuts.engineFuel, k)) c.ignitionOn = false;
+        if (cut(m_cuts.engineThrottle, k)) c.throttle = 0.0;
+        const bool loose = cut(m_cuts.engineLoose, k);
+        m_engines[k].step(dt, c, [&](double om) {
+            if (loose || w0 < 1.0) return 0.0;   // suelto: no carga la hélice
             const double r = om / w0;
             return Qeng0 * r * std::abs(r);
         });
-    if (m_engines.size() > 1) {
-        // ENGRANADOS: una sola velocidad (la media pesada por inercia: el momento angular no cambia).
+    }
+    if (nLinked > 1) {
+        // ENGRANADOS: una sola velocidad (la media pesada por inercia: el momento angular no cambia) — los que siguen unidos al eje.
         double L = 0.0, J = 0.0;
-        for (const auto& e : m_engines) { L += e.spec().rotatingInertia * e.omega(); J += e.spec().rotatingInertia; }
-        for (auto& e : m_engines) e.setOmega(L / J);
+        for (size_t k = 0; k < m_engines.size(); ++k) if (!cut(m_cuts.engineLoose, k)) { L += m_engines[k].spec().rotatingInertia * m_engines[k].omega(); J += m_engines[k].spec().rotatingInertia; }
+        for (size_t k = 0; k < m_engines.size(); ++k) if (!cut(m_cuts.engineLoose, k)) m_engines[k].setOmega(L / J);
     }
 
     // ── FUERZAS sobre el casco ──
@@ -102,7 +114,7 @@ DriveOutput MarineDrive::step(double dt, const DriveCommand& cmd, const RigidBod
             const double inWake = lat < Rp ? 1.0 : 0.0;   // fuera del tubo de la estela no la ve
             const double ud = uInd * (1.0 + d / std::sqrt(d * d + Rp * Rp)) * inWake;
             const glm::dvec3 flow = world.waterVelocityAt(pr) - vAt(pr) - axis * ud;
-            const double dl = std::clamp(cmd.rudderDeg, -r.maxDeg, r.maxDeg) * kPi / 180.0;
+            const double dl = (r.steered ? std::clamp(m_cuts.rudder ? m_rudderHeld : cmd.rudderDeg, -r.maxDeg, r.maxDeg) : 0.0) * kPi / 180.0;
             const glm::dvec3 span = glm::normalize(R * r.spanLocal);
             const glm::dvec3 chord0 = R * r.chordLocal;
             // Girar la cuerda alrededor de la mecha (Rodrigues).
@@ -114,6 +126,7 @@ DriveOutput MarineDrive::step(double dt, const DriveCommand& cmd, const RigidBod
         }
         out.rudders.push_back(f);
     }
+    if (!m_cuts.rudder) m_rudderHeld = cmd.rudderDeg;
     m_last = out;
     return out;
 }

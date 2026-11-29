@@ -49,6 +49,8 @@
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include "Haruka/World/Terrain/TerrainLOD.h"
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Constraints/SixDOFConstraint.h>
+#include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Character/CharacterVirtual.h>
 // RAÍLES (docs/archivo/PLAN_PUERTOS.md §4): puertas, rampas y suspensiones son MECANISMOS, no clips.
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
@@ -61,6 +63,12 @@
 #include <cstdarg>
 #include <cstring>   // memcpy — checksum de las muestras publicadas al render
 #include "Haruka/Core/Logger.h"
+
+#ifdef HARUKA_HAS_JOLT
+/// (29-11) EL ROZAMIENTO DEL TERRENO (tierra, hierba): ~0,8. Antes no se ponía y era el de serie de Jolt (0,2, casi hielo): una rueda de
+/// goma (1,0) agarraba √(1·0,2) = 0,45. Con este, √(1·0,8) = 0,9, lo de un neumático en tierra seca.
+constexpr float kTerrainFriction = 0.8f;
+#endif
 
 // Boilerplate de Jolt (capas + filtros), aislado en este .cpp — el header NO ve Jolt.
 namespace {
@@ -600,6 +608,7 @@ struct PhysicsEngine::JoltImpl {
         }
         JPH::BodyCreationSettings s(shape, JPH::RVec3::sZero(), JPH::Quat::sIdentity(),
             JPH::EMotionType::Static, JLayers::NON_MOVING);
+        s.mFriction = kTerrainFriction;
         id = bi.CreateAndAddBody(s, JPH::EActivation::DontActivate);
         have = true;
     }
@@ -671,6 +680,7 @@ struct PhysicsEngine::JoltImpl {
         JPH::BodyCreationSettings s(new JPH::SphereShape((float)(R + h)),
             JPH::RVec3((float)lc.x, (float)lc.y, (float)lc.z), JPH::Quat::sIdentity(),
             JPH::EMotionType::Static, JLayers::NON_MOVING);
+        s.mFriction = kTerrainFriction;
         farId = bi.CreateAndAddBody(s, JPH::EActivation::DontActivate);
         haveFar = true; groundIsMesh = false;
     }
@@ -736,7 +746,7 @@ struct PhysicsEngine::JoltImpl {
                 if (!(p.r > 1e-4)) continue;
                 const glm::dvec3 ab = p.b - p.a;
                 const double len = glm::length(ab);
-                if (!p.capsule || len < 1e-4) {
+                if ((!p.capsule && !p.cylinder) || len < 1e-4) {
                     cs.AddShape(JPH::Vec3((float)p.a.x, (float)p.a.y, (float)p.a.z), JPH::Quat::sIdentity(),
                                 new JPH::SphereShape((float)p.r));
                 } else {
@@ -750,7 +760,14 @@ struct PhysicsEngine::JoltImpl {
                                                   : glm::normalize(glm::dquat(1.0 + dd, glm::cross(y, d)));
                     cs.AddShape(JPH::Vec3((float)c.x, (float)c.y, (float)c.z),
                                 JPH::Quat((float)q.x, (float)q.y, (float)q.z, (float)q.w).Normalized(),
-                                new JPH::CapsuleShape((float)(0.5 * len), (float)p.r));
+                                p.cylinder
+                                    // (29-11) UNA RUEDA: cilindro de Jolt (a lo largo de su Y, como la cápsula) con el HOMBRO REDONDEADO
+                                    // —el perfil de un neumático—: radio de esquina el 80 % del medio ancho. Con el canto casi vivo (5 cm),
+                                    // al ir la rueda apenas inclinada apoyaba en él, la normal se torcía y la rueda botaba a cada paso
+                                    // (0,5 m/s rms rodando, contra 0,02 parada: medido en el semirremolque).
+                                    ? (JPH::Shape*)new JPH::CylinderShape((float)(0.5 * len), (float)p.r,
+                                                                          (float)(0.8 * std::min(0.5 * len, p.r)))
+                                    : (JPH::Shape*)new JPH::CapsuleShape((float)(0.5 * len), (float)p.r));
                 }
                 ++n;
             }
@@ -792,16 +809,22 @@ struct PhysicsEngine::JoltImpl {
         if (!originSet) { origin = b->position; originSet = true; }   // el 1er cuerpo fija el marco local
         JPH::Ref<JPH::Shape> shape = buildShape(b);
         const glm::dvec3 lp = b->position - origin;                   // posición en el marco local
+        // ⚠️ CON SU GIRO, no sin él (29-11): creado sin giro y girado al paso siguiente, lo que se le ate EN EL MISMO FRAME (la quinta
+        // rueda de un camión, `addRail`) toma su punto local con la pose equivocada; al girar cada cuerpo sobre su centro, los dos
+        // puntos de la unión se separan y la unión los arrastra (el remolque salía cruzado y en el aire).
+        const glm::dquat q0 = glm::length(b->orientation) > 1e-9 ? glm::normalize(b->orientation) : glm::dquat(1.0, 0.0, 0.0, 0.0);
         JPH::BodyCreationSettings s(shape,
             JPH::RVec3((float)lp.x, (float)lp.y, (float)lp.z),
-            JPH::Quat::sIdentity(), b->anchored ? JPH::EMotionType::Kinematic : JPH::EMotionType::Dynamic,
+            JPH::Quat((float)q0.x, (float)q0.y, (float)q0.z, (float)q0.w), b->anchored ? JPH::EMotionType::Kinematic : JPH::EMotionType::Dynamic,
             b->ignoreProps ? JLayers::MOVING_NO_PROPS : JLayers::MOVING);
         s.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
         s.mMassPropertiesOverride.mMass = (float)b->mass;
         // ⚠️ Jolt amortigua por defecto 0,05/s lineal y angular: un freno que no es de nadie. En un casco
         // que flota por volumen lo pone el AGUA (presión y fricción en la piel), y ese de fábrica sobraba:
         // a un buque de 15 800 t a 4 m/s le quitaba 3,2 MN, más que todo su casco junto.
-        if (!b->hull.empty()) { s.mLinearDamping = 0.0f; s.mAngularDamping = 0.0f; }
+        if (!b->hull.empty() || b->noDefaultDamping) { s.mLinearDamping = 0.0f; s.mAngularDamping = 0.0f; }
+        if (b->friction >= 0.0) s.mFriction = (float)b->friction;   // (29-11) la goma de una rueda, etc.
+        if (b->maxAngularVelocity > 0.0) s.mMaxAngularVelocity = (float)b->maxAngularVelocity;
         // Un PERSONAJE no rueda: se le permite trasladar pero no girar. Si no, la esfera acumula
         // velocidad angular y el contacto la convierte en avance → sigue deslizando aunque se le ponga
         // la velocidad lineal a cero (justo el "no tiene fricción" que se veía).
@@ -1382,6 +1405,60 @@ struct PhysicsEngine::JoltImpl {
             st.mMinLength = (float)lo;
             st.mMaxLength = (float)std::max(hi, lo);
             e.c = st.Create(*jba, *jbb);
+        } else if (spec.dof == PhysicsEngine::RailSpec::Dof::Ball) {
+            // LA RÓTULA: sin traslación; el giro sobre el eje (X de Jolt, el "twist") dentro de `limits`, y sobre los otros dos (los
+            // "swing", simétricos) lo que dice `tiltDeg`. Y de Jolt = la normal ancla→B; Z, la tercera.
+            JPH::SixDOFConstraintSettings st;
+            st.mSpace = JPH::EConstraintSpace::WorldSpace;
+            st.mPosition1 = st.mPosition2 = JPH::RVec3(jp);
+            st.mAxisX1 = st.mAxisX2 = ja;
+            st.mAxisY1 = st.mAxisY2 = jn;
+            st.mSwingType = JPH::ESwingType::Pyramid;
+            using A = JPH::SixDOFConstraintSettings::EAxis;
+            st.MakeFixedAxis(A::TranslationX); st.MakeFixedAxis(A::TranslationY); st.MakeFixedAxis(A::TranslationZ);
+            st.SetLimitedAxis(A::RotationX, (float)glm::radians(std::min(spec.limits.x, spec.limits.y)),
+                                            (float)glm::radians(std::max(spec.limits.x, spec.limits.y)));
+            const float ty = (float)glm::radians(std::abs(spec.tiltDeg.x)), tz = (float)glm::radians(std::abs(spec.tiltDeg.y));
+            if (ty > 0.0f) st.SetLimitedAxis(A::RotationY, -ty, ty); else st.MakeFixedAxis(A::RotationY);
+            if (tz > 0.0f) st.SetLimitedAxis(A::RotationZ, -tz, tz); else st.MakeFixedAxis(A::RotationZ);
+            e.c = st.Create(*jba, *jbb);
+        } else if (spec.dof == PhysicsEngine::RailSpec::Dof::Strut) {
+            // EL PUNTAL: X de Jolt = el eje del puntal (sube/baja y, si dirige, gira sobre él); Y = la normal ancla→B.
+            JPH::SixDOFConstraintSettings st;
+            st.mSpace = JPH::EConstraintSpace::WorldSpace;
+            st.mPosition1 = st.mPosition2 = JPH::RVec3(jp);
+            st.mAxisX1 = st.mAxisX2 = ja;
+            st.mAxisY1 = st.mAxisY2 = jn;
+            using A = JPH::SixDOFConstraintSettings::EAxis;
+            st.SetLimitedAxis(A::TranslationX, (float)std::min(spec.limits.x, spec.limits.y), (float)std::max(spec.limits.x, spec.limits.y));
+            st.MakeFixedAxis(A::TranslationY); st.MakeFixedAxis(A::TranslationZ);
+            const float sr = (float)glm::radians(std::abs(spec.steerDeg));
+            if (sr > 0.0f) st.SetLimitedAxis(A::RotationX, -sr, sr); else st.MakeFixedAxis(A::RotationX);
+            st.MakeFixedAxis(A::RotationY); st.MakeFixedAxis(A::RotationZ);
+            // EL MUELLE: motor de posición con rigidez y amortiguamiento de verdad (F = −k·x − c·v alrededor del largo libre).
+            JPH::MotorSettings& mt = st.mMotorSettings[A::TranslationX];
+            mt.mSpringSettings.mMode = JPH::ESpringMode::StiffnessAndDamping;
+            mt.mSpringSettings.mStiffness = spec.compliance > 0.0 ? (float)(1.0 / spec.compliance) : 0.0f;
+            mt.mSpringSettings.mDamping = (float)spec.damping;
+            mt.SetForceLimit(FLT_MAX);
+            if (sr > 0.0f) {   // LA DIRECCIÓN: rígida como un actuador (ver la nota del Hinge con motor)
+                JPH::MotorSettings& mr = st.mMotorSettings[A::RotationX];
+                if (spec.steerStiffness > 0.0) {   // (28-11) la de su pieza: rigidez y amortiguamiento de verdad
+                    mr.mSpringSettings.mMode = JPH::ESpringMode::StiffnessAndDamping;
+                    mr.mSpringSettings.mStiffness = (float)spec.steerStiffness;
+                    mr.mSpringSettings.mDamping = (float)std::max(spec.steerDamping, 0.0);
+                } else { mr.mSpringSettings.mFrequency = 20.0f; mr.mSpringSettings.mDamping = 1.0f; }
+                mr.SetTorqueLimit(spec.steerTorque > 0.0 ? (float)spec.steerTorque : FLT_MAX);
+            }
+            e.c = st.Create(*jba, *jbb);
+            if (e.c) {
+                auto* sd = static_cast<JPH::SixDOFConstraint*>(e.c.GetPtr());
+                if (spec.compliance > 0.0) {
+                    sd->SetMotorState(A::TranslationX, JPH::EMotorState::Position);
+                    sd->SetTargetPositionCS(JPH::Vec3((float)-spec.springRest, 0.0f, 0.0f));
+                }
+                if (sr > 0.0f) { sd->SetMotorState(A::RotationX, JPH::EMotorState::Position); sd->SetTargetOrientationCS(JPH::Quat::sIdentity()); }
+            }
         } else if (spec.dof == PhysicsEngine::RailSpec::Dof::Weld) {
             // ⚠️ ESTA RAMA NO EXISTÍA Y SU AUSENCIA ERA UN `static_cast` MAL. Sin ella un `weld` caía
             // al `else` y se construía como SliderConstraint, mientras que `updateRails` lo lee con
@@ -1429,6 +1506,29 @@ struct PhysicsEngine::JoltImpl {
         return (int)rails.size() - 1;
     }
 
+    bool railSpin(int id, double omega, double torqueLimit, double frictionTorque) {
+        if (id < 0 || id >= (int)rails.size()) return false;
+        RailEntry& e = rails[(size_t)id];
+        if (!e.alive || !e.c || e.spec.dof != PhysicsEngine::RailSpec::Dof::Hinge) return false;
+        auto* h = static_cast<JPH::HingeConstraint*>(e.c.GetPtr());
+        h->SetMaxFrictionTorque((float)std::max(frictionTorque, 0.0));
+        if (torqueLimit > 0.0) {
+            h->GetMotorSettings().SetTorqueLimit((float)torqueLimit);
+            h->SetMotorState(JPH::EMotorState::Velocity);
+            h->SetTargetAngularVelocity((float)omega);
+        } else h->SetMotorState(JPH::EMotorState::Off);
+        return true;
+    }
+    double railSpinTorque(int id, double dt) const {
+        if (id < 0 || id >= (int)rails.size() || dt <= 0.0) return 0.0;
+        const RailEntry& e = rails[(size_t)id];
+        if (!e.alive || !e.c || e.spec.dof != PhysicsEngine::RailSpec::Dof::Hinge) return 0.0;
+        const auto* h = static_cast<const JPH::HingeConstraint*>(e.c.GetPtr());
+        return (double)h->GetTotalLambdaMotor() / dt;
+    }
+
+    double lastStepDt = 1.0 / 60.0;
+
     void railTarget(int id, double t) {
         if (id < 0 || id >= (int)rails.size()) return;
         RailEntry& e = rails[(size_t)id];
@@ -1437,6 +1537,13 @@ struct PhysicsEngine::JoltImpl {
         const double hi = std::max(e.spec.limits.x, e.spec.limits.y);
         e.target = std::clamp(t, lo, hi);
         e.stall = 0; e.lastValue = e.info.value; e.info.blocked = false;
+        if (e.spec.dof == PhysicsEngine::RailSpec::Dof::Strut) {   // (29-11) la DIRECCIÓN, en grados (dentro de ±steerDeg)
+            const double s = std::clamp(t, -std::abs(e.spec.steerDeg), std::abs(e.spec.steerDeg));
+            e.target = s;
+            auto* sd = static_cast<JPH::SixDOFConstraint*>(e.c.GetPtr());
+            sd->SetTargetOrientationCS(JPH::Quat::sRotation(JPH::Vec3::sAxisX(), (float)glm::radians(s)));
+            return;
+        }
         // Solo un motor OBEDECE una posición pedida. Manual lo empuja un personaje y Spring tira solo.
         if (e.spec.drive != PhysicsEngine::RailSpec::Drive::Motor) return;
         // ⚠️ LA CUERDA NO SALTA A SU DESTINO: aquí sólo se APUNTA. Cobrar es una maniobra, no un
@@ -1444,6 +1551,7 @@ struct PhysicsEngine::JoltImpl {
         // sitio a otro en un frame. Lo cobra `updateRails` a `speed` metros por segundo, y como eso
         // corre en el paso fijo, la maniobra dura lo mismo a 30 fps que a 200.
         if (e.spec.dof == PhysicsEngine::RailSpec::Dof::Rope) return;
+        if (e.spec.dof == PhysicsEngine::RailSpec::Dof::Ball || e.spec.dof == PhysicsEngine::RailSpec::Dof::Weld) return;   // (sin motor)
         if (e.spec.dof == PhysicsEngine::RailSpec::Dof::Hinge) {
             auto* h = static_cast<JPH::HingeConstraint*>(e.c.GetPtr());
             h->SetMotorState(JPH::EMotorState::Position);
@@ -1467,6 +1575,22 @@ struct PhysicsEngine::JoltImpl {
                 auto* fc = static_cast<JPH::FixedConstraint*>(e.c.GetPtr());
                 e.info.value = 0.0;
                 e.info.force = (double)fc->GetTotalLambdaPosition().Length() / dt;
+                if (e.spec.breakForce > 0.0 && e.info.force > e.spec.breakForce) {
+                    system.RemoveConstraint(e.c);
+                    e.c = nullptr; e.alive = false; e.info.broken = true;
+                }
+                continue;
+            }
+            if (e.spec.dof == PhysicsEngine::RailSpec::Dof::Ball || e.spec.dof == PhysicsEngine::RailSpec::Dof::Strut) {
+                // Una rótula no tiene un recorrido que leer: lo que dice es cuánto aguanta (la carga del pivote), y cede como las demás.
+                // Un puntal, la fuerza de su MUELLE (lo que carga la rueda) más lo que aguantan sus topes y guías.
+                auto* sd = static_cast<JPH::SixDOFConstraint*>(e.c.GetPtr());
+                e.info.value = e.target;
+                // ⚠️ La CARGA de un puntal es lo que hace A LO LARGO de su eje (X: muelle + su tope), no la suma de todo: sus guías
+                // (Y, Z) aguantan la tracción y el giro, y sumadas daban cargas de 3 a 113 kN de un paso a otro.
+                e.info.force = e.spec.dof == PhysicsEngine::RailSpec::Dof::Strut
+                    ? std::abs((double)sd->GetTotalLambdaPosition().GetX() + (double)sd->GetTotalLambdaMotorTranslation().GetX()) / dt
+                    : (double)sd->GetTotalLambdaPosition().Length() / dt;
                 if (e.spec.breakForce > 0.0 && e.info.force > e.spec.breakForce) {
                     system.RemoveConstraint(e.c);
                     e.c = nullptr; e.alive = false; e.info.broken = true;
@@ -1843,6 +1967,7 @@ struct PhysicsEngine::JoltImpl {
         // preferimos avanzar menos preciso un frame suelto que gastar 20 pasos y encadenar el tiron.
         const int kSteps = std::min(4, std::max(1, (int)std::ceil(dt * 60.0)));
         system.Update((float)dt, kSteps, &temp, &jobs);
+        lastStepDt = dt / kSteps;   // (29-11) el impulso de un motor es el del ÚLTIMO sub-paso: a N·m, sobre ese paso (`railSpinTorque`)
         updateRails(dt);
 
         // ── EL SUELO DE LOS CUERPOS LEJANOS SALE DE LA CONSULTA, NO DE LA MALLA ─────────────────
@@ -1992,6 +2117,23 @@ bool PhysicsEngine::setIgnoreProps(const std::string& name, bool ignore) {
     return true;
 }
 
+bool PhysicsEngine::setBodyMass(const std::string& name, double massKg) {
+    auto b = getBody(name);
+    if (!b || !(massKg > 0.0)) return false;
+    b->mass = massKg;
+#ifdef HARUKA_HAS_JOLT
+    if (m_jolt && !b->isKinematic && !b->isCharacter) {
+        auto it = m_jolt->map.find(b.get());
+        if (it == m_jolt->map.end()) return true;
+        JPH::BodyLockWrite lock(m_jolt->system.GetBodyLockInterface(), it->second);
+        if (!lock.Succeeded()) return false;
+        JPH::MotionProperties* mp = lock.GetBody().GetMotionPropertiesUnchecked();
+        if (mp && lock.GetBody().IsDynamic()) mp->ScaleToMass((float)massKg);
+    }
+#endif
+    return true;
+}
+
 bool PhysicsEngine::setCollisionPrims(const std::string& name, std::vector<RigidBody::CollisionPrim> prims) {
     auto b = getBody(name);
     if (!b) return false;
@@ -2066,6 +2208,22 @@ int PhysicsEngine::addRail(const std::string& bodyA, const std::string& bodyB, c
     return m_jolt->addRail(a.get(), b.get(), spec);
 #else
     (void)bodyA; (void)bodyB; (void)spec; return -1;
+#endif
+}
+
+bool PhysicsEngine::railSetSpin(int railId, double omega, double torqueLimit, double frictionTorque) {
+#ifdef HARUKA_HAS_JOLT
+    return m_jolt && m_jolt->railSpin(railId, omega, torqueLimit, frictionTorque);
+#else
+    (void)railId; (void)omega; (void)torqueLimit; (void)frictionTorque; return false;
+#endif
+}
+
+double PhysicsEngine::railSpinTorque(int railId) const {
+#ifdef HARUKA_HAS_JOLT
+    return m_jolt ? m_jolt->railSpinTorque(railId, m_jolt->lastStepDt) : 0.0;
+#else
+    (void)railId; return 0.0;
 #endif
 }
 
@@ -2764,15 +2922,17 @@ void PhysicsEngine::clearStaticBoxes() {
     ++m_staticsVersion;
 }
 
-void PhysicsEngine::addPlacedOBB(const glm::dvec3& center, const glm::dvec3& halfExtents, const glm::dmat3& rot) {
-    placedOBBs.push_back({ center, halfExtents, rot });
+void PhysicsEngine::addPlacedOBB(const glm::dvec3& center, const glm::dvec3& halfExtents, const glm::dmat3& rot,
+                                 float surfaceDensityKgM2) {
+    placedOBBs.push_back({ center, halfExtents, rot, surfaceDensityKgM2 });
     ++m_staticsVersion;   // Jolt reconstruye sus cuerpos estáticos en el siguiente paso
 }
 
-int PhysicsEngine::addTransientOBB(const glm::dvec3& center, const glm::dvec3& halfExtents, const glm::dmat3& rot) {
+int PhysicsEngine::addTransientOBB(const glm::dvec3& center, const glm::dvec3& halfExtents, const glm::dmat3& rot,
+                                   float surfaceDensityKgM2) {
     const int id = nextTransientId++;
-    transientOBBs.push_back({ id, StaticOBB{ center, halfExtents, rot } });
-    transientList.push_back({ center, halfExtents, rot });
+    transientOBBs.push_back({ id, StaticOBB{ center, halfExtents, rot, surfaceDensityKgM2 } });
+    transientList.push_back({ center, halfExtents, rot, surfaceDensityKgM2 });
     ++m_staticsVersion;
     return id;
 }

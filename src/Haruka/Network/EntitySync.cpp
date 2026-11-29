@@ -234,8 +234,8 @@ void EntitySync::sync(DGS::Client& dgs, Core::Scene::SceneManager* scene) {
             scene->addLoadedObject(obj);
         }
 
-        // ⚠️ NOBODY EVER LEAVES OTHERWISE. There is no "this entity is gone" packet and there cannot
-        // usefully be one: a player stops being yours because they walked out of your interest radius,
+        // ⚠️ NOBODY EVER LEAVES OTHERWISE (without a perception rule — see `pollGone` below, which is the
+        // one case the zone does know). Otherwise a player stops being yours because they walked out of your interest radius,
         // because their lease expired, or because they closed the game — and from here those are the
         // same silence. The viewer solves it with a TTL and so does this: an entity not heard from for
         // `kTtlS` is removed. Without it, walking past somebody leaves a statue behind for
@@ -257,6 +257,18 @@ void EntitySync::sync(DGS::Client& dgs, Core::Scene::SceneManager* scene) {
                             m_lastSeen.size(), inScene,
                             m_lastSeen.empty() ? "  (nadie dentro de tu radio de interes)" : "");
             }
+        }
+
+        // PERCEPCIÓN (DGS perception.h): la zona SÍ dice "ya no lo percibes" cuando tiene regla de
+        // percepción — el jugador se metió tras un muro y no se te manda ni su posición. Se quita YA:
+        // esperar al TTL lo dejaría congelado 5 s donde se le vio por última vez, que es justo enseñar
+        // dónde está. Sin regla (solo radio) el silencio sigue siendo la única señal, y el TTL de abajo.
+        for (uint32_t uuid : dgs.pollGone()) {
+            if (uuid == m_localUuid || m_locallyOwnedWorld.count(uuid)) continue;
+            scene->removeObject("entity_" + std::to_string(uuid));
+            m_kind.erase(uuid);
+            m_hist.erase(uuid);
+            m_lastSeen.erase(uuid);
         }
 
         for (auto it = m_lastSeen.begin(); it != m_lastSeen.end(); ) {

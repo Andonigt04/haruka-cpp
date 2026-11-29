@@ -1,6 +1,5 @@
 .vscode/
-build/
-build-asan/
+build*/
 ./cache/
 test/vk_resize/build/
 

@@ -189,7 +189,7 @@ void gameOnInit(Haruka::Core::Scene::SceneManager* scene) {
         if (host && user && pass) {
             Application* app = MotorInstance::getInstance().getApplication();
             if (app) {
-                int hp = portS  ? std::atoi(portS)  : 42424;
+                int hp = portS  ? std::atoi(portS)  : 24434;   // the head's PLAYER port
                 int ap = aportS ? std::atoi(aportS) : 8080;
                 bool ok = app->connectDGS(host, hp, user, pass,
                                           ahost ? ahost : "", ap);

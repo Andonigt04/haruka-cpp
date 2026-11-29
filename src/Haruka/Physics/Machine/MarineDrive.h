@@ -52,6 +52,16 @@ struct RudderMount {
     glm::dvec3 spanLocal{ 0.0, 1.0, 0.0 };  ///< eje de la mecha
     glm::dvec3 chordLocal{ -1.0, 0.0, 0.0 };///< a 0°: del canto de ataque al de salida (hacia popa)
     double maxDeg = 35.0;
+    /// (28-11) le llega MANDO (en una red declarada, un enlace del puesto): si no, queda a la vía (0°) — es una aleta fija.
+    bool steered = true;
+};
+
+/// (28-11) LO CORTADO en la red de la máquina, aplicado a UNA línea de eje (`MachineNet`, `machineNetMarineCuts`). Por motor del eje
+/// (en el orden de `engines()`): su combustible (se para), su gas (al ralentí) y su eje (gira suelto, no carga la hélice); por eje: la
+/// cadena reductora → eje → hélice (la hélice no recibe par), el inversor y el timón (se quedan donde estaban) y el arranque.
+struct MarineCuts {
+    std::vector<char> engineFuel, engineThrottle, engineLoose;
+    bool shaft = false, gear = false, starter = false, rudder = false;
 };
 
 struct DriveCommand {
@@ -95,12 +105,22 @@ public:
     const ShaftLine&    shaft()  const { return m_shaft; }
     const std::vector<RudderMount>& rudders() const { return m_rudders; }
     const DriveOutput&  last()   const { return m_last; }
+    /// (28-11) lo cortado en su red, para los pasos siguientes
+    void setCuts(const MarineCuts& c) { m_cuts = c; }
+    const MarineCuts& cuts() const { return m_cuts; }
+    /// (28-11) qué MOTOR del vehículo (el `engine` de sus piezas) es cada uno de `engines()`, para la red; y si el eje no tiene motor
+    /// de verdad (en la red no le llega ninguno: la hélice gira suelta).
+    std::vector<int> engineIds;
+    bool noEngine = false;
 
 private:
     std::vector<PistonEngine> m_engines;
     ShaftLine m_shaft;
     std::vector<RudderMount> m_rudders;
     DriveOutput m_last;
+    MarineCuts m_cuts;
+    int m_gearHeld = 0;          ///< el inversor, donde quedó (cortado su mando, no se mueve)
+    double m_rudderHeld = 0.0;   ///< el timón, donde quedó
 };
 
 } // namespace Haruka::Physics::Machine

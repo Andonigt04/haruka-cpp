@@ -386,6 +386,25 @@ void Application::cleanup() {
     }
 }
 
+bool Application::runDebugClientIfRequested(int argc, char** argv) {
+    bool asked = false;
+    for (int i = 1; i < argc; ++i) if (std::strcmp(argv[i], "--debug-client") == 0) asked = true;
+    if (!asked) return false;
+#ifdef HARUKA_NETWORK
+    Haruka::Network::DebugClientConfig cfg;
+    Haruka::Network::debugClientFromArgs(argc, argv, cfg);
+    HARUKA_LOGI("DebugClient", "observando el clúster en %s:%d (token %s, chunk %.0f m)",
+                cfg.headHost.c_str(), cfg.headPort, cfg.token.empty() ? "SIN FIJAR" : "fijado", cfg.chunkSize);
+    m_debugClient = std::make_unique<Haruka::Network::DebugClient>(cfg);
+    _gameInterface = nullptr;   // sin juego: es una vista del clúster, no una partida
+    run("");                    // escena vacía: sin planeta que generar
+    m_debugClient.reset();
+#else
+    std::fprintf(stderr, "--debug-client: este motor se compiló sin HARUKA_NETWORK (cmake -DHARUKA_NETWORK=ON)\n");
+#endif
+    return true;
+}
+
 void Application::run(const std::string& startScenePath, bool headless) {
     m_headless = headless;
     uint32_t _width = 1280;
@@ -758,6 +777,10 @@ void Application::run(const std::string& startScenePath, bool headless) {
                 if (!consumed && (m_imguiGL || m_imguiVK))
                     ImGui_ImplSDL3_ProcessEvent(&event);
                 if (event.type == SDL_EVENT_QUIT) running = false;
+#ifdef HARUKA_NETWORK
+                if (m_debugClient && event.type == SDL_EVENT_MOUSE_WHEEL && !ImGui::GetIO().WantCaptureMouse)
+                    m_debugClient->onScroll(event.wheel.y);
+#endif
                 if (event.type == SDL_EVENT_WINDOW_RESIZED) {
                     // ⚠️ EN PÍXELES, NO EN UNIDADES LÓGICAS. `event.window.data1/2` traen el tamaño
                     // LÓGICO, y con escalado del compositor (Wayland fraccional, HiDPI) no coincide
@@ -926,6 +949,13 @@ void Application::run(const std::string& startScenePath, bool headless) {
             HARUKA_PROFILE("game.onUpdate");
             _gameInterface->onUpdate(_window->getNativeWindow(), deltaTime);
         }
+#ifdef HARUKA_NETWORK
+        if (m_debugClient && _camera && !m_headless) {
+            const ImGuiIO& io = ImGui::GetIO();
+            m_debugClient->update(deltaTime, _window->getNativeWindow(), *_camera, io.WantCaptureMouse, io.WantCaptureKeyboard);
+            m_debugClient->drawUi();
+        }
+#endif
 
         // Sync game camera → engine camera so renderFrameContent uses up-to-date matrices
         if (_gameInterface && _gameInterface->getCamera) {

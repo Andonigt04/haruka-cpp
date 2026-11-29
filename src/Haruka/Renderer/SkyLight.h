@@ -72,6 +72,9 @@ public:
         glm::dvec3 moonPos{0.0};
         double     moonRadius = 0.0;
         double     dtS = 0.016;          ///< para la adaptacion de la exposicion
+        /// (27-11) EL DESTELLO DE LOS RAYOS: irradiancia (W/m², sin exponer) que llega al ojo ahora (`PlanetarySystem::lightningFlashAt`).
+        /// Luz difusa (la reparten las nubes) en el ambiente y en el cielo; NO entra en la exposición (de noche deslumbra, de día no se nota).
+        double     flashWm2 = 0.0;
     };
 
     /// Evalua la luz para el ojo de este frame (CPU) y deja el bloque listo en `data()`.

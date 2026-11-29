@@ -534,6 +534,38 @@ public:
     int activeVortices(const glm::dvec3& nearDir, double searchRadiusM, double planetRadiusM,
                        Vortex* out, int maxOut, float tempC, float humidity, bool overWater) const;
 
+    // ════════════════════════════════════════════════════════════════════════════════════════════
+    //  RAYOS (27-11) — como los vórtices: SALEN DE LA TORMENTA y son PUROS
+    // ════════════════════════════════════════════════════════════════════════════════════════════
+    // Un rayo cae porque en ese punto, en ese medio segundo, hay una torre de nube descargando: no hay `spawnLightning()`. Función de
+    // (semilla, tiempo, sitio): dos clientes ven el mismo rayo y el servidor lo valida sin replicar nada. La retícula es la de los
+    // vórtices (`kVortexCellRad`); el tiempo, ranuras de `kStrikeSlotS`. En cada celda y ranura hay UN candidato en un punto al azar de
+    // la celda, y cae con probabilidad ritmo·potencial·área·ranura, con la tormenta de ESE punto (no la de la celda): nunca con el cielo
+    // despejado.
+
+    /** @brief Un rayo: dónde (dirección unitaria del punto del suelo), cuándo (s del reloj del clima), cuánta corriente de pico (kA:
+     *  log-normal de mediana 30 kA, la de los rayos nube-tierra medidos) y si llega al suelo (uno de cada cuatro) o queda en la nube. */
+    struct Strike {
+        glm::dvec3 dir{0, 1, 0};
+        double     timeS = 0.0;
+        float      peakKA = 30.0f;
+        bool       ground = true;
+        uint32_t   id = 0;          ///< estable: (celda, ranura)
+    };
+    static constexpr double kStrikeSlotS = 0.5;
+    /** @brief Ritmo de rayos bajo una tormenta PLENA (por km² y segundo): 1,5 por km² y hora, el de una tormenta activa de verdad. */
+    static constexpr double kStrikeRatePerKm2S = 1.5 / 3600.0;
+    /** @brief Ventana de torre (m) del potencial eléctrico: las torres de este mundo (ver `kVortexMinTowerM`: media 3,1 km, cinturón
+     *  húmedo 5,1 km) — descarga una nube que crece por encima de la media, no una capa. */
+    static constexpr float kStrikeMinTowerM = 3500.0f;
+    static constexpr float kStrikeFullTowerM = 5000.0f;
+    /** @brief POTENCIAL ELÉCTRICO [0,1]: torre alta, DESCARGANDO (la precipitación separa la carga) y no helado del todo. */
+    static float strikePotential(const WeatherSample& w);
+    /** @brief Los rayos que caen entre `t0` y `t1` (s del reloj del clima; como mucho 32 s de ventana) a menos de `searchRadiusM`
+     *  de `nearDir`. Devuelve cuántos ha escrito. */
+    int lightningStrikes(const glm::dvec3& nearDir, double searchRadiusM, double planetRadiusM, double t0, double t1,
+                         Strike* out, int maxOut, FieldProbe probe, void* user) const;
+
     /**
      * @brief CAMPO DE VELOCIDADES del vórtice en un punto, en m/s y en el marco LOCAL DEL PLANETA.
      *

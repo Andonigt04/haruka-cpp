@@ -156,6 +156,7 @@ uint64_t ConstructionState::addRaw(uint16_t typeId, const glm::dvec3& pos, const
     p.orientation = glm::normalize(orient);
     p.state       = Piece::State::Anchored;   // viene ya aceptada por el nodo de origen
     m_pieces[p.id] = p;
+    ++m_revision;
     return p.id;
 }
 
@@ -183,6 +184,7 @@ uint64_t ConstructionState::add(uint16_t typeId, const glm::dvec3& pos, const gl
         }
     }
     m_pieces.emplace(p.id, p);
+    ++m_revision;
     relabelStructures();
     return p.id;
 }
@@ -399,6 +401,7 @@ void ConstructionState::erasePiece(uint64_t id) {
         m_adj.erase(ai);
     }
     m_pieces.erase(id);
+    ++m_revision;
     m_grounded.erase(id);
     m_protected.erase(id);
 }

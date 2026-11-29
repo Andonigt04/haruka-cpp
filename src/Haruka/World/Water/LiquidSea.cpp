@@ -213,6 +213,15 @@ void LiquidSea::feedRoot(const Frame& f) {
     }
     m_levels.setRootColumns(eta, vel, n ? sum / n : m_rest);
     m_prevEta = m_prevLevel;
+    static const bool s_trace = std::getenv("HARUKA_LIQUID_TRACE") != nullptr;
+    static double s_next = 0.0;
+    if (s_trace && m_clock > s_next) {   // (28-11) lo que entra por el borde de la raíz: las cotas de fuera respecto al reposo
+        s_next = m_clock + 5.0;
+        double lo = 1e30, hi = -1e30;
+        for (const double l : m_prevLevel) if (std::isfinite(l)) { lo = std::min(lo, l - m_rest); hi = std::max(hi, l - m_rest); }
+        HARUKA_LOGI("LiquidSea", "traza borde: %d columnas de fuera · cota respecto al reposo media %+.3f m, min %+.3f, max %+.3f",
+                    n, n ? sum / n - m_rest : 0.0, lo, hi);
+    }
 }
 
 void LiquidSea::planLevels(RHI::Context* ctx, const Frame& f) {
@@ -248,6 +257,7 @@ void LiquidSea::planLevels(RHI::Context* ctx, const Frame& f) {
     if (f.physics) {
         for (const auto& bd : f.physics->getBodies()) {
             if (!bd || bd->anchored || bd->radius <= 0.0) continue;
+            if (!bd->hullPanels.empty()) continue;   // (28-11: un barco no pide celdas por su radio envolvente: ver `forces`)
             const glm::dvec3 rel = bd->position - m_tangent;
             const double xs = glm::dot(rel, m_axisX), zs = glm::dot(rel, m_axisZ);
             if (xs < root.rect.x0 || xs > root.rect.x1 || zs < root.rect.z0 || zs > root.rect.z1) continue;
@@ -330,6 +340,19 @@ void LiquidSea::waterCycle(const Frame& f) {
     }
     m_levels.setSources(rain, evap, src);
     weatherMap(f, rain);
+    // LOS VÓRTICES del clima sobre el agua (27-11): tornados y trombas (los de hechizo solo se dibujan, ver `WeatherSystem::Vortex::game`).
+    // El giro, en el marco de los niveles: el del aire es `cross(arriba, radial)·spin`; el shader gira de +x hacia −z con signo +.
+    if (f.planets) {
+        std::vector<glm::vec4> vs;
+        const double hand = glm::dot(glm::cross(m_axisY, m_axisX), m_axisZ);
+        for (const auto& v : f.planets->activeVortices()) {
+            if (v.game || v.windMS <= 0.0f) continue;
+            const glm::dvec3 rel = (m_center + v.dir * (m_radius + m_rest)) - m_tangent;
+            vs.push_back(glm::vec4((float)glm::dot(rel, m_axisX), (float)glm::dot(rel, m_axisZ), (float)v.coreRadiusM,
+                                   (float)(-hand * (double)v.spin) * v.windMS));
+        }
+        m_levels.setVortices(vs, (float)WeatherSystem::kVortexReachCores);
+    }
     // EL AGUA SOBRE TIERRA en la raíz (su última lectura) y lo evaporado este frame, que vuelve al clima como vapor junto al ojo.
     const LiquidLevels::View root = m_levels.view(0);
     if (!root.sim || !root.surface || root.surface->empty()) return;
@@ -426,6 +449,10 @@ void LiquidSea::forces(const Frame& f) {
     if (f.physics) {
         for (const auto& b : f.physics->getBodies()) {
             if (!b || b->anchored || b->radius <= 0.0) continue;
+            // (28-11) UN CUERPO CON CASCO (un barco: flota por la presión sobre su forro, `RigidBody::hullPanels`) NO es una esfera: con su
+            // radio envolvente — 100 m en el acorazado — la esfera le cavaba un cráter al propio barco, el agua bajo él subía y bajaba
+            // cientos de metros y se hundía a plomo (con el líquido apagado flotaba). Pendiente: que el líquido lo sienta por su casco.
+            if (!b->hullPanels.empty()) continue;
             const glm::dvec3 rel = b->position - m_tangent;
             const glm::vec3 c((float)glm::dot(rel, m_axisX), (float)(glm::length(b->position - m_center) - m_radius), (float)glm::dot(rel, m_axisZ));
             if (std::abs(c.x) > 0.5 * m_rootSide || std::abs(c.z) > 0.5 * m_rootSide) continue;

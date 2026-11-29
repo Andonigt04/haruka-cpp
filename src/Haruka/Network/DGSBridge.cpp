@@ -15,6 +15,23 @@ void sendState(uint32_t uuid, const Tools::WorldPos& pos, const Tools::Rotation&
 
 
 
+uint32_t joinObjects(uint32_t a, uint32_t b) {
+    auto* app = Renderer::MotorInstance::getInstance().getApplication();
+    return app ? app->sendEntityAction(DGS::ACTION_JOIN, a, b) : 0u;
+}
+uint32_t splitObjects(uint32_t a, uint32_t b) {
+    auto* app = Renderer::MotorInstance::getInstance().getApplication();
+    return app ? app->sendEntityAction(DGS::ACTION_SPLIT, a, b) : 0u;
+}
+uint32_t takeControls(uint32_t vehicle) {
+    auto* app = Renderer::MotorInstance::getInstance().getApplication();
+    return app ? app->sendEntityAction(DGS::ACTION_CONTROL, vehicle, 0) : 0u;
+}
+uint32_t releaseControls(uint32_t vehicle) {
+    auto* app = Renderer::MotorInstance::getInstance().getApplication();
+    return app ? app->sendEntityAction(DGS::ACTION_RELEASE, vehicle, 0) : 0u;
+}
+
 void setLocalPlayerUuid(uint32_t uuid) {
     auto* app = Renderer::MotorInstance::getInstance().getApplication();
     if (!app) return;
@@ -65,6 +82,12 @@ void adoptWorldObject(uint32_t uuid) {
 uint32_t sessionUuid() {
     auto* app = Renderer::MotorInstance::getInstance().getApplication();
     return app ? app->networkSessionUuid() : 0u;
+}
+
+std::vector<DGS::SoundPoint> soundPoints() {
+    auto* app = Renderer::MotorInstance::getInstance().getApplication();
+    if (!app) return {};
+    return app->networkSoundPoints();
 }
 
 std::vector<DGS::ChatMessage> pollChats() {

@@ -23,6 +23,7 @@
  * Esto es puro (sin OpenAL): el banco lo mide. Quien lo enchufa es `AudioManager`.
  */
 #include <cstdint>
+#include <functional>
 #include <vector>
 #include <unordered_map>
 #include <glm/glm.hpp>
@@ -44,6 +45,14 @@ public:
         float smoothS      = 0.12f;     ///< constante de tiempo de ganancia y posicion
         float fadeOutS     = 0.10f;     ///< un grupo que desaparece se apaga en esto
         float gainCap      = 1.5f;      ///< tope de ganancia de un grupo (energia sumada)
+        /// Ningun SONIDO se queda con mas de esto de las `maxVoices`. Sin tope, el agua (un punto de
+        /// espuma y otro de chapoteo por sector) llenaba las 24 en mar abierto y las pisadas o los
+        /// arboles se quedaban sin voz.
+        int   maxVoicesPerSound = 6;
+        /// Cada cuanto se recalcula la OCLUSION de un grupo (s), y cuantas consultas por `update` como
+        /// mucho: la propagacion rodea muros (un Dijkstra), no es gratis.
+        float occlusionRefreshS = 0.2f;
+        int   occlusionMaxPerUpdate = 6;
     };
 
     SoundPoints() = default;
@@ -79,6 +88,15 @@ public:
     /// Recalcula grupos y ranuras. `up` = vertical local (los sectores giran alrededor de ella).
     void update(const glm::dvec3& listener, const glm::vec3& up, float dt);
 
+    /// OCLUSION: cuanto de un grupo llega al oido a traves de lo que haya en medio (muros, puertas,
+    /// colinas) — 0..1, multiplica la amplitud. La pone `AudioManager` (`Core::Propagation::through`);
+    /// sin ella todo se oye como en campo abierto. Se evalua por GRUPO (en su centroide), no por punto,
+    /// y antes del presupuesto: un grupo tapado por un muro no le quita la voz a uno que se oye.
+    using Occlusion = std::function<float(const glm::dvec3& from, const glm::dvec3& to)>;
+    void setOcclusion(Occlusion f) { m_occlusion = std::move(f); m_occCache.clear(); }
+    /// Para el banco/depurador: cuantas consultas de oclusion hizo el ultimo `update`.
+    int occlusionQueries() const { return m_occQueries; }
+
     /// Ranuras de voz de los persistentes: indices ESTABLES (la voz de OpenAL vive en la misma
     /// ranura hasta que `active` cae y `gain` llega a 0).
     const std::vector<Voice>& voices() const { return m_slots; }
@@ -103,7 +121,14 @@ private:
                  std::vector<Group>& out) const;
     void tangentFrame(const glm::vec3& up, glm::vec3& e1, glm::vec3& e2) const;
 
+    float occlusionFor(uint32_t key, const glm::dvec3& worldPos, const glm::dvec3& listener, bool mayQuery);
+
     Config m_cfg;
+    Occlusion m_occlusion;
+    struct OccEntry { float value = 1.0f; double at = -1e9; glm::dvec3 pos{0.0}; glm::dvec3 listener{0.0}; };
+    std::unordered_map<uint32_t, OccEntry> m_occCache;   // por clave de grupo (sonido+sector)
+    double m_clock = 0.0;
+    int    m_occQueries = 0;
     std::unordered_map<Id, Point> m_points;
     std::vector<Point>  m_pending;      // disparos de este frame
     std::vector<Voice>  m_slots;

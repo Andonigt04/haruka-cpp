@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdlib>   // getenv: HARUKA_COLLISION_WIRE
 #include "Application.h"
+#include "Haruka/Renderer/ParticleSystem.h"
 #include "Haruka/Core/Modules.h"
 #include "Haruka/World/Water/WaterFill.h"   // WATER_FILL_DRY: el centinela del mapa de lagos
 #include "ApplicationInternal.h"
@@ -167,6 +168,9 @@ void Application::renderFrameContent() {
     // (es la ruta del editor). Hubo el mismo bug con `EntitySync`: el ring de props/scene se
     // acumulaba, el arena de instancias se llenaba y `upload` cortaba todo lote posterior → en
     // pantalla no salía ni un prop, con el log lleno de `tope duro`.
+#ifdef HARUKA_NETWORK
+    if (m_debugClient) { renderDebugClientFrame(); return; }   // --debug-client: solo líneas
+#endif
     m_scene.beginFrame();
     m_props.beginFrame();
     m_grass.beginFrame();
@@ -197,6 +201,7 @@ void Application::renderFrameContent() {
     _iTotalVertices     = f.totalVertices;      _iTotalTriangles    = f.totalTriangles;
     passGameWorld(f);         // hook del juego (onRenderWorld)
     passPrecipitation(f);     // lluvia/nieve como geometria, con el depth de la escena aun atado
+    passLightning(f);         // los rayos (canal en partículas aditivas, trueno) y las partículas genéricas
     passFluid(f);             // el líquido (mar, lagos, lluvia: `LiquidSea`)
     passClouds(f);            // nubes volumetricas (modulo): despues de toda la geometria
     // LA VISTA BAJO EL AGUA (21-11): con el ojo por debajo de la cota del agua de ahí (la que se nada: el líquido fino donde manda,
@@ -227,6 +232,31 @@ void Application::renderFrameContent() {
     }
     m_post.composite((int)f.width, (int)f.height);   // FXAA + bloom + upscale al backbuffer
     frameEnd(f);              // backbuffer para el editor, captura limpia, ImGui
+}
+
+// EL FRAME DEL --debug-client: limpiar, las líneas que dice el clúster, componer, UI. Ni planeta, ni
+// cielo, ni agua, ni nubes, ni sombras: es una vista de OPERADOR, arranca al instante y lo que se ve es
+// solo lo que dice el feed (Network/DebugClient.h).
+void Application::renderDebugClientFrame() {
+#ifdef HARUKA_NETWORK
+    Haruka::Core::Jobs::jobs().drainMain();
+    Haruka::Renderer::resources().beginFrame();
+    RenderFrame f;
+    frameBegin(f);   // tamaño + CLEAR (sin mundo: el gris azulado de kNoWorldClear)
+    RHI::Device* dev = RHI::device();
+    if (dev && _camera) {
+        RHI::Context* ctx = dev->beginFrame();
+        RHI::ClearValues keep; keep.clearColor = false; keep.clearDepth = false;
+        ctx->beginRenderPass(f.sceneTargetPass, keep);
+        if (!RHI::valid(f.sceneTargetPass)) ctx->setViewport(0, 0, (int)f.width, (int)f.height);
+        m_debugClient->build(m_debugLines, *_camera);
+        const float aspect = f.height > 0 ? (float)f.width / (float)f.height : 1.0f;
+        m_debugLines.draw(ctx, _camera->getProjectionMatrix(aspect) * glm::mat4(glm::mat3(_camera->getViewMatrix())));
+        ctx->endRenderPass();
+    }
+    m_post.composite((int)f.width, (int)f.height);
+    frameEnd(f);
+#endif
 }
 
 void Application::frameBegin(RenderFrame& f) {
@@ -515,6 +545,7 @@ void Application::passSky(RenderFrame& f) {
             }
         static const double s_fixedExp = std::getenv("HARUKA_EXPOSURE") ? std::atof(std::getenv("HARUKA_EXPOSURE")) : -1.0;
         m_skyLight.setFixedExposure(s_fixedExp);
+        if (_planetarySystem) li.flashWm2 = _planetarySystem->lightningFlashAt(li.eye);   // (27-11) los rayos
         m_skyLight.update(li);
         if (RHI::Device* dev = RHI::device()) m_skyLight.bind(dev->beginFrame());
     }
@@ -668,6 +699,8 @@ void Application::passPlanetUpdate(RenderFrame& f) {
         HARUKA_PROFILE("planetary.update(LOD+stream)");
         _planetarySystem->syncFromScene(*_currentScene);
 #ifdef HARUKA_NETWORK
+        // Primero QUÉ mundo (seed/radio/ritmo del clima del world_node), luego CUÁNDO (el reloj).
+        applyWorldInfo();
         // ⚠️ THE SUN IS NOT AN ENTITY, so replicating positions never put two players in the
         // same day. Everything time-shaped in this world is an analytic function of the
         // simulation clock — the planets' orbits, and therefore sunrise; the weather fronts;
@@ -769,6 +802,20 @@ void Application::passGameWorld(RenderFrame& f) {
             dev->beginFrame()->bindUniformBuffer(0, m_uboPerFrameH);
         _gameInterface->onRenderWorld(view, proj, camPos);
     }
+}
+
+void Application::passLightning(RenderFrame& f) {
+    // (27-11) LOS RAYOS: los nuevos del clima junto al jugador, sus descargas y sus truenos (`World::Lightning`); y las PARTÍCULAS
+    // genéricas (`Renderer::ParticleSystem`, aditivas, con el depth de la escena aún atado: el canal se esconde tras las montañas).
+    (void)f;
+    if (!_planetarySystem || !_camera) return;
+    const glm::dvec3 cam(_camera->position);
+    glm::dvec3 up(0, 1, 0), pc; double pr;
+    if (_planetarySystem->getActivePlanet(pc, pr)) up = glm::normalize(cam - pc);
+    if (m_editView.weather) { HARUKA_PROFILE("lightning.update"); m_lightning.update(*_planetarySystem, cam); }
+    auto& parts = Renderer::ParticleSystem::get();
+    parts.update(deltaTime > 0.0f ? (double)deltaTime : 0.016, up);
+    { HARUKA_PROFILE("particles.draw"); HARUKA_GPU_SCOPE("particles.draw"); parts.render(cam); }
 }
 
 void Application::passPrecipitation(RenderFrame& f) {

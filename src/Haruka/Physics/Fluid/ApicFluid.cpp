@@ -33,7 +33,8 @@ constexpr float kFixedScale = 1048576.0f;
 
 struct ParamsUBO { glm::ivec4 dims; glm::vec4 grid, wall, misc, force, sponge, air;
                    glm::ivec4 inDims; glm::vec4 inGrid, inXform, inRate, air2, density, aeration, rot, shift, source, src[4];
-                   glm::vec4 wxGrid, wx[ApicFluid::kWeatherMapSide * ApicFluid::kWeatherMapSide]; };
+                   glm::vec4 wxGrid, wx[ApicFluid::kWeatherMapSide * ApicFluid::kWeatherMapSide];
+                   glm::vec4 vort[4], vortInfo; };
 struct PassUBO   { glm::ivec4 pass; };
 struct GpuParticle { glm::vec4 x, v, cu, cv, cw; };
 
@@ -372,6 +373,8 @@ void ApicFluid::uploadParams() {
     pu.source = glm::vec4(m_rain, m_evap, (float)m_srcCount, m_restLocal);
     for (int q = 0; q < 4; ++q) pu.src[q] = m_src[q];
     pu.wxGrid = m_wxGrid;
+    for (int q = 0; q < 4; ++q) pu.vort[q] = q < m_vortCount ? m_vort[q] : glm::vec4(0.0f);
+    pu.vortInfo = glm::vec4((float)m_vortCount, m_vortReach, 0.0f, 0.0f);
     for (size_t q = 0; q < m_wx.size() && q < (size_t)(kWeatherMapSide * kWeatherMapSide); ++q) pu.wx[q] = m_wx[q];
     pu.air = m_air;
     // LA FUENTE 3D (otro líquido): periódica (el azulejo de mar) o con paredes (20-11, el GRUESO de un fino anidado: su campo 3D
@@ -474,6 +477,16 @@ void ApicFluid::setWeatherMap(const glm::vec4* cells, int n, const glm::vec2& or
     if (same) return;
     m_wxGrid = grid;
     m_wx.assign(cells, cells + (size_t)(n * n));
+    if (m_dev && RHI::valid(m_params)) uploadParams();
+}
+
+void ApicFluid::setVortices(const glm::vec4* v, int n, float reachCores) {
+    n = v ? std::clamp(n, 0, 4) : 0;
+    bool same = n == m_vortCount && reachCores == m_vortReach;
+    for (int q = 0; q < n && same; ++q) same = v[q] == m_vort[q];
+    if (same) return;
+    m_vortCount = n; m_vortReach = reachCores;
+    for (int q = 0; q < 4; ++q) m_vort[q] = q < n ? v[q] : glm::vec4(0.0f);
     if (m_dev && RHI::valid(m_params)) uploadParams();
 }
 

@@ -848,6 +848,72 @@ WeatherSample PlanetarySystem::weatherAt(const glm::dvec3& worldPos) const {
     return m_weather.sampleAt(dir, m_weatherFieldTempC, m_weather.effectiveHumidity(dir, m_weatherFieldHumid), m_weatherFieldGroundM);
 }
 
+int PlanetarySystem::lightningStrikes(double t0, double t1, double radiusM, std::vector<WeatherSystem::Strike>& out) const {
+    out.clear();
+    glm::dvec3 pc; double pr;
+    if (!getActivePlanet(pc, pr)) return 0;
+    glm::dvec3 obs = m_weatherFieldPos - pc;
+    const double ol = glm::length(obs);
+    if (ol < 1e-9) return 0;
+    obs /= ol;
+    struct Ctx { const PlanetarySystem* self; glm::dvec3 center; double radius; } ctx{ this, pc, pr };
+    WeatherSystem::Strike buf[64];
+    const int n = m_weather.lightningStrikes(obs, radiusM, pr, t0, t1, buf, 64,
+        [](const glm::dvec3& dir, void* user, float& tempC, float& humidity, bool& overWater) {
+            const Ctx* c = (const Ctx*)user;
+            const Haruka::World::Terrain::TerrainSample ts = c->self->sampleSurface(c->center + dir * c->radius);
+            tempC = ts.tempC; humidity = ts.humidity; overWater = (ts.waterType == Terrain::WaterType::Ocean);
+        }, &ctx);
+    out.assign(buf, buf + n);
+    // ESCOTILLA DE DEPURACIÓN (como `HARUKA_VORTEX_DEBUG`): `HARUKA_LIGHTNING_DEBUG="<periodo s>[,<metros>]"` planta un rayo nube-tierra
+    // de 30 kA cada periodo a esa distancia al este del observador (500 m por defecto), haga el tiempo que haga. Solo para mirar.
+    static const glm::dvec2 s_dbg = [] {
+        const char* e = std::getenv("HARUKA_LIGHTNING_DEBUG");
+        if (!e) return glm::dvec2(0.0);
+        double p = 0.0, m = 500.0;
+        std::sscanf(e, "%lf,%lf", &p, &m);
+        return glm::dvec2(p, m);
+    }();
+    if (s_dbg.x > 0.0) {
+        glm::dvec3 east = glm::cross(glm::dvec3(0, 1, 0), obs);
+        if (glm::length(east) < 1e-6) east = glm::cross(glm::dvec3(1, 0, 0), obs);
+        east = glm::normalize(east);
+        const double ang = s_dbg.y / pr;
+        for (int64_t k = (int64_t)std::ceil(t0 / s_dbg.x); (double)k * s_dbg.x < t1; ++k) {
+            WeatherSystem::Strike s;
+            s.dir = glm::normalize(obs * std::cos(ang) + east * std::sin(ang));
+            s.timeS = (double)k * s_dbg.x; s.peakKA = 30.0f; s.ground = true; s.id = 0xDEB0000u + (uint32_t)k;
+            out.push_back(s);
+        }
+    }
+    return (int)out.size();
+}
+
+double PlanetarySystem::lightningFlashAt(const glm::dvec3& eye) const {
+    glm::dvec3 pc; double pr;
+    if (!getActivePlanet(pc, pr)) return 0.0;
+    const double now = m_weather.time();
+    // Los rayos de una ranura no cambian (son puros): la lista se rehace al cambiar de ranura, con la ventana hasta su final.
+    const int64_t slot = (int64_t)std::floor(now / WeatherSystem::kStrikeSlotS);
+    if (slot != m_flashSlot) {
+        m_flashSlot = slot;
+        lightningStrikes(now - 1.5, (double)(slot + 1) * WeatherSystem::kStrikeSlotS, 30000.0, m_flashStrikes);
+    }
+    const auto& st = m_flashStrikes;
+    if (st.empty()) return 0.0;
+    // ~10⁶ J de luz visible por descarga (lo medido), repartidos en el destello de τ: 1,7·10⁷ W a 30 kA.
+    constexpr double kTau = 0.06, kP0 = 1.0e6 / kTau, kPi4 = 4.0 * 3.141592653589793;
+    double E = 0.0;
+    for (const auto& s : st) {
+        const double age = now - s.timeS;
+        if (age < 0.0) continue;
+        const glm::dvec3 mid = pc + s.dir * (pr + 750.0);   // media altura de la nube madre
+        const double d2 = std::max(glm::dot(mid - eye, mid - eye), 100.0 * 100.0);
+        E += kP0 * ((double)s.peakKA / 30.0) * std::exp(-age / kTau) / (kPi4 * d2) * (s.ground ? 1.0 : 0.5);
+    }
+    return E;
+}
+
 const std::vector<WeatherSystem::Vortex>& PlanetarySystem::activeVortices() const {
     // Puro ⇒ el mismo instante y el mismo sitio dan el mismo resultado. La caché no es estado, es no
     // repetir trabajo: en un frame lo preguntan el jugador, los props, la lluvia y el render.

@@ -170,6 +170,9 @@ public:
     void erasePiece(uint64_t pieceId);
 
     const std::unordered_map<uint64_t, Piece>& pieces() const { return m_pieces; }
+    /** @brief Sube con cada pieza añadida o quitada: quien cachea algo derivado de las piezas (una rejilla
+     *  espacial, p.ej. la percepción del servidor) sabe así cuándo rehacerlo sin recorrerlas. */
+    uint64_t revision() const { return m_revision; }
     std::size_t size() const { return m_pieces.size(); }
 
     // Tolerancias (m). Públicas para que el test y el cliente compartan los mismos umbrales.
@@ -201,6 +204,7 @@ private:
 
     std::vector<PieceType>              m_catalog;
     std::unordered_map<uint64_t, Piece> m_pieces;
+    uint64_t m_revision = 0;
     std::unordered_map<uint64_t, std::vector<uint64_t>> m_adj;  // fijaciones (adyacencia simétrica)
     // Aristas que son MECANISMO (no funden). Se guarda con la clave ordenada (min,max) para que la
     // arista sea UNA sola cosa: guardarla dos veces invita a que las dos copias discrepen.

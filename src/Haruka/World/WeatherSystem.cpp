@@ -759,6 +759,68 @@ int WeatherSystem::activeVortices(const glm::dvec3& nearDir, double searchRadius
     return n;
 }
 
+float WeatherSystem::strikePotential(const WeatherSample& w) {
+    const float tower = glm::smoothstep(kStrikeMinTowerM, kStrikeFullTowerM, w.cloudThicknessM());
+    if (tower <= 0.0f) return 0.0f;
+    const float rain = glm::smoothstep(0.20f, 0.70f, w.precip);              // la precipitación separa la carga
+    const float notFrozen = glm::smoothstep(-25.0f, -5.0f, w.tempC);         // sin agua líquida en la nube, no hay graupel que cargue
+    return glm::clamp(tower * rain * notFrozen, 0.0f, 1.0f);
+}
+
+int WeatherSystem::lightningStrikes(const glm::dvec3& nearDir, double searchRadiusM, double planetRadiusM, double t0, double t1,
+                                    Strike* out, int maxOut, FieldProbe probe, void* user) const {
+    if (!m_configured || !out || maxOut <= 0 || planetRadiusM <= 0.0 || !(t1 > t0)) return 0;
+    t0 = std::max(t0, t1 - 32.0);
+    const glm::dvec3 obs = glm::normalize(nearDir);
+    const int N = cellsPerFace();
+    const double searchRad = searchRadiusM / planetRadiusM;
+    const double cellKm = kVortexCellRad * planetRadiusM * 1e-3;
+    const double pMax = kStrikeRatePerKm2S * cellKm * cellKm * kStrikeSlotS;   // con potencial 1
+    glm::dvec3 e1 = glm::cross(obs, kNorth);
+    if (glm::length(e1) < 1e-6) e1 = glm::cross(obs, glm::dvec3(1, 0, 0));
+    e1 = glm::normalize(e1);
+    const glm::dvec3 e2 = glm::cross(obs, e1);
+    const int k = glm::clamp((int)std::ceil(searchRad / kVortexCellRad) + 1, 1, 14);
+    uint32_t seen[(2 * 14 + 1) * (2 * 14 + 1)];
+    int nSeen = 0, n = 0;
+    const int64_t s0 = (int64_t)std::floor(t0 / kStrikeSlotS), s1 = (int64_t)std::floor(t1 / kStrikeSlotS);
+    for (int dj = -k; dj <= k && n < maxOut; ++dj)
+        for (int di = -k; di <= k && n < maxOut; ++di) {
+            const glm::dvec3 probeDir = glm::normalize(obs + e1 * ((double)di * kVortexCellRad) + e2 * ((double)dj * kVortexCellRad));
+            int face; double u, v;
+            dirToFaceUV(probeDir, face, u, v);
+            const int ci = glm::clamp((int)std::floor((u + 1.0) * 0.5 * N), 0, N - 1);
+            const int cj = glm::clamp((int)std::floor((v + 1.0) * 0.5 * N), 0, N - 1);
+            const uint32_t key = cellKey(face, ci, cj, N);
+            bool dup = false;
+            for (int s = 0; s < nSeen; ++s) if (seen[s] == key) { dup = true; break; }
+            if (dup) continue;
+            if (nSeen < (int)(sizeof(seen) / sizeof(seen[0]))) seen[nSeen++] = key;
+            for (int64_t sl = s0; sl <= s1 && n < maxOut; ++sl) {
+                const uint32_t h = key * 2246822519u + (uint32_t)sl * 3266489917u + m_seed * 668265263u;
+                const float roll = h01(h);
+                if (roll >= pMax) continue;                               // casi siempre: sin mirar el clima
+                const double ts = ((double)sl + (double)h01(h ^ 0x9e3779b9u)) * kStrikeSlotS;
+                if (ts < t0 || ts >= t1) continue;
+                const double cu = ((ci + h01(h * 374761393u + 1u)) / (double)N) * 2.0 - 1.0;
+                const double cv = ((cj + h01(h * 668265263u + 2u)) / (double)N) * 2.0 - 1.0;
+                const glm::dvec3 dir = faceUVToDir(face, cu, cv);
+                if (std::acos(glm::clamp(glm::dot(obs, dir), -1.0, 1.0)) > searchRad) continue;
+                float tC = 15.0f, hu = 0.5f; bool water = false;
+                if (probe) probe(dir, user, tC, hu, water);
+                const float pot = strikePotential(sampleAt(dir, tC, hu));
+                if (roll >= pMax * pot) continue;                         // LA CONDICIÓN: la tormenta de este punto
+                Strike& s = out[n++];
+                s.dir = dir; s.timeS = ts; s.id = h;
+                // Corriente: log-normal (mediana 30 kA, σ_ln 0,7) por Box-Muller del mismo hash.
+                const double a = std::max((double)h01(h * 2654435761u + 3u), 1e-6), b = (double)h01(h * 2891336453u + 4u);
+                s.peakKA = (float)std::exp(std::log(30.0) + 0.7 * std::sqrt(-2.0 * std::log(a)) * std::cos(6.283185307179586 * b));
+                s.ground = h01(h * 747796405u + 5u) < 0.25f;
+            }
+        }
+    return n;
+}
+
 glm::dvec3 WeatherSystem::vortexWindAt(const Vortex& v, const glm::dvec3& dir,
                                        double planetRadiusM, float altM) {
     if (v.windMS <= 0.0f || v.coreRadiusM <= 0.0) return glm::dvec3(0.0);

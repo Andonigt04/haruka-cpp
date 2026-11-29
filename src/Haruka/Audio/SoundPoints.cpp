@@ -85,10 +85,31 @@ void SoundPoints::cluster(const std::vector<Point>& pts, const glm::dvec3& liste
     }
 }
 
+// ── oclusion ──────────────────────────────────────────────────────────────────────────────────
+
+float SoundPoints::occlusionFor(uint32_t key, const glm::dvec3& worldPos, const glm::dvec3& listener, bool mayQuery) {
+    if (!m_occlusion) return 1.0f;
+    if (glm::length(worldPos - listener) < 1.0) return 1.0f;         // pegado al oido: nada en medio
+    auto it = m_occCache.find(key);
+    const bool known = it != m_occCache.end();
+    const bool stale = !known || m_clock - it->second.at > m_cfg.occlusionRefreshS ||
+                       glm::length(it->second.pos - worldPos) > 2.0 || glm::length(it->second.listener - listener) > 2.0;
+    if (stale && (mayQuery || !known) && m_occQueries < m_cfg.occlusionMaxPerUpdate) {
+        OccEntry& e = m_occCache[key];
+        e.value = std::clamp(m_occlusion(worldPos, listener), 0.0f, 1.0f);
+        e.at = m_clock; e.pos = worldPos; e.listener = listener;
+        ++m_occQueries;
+        return e.value;
+    }
+    return known ? it->second.value : 1.0f;   // sin consulta disponible: el ultimo valor (o abierto)
+}
+
 // ── update ────────────────────────────────────────────────────────────────────────────────────
 
 void SoundPoints::update(const glm::dvec3& listener, const glm::vec3& upIn, float dt) {
     const glm::vec3 up = glm::normalize(upIn);
+    m_clock += dt;
+    m_occQueries = 0;
 
     // 1. Disparos del frame: mezclados y listos; el llamador los dispara y se olvida.
     m_shots.clear();
@@ -97,8 +118,11 @@ void SoundPoints::update(const glm::dvec3& listener, const glm::vec3& upIn, floa
         for (const Group& gr : g) {
             if (gr.energy <= 0.0f) continue;
             Voice v; v.sound = gr.sound; v.key = gr.key; v.count = gr.count; v.active = true;
-            v.gain   = std::min(std::sqrt(gr.energy), m_cfg.gainCap);
             v.relPos = gr.posE / gr.energy;
+            const float occ = m_occlusion ? (glm::length(v.relPos) < 1.0f ? 1.0f
+                              : std::clamp(m_occlusion(listener + glm::dvec3(v.relPos), listener), 0.0f, 1.0f)) : 1.0f;
+            v.gain   = std::min(std::sqrt(gr.energy), m_cfg.gainCap) * occ;
+            if (v.gain < m_cfg.hearMinGain) continue;
             v.pitch  = gr.pitchE / gr.energy;
             m_shots.push_back(v);
         }
@@ -112,12 +136,24 @@ void SoundPoints::update(const glm::dvec3& listener, const glm::vec3& upIn, floa
     m_groupsBefore = (int)groups.size();
     struct Want { uint32_t key; Sound sound; glm::vec3 pos; float gain; float pitch; int count; };
     std::vector<Want> want; want.reserve(groups.size());
+    // Los mas fuertes SIN ocluir consultan primero: el presupuesto de consultas va a lo que importa.
+    std::sort(groups.begin(), groups.end(), [](const Group& a, const Group& b) { return a.energy > b.energy; });
     for (const Group& gr : groups) {
-        const float gain = std::min(std::sqrt(gr.energy), m_cfg.gainCap);
+        float gain = std::min(std::sqrt(gr.energy), m_cfg.gainCap);
         if (gain < m_cfg.hearMinGain) continue;
-        want.push_back({ gr.key, gr.sound, gr.posE / gr.energy, gain, gr.pitchE / gr.energy, gr.count });
+        const glm::vec3 rel = gr.posE / gr.energy;
+        gain *= occlusionFor(gr.key, listener + glm::dvec3(rel), listener, true);
+        if (gain < m_cfg.hearMinGain) continue;
+        want.push_back({ gr.key, gr.sound, rel, gain, gr.pitchE / gr.energy, gr.count });
     }
     std::sort(want.begin(), want.end(), [](const Want& a, const Want& b) { return a.gain > b.gain; });
+    {   // tope por SONIDO, luego el global: los mas fuertes de cada sonido ganan
+        std::unordered_map<int, int> perSound;
+        std::vector<Want> capped; capped.reserve(want.size());
+        for (const Want& w : want)
+            if (++perSound[(int)w.sound] <= m_cfg.maxVoicesPerSound) capped.push_back(w);
+        want.swap(capped);
+    }
     if ((int)want.size() > m_cfg.maxVoices) want.resize((size_t)m_cfg.maxVoices);
 
     // 3. Ranuras: un grupo que sigue conserva la suya; el que se va se apaga; el nuevo coge una libre.

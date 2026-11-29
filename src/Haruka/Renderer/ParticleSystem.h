@@ -23,9 +23,13 @@ public:
      *  speed (m/s), life (s), size (m, pequeño). */
     void emit(const glm::dvec3& pos, int n, const glm::vec3& color,
               float speed, float life, float size, const glm::dvec3& up);
+    /** @brief UNA partícula EXACTA (sin sorteo de vida, tamaño ni color): para lo que tiene forma y se apaga entero (el canal de un
+     *  rayo: con el sorteo de `emit` salía punteado al apagarse a trozos). `vel` en m/s. */
+    void spawn(const glm::dvec3& pos, const glm::dvec3& vel, const glm::vec3& color, float life, float size);
     void update(double dt, const glm::dvec3& up);   // gravedad hacia -up + fade
     void render(const glm::dvec3& camPos);          // GL_POINTS aditivos
     void clear();
+    size_t count() const { return m_parts.size(); }
 
 private:
     ParticleSystem() = default;

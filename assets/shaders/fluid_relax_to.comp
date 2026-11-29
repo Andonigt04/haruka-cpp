@@ -167,6 +167,10 @@ void relaxColumn(int id) {
                 if (n > 0) tSurf[id] = mix(tSurf[id], bed + sumH / float(n), w);
                 continue;
             }
+            // EN EL MAR, solo donde la fuente TIENE AGUA (28-11): una columna seca de la fuente no dice nada del nivel del mar. En alta mar
+            // los hijos 3D salían secos (su cota = su lecho, −2 000 m) y el retorno se los copiaba al padre: la raíz se vaciaba a −370 m y el
+            // acorazado se hundía (con `LVL_NORETURN` la raíz se quedaba en +0,06 m).
+            if (srcSurfAt(ps) - srcBedAt(ps) <= 1e-3) continue;
             tSurf[id] = mix(tSurf[id], max(etaS, bed), w);
             continue;
         }
@@ -174,6 +178,7 @@ void relaxColumn(int id) {
         // caudales falsos que metían agua, 27-11.)
         const bool landHere = uOff.w > 0.5 && (bed >= uOff.z || srcBedAt(ps) - uSg.y >= uOff.z);
         if (landHere && uOff.w > 1.5) continue;   // (el retorno no toca la tierra, arriba)
+        if (!landHere && srcSurfAt(ps) - srcBedAt(ps) <= 1e-3) continue;   // (el mar: solo con agua en la fuente, arriba)
         const float h = landHere ? max(etaSY - srcBedAt(ps), 0.0) : max(etaS - bed, 0.0);
         if (h <= 1e-3) continue;
         const vec3 pm = vec3(ps.x, 0.5 * (etaS + bed) + uSg.y, ps.y);   // a media columna (la media de un perfil lineal)

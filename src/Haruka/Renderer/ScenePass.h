@@ -59,6 +59,7 @@ private:
     /// Los CUERPOS DEL CIELO (Sol, Luna): mismo shader, pero su luz se SUMA a la del aire que hay
     /// delante (el cielo ya pintado es esa luz dispersada). Ver `drawObjects`.
     RHI::PipelineHandle m_skyBodyPSO{};
+    RHI::PipelineHandle m_glassPSO{};   ///< (29-11) CRISTAL: mezcla alfa, sin escribir profundidad, a dos caras
     bool                m_scenePSOFinalLook = false;
     RHI::BufferHandle   m_perObjectUBO{};
     /// UNO POR OBJETO DIBUJADO EN EL FRAME (crece, no se encoge). Ver `objectUBO`.

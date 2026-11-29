@@ -38,6 +38,9 @@ public:
                   const glm::vec3& timbre = {1, 1, 1});
     // One-shot desde un FICHERO (WAV). Para audio espacial usa WAV mono.
     void playSound(const glm::dvec3& pos, const std::string& path, float volume);
+    /// (27-11) Un sonido generado al vuelo (PCM mono 16 bits a `rate` Hz; p. ej. un trueno) en `pos`, una vez. La atenuación física la trae
+    /// ya el PCM (quien lo genera sabe la distancia): aquí solo `volume` y la dirección.
+    void playPcm(const glm::dvec3& pos, const std::vector<int16_t>& pcm, int rate, float volume);
 
     // Fuente persistente que emite desde un sitio (hoguera, máquina…). Handle (0 = fallo).
     using SourceId = uint32_t;

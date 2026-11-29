@@ -65,6 +65,27 @@ namespace DGS
             bool listen(int port);
             int accept();
 
+            /// PLAYER-FACING TLS (set BEFORE `listen`/`connect`). Node links are MUTUAL TLS: both ends
+            /// present a certificate from the cluster CA. A player has no such certificate, so a mutual
+            /// listener locked every player out of the head as soon as TLS was on. Player-facing:
+            ///   · a LISTENER presents its certificate (DGS_PLAYER_TLS_CERT/KEY, else DGS_TLS_CERT/KEY)
+            ///     and does NOT ask the client for one — players authenticate at the login API;
+            ///   · a CONNECTOR presents nothing and verifies the SERVER (chain against
+            ///     DGS_PLAYER_TLS_CA, else DGS_TLS_CA, and the name it dialled in the SAN).
+            /// What a player-facing connection may SAY is the head's business (role check per port).
+            void setPlayerFacing(bool on) { m_playerFacing = on; }
+
+            /// Accept in two halves, so a TLS handshake never runs on a node's event loop: `acceptRaw`
+            /// only accepts (fast), `handshakeAccepted` runs the server handshake with a deadline (on a
+            /// worker thread). A silent peer then costs a worker its deadline, not the whole loop.
+            int  acceptRaw();
+            bool handshakeAccepted(int fd, int timeoutMs);
+            /// Moves an established connection's TLS state to ANOTHER socket object, so the head's
+            /// existing send/receive paths (all on its main socket) serve a connection accepted on the
+            /// player listener. Opaque on purpose; null = plain TCP (nothing to move).
+            void* releaseConn(int fd);
+            void  adoptConn(int fd, void* conn);
+
             /// Connects with a DEADLINE. `timeoutMs <= 0` means blocking (raw kernel behaviour).
             ///
             /// ⚠️ THE DEADLINE IS NOT DECORATION. A blocking `::connect` against a service that LISTENS
@@ -80,6 +101,21 @@ namespace DGS
 
             bool send(int fd, const uint8_t* data, size_t size);
             int receive(int fd, uint8_t* buffer, size_t size);
+            /// NON-BLOCKING read of whatever stream bytes are available now (decrypted when TLS is
+            /// on), with NO framing: feed them to a `PacketFramer`. @return >0 bytes, 0 the peer is
+            /// gone (close or a fatal error), -1 nothing available right now.
+            ///
+            /// For event loops. `receive` reads a whole frame and blocks until it has it, so a peer
+            /// that sends half a frame and holds the connection freezes any single-threaded loop that
+            /// calls it — measured on the head: 5 bytes from one unauthenticated connection stopped it
+            /// answering anybody, indefinitely.
+            int receiveSome(int fd, uint8_t* buffer, size_t size);
+
+            /// The LOCAL address of an accepted connection — i.e. the address the peer used to reach
+            /// this node. Empty when the kernel has not assigned one worth advertising (a bare `::`,
+            /// typically). This is what lets a single-host cluster answer a zone query with the exact
+            /// address the client proved reachable, whichever of its NICs the client dialed.
+            std::string localAddress(int fd) const;
 
             void closeClient(int fd);
 
@@ -117,8 +153,13 @@ namespace DGS
         private:
             int socketFD;
             void*                        m_ctx = nullptr;   // SSL_CTX*
+            long long                    m_ctxStamp = 0;    // mtimes of the cert/key/CA it was built from
+            std::string                  m_tlsFiles[3];     // ...and their PATHS, fixed when first built
             mutable std::map<int, void*> m_conn;            // fd -> Conn* (defined in network.cpp)
             mutable std::mutex           m_connMtx;         // the MAP only; never held across I/O
+            bool                         m_playerFacing = false;
+            std::mutex                   m_ctxMtx;          // context build vs. concurrent handshakes
+            bool  tlsWanted(bool server) const;
             bool  ensureContext(bool server);
             void  dropTls(int fd);
             void* linkFor(int fd, bool create) const;

@@ -13,6 +13,11 @@ namespace Haruka::Audio {
 AudioManager& AudioManager::get() { static AudioManager m; return m; }
 
 bool AudioManager::init(const std::string& outputDevice) {
+    // Los puntos de sonido (pisadas, ramas, agua, arboles) se oyen A TRAVES de lo que haya en medio:
+    // la misma propagacion que los disparos y las fuentes (muros, puertas, colinas).
+    m_points.setOcclusion([](const glm::dvec3& from, const glm::dvec3& to) {
+        return Core::Propagation::through(from, to);
+    });
     return m_sys.init(outputDevice);
 }
 
@@ -53,7 +58,7 @@ void AudioManager::playTone(const glm::dvec3& pos, float freq, float dur, float 
                             const glm::vec3& timbre) {
     if (!m_sys.ok()) return;
     uint32_t buf = m_loader.tone(freq, dur, timbre, /*loop*/false);
-    float gain = volume * (0.15f + 0.85f * propagation(pos, m_listenerPos));  // nunca 0 (difracción)
+    float gain = volume * propagation(pos, m_listenerPos);  // la difracción (rodear por el hueco) ya va dentro de `through`
     m_sys.playOneShot(buf, glm::vec3(pos - m_listenerPos), gain);
 }
 
@@ -61,8 +66,16 @@ void AudioManager::playSound(const glm::dvec3& pos, const std::string& path, flo
     if (!m_sys.ok()) return;
     uint32_t buf = m_loader.file(path);
     if (!buf) return;
-    float gain = volume * (0.15f + 0.85f * propagation(pos, m_listenerPos));
+    float gain = volume * propagation(pos, m_listenerPos);
     m_sys.playOneShot(buf, glm::vec3(pos - m_listenerPos), gain);
+}
+
+void AudioManager::playPcm(const glm::dvec3& pos, const std::vector<int16_t>& pcm, int rate, float volume) {
+    if (!m_sys.ok() || pcm.empty() || rate <= 0) return;
+    const uint32_t buf = m_loader.transient(pcm, rate, (double)pcm.size() / rate + 2.0);
+    if (!buf) return;
+    // refDist enorme: sin la caída por distancia de OpenAL (ya va en el PCM); solo la dirección.
+    m_sys.playOneShot(buf, glm::vec3(pos - m_listenerPos), volume, 1e7f);
 }
 
 AudioManager::SourceId AudioManager::addSourceFile(const glm::dvec3& pos, const std::string& path,
@@ -72,7 +85,7 @@ AudioManager::SourceId AudioManager::addSourceFile(const glm::dvec3& pos, const 
     if (!buf) return 0;
     uint32_t voice = m_sys.voiceCreate();
     if (!voice) return 0;
-    float gain = volume * (0.15f + 0.85f * propagation(pos, m_listenerPos));
+    float gain = volume * propagation(pos, m_listenerPos);
     m_sys.voicePlay(voice, buf, glm::vec3(pos - m_listenerPos), gain, /*loop*/true);
     SourceId id = m_nextId++;
     World w; w.pos = pos; w.voice = voice; w.gainBase = volume;
@@ -87,7 +100,7 @@ AudioManager::SourceId AudioManager::addSource(const glm::dvec3& pos, float freq
     uint32_t buf   = m_loader.tone(freq, 0.6f, timbre, /*loop*/true);
     uint32_t voice = m_sys.voiceCreate();
     if (!voice) return 0;
-    float gain = volume * (0.15f + 0.85f * propagation(pos, m_listenerPos));
+    float gain = volume * propagation(pos, m_listenerPos);
     m_sys.voicePlay(voice, buf, glm::vec3(pos - m_listenerPos), gain, /*loop*/true);
     SourceId id = m_nextId++;
     World w; w.pos = pos; w.voice = voice; w.gainBase = volume;
@@ -116,7 +129,7 @@ void AudioManager::update() {
         // Propagación (pathfind, CARO): recalcula a ratos o si el oyente se movió bastante.
         bool moved = glm::length(m_listenerPos - w.listenerAtCalc) > 3.0;
         if (w.recalcIn <= 0 || moved) {
-            w.gainCached = w.gainBase * (0.15f + 0.85f * propagation(w.pos, m_listenerPos));
+            w.gainCached = w.gainBase * propagation(w.pos, m_listenerPos);
             w.listenerAtCalc = m_listenerPos;
             w.recalcIn = 24;                                  // ~cada 24 frames si no te mueves
         } else { --w.recalcIn; }

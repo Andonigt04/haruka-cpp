@@ -118,6 +118,15 @@ struct RigidBody {
     // que es tan grande que un árbol no le para, lo ARRANCA — y eso lo decide el juego por energía (una
     // criatura de 100 m contra un tronco inamovible rompía la física). Se lee al CREAR el cuerpo.
     bool ignoreProps = false;
+    /// (29-11) ROZAMIENTO de su superficie (Coulomb, el de Jolt: se combina con el del otro por media geométrica). < 0 = el de Jolt
+    /// (0,2). Una rueda de goma ~1,0; el terreno ~0,8 (tierra y hierba). Se lee al CREAR el cuerpo.
+    double friction = -1.0;
+    /// (29-11) TOPE DE VELOCIDAD ANGULAR (rad/s). < 0 = el de Jolt (¼ de vuelta por paso a 60 Hz: 47 rad/s). Una rueda de 0,5 m a
+    /// 100 km/h gira a 56 rad/s: con el de serie Jolt la frenaba.
+    double maxAngularVelocity = -1.0;
+    /// (29-11) SIN EL AMORTIGUAMIENTO DE SERIE de Jolt (0,05/s lineal y angular: F = 0,05·m·v, un freno que no es de nadie). Lo que
+    /// frena a un vehículo lo ponen sus piezas (rodadura, frenos, agua). A 56 km/h le quitaba 6,7 kN a una tractora de 8,6 t.
+    bool noDefaultDamping = false;
 
     // SUELO POR CONSULTA lejos del jugador (más de TERRAIN_COLLIDE_UNIFORM_M): el motor COLOCA el cuerpo
     // a mano a "cota del terreno + su radio envolvente". Vale para una piedra suelta; para cuerpos
@@ -130,7 +139,8 @@ struct RigidBody {
     // choca con ELLOS en vez de con `compound`: un hueso de criatura con sus costillas y músculos, no la
     // caja que lo envuelve (un proyectil entre dos costillas no debe tocar nada). `compound` se queda
     // para lo que el juego calcula por su cuenta. Se cambia en caliente con `setCollisionPrims`.
-    struct CollisionPrim { bool capsule = false; glm::dvec3 a{0.0}, b{0.0}; double r = 0.0; };
+    /// (29-11) `cylinder`: un CILINDRO de a a b y radio r (una RUEDA: rueda sobre su canto, no sobre una esfera).
+    struct CollisionPrim { bool capsule = false; glm::dvec3 a{0.0}, b{0.0}; double r = 0.0; bool cylinder = false; };
     std::vector<CollisionPrim> collisionPrims;
 
     // Puntos de contacto LOCALES de la FORMA REAL del objeto (vértices del casco convexo). Si está
@@ -199,6 +209,11 @@ struct StaticOBB {
     glm::dvec3 center;
     glm::dvec3 halfExtents;
     glm::dmat3 rot;
+    /// DENSIDAD SUPERFICIAL del obstáculo (kg/m² = densidad del material × grosor). La lee la
+    /// propagación del sonido (`Core::Propagation`): cuánto sonido ATRAVIESA el obstáculo sale de la
+    /// ley de masas, así que una puerta de madera de 4 cm deja pasar mucho más que un muro de piedra.
+    /// 0 = desconocida → la propagación supone mampostería (los muros de construcción ya colocados).
+    float surfaceDensityKgM2 = 0.0f;
 };
 
 /** @brief UNA INSTANCIA de malla de colisión: qué forma, dónde y con qué escala.
@@ -324,6 +339,10 @@ public:
     /** @brief Cambia si el cuerpo choca con los props (`RigidBody::ignoreProps`) YA CREADO: el cuerpo de
      *  Jolt nace en `addBody`, así que la marca puesta después no llegaba. false si no existe. */
     bool setIgnoreProps(const std::string& name, bool ignore);
+    /** @brief (28-11) CAMBIA LA MASA de un cuerpo en marcha (lo que se gasta: el combustible de un depósito). Escala la masa y la inercia
+     *  a la vez (`MotionProperties::ScaleToMass`) y deja el centro de masas donde estaba: para un depósito que se vacía despacio, el
+     *  cambio de centro es pequeño y rehacer la forma con uniones colgando no compensa. */
+    bool setBodyMass(const std::string& name, double massKg);
     /** @brief Sustituye la forma de colisión del cuerpo por estos volúmenes (ver
      *  `RigidBody::collisionPrims`), YA CREADO: rehace su forma en Jolt sin tocar su masa. */
     bool setCollisionPrims(const std::string& name, std::vector<RigidBody::CollisionPrim> prims);
@@ -357,7 +376,15 @@ public:
         /// caso aparte porque `updateRails` recorre TODOS los raíles y hace un `static_cast` según el
         /// dof: marcar un pestillo como `Slider` para salir del paso habría casteado un
         /// `FixedConstraint` a `SliderConstraint` y leído basura.
-        enum class Dof   { Hinge, Slider, Rope, Weld };
+        /// BALL (29-11): una RÓTULA con límites por eje — gira sobre `axis` dentro de `limits` (grados) y se INCLINA sobre los otros
+        /// dos lo que dice `tiltDeg` (±): `.x` sobre la dirección ancla→cuerpo B, `.y` sobre la tercera. Es la QUINTA RUEDA de un camión
+        /// (guiñada libre, cabeceo ±15°, balanceo ±3°): una bisagra de eje vertical bloquea el cabeceo y hace de tractora y remolque
+        /// una viga rígida de 20 m — el morro quedaba en el aire. Sin motor ni muelle.
+        /// STRUT (29-11): el PUNTAL de una rueda — la MANGUETA respecto al chasis: sube y baja a lo largo de `axis` con su MUELLE
+        /// (`compliance`/`damping`; su largo libre deja el reposo a `springRest` m por DEBAJO del montaje: asentado con su carga, en el
+        /// montaje) dentro de `limits` (m), y GIRA sobre ese mismo eje dentro de ±`steerDeg` con un motor de posición (la dirección;
+        /// `railSetTarget` en grados). Con `steerDeg` 0 no gira. Los demás grados, fijos.
+        enum class Dof   { Hinge, Slider, Rope, Weld, Ball, Strut };
         enum class Drive { Manual, Motor, Spring };
         Dof        dof   = Dof::Hinge;
         glm::dvec3 anchor{0.0};             ///< punto del eje, en MUNDO (double; se rebaja al marco local).
@@ -368,6 +395,14 @@ public:
         glm::dvec3 tieA{0.0}, tieB{0.0};
         glm::dvec3 axis{0.0, 1.0, 0.0};     ///< eje del giro/deslizamiento, en MUNDO
         glm::dvec2 limits{0.0, 90.0};       ///< [min,max]: GRADOS si Hinge, METROS si Slider/Rope
+        double     springRest = 0.0;        ///< Sólo STRUT: el reposo del muelle (largo libre), m por debajo del montaje
+        double     steerDeg = 0.0;          ///< Sólo STRUT: lo que puede girar sobre su eje (±grados; 0 = no dirige)
+        double     steerTorque = 0.0;       ///< Sólo STRUT: par del motor de dirección (N·m)
+        /// Sólo STRUT: la RIGIDEZ (N·m/rad) y el AMORTIGUAMIENTO (N·m·s/rad) del servo de dirección. 0 = el de mecanismo (20 Hz), que
+        /// Jolt saca de la inercia de los DOS cuerpos que une — chasis y mangueta, sin la rueda que cuelga de ella: con una mangueta
+        /// ligera la dirección quedaba de goma (llegaba al 60 % de lo pedido, medido 28-11).
+        double     steerStiffness = 0.0, steerDamping = 0.0;
+        glm::dvec2 tiltDeg{0.0, 0.0};       ///< Sólo BALL: inclinación permitida (±grados) sobre la dirección ancla→B y sobre la tercera
         Drive      drive      = Drive::Manual;
         double     motorForce = 0.0;        ///< N·m (Hinge) o N (Slider). Solo con Drive::Motor
         /// A qué RITMO obedece el motor: m/s en una cuerda o guía, grados/s en una bisagra. 0 = al
@@ -443,6 +478,13 @@ public:
      *         `bodyA` es el marco (el casco) y `bodyB` la hoja (la puerta). */
     int  addRail(const std::string& bodyA, const std::string& bodyB, const RailSpec& spec);
     /** @brief PIDE una posición al motor. No la impone: si algo bloquea, se queda donde pueda. */
+    /** @brief (29-11) EL EJE de una bisagra que gira (una rueda): un MOTOR DE VELOCIDAD que lleva el giro de B respecto de A a
+     *  `omega` rad/s con `torqueLimit` N·m de tope (0 = suelto), y `frictionTorque` N·m de rozamiento propio (la rodadura). La tracción
+     *  (velocidad del motor/relación, tope = lo que pasa el embrague) y el FRENO (velocidad 0, tope = su par) son esto mismo: Jolt lo
+     *  resuelve implícito, estable aunque la rueda esté en el aire. */
+    bool railSetSpin(int railId, double omega, double torqueLimit, double frictionTorque);
+    /** @brief El par que el motor de `railSetSpin` hizo en el último paso (N·m, con signo: + hacia `omega`). */
+    double railSpinTorque(int railId) const;
     bool railSetTarget(int railId, double target);
     /** @brief Más iteraciones del solver para ESTA unión (0 = las de siempre). Para cadenas largas que
      *  cargan mucho (el ala de una criatura de 100 m): medido, una falange de 1,4 t cambiaba 333-512 m/s
@@ -459,12 +501,14 @@ public:
     void clearStaticBoxes();
 
     /** @brief Registra/limpia cajas orientadas de objetos colocados (mesas, estaciones). */
-    void addPlacedOBB(const glm::dvec3& center, const glm::dvec3& halfExtents, const glm::dmat3& rot);
+    void addPlacedOBB(const glm::dvec3& center, const glm::dvec3& halfExtents, const glm::dmat3& rot,
+                      float surfaceDensityKgM2 = 0.0f);
     // Obstáculos colocados (paredes/estructuras) — para navegación/propagación (sonido, conjuros).
     const std::vector<StaticOBB>& getPlacedOBBs() const { return placedOBBs; }
     /** @brief Caja orientada TEMPORAL (un muro de hechizo, una placa de hielo): se quita por su id sin
      *  tocar las demás. Entra en los estáticos de Jolt y en el solver a mano como las colocadas. */
-    int  addTransientOBB(const glm::dvec3& center, const glm::dvec3& halfExtents, const glm::dmat3& rot);
+    int  addTransientOBB(const glm::dvec3& center, const glm::dvec3& halfExtents, const glm::dmat3& rot,
+                         float surfaceDensityKgM2 = 0.0f);   ///< una PUERTA de madera no suena como un muro
     void removeTransientOBB(int id);
     const std::vector<StaticOBB>& getTransientOBBs() const { return transientList; }
     void clearPlacedOBBs();

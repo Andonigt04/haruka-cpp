@@ -3,6 +3,7 @@
 
 #include "Haruka/Tools/MathTypes.h"
 #include "include/dgs/types.h"
+#include "include/dgs/perception.h"   // SoundPoint
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -29,6 +30,13 @@ namespace Haruka::Network {
     
     std::vector<DGS::ChatMessage> pollChats();
 
+    /// WHAT YOUR CHARACTER ONLY HEARS. With a perception rule the zone does not send what you cannot
+    /// see (a player behind a wall, a ship you have not detected); if you can hear it, you get an
+    /// ANONYMOUS point instead — the centre of a ~10 m cell and a loudness, no uuid, no type, several
+    /// sources in one cell merged into one. The latest whole set (empty = silence). Global metres.
+    /// Where to play a footstep, not who it is: there is nothing else in it to read.
+    std::vector<DGS::SoundPoint> soundPoints();
+
     /// THE WORLD'S CLOCK, if the cluster handed one out.
     ///
     /// The engine's simulation time starts at zero and accumulates the local frame delta, and every
@@ -49,6 +57,21 @@ namespace Haruka::Network {
     /// Que ha decidido el servidor sobre lo que pediste. Vacio si no hay red o no ha llegado nada.
     /// Un juego coloca al instante —prediccion optimista, y hace bien— pero tiene que poder deshacerlo.
     std::vector<DGS::ActionAck> pollActionResults();
+
+    /// VEHÍCULOS (DGS group.h). Un vehículo es UN objeto del mundo (sus piezas van en su payload); lo
+    /// que une varios es un ENGANCHE (tractora + semirremolque). Todo esto lo DECIDE el servidor: cada
+    /// llamada es una petición y su veredicto llega por `pollActionResults` (requestId = lo devuelto).
+    ///   · joinObjects(a, b): enganchar b a a — `a` queda de RAÍZ del grupo (el grupo cruza zonas entero
+    ///     cuando cruza a). Tienen que estar cerca (JOIN_MAX_M en la zona).
+    ///   · splitObjects(a, b): desenganchar (b = 0: todo lo de a).
+    ///   · takeControls(v) / releaseControls(v): los MANDOS de v y de su grupo. Con ellos, `sendState`
+    ///     con el uuid del vehículo (o de cualquiera de su grupo) se acepta, juzgado con el límite de
+    ///     VEHÍCULO; sin ellos el servidor rechaza esa actualización. Tu jugador tiene que estar junto a
+    ///     los mandos (CONTROL_MAX_M).
+    uint32_t joinObjects(uint32_t a, uint32_t b);
+    uint32_t splitObjects(uint32_t a, uint32_t b = 0);
+    uint32_t takeControls(uint32_t vehicle);
+    uint32_t releaseControls(uint32_t vehicle);
 
     /// "Ese objeto del mundo ya lo dibujo yo": evita la copia duplicada y sin física de lo que
     /// tú mismo has tirado. Se llama con el uuid del acuse. Ver `Application::adoptWorldObject`.

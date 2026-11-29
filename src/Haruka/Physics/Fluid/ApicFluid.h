@@ -261,6 +261,10 @@ public:
     /// uniforme no cuenta.
     static constexpr int kWeatherMapSide = 16;
     void setWeatherMap(const glm::vec4* cells, int n, const glm::vec2& originLocal, float cell);
+    /// (27-11) LOS VÓRTICES del clima sobre el agua (tornado, tromba): hasta 4, cada uno (x, z locales del eje, radio del núcleo m, viento máximo
+    /// m/s con el signo del giro en el marco de aquí: + = de +x hacia −z). Su viento empuja la superficie y su presión baja la levanta
+    /// (`apic_fluid.comp`, `vortexStress`/`vortexHead`; el mismo perfil Rankine que `WeatherSystem::vortexWindAt`). `reachCores`: el alcance.
+    void setVortices(const glm::vec4* v, int n, float reachCores);
     const glm::vec3& bodyAccel() const { return m_bodyAccel; }
 
     /// LAS PARTÍCULAS DE AQUÍ SE RELAJAN HACIA LA VELOCIDAD DE `source` (20-11, `fluid_relax_to.comp`) dentro de `rect` (x0, x1, z0,
@@ -451,6 +455,9 @@ private:
     glm::vec3 m_bodyAccel{ 0.0f };   ///< `setBodyAccel` (la marea)
     float     m_rain = 0.0f, m_evap = 0.0f, m_restLocal = 1e9f;   ///< `setSources`
     glm::vec4 m_src[4]{};
+    glm::vec4 m_vort[4]{};
+    int       m_vortCount = 0;
+    float     m_vortReach = 14.0f;
     glm::vec4 m_wxGrid{0.0f};                              ///< `setWeatherMap`: x0, z0 locales, celda, lado (0 = sin mapa)
     std::vector<glm::vec4> m_wx;                           ///< sus celdas
     int       m_srcCount = 0;

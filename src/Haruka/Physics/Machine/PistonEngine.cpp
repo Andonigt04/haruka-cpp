@@ -95,6 +95,7 @@ EngineSpec assembleEngine(const std::vector<EnginePart>& parts, const EngineSpec
         if (p.kind == "idle_air_valve") e.idleAirM2 = p.ok ? p.dim("area", e.idleAirM2) : 0.0;
         if (p.kind == "scavenge_blower") e.boostP = p.ok ? p.dim("boost", e.boostP) : 1.0e5;
         if ((p.kind == "rev_limiter" || p.kind == "governor") && p.ok && p.dim("rpm") > 0.0) e.revLimitRpm = p.dim("rpm");
+        if (p.kind == "fuel_pump" && p.ok && p.dim("maxFuelMg") > 0.0) e.maxFuelPerCycle = p.dim("maxFuelMg") * 1e-6;
         if (p.kind == "governor" && p.ok && p.dim("ratedRpm") > 0.0) {
             e.governorIdleRpm = p.dim("idleRpm", 0.2 * p.dim("ratedRpm"));
             e.governorRatedRpm = p.dim("ratedRpm");
@@ -274,7 +275,8 @@ void PistonEngine::substep(double dth, double dt, const EngineControl& ctl, doub
             const bool fires = ctl.ignitionOn && S.igniterOk[i] && !overRev;
             // Gasolina: dosado fijo (λ) sobre el aire que entró. Diésel: la cremallera sobre el límite de humos.
             const double fuel = !fires ? 0.0
-                              : diesel ? rack * c.massTrapped / (S.fuel.stoichAFR * S.lambdaMin)
+                              : diesel ? rack * (S.maxFuelPerCycle > 0.0 ? std::min(c.massTrapped / (S.fuel.stoichAFR * S.lambdaMin), S.maxFuelPerCycle)
+                                                                         : c.massTrapped / (S.fuel.stoichAFR * S.lambdaMin))
                                        : c.massTrapped / (S.fuel.stoichAFR * std::max(ctl.lambda, 0.3));
             c.qTotal = fuel * S.fuel.lhvJkg * S.combustionEff;
             c.burned = 0.0;
@@ -319,8 +321,12 @@ void PistonEngine::substep(double dth, double dt, const EngineControl& ctl, doub
         // EL COLECTOR: masa que entra por la mariposa − la que aspiran los cilindros. La presión SALE de
         // ese balance; con la mariposa casi cerrada el motor la vacía hasta que el caudal crítico del
         // hueco iguala lo que aspira, y ese es el ralentí.
+        // ⚠️ UN DIÉSEL NO TIENE MARIPOSA (29-11): su palanca es la CREMALLERA (el regulador), y el conducto va siempre abierto. Abriéndolo
+        // con `ctl.throttle`, al ralentí (gas 0) solo entraba el aire de ralentí de un gasolina: el diésel se ahogaba (1 % de la carga,
+        // vacío en el colector) y se calaba por debajo de su regulador — el camión que no se quedaba al ralentí.
         const double D = S.throttleBoreM;
-        const double area = 0.25 * kPi * D * D * (1.0 - std::cos(std::clamp(ctl.throttle, 0.0, 1.0) * 0.5 * kPi)) + S.idleAirM2;
+        const double opening = diesel ? 1.0 : std::clamp(ctl.throttle, 0.0, 1.0);
+        const double area = 0.25 * kPi * D * D * (1.0 - std::cos(opening * 0.5 * kPi)) + S.idleAirM2;
         const double mdot = throttleFlow(boost, m_pMan, area);
         const double RT = S.gasR * S.intakeT;
         double m = m_pMan * S.manifoldVolume / RT;

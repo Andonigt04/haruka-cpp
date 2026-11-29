@@ -258,6 +258,13 @@ set_target_properties(mapc PROPERTIES
     BUILD_RPATH   "$ORIGIN"
     INSTALL_RPATH "$ORIGIN")
 
+# --- 6b. haruka_debug_client: el --debug-client sin juego (el clúster DGS como cajas y puntos) ---
+if(HARUKA_NETWORK)
+    add_executable(haruka_debug_client tools/DebugClient.cpp)
+    target_link_libraries(haruka_debug_client PRIVATE HarukaEngine)
+    set_target_properties(haruka_debug_client PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
+endif()
+
 # --- Jolt Physics (PRUEBA de integración): motor de rígidos maduro (SAT, apilado estable,
 # determinista, GL-free). Submódulo git en third_party/JoltPhysics. Solo se compila si el módulo
 # PHYSICS está ACTIVO y el submódulo está presente → con la física apagada, Jolt NO existe. ---

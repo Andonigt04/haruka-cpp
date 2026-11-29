@@ -32,9 +32,11 @@
 // ================================================================================================
 #include "Common/TestCommon.h"
 #include "Haruka/World/WeatherSystem.h"
+#include "Haruka/World/Lightning.h"
 #include "Haruka/Game/Character.h"
 #include "Haruka/Physics/PhysicsEngine.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -685,9 +687,123 @@ void test_weather_water_cycle() {
     CHECK(w2.moistureAt(hielo) < 0.01f, "CONTRAPRUEBA: donde nunca llovio ni hay agua, nada");
 }
 
+// (27-11) LOS RAYOS salen de la tormenta y son puros (`WeatherSystem::lightningStrikes`).
+void test_weather_lightning() {
+    beginTest("weather_lightning");
+    WeatherSystem W;
+    W.configure(4242u);
+    const std::vector<glm::dvec3> obs = sphereDirs(80);
+    struct Fixed { float t, h; };
+    auto probe = [](const glm::dvec3&, void* u, float& t, float& h, bool& w) { const Fixed* f = (const Fixed*)u; t = f->t; h = f->h; w = false; };
+    auto sweep = [&](Fixed fx, std::vector<WeatherSystem::Strike>& all, double& km2s) {
+        all.clear(); km2s = 0.0;
+        const double radius = 150000.0;
+        for (int ti = 0; ti < 40; ++ti) {
+            W.setTime(600.0 + ti * 523.0);
+            for (const auto& d : obs) {
+                WeatherSystem::Strike buf[64];
+                const int n = W.lightningStrikes(d, radius, kEarthR, W.time() - 30.0, W.time(), buf, 64, probe, &fx);
+                for (int i = 0; i < n; ++i) all.push_back(buf[i]);
+                km2s += 3.141592653589793 * (radius * 1e-3) * (radius * 1e-3) * 30.0;
+            }
+        }
+    };
+    std::vector<WeatherSystem::Strike> wet, dry;
+    double km2sWet = 0.0, km2sDry = 0.0;
+    sweep(Fixed{ 26.0f, 0.70f }, wet, km2sWet);
+    sweep(Fixed{ 30.0f, 0.10f }, dry, km2sDry);
+    // Bajo el cielo de cada rayo, en su instante, hay tormenta: el potencial de su punto > 0.
+    int clearSky = 0; double sumKA = 0.0; int ground = 0;
+    std::vector<float> ka;
+    {
+        Fixed fx{ 26.0f, 0.70f };
+        for (int ti = 0; ti < 40; ++ti) {   // (se recorre igual que el barrido: el clima del instante de la consulta)
+            W.setTime(600.0 + ti * 523.0);
+            for (const auto& d : obs) {
+                WeatherSystem::Strike buf[64];
+                const int n = W.lightningStrikes(d, 150000.0, kEarthR, W.time() - 30.0, W.time(), buf, 64, probe, &fx);
+                for (int i = 0; i < n; ++i) {
+                    if (WeatherSystem::strikePotential(W.sampleAt(buf[i].dir, fx.t, fx.h)) <= 0.0f) ++clearSky;
+                    ka.push_back(buf[i].peakKA); sumKA += buf[i].peakKA; if (buf[i].ground) ++ground;
+                }
+            }
+        }
+    }
+    std::sort(ka.begin(), ka.end());
+    const double median = ka.empty() ? 0.0 : ka[ka.size() / 2];
+    const double rateWet = (double)wet.size() / std::max(km2sWet, 1.0);
+    // Puros: la misma consulta, los mismos rayos.
+    bool same = true;
+    {
+        Fixed fx{ 26.0f, 0.70f };
+        W.setTime(600.0 + 7 * 523.0);
+        WeatherSystem::Strike a[64], b[64];
+        int na = 0, nb = 0;
+        for (const auto& d : obs) {
+            na = W.lightningStrikes(d, 150000.0, kEarthR, W.time() - 30.0, W.time(), a, 64, probe, &fx);
+            nb = W.lightningStrikes(d, 150000.0, kEarthR, W.time() - 30.0, W.time(), b, 64, probe, &fx);
+            if (na != nb) same = false;
+            for (int i = 0; i < std::min(na, nb); ++i) if (a[i].id != b[i].id || a[i].timeS != b[i].timeS || a[i].dir != b[i].dir) same = false;
+        }
+    }
+    std::printf("    rayos: cinturon humedo %zu (%.2e por km2 y s; techo %.2e) · desierto %zu · bajo cielo sin tormenta %d · corriente mediana %.1f kA · nube-tierra %.0f %%\n",
+                wet.size(), rateWet, WeatherSystem::kStrikeRatePerKm2S, dry.size(), clearSky, median,
+                ka.empty() ? 0.0 : 100.0 * ground / (double)ka.size());
+    CHECK(!wet.empty(), "en el cinturon humedo caen rayos");
+    CHECK(dry.empty(), "en el desierto no cae ni uno (sin torre ni lluvia no hay carga)");
+    CHECK(clearSky == 0, "ningun rayo sin tormenta en su punto");
+    CHECK(rateWet <= WeatherSystem::kStrikeRatePerKm2S, "el ritmo nunca pasa del de una tormenta plena");
+    CHECK(median > 20.0 && median < 45.0, "la corriente de pico tiene la mediana de los rayos medidos (~30 kA)");
+    CHECK(ka.size() < 40 || std::abs(100.0 * ground / (double)ka.size() - 25.0) < 12.0, "uno de cada cuatro llega al suelo");
+    CHECK(same, "puros: la misma consulta da los mismos rayos");
+}
+
+// (27-11) EL CANAL Y EL TRUENO de un rayo (`World::Lightning`): el canal baja de la nube y TOCA el suelo, es el mismo para el mismo rayo y
+// tiene la tortuosidad de un rayo (más largo que la recta); el trueno llega a d/343 del tramo más cercano, dura lo que tarda en llegar el más
+// lejano, y de lejos es más flojo y más grave.
+void test_lightning_channel_thunder() {
+    beginTest("lightning_channel_thunder");
+    using Haruka::World::Lightning;
+    WeatherSystem::Strike s; s.id = 12345u; s.ground = true; s.peakKA = 30.0f;
+    const glm::dvec3 up(0, 1, 0), ground(0, 0, 0), top(150, 1500, 0);
+    const auto ch = Lightning::channel(s, top, ground, up);
+    const auto ch2 = Lightning::channel(s, top, ground, up);
+    double mainLen = 0.0; bool touches = false; int branches = 0;
+    for (const auto& g : ch) { if (g.weight > 0.9f) mainLen += glm::length(g.b - g.a); else ++branches; if (glm::length(g.b - ground) < 1e-6) touches = true; }
+    bool same = ch.size() == ch2.size();
+    for (size_t i = 0; same && i < ch.size(); ++i) same = ch[i].a == ch2[i].a && ch[i].b == ch2[i].b;
+    const double straight = glm::length(top - ground);
+    // El trueno, oído a 1 km y a 8 km del pie del rayo.
+    double f1 = 0.0, f8 = 0.0;
+    const auto p1 = Lightning::thunder(ch, glm::dvec3(1000, 2, 0), 30.0f, 22050, f1);
+    const auto p8 = Lightning::thunder(ch, glm::dvec3(8000, 2, 0), 30.0f, 22050, f8);
+    auto rms = [](const std::vector<int16_t>& v) { double s2 = 0.0; for (auto x : v) s2 += (double)x * x; return v.empty() ? 0.0 : std::sqrt(s2 / v.size()); };
+    // Lo agudo frente a lo grave: la energía de la derivada frente a la de la señal (más alta = más agudos).
+    auto bright = [](const std::vector<int16_t>& v) {
+        double e = 0.0, d = 0.0;
+        for (size_t i = 1; i < v.size(); ++i) { e += (double)v[i] * v[i]; const double q = (double)v[i] - v[i - 1]; d += q * q; }
+        return e > 0.0 ? std::sqrt(d / e) : 0.0;
+    };
+    double dMin1 = 1e30; for (const auto& g : ch) dMin1 = std::min(dMin1, glm::length(g.a - glm::dvec3(1000, 2, 0)));
+    std::printf("    canal: %zu tramos, %d de ramas · principal %.0f m frente a %.0f m en recta (%.2fx) · toca el suelo %s · el mismo %s\n",
+                ch.size(), branches, mainLen, straight, mainLen / straight, touches ? "si" : "NO", same ? "si" : "NO");
+    std::printf("    trueno a 1 km: llega a %.2f s (el tramo mas cercano a %.0f m: %.2f s), dura %.1f s, rms %.0f, agudos %.3f · a 8 km: llega a %.1f s, dura %.1f s, rms %.0f, agudos %.3f\n",
+                f1, dMin1, dMin1 / 343.0, p1.size() / 22050.0, rms(p1), bright(p1), f8, p8.size() / 22050.0, rms(p8), bright(p8));
+    CHECK(touches, "el canal de un rayo nube-tierra toca el suelo");
+    CHECK(same, "el canal es el mismo para el mismo rayo (todos los clientes ven el mismo)");
+    CHECK(mainLen > 1.2 * straight && mainLen < 3.0 * straight, "tortuoso como un rayo: mas largo que la recta, sin dar vueltas");
+    CHECK(branches > 0, "tiene ramas");
+    CHECK(std::abs(f1 - dMin1 / 343.0) < 0.15, "el trueno llega cuando llega la onda del tramo mas cercano (d/343)");
+    CHECK(rms(p8) < rms(p1), "de lejos suena mas flojo");
+    CHECK(bright(p8) < bright(p1), "y mas grave (el aire se come los agudos)");
+    CHECK(p1.size() / 22050.0 > 2.0, "retumba: dura lo que tardan en llegar los tramos lejanos");
+}
+
 // Registro: el grupo sale de la carpeta de este archivo (ver Common/TestCommon.h).
 HARUKA_REGISTER_TESTS(
     { "weather_severe", test_weather_severe },
     { "weather_water_cycle", test_weather_water_cycle },
     { "wind_pushes_character", test_wind_pushes_character },
-    { "sky_bake", test_sky_bake });
+    { "sky_bake", test_sky_bake },
+    { "weather_lightning", test_weather_lightning },
+    { "lightning_channel_thunder", test_lightning_channel_thunder });

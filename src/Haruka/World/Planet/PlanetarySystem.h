@@ -301,6 +301,17 @@ public:
      * frame dan lo mismo y no hace falta repetir 28 muestreos de terreno.
      */
     const std::vector<WeatherSystem::Vortex>& activeVortices() const;
+    /** @brief (27-11) LOS RAYOS que caen entre `t0` y `t1` (s del reloj del clima, `weather().time()`) a menos de `radiusM` de donde se
+     *  pregunta por el clima (el jugador): puros, con la tormenta de cada punto (ver `WeatherSystem::lightningStrikes`). Para el juego
+     *  (daño, fuego, el trueno: llega a d/343 s) y para la luz. */
+    int lightningStrikes(double t0, double t1, double radiusM, std::vector<WeatherSystem::Strike>& out) const;
+    /** @brief La irradiancia (W/m²) que los rayos de ahora mismo dan en `eye`: potencia visible del canal (proporcional
+     *  a la corriente: ~10⁶ J por descarga) que se apaga en ~60 ms, en 4π·d² desde media altura de la nube; los de dentro, a la mitad. */
+    double lightningFlashAt(const glm::dvec3& eye) const;
+private:
+    mutable int64_t m_flashSlot = INT64_MIN;                       ///< `lightningFlashAt`: la ranura de la lista guardada
+    mutable std::vector<WeatherSystem::Strike> m_flashStrikes;
+public:
     /** @brief Vórtices que pone el JUEGO (un tornado conjurado). Funcionan IGUAL que los del clima:
      *  entran en `activeVortices()` y por tanto en `windAt()` (arrastran y levantan a quien sufre el
      *  viento) y en el embudo del pase de nubes. El juego los reenvía cada frame (vacía = ninguno).

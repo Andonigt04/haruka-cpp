@@ -60,6 +60,9 @@ layout(std140, binding = 0) uniform FluidParams {
     vec4  uSrc[4];   // las fuentes (un manantial): x, z locales (m) · radio (m) · ritmo (m/s de lámina dentro del radio; < 0 = sumidero)
     vec4  uWxGrid;   // (27-11) EL CLIMA POR SITIO (`ApicFluid::setWeatherMap`): x0, z0 locales (m), celda (m), lado (0 = sin mapa)
     vec4  uWx[256];  // sus celdas (fila z, columna x): lluvia (m/s) · nieve que cae (m/s de agua) · lo que traga el suelo (m/s) · °C
+    vec4  uVort[4];  // (27-11) LOS VÓRTICES del clima (tornado, tromba; `ApicFluid::setVortices`): x, z locales del eje · radio del núcleo (m) ·
+                     // viento máximo (m/s) con el SIGNO del giro en el marco de aquí (+ = de +x hacia −z)
+    vec4  uVortInfo; // x = cuántos · y = alcance en núcleos (`WeatherSystem::kVortexReachCores`)
 };
 #define uDensityGain uDensity.x
 #define uDensityBand uDensity.y
@@ -283,6 +286,40 @@ vec4 weatherHere(vec2 xz) {
     const ivec2 a = ivec2(floor(g)), b = min(a + 1, ivec2(n - 1));
     const vec2 f = g - vec2(a);
     return mix(mix(uWx[a.y * n + a.x], uWx[a.y * n + b.x], f.x), mix(uWx[b.y * n + a.x], uWx[b.y * n + b.x], f.x), f.y);
+}
+// (27-11) LOS VÓRTICES SOBRE EL AGUA — el mismo perfil que el aire (`WeatherSystem::vortexWindAt`, Rankine: sólido rígido dentro del núcleo,
+// 1/r fuera, apagado suave antes del alcance; con su entrada radial a ras de suelo, la mitad del tangencial) a nivel del mar:
+//   · el VIENTO empuja la superficie: esfuerzo τ/ρ_agua = (ρ_aire/ρ_agua)·Cd·|U|·U (Cd de Large y Pond, con techo de viento fuerte);
+//   · la PRESIÓN baja del núcleo (ciclostrófica de Rankine: Δp = −ρ_aire·v²·(1 − r²/2rc²) dentro, −ρ_aire·v²·rc²/2r² fuera) LEVANTA el agua
+//     (barómetro inverso): entra como carga de agua Δp/(ρ_agua·g) en el gradiente. La tromba es lo que sale de las dos: giro, subida.
+const float kAirOverWater = 1.2 / 1000.0;
+float vortexTaper(float r, float rc) { const float reach = rc * uVortInfo.y; return 1.0 - smoothstep(0.6 * reach, reach, r); }
+vec2 vortexWind(vec2 xz) {
+    vec2 U = vec2(0.0);
+    for (int v = 0; v < min(int(uVortInfo.x + 0.5), 4); ++v) {
+        const vec2 d = xz - uVort[v].xy;
+        const float r = length(d), rc = uVort[v].z, vm = abs(uVort[v].w);
+        if (r < 1e-3 || rc <= 0.0 || r > rc * uVortInfo.y) continue;
+        const float vt = (r <= rc ? vm * r / rc : vm * rc / r) * vortexTaper(r, rc);
+        const vec2 rh = d / r;
+        U += sign(uVort[v].w) * vt * vec2(rh.y, -rh.x) - 0.5 * vt * rh;   // tangencial + entrada radial
+    }
+    return U;
+}
+vec2 vortexStress(vec2 xz) {   // τ/ρ_agua (m²/s²)
+    const vec2 U = vortexWind(xz);
+    const float s = length(U), cd = clamp(1e-3 * (0.75 + 0.067 * s), 1e-3, 2.5e-3);
+    return kAirOverWater * cd * s * U;
+}
+float vortexHead(vec2 xz) {    // la presión del aire, en metros de agua (≤ 0)
+    float hd = 0.0;
+    for (int v = 0; v < min(int(uVortInfo.x + 0.5), 4); ++v) {
+        const float r = distance(xz, uVort[v].xy), rc = uVort[v].z, vm = abs(uVort[v].w);
+        if (rc <= 0.0 || r > rc * uVortInfo.y) continue;
+        const float dp = -1.2 * vm * vm * (r <= rc ? 1.0 - 0.5 * r * r / (rc * rc) : 0.5 * rc * rc / (r * r));
+        hd += dp * vortexTaper(r, rc) / (1000.0 * uGrid.z);
+    }
+    return hd;
 }
 // El suelo (escala de juego, como la lluvia: ver `LiquidSea::waterCycle`): lo que cabe en él (m de lámina) y cuánto de su
 // conductividad drena hacia abajo lleno.
@@ -1859,6 +1896,8 @@ void main() {
                 const float ha = intDepth(ca), hb = intDepth(id);
                 float dH = uSurf[ca] - uSurf[id];
                 dH += (uSurf[N + ca] - uSurf[N + id]) / max(g * dt(), 1e-9);   // la presión del aire (escalada p·dt/ρ) en metros de agua
+                if (uVortInfo.x > 0.5)   // + la de los VÓRTICES del clima (barómetro inverso)
+                    dH += vortexHead((vec2(ai, ak) + 0.5) * dx()) - vortexHead((vec2(i, k) + 0.5) * dx());
                 const float hf = diFaceDepth(ha, hb, dH, kIntDry);
                 if (hf <= kIntDry) { uSurf[slotN] = 0.0; continue; }
                 // La advección del caudal (MUSCL de las columnas, `advFace`): el flujo de momento por los centros de las dos columnas.
@@ -1881,6 +1920,10 @@ void main() {
                 q += dt() * g * hf * dH / dx();                                              // la gravedad (∇η)
                 q += dt() * hf * (d == 0 ? uShift.y : uShift.w);                             // la marea (aceleración de cuerpo)
                 q += dt() * (d == 0 ? uForce.x : uForce.z) * dx();                           // el viento (esfuerzo/ρ = aceleración de capa · dx)
+                if (uVortInfo.x > 0.5) {                                                      // + el de los VÓRTICES en esta cara
+                    const vec2 tau = vortexStress(d == 0 ? vec2(float(i), float(k) + 0.5) * dx() : vec2(float(i) + 0.5, float(k)) * dx());
+                    q += dt() * (d == 0 ? tau.x : tau.y);
+                }
                 // Coriolis (−2Ω×v, la parte de la vertical del marco), con el caudal de través medio de las 4 caras de alrededor.
                 if (uRot.y != 0.0) {
                     const int sT = (d == 0 ? S_QZ : S_QX) * N;
@@ -2225,6 +2268,11 @@ void main() {
                 const bool surfA = ta == LIQUID && typeAt(a.x, a.y + 1, a.z) == AIR;
                 const bool surfB = tb == LIQUID && typeAt(b.x, b.y + 1, b.z) == AIR;
                 if (surfA || surfB) vel += (f.x == 0 ? uForce.x : uForce.z) * dt();
+                // + el de los VÓRTICES del clima en esta cara (esfuerzo / ρ repartido en la capa de una celda)
+                if ((surfA || surfB) && uVortInfo.x > 0.5) {
+                    const vec2 tau = vortexStress(f.x == 0 ? vec2(float(f.y), float(f.w) + 0.5) * dx() : vec2(float(f.y) + 0.5, float(f.w)) * dx());
+                    vel += (f.x == 0 ? tau.x : tau.y) / dx() * dt();
+                }
             }
         } else {
             vel = uVel[id];

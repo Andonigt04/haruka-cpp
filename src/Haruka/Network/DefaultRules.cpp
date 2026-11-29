@@ -7,6 +7,9 @@
 // si no, se usa ESTE. La MISMA física servirá al cliente para predicción.
 // ================================================================================================
 #include "include/dgs/game_module.h"
+#include "include/dgs/perception.h"
+#include "Haruka/Core/MassLaw.h"          // la MISMA ley de masas que el motor (Core/Propagation)
+#include <unordered_set>     // dgs_game_perception_v1: qué percibe cada jugador
 #include "Haruka/World/Terrain/TerrainSample.h"   // haruka_simbase: física por defecto (sampler de terreno)
 #include "Haruka/Game/Construction/Construction.h"    // EL MISMO núcleo de colocación que usa el cliente
 #include "Haruka/Physics/WorldProvider.h"
@@ -187,6 +190,20 @@ namespace
     // moría al descargar la librería sin orden ni forma de liberarlo antes.
     struct RulesWorld;   // definida abajo: la ventana al mundo que consume la simulacion
 
+    /// Rejilla espacial de las piezas para la percepción: cada pieza en las celdas que toca su caja
+    /// envolvente; un rayo solo mira las piezas de las celdas que cruza. Se rehace cuando cambia
+    /// `ConstructionState::revision()` (añadir/quitar), no en cada rayo.
+    struct PieceGrid
+    {
+        double cell = 16.0;
+        uint64_t rev = ~0ull;
+        std::unordered_map<uint64_t, std::vector<uint64_t>> cells;
+        static uint64_t key(int64_t x, int64_t y, int64_t z)
+        {
+            return ((uint64_t)(x & 0x1FFFFF) << 42) | ((uint64_t)(y & 0x1FFFFF) << 21) | (uint64_t)(z & 0x1FFFFF);
+        }
+    };
+
     /**
      * @brief Estado autoritativo de una zona. Con SIMULACION propia desde 2026-09-01.
      *
@@ -206,6 +223,7 @@ namespace
     struct Zone
     {
         Haruka::Game::Construction::ConstructionState build;   // piezas colocadas (autoritativo)
+        PieceGrid pgrid;                                  // percepción: qué piezas cruza un rayo
         FloorCache floor;                                 // suelo mínimo por celda (ver FloorCache)
         std::mutex mx;                                    // el host valida desde varios hilos
 
@@ -652,6 +670,210 @@ namespace
         HARUKA_LOGI("Rules", "sampler del motor OK (GL-free): elevKm=%.4f en dir(1,1,1)", t.elevKm);
     }
 
+    // ════════════════════════════════════════════════════════════════════════════════════════════
+    // PERCEPCIÓN (DGS perception.h): el servidor es autoritativo, así que al cliente solo le llega lo
+    // que su personaje PERCIBE. Lo que no se le manda, un cliente trucado no lo puede pintar (wallhack)
+    // ni listar (ESP). Por pareja (observador, objetivo):
+    //   · VISTO  — hay línea de visión de los ojos del observador a ALGÚN punto del objetivo inflado
+    //     por `marginM` (revelar un poco ANTES, para que no aparezca de golpe con la latencia), sin
+    //     cortar el TERRENO ni ninguna PIEZA colocada.
+    //   · OÍDO   — no se ve, pero su sonido llega: cae con la distancia y cada obstáculo atravesado lo
+    //     atenúa. El host lo convierte en un punto ANÓNIMO (sin uuid ni tipo) — "algo suena ahí".
+    //   · NADA.
+    // La atenuación por pieza es la LEY DE MASAS del motor (Core/MassLaw.h, compartida con
+    // Core/Propagation): un tabique ligero deja oír, un muro de mampostería no. Y un rayo no recorre
+    // todas las piezas: solo las de las celdas que cruza (PieceGrid).
+    // ════════════════════════════════════════════════════════════════════════════════════════════
+    namespace Perception
+    {
+        constexpr double kEyeM          = 1.6;    // ojos sobre el punto del jugador (sobre la superficie)
+        constexpr double kBodyM         = 1.0;    // punto del objetivo que se mira (media altura)
+        constexpr double kHearRefM      = 10.0;   // a esta distancia, en abierto, se oye a 1/4
+        constexpr float  kHearMin       = 0.01f;  // por debajo, no se oye
+        constexpr float  kTerrainLoss   = 0.1f;   // lo que deja pasar el terreno (una loma en medio)
+        constexpr int    kTerrainSteps  = 48;     // muestras del rayo contra el terreno
+
+        // Segmento p0→p1 contra caja orientada (centro c, orientación q, semiejes h): slabs en local.
+        bool segmentHitsObb(const glm::dvec3& p0, const glm::dvec3& p1,
+                            const glm::dvec3& c, const glm::dquat& q, const glm::dvec3& h)
+        {
+            const glm::dquat iq = glm::inverse(q);
+            const glm::dvec3 a = iq * (p0 - c), b = iq * (p1 - c), d = b - a;
+            double t0 = 0.0, t1 = 1.0;
+            for (int i = 0; i < 3; ++i) {
+                if (std::abs(d[i]) < 1e-12) { if (a[i] < -h[i] || a[i] > h[i]) return false; continue; }
+                double ta = (-h[i] - a[i]) / d[i], tb = (h[i] - a[i]) / d[i];
+                if (ta > tb) std::swap(ta, tb);
+                t0 = std::max(t0, ta); t1 = std::min(t1, tb);
+                if (t0 > t1) return false;
+            }
+            return true;
+        }
+
+        void ensureGrid(Zone* z)
+        {
+            if (z->pgrid.rev == z->build.revision()) return;
+            auto& g = z->pgrid;
+            g.cells.clear();
+            for (const auto& [id, pc] : z->build.pieces()) {
+                const auto* t = z->build.type(pc.typeId);
+                if (!t) continue;
+                const double r = glm::length(t->halfExtents);   // envolvente de la caja orientada
+                const glm::dvec3 lo = (pc.position - r) / g.cell, hi = (pc.position + r) / g.cell;
+                for (int64_t x = (int64_t)std::floor(lo.x); x <= (int64_t)std::floor(hi.x); ++x)
+                    for (int64_t y = (int64_t)std::floor(lo.y); y <= (int64_t)std::floor(hi.y); ++y)
+                        for (int64_t zz = (int64_t)std::floor(lo.z); zz <= (int64_t)std::floor(hi.z); ++zz)
+                            g.cells[PieceGrid::key(x, y, zz)].push_back(id);
+            }
+            g.rev = z->build.revision();
+        }
+
+        /// Llama a `f(piece, type)` una vez por cada pieza de las celdas que cruza p0→p1 (recorrido exacto
+        /// de celdas, Amanatides–Woo). `f` devuelve false para parar.
+        template <typename F>
+        void forPiecesAlong(Zone* z, const glm::dvec3& p0, const glm::dvec3& p1, F&& f)
+        {
+            ensureGrid(z);
+            const auto& g = z->pgrid;
+            if (g.cells.empty()) return;
+            const glm::dvec3 a = p0 / g.cell, b = p1 / g.cell, d = b - a;
+            int64_t c[3] = { (int64_t)std::floor(a.x), (int64_t)std::floor(a.y), (int64_t)std::floor(a.z) };
+            const int64_t end[3] = { (int64_t)std::floor(b.x), (int64_t)std::floor(b.y), (int64_t)std::floor(b.z) };
+            int step[3]; double tMax[3], tDelta[3];
+            for (int i = 0; i < 3; ++i) {
+                step[i] = d[i] > 0 ? 1 : (d[i] < 0 ? -1 : 0);
+                if (step[i] == 0) { tMax[i] = tDelta[i] = 1e300; continue; }
+                const double next = step[i] > 0 ? (double)(c[i] + 1) : (double)c[i];
+                tMax[i] = (next - a[i]) / d[i];
+                tDelta[i] = 1.0 / std::abs(d[i]);
+            }
+            std::unordered_set<uint64_t> seen;
+            for (int guard = 0; guard < 100000; ++guard) {
+                auto it = g.cells.find(PieceGrid::key(c[0], c[1], c[2]));
+                if (it != g.cells.end())
+                    for (uint64_t id : it->second) {
+                        if (!seen.insert(id).second) continue;
+                        auto pi = z->build.pieces().find(id);
+                        if (pi == z->build.pieces().end() || pi->second.state == Haruka::Game::Construction::Piece::State::Broken) continue;
+                        const auto* t = z->build.type(pi->second.typeId);
+                        if (t && !f(pi->second, *t)) return;
+                    }
+                if (c[0] == end[0] && c[1] == end[1] && c[2] == end[2]) break;
+                const int k = tMax[0] < tMax[1] ? (tMax[0] < tMax[2] ? 0 : 2) : (tMax[1] < tMax[2] ? 1 : 2);
+                if (tMax[k] > 1.0) break;
+                c[k] += step[k];
+                tMax[k] += tDelta[k];
+            }
+        }
+
+        /// ¿Alguna pieza corta el segmento? (la VISTA: basta con una)
+        bool anyPieceCrosses(Zone* z, const glm::dvec3& p0, const glm::dvec3& p1)
+        {
+            bool hit = false;
+            forPiecesAlong(z, p0, p1, [&](const auto& pc, const auto& t) {
+                if (segmentHitsObb(p0, p1, pc.position, pc.orientation, t.halfExtents)) { hit = true; return false; }
+                return true;
+            });
+            return hit;
+        }
+
+        /// Lo que dejan pasar (AMPLITUD) las piezas que corta el segmento: el producto de la ley de masas
+        /// de cada una (Core/MassLaw.h, la misma cuenta que el motor). (el OÍDO)
+        double piecesTransmission(Zone* z, const glm::dvec3& p0, const glm::dvec3& p1)
+        {
+            double tr = 1.0;
+            forPiecesAlong(z, p0, p1, [&](const auto& pc, const auto& t) {
+                if (segmentHitsObb(p0, p1, pc.position, pc.orientation, t.halfExtents))
+                    tr *= Haruka::Core::MassLaw::transmission(Haruka::Core::MassLaw::surfaceDensity(
+                        t.mass, t.halfExtents.x, t.halfExtents.y, t.halfExtents.z));
+                return tr > 1e-6;   // ya no se oye nada: no hace falta seguir
+            });
+            return tr;
+        }
+
+        // ¿El terreno corta el segmento? Se muestrea el rayo y se compara con el suelo MÍNIMO (FloorCache):
+        // la cota baja, así que un error del muestreo REVELA de más, nunca esconde de más.
+        bool terrainBlocks(Zone* z, const DGS::WorldQuery* w, const glm::dvec3& p0, const glm::dvec3& p1)
+        {
+            if (!w || w->planetRadius <= 1.0 || !z->world) return false;
+            const glm::dvec3 center(w->planetCenter[0], w->planetCenter[1], w->planetCenter[2]);
+            Haruka::World::Terrain::WorldGenParams W = Haruka::World::Terrain::deriveWorldParams(w->seed, w->planetRadius);
+            W.reliefStrength = w->reliefStrength;
+            W.profile        = w->profile;
+            for (int i = 1; i < kTerrainSteps; ++i) {   // sin los extremos: ahí están los ojos y el cuerpo
+                const glm::dvec3 p = glm::mix(p0, p1, (double)i / kTerrainSteps);
+                const glm::dvec3 rel = p - center;
+                const double r = glm::length(rel);
+                if (r < 1.0) return true;
+                const double ground = w->planetRadius + z->floor.minElevM(rel / r, W, w->planetRadius, z->world->field);
+                if (r < ground) return true;
+            }
+            return false;
+        }
+
+        glm::dvec3 upAt(const glm::dvec3& p, const DGS::WorldQuery* w)
+        {
+            if (w && w->planetRadius > 1.0) {
+                const glm::dvec3 rel = p - glm::dvec3(w->planetCenter[0], w->planetCenter[1], w->planetCenter[2]);
+                const double r = glm::length(rel);
+                if (r > 1.0) return rel / r;
+            }
+            return glm::dvec3(0.0, 1.0, 0.0);
+        }
+
+        float sourceLevel(const DGS::PerceiveEntity* t)
+        {
+            if (!t->full) return 1.0f;                          // fantasma de otra zona: tipo desconocido
+            switch (t->full->type) {
+                case DGS::ENT_ITEM: return 0.0f;                 // un objeto en el suelo no suena
+                default:            return 1.0f;                 // jugador / NPC
+            }
+        }
+
+        int perceive(DGS::ZoneHandle zh, const DGS::PerceiveEntity* o, const DGS::PerceiveEntity* t,
+                     float marginM, const DGS::WorldQuery* w, DGS::PerceiveResult* out)
+        {
+            Zone* z = asZone(zh);
+            if (!z || !o || !t || !out) return 0;
+            const glm::dvec3 og(o->g[0], o->g[1], o->g[2]), tg(t->g[0], t->g[1], t->g[2]);
+            const glm::dvec3 upO = upAt(og, w), upT = upAt(tg, w);
+            const glm::dvec3 eye  = og + upO * kEyeM;
+            const glm::dvec3 body = tg + upT * kBodyM;
+
+            // El objetivo inflado por el margen: su centro y cuatro puntos alrededor, perpendiculares a
+            // la línea de mirada. Basta con que UNO se vea.
+            glm::dvec3 los = body - eye;
+            const double dist = glm::length(los);
+            if (dist < 1e-6) { out->level = DGS::PERCEIVE_SEEN; return 1; }
+            los /= dist;
+            glm::dvec3 side = glm::cross(los, upO);
+            if (glm::dot(side, side) < 1e-12) side = glm::cross(los, glm::dvec3(1, 0, 0));
+            side = glm::normalize(side);
+            const glm::dvec3 vert = glm::normalize(glm::cross(side, los));
+            const double m = std::max(0.0f, marginM);
+            const glm::dvec3 targets[5] = { body, body + side * m, body - side * m, body + vert * m, body - vert * m };
+
+            std::lock_guard<std::mutex> lk(z->mx);
+            for (int i = 0; i < (m > 0.0 ? 5 : 1); ++i)
+                if (!anyPieceCrosses(z, eye, targets[i]) && !terrainBlocks(z, w, eye, targets[i])) {
+                    out->level = DGS::PERCEIVE_SEEN;
+                    return 1;
+                }
+
+            // OÍDO: por el camino directo, atenuado por lo que hay en medio.
+            float loud = sourceLevel(t) / (float)std::pow(1.0 + dist / kHearRefM, 2.0);
+            if (loud >= kHearMin) {
+                loud *= (float)piecesTransmission(z, eye, body);
+                if (terrainBlocks(z, w, eye, body)) loud *= kTerrainLoss;
+            }
+            if (loud >= kHearMin) { out->level = DGS::PERCEIVE_HEARD; out->loudness = loud; }
+            else                  { out->level = DGS::PERCEIVE_NONE;  out->loudness = 0.0f; }
+            return 1;
+        }
+
+        const DGS::PerceptionModule g_table = { DGS::PERCEPTION_ABI, &perceive };
+    }
+
     const DGS::GameModule g_module = {
         DGS::GAME_MODULE_ABI, "haruka-default",
         &createZone, &destroyZone,
@@ -666,6 +888,12 @@ extern "C" HARUKA_RULES_API const DGS::GameModule* dgs_game_module_v1(void)
     static const bool once = [] { selfCheck(); return true; }();
     (void)once;
     return &g_module;
+}
+
+/// Símbolo OPCIONAL del DGS (perception.h): el host lo busca junto a `dgs_game_module_v1`.
+extern "C" HARUKA_RULES_API const DGS::PerceptionModule* dgs_game_perception_v1(void)
+{
+    return &Perception::g_table;
 }
 
 // ════════════════════════════════════════════════════════════════════════════════════════════════

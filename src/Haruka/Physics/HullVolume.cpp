@@ -5,6 +5,9 @@
 #include <cstdint>
 #include <limits>
 #include <queue>
+#include <cstdlib>
+#include <cstdio>
+#include <map>
 
 namespace Haruka::Physics {
 
@@ -22,6 +25,9 @@ std::vector<RigidBody::HullSegment> buildHullSegments(const std::vector<RigidBod
         lo = glm::min(lo, b.center - ext); hi = glm::max(hi, b.center + ext);
     }
     lo -= glm::dvec3(cell); hi += glm::dvec3(cell);
+    // (28-11) El origen ANCLADO a la celda: si no, cualquier pieza que asome (una barandilla, un portillo) movía la rejilla entera y las
+    // chapas inclinadas se rasterizaban de otra forma — el volumen estanco del acorazado pasaba de 32 613 a 20 422 m³ sin ningún hueco.
+    lo = glm::floor(lo / cell) * cell;
     const int nx = std::max(1, (int)std::ceil((hi.x - lo.x) / cell));
     const int ny = std::max(1, (int)std::ceil((hi.y - lo.y) / cell));
     const int nz = std::max(1, (int)std::ceil((hi.z - lo.z) / cell));
@@ -45,11 +51,13 @@ std::vector<RigidBody::HullSegment> buildHullSegments(const std::vector<RigidBod
         marked.clear(); weight.clear();
         const glm::dquat qi = glm::conjugate(glm::normalize(b.rotation));
         const glm::dmat3 r = glm::mat3_cast(glm::normalize(b.rotation));
-        const glm::dvec3 ext = glm::abs(r[0]) * b.halfExtents.x + glm::abs(r[1]) * b.halfExtents.y + glm::abs(r[2]) * b.halfExtents.z
-                             + glm::dvec3(0.5 * cell);
+        // Engordada media celda (estricto): una chapa más fina que la celda deja siempre un centro dentro.
+        const glm::dvec3 he = b.halfExtents + glm::dvec3(0.5 * cell);
+        // (el rango de celdas a mirar: la caja YA engordada, en ejes de la rejilla)
+        const glm::dvec3 ext = glm::abs(r[0]) * he.x + glm::abs(r[1]) * he.y + glm::abs(r[2]) * he.z;
         const glm::ivec3 a = glm::max(glm::ivec3(glm::floor((b.center - ext - lo) / cell)), glm::ivec3(0));
         const glm::ivec3 z = glm::min(glm::ivec3(glm::ceil((b.center + ext - lo) / cell)), glm::ivec3(nx - 1, ny - 1, nz - 1));
-        const glm::dvec3 he = b.halfExtents + glm::dvec3(0.5 * cell);
+
         for (int k = a.z; k <= z.z; ++k)
             for (int j = a.y; j <= z.y; ++j)
                 for (int i = a.x; i <= z.x; ++i) {
@@ -152,26 +160,37 @@ std::vector<RigidBody::HullSegment> buildHullSegments(const std::vector<RigidBod
             fn(idx(n[0], n[1], n[2]));
         }
     };
-    std::vector<uint8_t> touchIn(N, 0);
+    std::vector<uint8_t> touchIn(N, 0), mixed(N, 0);
     for (size_t c = 0; c < N; ++c) {
         if (!solid[c]) continue;
+        float first = std::numeric_limits<float>::quiet_NaN();
         nbOf(c, [&](size_t d) {
             if (d == SIZE_MAX) { touchOut[c] = 1; return; }
             if (solid[d]) return;
             if (spill[d] == -kInf) touchOut[c] = 1;
-            else { touchIn[c] = 1; inner[c] = std::min(inner[c], spill[d]); }
+            else {
+                touchIn[c] = 1; inner[c] = std::min(inner[c], spill[d]);
+                if (std::isnan(first)) first = spill[d]; else if (spill[d] != first) mixed[c] = 1;
+            }
         });
         if (touchIn[c] && !touchOut[c]) { inside[c] = 1; bfs.push_back(c); }
     }
+    // (28-11) UNA PARED ENTRE DOS COMPARTIMENTOS NO LOS UNE: la celda que toca huecos de cotas DISTINTAS (una cubierta entre el casco
+    // estanco y una caseta con ventanas) se queda la menor para su propio aire, pero no la PROPAGA por lo macizo. Si no, la de la caseta
+    // corría por cubiertas, mamparos y máquinas: medio acorazado "inundable por la chimenea" (estanco 32 613 → 20 429 m³ al dibujar las
+    // casetas con chapas huecas, `TestAcorazado`).
+    // Y LO MACIZO de dentro toma la cota del compartimento MÁS CERCANO (relleno por capas de distancia; empate: la menor). Antes, el
+    // mínimo de todas las procedencias a cualquier distancia: con celdas de 1 m cubiertas, mamparos y máquinas son un solo bloque, y la
+    // cota de una chimenea abierta (~24 m) bajaba por la cubierta a TODAS las máquinas del barco.
+    std::vector<int> dist(N, -1);
+    for (size_t c : bfs) dist[c] = 0;
     for (size_t h = 0; h < bfs.size(); ++h) {
         const size_t c = bfs[h];
+        if (mixed[c]) continue;
         nbOf(c, [&](size_t d) {
             if (d == SIZE_MAX || !solid[d] || touchOut[d]) return;
-            if (!inside[d] || inner[c] < inner[d]) {
-                const bool first = !inside[d];
-                inside[d] = 1; inner[d] = std::min(inner[d], inner[c]);
-                if (first || inner[c] <= inner[d]) bfs.push_back(d);
-            }
+            if (!inside[d]) { inside[d] = 1; inner[d] = inner[c]; dist[d] = dist[c] + 1; bfs.push_back(d); }
+            else if (dist[d] == dist[c] + 1 && inner[c] < inner[d]) inner[d] = inner[c];   // misma capa: la menor
         });
     }
     for (size_t c = 0; c < N; ++c) {
@@ -190,6 +209,34 @@ std::vector<RigidBody::HullSegment> buildHullSegments(const std::vector<RigidBod
             if (!std::isfinite(inner[c])) vSealed += va;
         }
         vSolid += m * cv;
+    }
+    if (std::getenv("HARUKA_HULL_DIAG")) {   // (28-11) el estanco por franjas de 10 m de x: vacío y aire en sólidas
+        std::map<int, std::pair<double, double>> by;
+        for (size_t c = 0; c < N; ++c) {
+            const int bin = (int)std::floor(ctr((int)(c % nx), 0, 0).x / 10.0);
+            if (!solid[c]) { if (!std::isfinite(key[c])) by[bin].first += cv; }
+            else if ((inside[c] || touchIn[c]) && !std::isfinite(inner[c])) by[bin].second += (fill[c] - std::min(mat[c] / (float)cv, 1.0f)) * cv;
+        }
+        std::printf("[Casco] estanco por x (vacio / aire en solidas):");
+        for (const auto& [b, v] : by) std::printf(" %d:%.0f/%.0f", b * 10, v.first, v.second);
+        std::printf("\n");
+    }
+
+    // (28-11) DIAGNÓSTICO (`HARUKA_HULL_DIAG=1`): por dónde le entra el exterior al volumen encerrado que NO es estanco — la celda más
+    // alta de su camino (la "borda" por la que entraría), con cuánto volumen hay detrás de cada una.
+    if (std::getenv("HARUKA_HULL_DIAG")) {
+        std::map<uint32_t, double> byPass;
+        for (size_t c = 0; c < N; ++c)
+            if (!solid[c] && key[c] > yOf((int)((c / nx) % ny)) + half && std::isfinite(key[c])) byPass[pass[c]] += cv;
+        std::vector<std::pair<double, uint32_t>> v;
+        for (const auto& [pc, vol] : byPass) v.push_back({ vol, pc });
+        std::sort(v.rbegin(), v.rend());
+        std::printf("[Casco] encerrado NO estanco: %zu entradas\n", v.size());
+        for (size_t n = 0; n < v.size() && n < 12; ++n) {
+            const uint32_t pc = v[n].second;
+            const glm::dvec3 at = ctr((int)(pc % nx), (int)((pc / nx) % ny), (int)(pc / ((size_t)nx * ny)));
+            std::printf("[Casco]   %.0f m3 entran por (%.1f, %.1f, %.1f)\n", v[n].first, at.x, at.y, at.z);
+        }
     }
 
     // 5. Columnas verticales de igual cota de entrada, con su área exterior por eje.
