@@ -4,7 +4,7 @@
  * @brief LA TRACCIÓN EN TIERRA de un vehículo por piezas: lo que `MarineDrive` es para un barco. No sabe qué vehículo es (camión,
  *        tractor, coche): lee sus piezas.
  *
- * (29-11) LAS RUEDAS SON CUERPOS, como las orugas del tanque: cada una un cilindro de goma con su masa, colgado del chasis por su
+ *  WHEELS ARE BODIES, like the tank's tracks: each a rubber cylinder with its mass, hung from the chassis by its
  * PUNTAL (muelle y amortiguador de verdad; las delanteras giran sobre él: la dirección) y girando en su EJE (bisagra). El suelo la
  * aguanta y la hace rodar por su ROZAMIENTO (Jolt); el chasis sube porque lo empujan los muelles. Aquí ya no hay modelo de
  * neumático ni de suspensión: solo lo que la física no hace sola —

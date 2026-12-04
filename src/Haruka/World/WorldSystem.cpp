@@ -148,8 +148,8 @@ static constexpr double kMoonDistanceM = 3.844e8;
 
     void WorldSystem::updateMoon(double /*dt*/) {
         // La Luna es un objeto de la escena ("Moon"): se coloca a su distancia REAL en la direccion que
-        // da `SkyEphemeris` (ya calculada en `updateDayNight`). Sale y se pone cada dia porque el
-        // planeta gira; antes solo seguia su orbita y no salia ni se ponia.
+        // da `SkyEphemeris` (ya calculada en `updateDayNight`): it rises and sets daily because the planet
+        // rotates.
         if (!m_hasActivePlanet || !m_celestialInit) return;
         m_moonFromPlanet = m_skyNow.moonDir * kMoonDistanceM;
         if (!m_scene) return;

@@ -49,7 +49,7 @@ layout(std430, binding = 2) coherent buffer Mg { float uM[]; };
 const int OP_SETUP = 0, OP_SMOOTH = 1, OP_RESTRICT = 2, OP_PROLONG = 3, OP_TAIL = 4,
           OP_PCG_INIT1 = 5, OP_PCG_INIT2 = 6, OP_PCG_DOT = 7, OP_PCG_P = 8, OP_PCG_Q = 9, OP_PCG_X = 10, OP_PCG_FINAL = 11, OP_PCG_RED = 12,
           OP_MASK_CLEAR = 13, OP_MASK0 = 14, OP_COMPACT = 15;
-// LOS BLOQUES DISPERSOS (20-11): por nivel, una MÁSCARA de un float por grupo de 128 celdas (1 = alguna celda del sistema, d > 0).
+// SPARSE BLOCKS: per level, a MASK of one float per group of 128 cells (1 = some cell in the system, d > 0).
 // Suavizar, restringir y prolongar saltan el GRUPO entero vacío (aire, tierra): exacto — una celda con d = 0 está fuera del sistema
 // y nadie lee lo que deja. La del nivel 0 la pone `OP_MASK0` (tras escribirlo quien lo usa); las gruesas, `OP_SETUP`.
 int levelOf(ivec4 d) { for (int l = 0; l < 16; ++l) if (uLv[l].w == d.w && uLv[l].x == d.x) return l; return 0; }

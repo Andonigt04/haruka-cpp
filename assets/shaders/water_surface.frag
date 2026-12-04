@@ -21,8 +21,9 @@ layout(std140, binding = 0) uniform IsoMeshDraw {
 };
 layout(std430, binding = 6) readonly buffer SubcellWaves { vec4 uSubW[]; };
 #include "lib/subcell_sea.glsl"
-// EL MAR ABIERTO por píxel (27-11): lo que la celda de este nivel no resuelve, del MISMO campo que pinta el mar de fuera (`lib/open_sea.glsl`,
-// celda = la del nivel): así el agua se ve igual a los dos lados del borde del líquido. Sin él atado, `uSeaAnchor.w` = 0.
+// THE OPEN SEA per pixel: what this level's cell does not resolve, from the SAME field the outside sea
+// paints (`lib/open_sea.glsl`, cell = the level's), so water looks the same on both sides of the liquid's
+// border. Not tied: `uSeaAnchor.w` = 0.
 #include "lib/open_sea.glsl"
 
 layout(location = 0) in vec3 vFragPos;
@@ -40,11 +41,11 @@ void main() {
     const float footprint = max(length(fwidth(vFragPos)), 1e-3);   // antes de cualquier `discard` (derivadas definidas)
     for (int h = 0; h < 4; ++h)
         if (uHole[h].x < uHole[h].y && lxz.x > uHole[h].x && lxz.x < uHole[h].y && lxz.y > uHole[h].z && lxz.y < uHole[h].w) discard;
-    // Depuración (`HARUKA_LIQUID_DEBUG=1`), DESPUÉS de los agujeros (21-11: antes iba antes y pintaba lo que en el juego no se ve — la
-    // superficie del padre bajo cada hijo —, un "techo" que no existía): la superficie en magenta opaco, con su normal como luz,
-    // para ver DÓNDE está y qué forma tiene sin el agua de siempre por medio.
-    // (27-11) LA COTA (`uMisc.y` = 2, para los tests de lo dibujado): rojo = la altura LOCAL del fragmento respecto a `uMisc.w`, ±2 m en 0..1
-    // (0 = 2 m o más por debajo: hundido), verde = 1 (aquí hay agua dibujada). Lo que se mide es lo que sale de `iso_mesh.vert`, no el dato.
+    // Debug (`HARUKA_LIQUID_DEBUG=1`), AFTER the holes (so it paints only what the game shows): the surface
+    // in opaque magenta, lit by its normal, to see WHERE it is and its shape.
+    // HEIGHT mode (`uMisc.y` = 2, for drawn-output tests): red = the fragment's LOCAL height relative to
+    // `uMisc.w`, ±2 m (0 = 2 m or more below: sunk), green = 1 (water drawn here). What is measured is what
+    // `iso_mesh.vert` outputs.
     if (uMisc.y > 1.5) {
         const float yLoc = dot(vFragPos - uOriginEye.xyz, uAxisY.xyz);
         fragColor = vec4(clamp((yLoc - uMisc.w) / 4.0 + 0.5, 0.0, 1.0), 1.0, 0.0, 1.0);
@@ -70,14 +71,12 @@ void main() {
         const vec2 s = harukaSubcellSlope(lxz + uSubcell.zw, uSubcell.y, int(uSubcell.x), footprint);
         n = normalize(n - uAxisX.xyz * s.x - uAxisZ.xyz * s.y);
     }
-    // LA CARA TRASERA ES AGUA VISTA DESDE DENTRO (21-11): la malla del líquido tiene la normal hacia FUERA del agua, así que ver su envés es
-    // mirar la superficie desde abajo — la rama de `harukaOceanShade` para eso (ventana de Snell, reflexión total, el agua de por medio), con
-    // la normal SIN invertir (la de la interfaz, hacia el aire). Antes se invertía y se sombreaba como desde arriba: con el ojo a ras de agua
-    // (el nadador, a 12 cm) la cresta que pasaba por encima se veía como una pared opaca.
-    // ¿DESDE DENTRO? Con el ojo FUERA del agua (`uMisc.w` = 1, lo sabe la CPU: la cota en la cámara), una cara trasera no es agua vista
-    // desde abajo: es la espalda de una ola en el BORDE de una malla (donde acaba un nivel y empieza el agujero de su padre no hay nada
-    // delante que la tape) — pintada "desde dentro" salía una franja azul oscura en cada costura (27-11). Con el ojo bajo el agua (2),
-    // todo desde dentro; sin saberlo (0, p. ej. los tests), por la cara.
+    // THE BACK FACE IS WATER SEEN FROM INSIDE: the liquid mesh's normal points OUT of the water, so seeing
+    // its back is looking at the surface from below — `harukaOceanShade`'s branch for that (Snell window,
+    // total reflection, water in between) with the normal NOT flipped (the interface's, toward the air).
+    // FROM INSIDE? With the eye OUT of the water (`uMisc.w` = 1, known by the CPU), a back face is the back of
+    // a wave at a mesh's EDGE, not water from below; with the eye under water (2), all from inside; unknown
+    // (0, e.g. tests), by face.
     const bool fromBelow = uMisc.w > 1.5 ? true : (uMisc.w > 0.5 ? false : !gl_FrontFacing);
     const vec3 nS = fromBelow ? n : n;                     // (la de la interfaz en los dos casos: hacia el aire)
     const vec3 nL = fromBelow ? -n : n;                    // la que mira al ojo, para la luz difusa que llega

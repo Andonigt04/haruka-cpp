@@ -5,10 +5,8 @@
 // DIBUJA, y el objeto aparece con un agujero por el que se le ve el interior. Es de los fallos más
 // baratos de cometer (basta invertir dos índices) y de los más caros de encontrar mirando.
 //
-// Y no era hipotético: las dos tapas del CILINDRO estaban del revés. Nadie lo había notado porque
-// hasta hoy ningún cilindro llegaba a dibujarse — las 14 columnas del juego (y las ruedas) se
-// pintaban como cajas, porque nadie interpretaba la forma declarada de un item. Al conectar esa
-// forma con su primitiva, el agujero salió a la primera.
+// See docs/history/2026-08-29-planet-changes.md (cylinder caps were inverted, unnoticed while no cylinder
+// was drawn).
 //
 // La comprobación es la misma para todas: para CADA triángulo, la normal geométrica (u x v de sus
 // dos aristas) tiene que apuntar al mismo lado que las normales que el generador guardó en sus

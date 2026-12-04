@@ -545,15 +545,11 @@ private:
     std::vector<float> m_heightCPU;
     int m_heightW = 0, m_heightH = 0;
 
-    // ── AGUA QUIETA HORNEADA CON EL PLANETA (2026-09-01) ────────────────────────────────────────
-    //
-    // Cota de la lámina de los LAGOS por téxel equirect, misma retícula que `m_heightCPU`, o
-    // `WATER_FILL_DRY` donde no hay. El océano NO está aquí: lo decide la cota (`elevKm < seaKm`),
-    // que es la regla del shader, y tenerlo en los dos sitios daría dos respuestas a "¿hay agua?".
-    //
-    // ⚠️ SUSTITUYE A LA SIEMBRA POR PARCHE, y con ella a sus tres limitaciones: no había agua fuera
-    // de 420 m, el resultado dependía del BORDE del parche (un lago aparecía al caminar) y no era
-    // función de la posición, así que dos clientes no podían coincidir. Ver `WaterFill.h`.
+    // ── STILL WATER BAKED WITH THE PLANET ─────────────────────────────────────────────────────
+    // Lake surface height per equirect texel, same lattice as `m_heightCPU`, or `WATER_FILL_DRY`. The
+    // ocean is NOT here: it is decided by height (`elevKm < seaKm`), the shader's rule — two places would
+    // give two answers to "is there water?". A planet-wide fill: a function of position, so clients agree
+    // (see `WaterFill.h`). See docs/history/2026-08-24-physics-water-stub.md
     std::vector<float> m_waterCPU;
     // ¿Tiene este cuerpo agua EN ABSOLUTO? **Derivado del campo, no configurado.** Sin téxeles bajo
     // el nivel del mar no hay semilla para el relleno, así que una luna da `false` y todo el sistema
@@ -568,7 +564,7 @@ private:
         return Haruka::RHI::valid(m_lakeTex) ? m_lakeTex : m_lakeDummy;
     }
 
-    // ── LA VENTANA FINA DE LAGOS (2026-09-01) ───────────────────────────────────────────────────
+    // ── THE FINE LAKE WINDOW ─────────────────────────────────────────────────────────────────────
     //
     // ⚠️ EL CAMPO DE ARRIBA NO PUEDE TENER LAGOS, y esta medido: es una equirect de `m_mapRes` (512),
     // o sea **78,2 km por texel** en la Tierra. Una cuenca menor que eso no existe en el, asi que da
@@ -645,19 +641,11 @@ private:
     /// Devuelve `WATER_FILL_DRY` si el punto cae fuera.
     float lakeWindowLevelAt(const glm::dvec3& dir) const;
 
-    // CLIPMAP — la rejilla que da los 2 m cerca del jugador.
-    // ── LA REJILLA DE ANILLOS. Se llamaba `m_clip*` y ya NO es del clipmap. ──────────────────────
-    //
-    // ⚠️ EL NOMBRE COSTO UNA SESION. El clipmap de terreno se borro el 2026-08-24 (lo sustituyo el
-    // pase v5 de nodos), pero sus buffers y sus UBO por anillo siguen vivos porque el MAR los
-    // reutiliza: el mar cercano se dibuja sobre esta misma rejilla, teselada, con Gerstner. Es
-    // reutilizacion deliberada, no residuo — pero llamandolos `m_clip*` cualquiera que audite el
-    // codigo concluye que queda clipmap por limpiar y se va a perseguir un fantasma.
-    //
-    // ⚠️ EN LOS SHADERS EL BLOQUE SIGUE LLAMANDOSE `ClipParams` (binding 13) y sus campos
-    // `uClipOrigin`/`uClipCover`. Renombrarlos toca ocean.{tesc,tese,frag}, terrain.{tesc,tese},
-    // biome.frag y nearground.vert a la vez, asi que se dejo para no mezclar un renombrado masivo con
-    // el resto. Si tocas esos uniformes, este es su lado de CPU.
+    // ── THE RING GRID (named `m_clip*` for history; it belongs to the SEA) ─────────────────────────
+    // The near sea is drawn on this grid, tessellated, with Gerstner: deliberate reuse, not leftover
+    // clipmap. ⚠️ In the shaders the block is still `ClipParams` (binding 13) with
+    // `uClipOrigin`/`uClipCover`; renaming touches ocean.{tesc,tese,frag}, terrain.{tesc,tese},
+    // biome.frag and nearground.vert together. This is their CPU side.
     Haruka::RHI::BufferHandle m_ringGridVB, m_ringGridIB;
 
     // EL SUELO CERCANO QUE VIENE DE LA FÍSICA (ver `setNearGroundRing`). Ya no se dibuja: solo
@@ -841,8 +829,8 @@ private:
     void bakeWaterMap();
 
     // Shaders y UBO COMPARTIDOS entre planetas (estáticos).
-    /// El terreno de RESPALDO básico (`planet/simple.vert/.frag`, color por vértice): solo dibuja con
-    /// `HARUKA_TERRAIN_V5=0`. Los demás (teselado, biomas, anillo, culling) se borraron el 2026-10-18.
+    /// The basic FALLBACK terrain (`planet/simple.vert/.frag`, vertex colour): only draws with
+    /// `HARUKA_TERRAIN_V5=0`.
     static Haruka::RHI::PipelineHandle s_pipeline;
     static Haruka::RHI::BufferHandle s_ubo;
     static bool s_shadersReady;

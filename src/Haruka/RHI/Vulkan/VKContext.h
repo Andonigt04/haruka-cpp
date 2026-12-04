@@ -110,24 +110,10 @@ namespace Haruka::RHI::Vulkan
 
             // ── ESTADO DE BINDINGS "A LA OPENGL" ────────────────────────────────────────────────
             //
-            // ⚠️ ESTO ES LO QUE HACÍA QUE LA ESCENA SALIERA NEGRA EN VULKAN.
-            //
-            // En OpenGL los bindings son ESTADO PEGAJOSO: atas el UBO 0 una vez y sigue ahí hasta
-            // que lo cambies. El motor está escrito con esa semántica — un pase ata sus texturas y
-            // dibuja muchas veces sin volver a atarlas.
-            //
-            // En Vulkan un descriptor set es una TABLA COMPLETA. Aquí cada batch de binds consume un
-            // set NUEVO del ring, y un set recién reservado tiene contenido indefinido: solo
-            // contiene lo que se le escriba. Sin sombra, el primer `bind*` tras un draw estrenaba un
-            // set en el que solo estaba ESE slot, y todo lo demás quedaba sin definir o —peor—
-            // heredado de otro pase. Medido en una captura: el binding 0 se ataba unas veces con
-            // `SimplePlanetUBO` (176 B) y otras con `PerFrameData` (240 B), así que los draws de
-            // escena leían el UBO del planeta como si fuera el suyo: `view`/`projection` basura,
-            // geometría fuera de pantalla, pantalla negra — mientras el terreno, que sí ata el suyo
-            // justo antes, se seguía viendo.
-            //
-            // La sombra guarda TODO lo atado y se vuelca íntegra en cada set nuevo, que es lo que
-            // devuelve la semántica pegajosa que el motor espera.
+            // ⚠️ OpenGL bindings are STICKY STATE and the engine is written that way (a pass binds once and
+            // draws many times). A Vulkan descriptor set is a FULL TABLE, and a freshly allocated set has
+            // undefined contents. The shadow keeps EVERYTHING bound and is written whole into each new set,
+            // which restores the sticky semantics. See docs/history/2026-08-17-vulkan-black-world.md
         public:
             /**
              * @brief Olvida un recurso DESTRUIDO del estado pegajoso de descriptores.
@@ -158,16 +144,11 @@ namespace Haruka::RHI::Vulkan
 
             // ── CACHÉ DE SETS POR CONTENIDO ─────────────────────────────────────────────────────────
             //
-            // ⚠️ UN SET NUEVO POR DISPATCH AGOTABA EL ANILLO. Cada `bind*` tras un draw estrenaba un set del
-            // anillo (`kDescRing` por frame en vuelo); el mar abierto (~100 dispatches por subpaso, un UBO por
-            // pase) y el solve de las columnas en la GPU (~11 pases por vuelta, hasta 200 vueltas) pasaban de
-            // 2048 en un frame: "anillo agotado" y un frame de 2 s en la GPU (27-10). Pero esos programas
-            // REPITEN los mismos estados de enlaces frame tras frame. Ahora los `bind*` solo apuntan la sombra,
-            // y antes de cada draw/dispatch se busca un set ya escrito con EXACTAMENTE ese estado (los
-            // VkBuffer/VkImageView/sampler reales, que en un Dynamic cambian por frame en vuelo). Un set de la
-            // caché no se reescribe NUNCA (sin update-after-bind). Si un recurso se destruye, sus sets salen de
-            // la caché y se liberan pasados los frames en vuelo. Pool lleno: fuera los que no se han usado en
-            // esos frames; si ni así, el anillo de siempre.
+            // ⚠️ SETS ARE CACHED BY CONTENT: `bind*` only updates the shadow, and before each draw/dispatch a set
+            // already written with EXACTLY that state (the real VkBuffer/VkImageView/sampler, which for Dynamic
+            // change per frame in flight) is looked up — one new set per dispatch exhausts the ring. A cached set
+            // is NEVER rewritten (no update-after-bind). A destroyed resource evicts its sets after the frames in
+            // flight. Pool full: evict those unused in those frames; failing that, the ring. See docs/history/2026-11-14-vulkan-descriptor-ring-exhausted.md
             struct CachedSet { VkDescriptorSet set = VK_NULL_HANDLE; std::vector<uint64_t> key; uint64_t lastUse = 0; };
             static constexpr uint32_t kCacheSets = 4096;
             VkDescriptorPool m_cachePool = VK_NULL_HANDLE;
@@ -207,12 +188,9 @@ namespace Haruka::RHI::Vulkan
             /**
              * @brief Transiciones de layout diferidas al final del pase.
              *
-             * ⚠️ GUARDA HANDLES, NO PUNTEROS. Antes era `std::vector<VKTexture*>` y eso es un
-             * use-after-free esperando: si una textura se DESTRUYE entre su `bindTexture` y el
-             * `endRenderPass` —un rebuild de terreno, un render target que se recrea al cambiar de
-             * resolución— el puntero queda muerto. Y el guard `if (!t || !t->image)` no lo detecta,
-             * porque la memoria liberada todavía parece válida: se lee basura y el driver revienta
-             * dentro de `vkCmdPipelineBarrier` con una traza que no señala a nadie.
+             * ⚠️ STORES HANDLES, NOT POINTERS: a texture may be DESTROYED between its `bindTexture` and
+             * `endRenderPass` (terrain rebuild, render target recreated on resize); a dead pointer still looks
+             * valid and the driver crashes inside `vkCmdPipelineBarrier`.
              *
              * Con el handle, `m_dev.texture(h)` devuelve null en cuanto el recurso ya no está, que
              * es exactamente lo que un identificador con vida propia sabe hacer y un puntero no.

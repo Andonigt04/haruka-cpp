@@ -1,8 +1,7 @@
 // ================================================================================================
-// EL CIELO Y LA LUZ POR FISICA (`World/Planet/Atmosphere.h`, `SkyRadiometry.h`), 2026-10-17.
+// THE SKY AND THE LIGHT FROM PHYSICS (`World/Planet/Atmosphere.h`, `SkyRadiometry.h`).
 //
-// Andoni: "la atmosfera los colores estan harcodeados no por atmosfera" y "que la luz la haga real con
-// radiacion de luz etc no post añadido". Lo que se mide aqui, sin motor ni GPU:
+// No colours written by hand. Measured here, without engine or GPU:
 //  - el cielo es AZUL arriba y mas blanco en el horizonte, y nadie ha escrito esos colores;
 //  - el Sol se pone ROJO: la luz que llega al suelo pierde el azul al cruzar mas aire;
 //  - el crepusculo existe y se acaba: con el Sol a -18° el cielo es negro (sombra de la Tierra);

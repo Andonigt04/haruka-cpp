@@ -3,9 +3,9 @@
  * @file SpectralWaves.h
  * @brief EL OLEAJE A ESCALA DE PLANETA: la energía de las olas por frecuencia y dirección, E(f, θ).
  *
- * Andoni (2026-11-14): con el mar nuevo "no hay ni oleaje ni olas ni rollos". Medido: el mar del juego solo sabe del
- * viento de SU sitio (`OpenSea`, un trozo periódico: nada entra de fuera), y el MAR DE FONDO —el oleaje que llega de
- * borrascas a miles de km aunque aquí no sople— no existía. Esto es lo que lo lleva por el océano.
+ * The game sea only knows the wind of ITS place (`OpenSea`, a periodic patch: nothing enters from
+ * outside); SWELL — waves arriving from storms thousands of km away — is carried across the ocean by
+ * this. See docs/history/2026-11-27-liquid-levels-changes.md
  *
  * Es la familia de los modelos espectrales de los servicios meteorológicos (WAM, WAVEWATCH III): no resuelve la forma
  * de cada ola (eso es del HOS y de las columnas), sino CUÁNTA energía hay a cada frecuencia y en cada dirección, y la
@@ -97,8 +97,8 @@ private:
     Params m_p;
     double m_logFr = 0.0;
     std::vector<float> m_satW;   ///< peso direccional cos² en ±80° (por diferencia de índice)
-    /// El DIA PRECALCULADO: dónde caen k3 y k4 de cada frecuencia (índice, peso, cola) y los giros de dirección de las
-    /// dos imágenes. Son los mismos en todas las celdas del océano: calcularlos por celda era casi todo el coste.
+    /// The PRECOMPUTED DIA: where k3 and k4 of each frequency land (index, weight, tail) and the
+    /// direction turns of both images — the same in every ocean cell, so computed once.
     struct DiaTap { int i0 = 0; float ti = 0.0f, tail = 1.0f; bool in = false, spread = false; };
     std::vector<DiaTap> m_tapP, m_tapM;
     std::vector<double> m_diaFac;

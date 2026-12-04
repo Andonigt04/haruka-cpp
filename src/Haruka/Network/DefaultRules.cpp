@@ -40,17 +40,10 @@
 #endif
 extern "C" HARUKA_RULES_API int haruka_rules_load_height_field(const char* path);
 
-// ⚠️ EL CATALOGO DE PIEZAS, Y POR QUE NO LO MANDA EL CLIENTE.
-//
-// `validatePlace` corre `Game::Construction::validate`, que necesita saber lo GRANDE que es cada pieza: sin
-// tamano no hay solape que comprobar. El ABI tiene `setPieceCatalog` para eso y NINGUN nodo lo llama
-// nunca — el modulo lo implementaba y nadie le daba datos, asi que toda colocacion se rechazaba
-// contra un catalogo vacio. Medido: el clúster pedia la validacion y el objeto no aparecia jamas.
-//
-// El reflejo facil seria que lo mandara el cliente al conectarse. Seria el MISMO agujero que se acaba
-// de cerrar con `stats.speed`: quien declara el catalogo declara que su mesa mide un centimetro y la
-// mete donde quiera. Es dato de DESPLIEGUE — se exporta del juego una vez, se envia con el servidor,
-// y el modulo lo lee de disco como ya hace con el campo de altura.
+// THE PIECE CATALOG, and why the client does not send it: `validatePlace` needs each piece's size,
+// and whoever declared the catalog could declare a 1 cm table. It is DEPLOYMENT data — exported from
+// the game once, shipped with the server, read from disk like the height field.
+// See docs/history/2026-09-07-rules-piece-catalog-never-sent.md
 //
 // Formato deliberadamente tonto (binario, sin dependencias): "HKPC" + version + n, y n registros de
 // {typeId, supports, needsFlat, half[3]}. Meter un parser de JSON aqui seria arrastrar una dependencia
@@ -65,15 +58,12 @@ static std::vector<Haruka::Game::Construction::PieceType> g_catalog;
 
 namespace
 {
-    // ── LA FUENTE DE SUELO DEL MODULO ───────────────────────────────────────────────────────────
+    // ── THE MODULE'S GROUND SOURCE ──────────────────────────────────────────────────────────────
+    // The baked field if the host delivered it; the analytic one otherwise. ONE function, so there is
+    // never a second answer to "what is the ground height here?" (see `Network/HeightField.h`).
     //
-    // El campo horneado si el host lo ha entregado; el analitico si no. UNA sola funcion, para que no
-    // vuelva a haber dos respuestas a "¿a que cota esta el suelo aqui?" — que es de donde salio todo
-    // el problema (ver `Network/HeightField.h`).
-    //
-    // ⚠️ Vive en un `shared_ptr` inmutable: el host lo entrega una vez, antes de crear zonas, y a
-    // partir de ahi solo se LEE desde los hilos de validacion. Reemplazarlo publica un puntero nuevo;
-    // las zonas vivas siguen con el suyo y nadie muta un vector bajo un lector.
+    // Lives in an immutable `shared_ptr`: delivered once, before zones exist, then only READ from
+    // validation threads. Replacing it publishes a new pointer; live zones keep theirs.
     std::mutex g_fieldMx;
     std::shared_ptr<const Haruka::Network::HeightField> g_field;
 
@@ -103,45 +93,19 @@ namespace
         return (double)Haruka::World::Terrain::sampleTerrainV2(glm::vec3(dir), W, R).elevKm * 1000.0;
     }
 
-    // SUELO MÍNIMO del terreno, cacheado por celda. Resuelve DOS problemas medidos a la vez:
+    // MINIMUM GROUND of the terrain, cached per cell. The client walks on a MESH that is a convex
+    // combination of samples of the same field, so it never goes below the local MINIMUM: that bounds the
+    // mesh/field difference without a guessed margin. Terrain is static, so each cell's minimum is
+    // computed once.
     //
-    //  (1) FALSOS POSITIVOS. El cliente camina sobre la MALLA; el servidor no tiene malla y valida
-    //      contra el ANALÍTICO. La malla es una interpolación (bilineal + morph CDLOD) de muestras del
-    //      analítico, así que SUAVIZA: medido con `haruka_tests earthdiag`, llega a quedar 5.12 m POR
-    //      DEBAJO del analítico. El margen fijo era de 5.0 m → el servidor expulsaba como noclip a
-    //      jugadores LEGÍTIMOS parados en el suelo que ven. Un margen constante no puede acotar esto
-    //      porque el suavizado depende del LOD del cliente, que el servidor no conoce.
-    //      Lo que SÍ lo acota: al ser una combinación CONVEXA de analíticos vecinos, la malla nunca baja
-    //      del MÍNIMO local del analítico. Medido: con radio 32 m el peor caso es 0.00 m — acota.
-    //
-    //  (2) COSTE. `sampleTerrainV2` cuesta ~68 µs (medido, 200k llamadas): tomar el mínimo con 9 muestras
-    //      por validación serían ~0.6 ms POR JUGADOR Y TICK, inviable. Pero el terreno es ESTÁTICO y
-    //      determinista → el mínimo de una celda se calcula UNA vez y vale para siempre. Amortizado sale
-    //      más barato que el código anterior, que muestreaba en CADA validación.
-    //
-    // ⚠️⚠️ SIN CAMPO DE ALTURA, TODO LO DE ARRIBA DESCRIBE UN SAMPLER QUE YA NO ESTA.
-    // `Haruka::World::Terrain::sampleTerrainV2` es un STUB en esta rama (`terrain sampler removed`, devuelve 0).
-    // Medido el 2026-09-01, planeta de radio terrestre, 512 direcciones por angulo aureo:
-    //
-    //     RELIEVE del analitico:             +0,00 m .. +0,00 m
-    //     lo que acota el minimo local:      min 0,0000 · medio 0,0000 · MAX 0,0000 m
-    //
-    // O sea que sin campo el validador juzga el noclip contra una ESFERA LISA a nivel del mar, y esto
-    // calcula el minimo de una constante. Se intento tapar dos veces con un margen (5,0 m y 2,0 m) y
-    // las dos acabaron echando a jugadores honestos o dejando pasar noclips.
-    //
-    // CON campo entregado (`haruka_rules_set_height_field`, ver `Network/HeightField.h`) esto muestrea EL
-    // MISMO bake que pisa el cliente y vuelve a hacer lo que dice su documentacion: acotar por debajo
-    // la malla, que es una combinacion convexa de muestras del mismo campo. El aviso lo suelta
-    // `groundElevM` una sola vez cuando el host no lo entrego.
+    // ⚠️ WITHOUT A HEIGHT FIELD the analytic sampler is a stub (returns 0): the validator then judges
+    // against a smooth sphere at sea level. WITH the field (`haruka_rules_set_height_field`, see
+    // `Network/HeightField.h`) this samples the SAME bake the client stands on. `groundElevM` warns once
+    // when the host did not deliver it. See docs/history/2026-09-07-server-ground-flat-sphere.md
     struct FloorCache
     {
-        // ⚠️ El radio del vecindario es una FRACCIÓN del radio del planeta, no una distancia fija. El
-        // suavizado no mide 32 m «porque sí»: lo fija el tamaño de celda del LOD, que se obtiene
-        // subdividiendo el planeta → escala CON el radio. Puesto en metros absolutos, en un planeta
-        // pequeño (5 km) el vecindario se come el relieve entero y el mínimo local baja tanto que un
-        // noclip de 20 m pasaba desapercibido (lo cazó el test `dgs_rules_module`).
-        // Valor calibrado con la medida de la Tierra: 32 m / 6371 km.
+        // The neighbourhood radius is a FRACTION of the planet radius (32 m / 6371 km, calibrated on Earth),
+        // not a fixed distance: the smoothing comes from the LOD cell size, which scales with the radius.
         static constexpr double kCellFrac = 5.0e-6;
         static constexpr size_t kMaxCells = 1u << 16;  // techo de memoria (~1 MB); al llenarse se vacía
 
@@ -184,10 +148,8 @@ namespace
         }
     };
 
-    // --- ZONA: todo el estado autoritativo cuelga de aquí -------------------------------------
-    // Antes esto eran variables GLOBALES del módulo, y eso rompía tres cosas: un nodo no podía servir
-    // dos zonas sin mezclarlas, no había nada identificable que reasignar a otro nodo, y el estado
-    // moría al descargar la librería sin orden ni forma de liberarlo antes.
+    // --- ZONE: all authoritative state hangs from here (one node may serve several zones) ---
+    // See docs/history/2026-08-02-rules-global-state.md
     struct RulesWorld;   // definida abajo: la ventana al mundo que consume la simulacion
 
     /// Rejilla espacial de las piezas para la percepción: cada pieza en las celdas que toca su caja
@@ -205,20 +167,12 @@ namespace
     };
 
     /**
-     * @brief Estado autoritativo de una zona. Con SIMULACION propia desde 2026-09-01.
+     * @brief Authoritative state of a zone, with its OWN simulation (Jolt).
      *
-     * ⚠️ ANTES LA ZONA NO SIMULABA: `GameModule::step` iba a NULO y el mundo avanzaba por lo que
-     * mandaba el cliente; el servidor solo decia si o no. Y decia mal, porque juzgaba contra el
-     * sampler ANALITICO mientras el cliente camina sobre la MALLA — su propia nota mide que la malla
-     * llega a quedar **5,12 m por debajo**, y con el margen fijo de 5,0 m el servidor expulsaba a
-     * jugadores LEGITIMOS. De ahi la `FloorCache`, que existe para tapar esa asimetria de modelo.
+     * Client and server stand on the SAME surface; what cannot match is that each anchors its mesh
+     * under ITS player (8 mm measured, `physics_two_instances_agree`). See docs/history/2026-09-07-server-ground-flat-sphere.md
      *
-     * Con Jolt aqui, los dos pisan la MISMA superficie y el margen deja de tener que cubrir una
-     * diferencia de modelo. Lo que queda es lo que de verdad no puede coincidir: cada uno ancla su
-     * malla bajo SU jugador, y eso son **8 mm** medidos (`physics_two_instances_agree`).
-     *
-     * ⚠️ El DGS es OTRO PROYECTO: aqui solo se implementa su ABI (`dgs_game_module_v1`), no se toca.
-     * `step` ya existia en el vtable — estaba a nulo, no faltaba.
+     * ⚠️ The DGS is ANOTHER PROJECT: only its ABI (`dgs_game_module_v1`) is implemented here.
      */
     struct Zone
     {
@@ -326,32 +280,21 @@ namespace
         return 1;
     }
 
-    // ── EL TECHO DE DIVERGENCIA LEGITIMA ────────────────────────────────────────────────────────
-    //
-    // ⚠️ AQUI HABIA DOS CONSTANTES INVENTADAS: un `+1,0 m` en el presupuesto de velocidad y un
-    // `-2,0 m` en el del suelo, las dos sin procedencia. Un umbral anti-trampa mal puesto falla en las
-    // dos direcciones — por debajo expulsa a jugadores honestos (ya paso: el margen de 5 m contra el
-    // desfase malla/analitico echaba a gente parada en el suelo que veia), y por encima deja pasar al
-    // tramposo.
-    //
-    // Ahora es una SUMA DE TERMINOS MEDIDOS. Cada uno tiene su cifra y su test:
-    //
-    //   · ANCLA (`kAnchorM`) — cliente y servidor construyen su malla de colision bajo SU jugador, y
-    //     eso es inevitable. Medido: **8,1 mm** (`physics_two_instances_agree`).
-    //   · UN SUB-PASO (`maxSpeed / kFixedHz`) — el acumulador de paso fijo deja un RESTO cuando el
-    //     frame del cliente no cabe entero en el paso, asi que va hasta un sub-paso por delante o por
-    //     detras. A 30 fps da 0 (1/30 es multiplo de 1/60); a 144 fps, **0,159 m**, que es exactamente
-    //     `velocidad x 1/60`. Por eso NO es una constante en metros: escala con la velocidad.
-    //   · LATENCIA — ya la cubre `maxSpeed·dt`, con el `dt` que MIDE el host.
-    //
-    // ⚠️ Y UN TERMINO QUE NO ESTA MEDIDO, DECLARADO COMO TAL. El cliente mueve al jugador con un
-    // `CharacterVirtual` y el servidor con un rigido: no son el mismo integrador. Hasta que eso se
-    // mida se reserva margen — pero CON NOMBRE, para que se vea que es deuda y no fisica.
+    // ── THE CEILING OF LEGITIMATE DIVERGENCE ─────────────────────────────────────────────────────
+    // A SUM OF MEASURED TERMS, each with its test:
+    //   · ANCHOR (`kAnchorM`) — client and server build their collision mesh under THEIR player
+    //     (8.1 mm, `physics_two_instances_agree`).
+    //   · ONE SUB-STEP (`maxSpeed / kFixedHz`) — the fixed-step accumulator leaves a remainder, so the
+    //     client may be up to one sub-step ahead or behind. Scales with speed, not a constant in metres.
+    //   · LATENCY — already covered by `maxSpeed·dt`, with the `dt` the host MEASURES.
+    // ⚠️ And one UNMEASURED term, declared as such: the client moves the player with a
+    // `CharacterVirtual`, the server with a rigid body. Margin is reserved WITH A NAME, as debt.
+    // See docs/history/2026-09-07-rules-invented-thresholds.md
     namespace Tolerance
     {
-        constexpr double kAnchorM     = 0.010;  // 8,1 mm medidos, redondeados arriba
+        constexpr double kAnchorM     = 0.010;  // 8.1 mm measured, rounded up
         constexpr double kFixedHz     = 60.0;   // el paso fijo de `PhysicsEngine::advance`
-        constexpr double kUnmeasuredM = 0.50;   // DEUDA: personaje vs rigido, sin medir
+        constexpr double kUnmeasuredM = 0.50;   // DEBT: character vs rigid body, unmeasured
 
         /// ⚠️ LO QUE EL PROPIO TRANSPORTE NO PUEDE REPRESENTAR. `DGS::MoveSample::lastG{X,Y,Z}` son
         /// **float en el ABI**, y un float a radio terrestre tiene 0,5 m de resolucion: el punto de
@@ -404,9 +347,7 @@ namespace
                             + Tolerance::transportM(gx, gy, gz);   // `lastG*` son float en el ABI
         if (distSq > budget * budget) return 0;                 // speed-hack / teleport
 
-        // (2) TERRENO: no atravesar el suelo (noclip). Se muestrea el terreno ANALÍTICO — el MISMO
-        // sampler CPU que usa el cliente, sin GL, determinista → cliente y host coinciden. Antes esto
-        // era un TODO; ahora el host provisiona el planeta en el WorldQuery.
+        // (2) TERRAIN: do not go through the ground (noclip), against the module's ground source.
         if (w->planetRadius > 1.0) {
             const glm::dvec3 center(w->planetCenter[0], w->planetCenter[1], w->planetCenter[2]);
             const glm::dvec3 rel = glm::dvec3(gx, gy, gz) - center;
@@ -899,15 +840,11 @@ extern "C" HARUKA_RULES_API const DGS::PerceptionModule* dgs_game_perception_v1(
 // ════════════════════════════════════════════════════════════════════════════════════════════════
 // EL CANAL DEL SUELO — simbolos ADICIONALES, fuera del ABI del DGS.
 //
-// ⚠️ POR QUE NO VAN EN `DGS::WorldQuery`. El DGS es otro proyecto y su ABI es suyo: `WorldQuery`
-// lleva seed, centro, radio, `reliefStrength` y `profile`, y no hay donde meter un campo de altura.
-// Y el campo NO se rederiva del seed —`heightBakeKey` incluye el mapa de elevacion de la escena, el
-// de zonas y la tabla de materiales, o sea assets—, asi que tiene que VIAJAR.
-//
-// La salida es que este modulo, que si es nuestro, exporte dos simbolos mas. El host de Haruka los
-// resuelve por `dlsym` y los llama ANTES de crear zonas. Un host del DGS que no los conozca no se
-// entera de nada y se comporta exactamente como hasta ahora (analitico + aviso). Cero cambios en
-// `external/dgs/`.
+// ⚠️ WHY NOT IN `DGS::WorldQuery`: the DGS is another project and its ABI has no slot for a height
+// field, and the field cannot be re-derived from the seed (`heightBakeKey` includes scene assets),
+// so it has to TRAVEL. This module exports two extra symbols that the Haruka host resolves with
+// `dlsym` and calls BEFORE creating zones; a DGS host that does not know them behaves as before
+// (analytic + warning). Zero changes in `external/dgs/`.
 //
 // Y como tercera via, `HARUKA_RULES_HEIGHT_FIELD=<ruta>`: un servidor lanzado con un host ajeno
 // tambien puede tener el suelo bueno sin que nadie llame a nada. Se lee UNA vez, en la primera zona.

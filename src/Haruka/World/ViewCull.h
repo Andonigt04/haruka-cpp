@@ -5,22 +5,18 @@
  *        radianes por píxel y los recortes (cono, horizonte del planeta). Se hace una vez por frame en
  *        `ApplicationRender` y todos los que deciden "¿esto se ve? ¿a cuántos píxeles?" lo leen de aquí.
  *
- * Andoni, 2026-10-23: *"el cull no debería de ser un sitio y que los demás utilicen ese culling?"*.
- * Hasta hoy cada sistema se montaba el suyo con sus cuentas: el terreno (horizonte + cono), los props
- * (esfera contra 4 planos), la hierba y las cáscaras (sus planos), el vox (6 planos), las luces... y el
- * agua de columnas NINGUNO (partía igual lo que había detrás de la cámara que lo de delante). Dos
- * recortes con cuentas distintas no pueden estar de acuerdo, y ya costó un fallo: el aspecto salía de
- * `Camera::aspectRatio` en un sitio y del framebuffer en otro, y el cono cortaba las esquinas.
+ * One cull for everyone: separate culls with different maths cannot agree (the aspect came from
+ * `Camera::aspectRatio` in one place and from the framebuffer in another, and the cone cut corners).
  *
  * Los recortes por NODO del quadtree (terreno y agua comparten numeración: cara, nivel, x, y) son los
  * de `Terrain/TerrainNode.h` (`nodeBelowHorizon`, `nodeOutsideFrustum`), con los datos de aquí.
  *
- * QUIÉN LO USA (2026-10-25, todo migrado): terreno y agua de columnas (`node`), props y brotes de
- * hierba (`Pyramid` + px, `PropSystemBase::makeCull`), cubierta de hierba y racimos de nubes en la GPU
- * (`sidePlanes` → `lib/view_cull.glsl`, `GroundScatter`/`ShellScatter`), vox (`Pyramid`, guardada por
- * `TerrestrialPlanet::prepare`) y objetos de escena (`sphereOutsideFrustum` + `sphereBelowHorizon` +
- * px, `ScenePass`; antes por anillos de distancia). Las luces (`FrameLights`) no recortan nada.
- * OCLUSIÓN (15-11, Andoni "haz el culling"): el planeta liso (el horizonte) y, además, lo que TAPA LA ESCENA: la
+ * WHO USES IT: terrain and column water (`node`), props and grass sprouts (`Pyramid` + px,
+ * `PropSystemBase::makeCull`), grass cover and cloud clusters on the GPU (`sidePlanes` →
+ * `lib/view_cull.glsl`, `GroundScatter`/`ShellScatter`), vox (`Pyramid`, guarded by
+ * `TerrestrialPlanet::prepare`) and scene objects (`sphereOutsideFrustum` + `sphereBelowHorizon` + px,
+ * `ScenePass`). Lights (`FrameLights`) cull nothing.
+ * OCCLUSION: the smooth planet (the horizon) and what COVERS THE SCENE: the drawn frame's distance
  * pirámide de distancias del frame dibujado (`OcclusionMap`, la hace `Renderer/DepthPyramid` en la GPU y la lee aquí con
  * uno o dos frames de retraso). `sphereOccluded` la consulta con la vista con la que se capturó.
  *

@@ -42,14 +42,14 @@ public:
         float dt = 0.016f;
         int   viewH = 1080;
         float aspect = 16.0f / 9.0f;
-        float rain = 0.0f;                            ///< (27-11) lluvia del clima, 0..1 (`SkyPass::weather().rainAmount`)
+        float rain = 0.0f;                            ///< lluvia del clima, 0..1 (`SkyPass::weather().rainAmount`)
     };
     /// ¿Encendido? De serie SÍ desde el 27-11 (Andoni); `HARUKA_WATER_LEVELS=0` lo apaga (se anuncia en el log la primera vez).
     static bool enabled();
 
     static constexpr double kFinestDx = 0.12;          ///< la celda más fina (rompiente, cuerpos, orilla)
     static constexpr int    kRootCells = 96;           ///< columnas de la raíz por lado (la celda sale del horizonte)
-    static constexpr int    kMaxLevelsCap = Physics::Fluid::LiquidLevels::kMaxDepths;   ///< (22-11: era 8 → el más fino 0,96 m, la rompiente integrada)
+    static constexpr int    kMaxLevelsCap = Physics::Fluid::LiquidLevels::kMaxDepths;   ///< see docs/history/2026-11-27-liquid-levels-changes.md (depths)
     static constexpr double kMinHorizonM = 200.0;      ///< la raíz no baja de aquí (ojo casi en el agua)
     static constexpr double kMaxHorizonM = 20000.0;    ///< ni pasa de aquí (desde muy alto, el mar del estado)
     static constexpr double kRecentreFrac = 0.25;      ///< se recoloca cuando el ojo se aparta esto del lado de la raíz
@@ -64,7 +64,7 @@ public:
     void shutdown();
     void disable();
     bool active() const { return m_levels.ready(); }
-    /// (27-11) UNA FUENTE de agua en el mundo (un manantial: `ritmo` m/s de lámina dentro de `radio` m; < 0 sumidero). Lo que hacía
+    /// UNA FUENTE de agua en el mundo (un manantial: `ritmo` m/s de lámina dentro de `radio` m; < 0 sumidero). Lo que hacía
     /// `ShallowWaterSim::addSpringWorld`. Hasta 4 a la vez (la más vieja se va). Se mantiene hasta `clearSources`.
     void addSource(const glm::dvec3& worldPos, double radiusM, double rateMPerS);
     void clearSources() { m_sources.clear(); }

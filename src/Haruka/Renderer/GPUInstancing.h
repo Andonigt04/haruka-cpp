@@ -2,15 +2,12 @@
  * @file GPUInstancing.h
  * @brief Instancing: dibuja UNA malla N veces con transformaciones distintas, en UN draw.
  *
- * Para qué: miles de árboles/rocas del mismo tipo. Hoy cada prop se dibuja por separado (y peor: con
- * su PROPIA malla generada). Con instancing, el prop pasa a ser "prototipo + transformación + tinte"
- * → un draw por (tipo, LOD) en vez de miles, y la CPU deja de construir una malla por objeto.
+ * Purpose: thousands of trees/rocks of the same type as "prototype + transform + tint" → one draw per
+ * (type, LOD) instead of thousands, and no mesh built per object.
  *
- * ⚠️ CÓMO SE USA (cambió al migrar al PSO):
- *  - Los atributos de INSTANCIA (matriz, color, escala) son parte del **VertexLayout del PSO**, en su
- *    propio binding con `InputRate::Instance`. El divisor ya no lo pone el instancer a mano: es
- *    estado del pipeline. (Antes se ponía con glVertexAttribDivisor y había que RESETEARLO, o se
- *    quedaba pegado al VAO y contaminaba los draws siguientes.)
+ * ⚠️ HOW TO USE IT:
+ *  - INSTANCE attributes (matrix, colour, scale) are part of the PSO's **VertexLayout**, in their own
+ *    binding with `InputRate::Instance`: the divisor is pipeline state, never set by hand.
  *  - El PSO y la malla base los pone el LLAMADOR; esta clase solo aporta el buffer de instancias.
  *
  * El layout que espera el shader (`assets/shaders/lib/instance.glsl`, ver PSO del llamador):
@@ -35,14 +32,9 @@ namespace Haruka { namespace Renderer {
 /**
  * @brief Datos por INSTANCIA (el buffer que avanza una vez por objeto, no por vértice). 40 B.
  *
- * ⚠️ ERA UNA mat4 + vec4 + vec3 + float = 96 B, y la mitad era redundante: una transformación de
- * prop o de pieza es TRASLACIÓN · GIRO · ESCALA (sin cizalla), y eso son 10 números, no 16. Con
- * 300 000 props eran 29 MB en RAM más lo que se sube cada frame; ahora 12 MB. Y el shader ya no
- * necesita `inverse()` por vértice para la normal: con giro y escala separados es `R · (n / s)`.
- *
- * Lo que NO se ha comprimido, a propósito: la posición y la escala siguen en float32. Las piezas de
- * construcción encajan unas con otras y un error de milímetros en un sillar de 10 m se ve como una
- * rendija; en half lo habría.
+ * A prop or piece transform is TRANSLATION · ROTATION · SCALE (no shear): 10 numbers, not 16. The
+ * normal needs no per-vertex `inverse()`: it is `R · (n / s)`. Position and scale stay float32 on
+ * purpose: construction pieces fit each other, and half precision would show gaps. See docs/history/2026-10-16-instance-data-96-to-40-bytes.md
  *
  * Se construye con `make()` o `fromMatrix()`; los campos empaquetados no se escriben a mano.
  */
@@ -53,10 +45,9 @@ struct InstanceDataFloat {
     /// Tinte RGBA8 con la ESCALA en el alfa: rgb × (a·4). Los tintes de variedad del scatter llegan a
     /// 1,15 y un RGBA8 normal los saturaría (mismo esquema que el color de vértice de `PropVertex`).
     uint32_t  color = 0x40FFFFFFu;   // blanco, escala 1
-    /// MÁSCARA DE PARTES ROTAS de esta instancia (bit p = la parte p ya no está). Ocupa el hueco
-    /// que antes era relleno, así que el stream de instancia NO crece. Va como float con el VALOR
-    /// entero (no el patrón de bits): un índice de parte cabe exacto en float hasta 2^24, y el
-    /// patrón de bits de un entero pequeño es un denormal que la GPU puede vaciar a cero.
+    /// BROKEN-PARTS MASK of this instance (bit p = part p is gone). Uses former padding, so the instance
+    /// stream does not grow. Sent as a float holding the INTEGER VALUE, not the bit pattern: a part index
+    /// is exact in float up to 2^24, while a small integer's bit pattern is a denormal the GPU may flush.
     /// Los pases que no rompen nada (construcción) la dejan en 0 = nada roto.
     float     breakMask = 0.0f;
 
@@ -132,9 +123,9 @@ public:
      *  `vkAllocateMemory` de un buffer que puede duplicar el anterior en tamaño. Quien conozca el
      *  tope ANTES de dibujar (el anillo de props: la suma de todos los buckets cabe en el anillo) lo
      *  reserva de una vez al empezar el pase y el bucle de draws no vuelve a cruzar el tope.
-     *  Con `setHardCap` (tope duro) el arena NACE a ese tamaño la primera vez y jamás se reasigna:
-     *  cada `vkAllocateMemory` host-visible cuesta ~110 ms en este portátil híbrido, y las
-     *  re-siembras del mundo (que agrandan el anillo) disparaban un golpe por re-siembra. */
+     *  With `setHardCap` (hard cap) the arena is BORN at that size the first time and is never
+     *  reallocated: a host-visible `vkAllocateMemory` is very expensive on some machines, and world
+     *  reseeds (which grow the ring) would trigger one each. */
     void reserve(size_t capacity);
 
     /** @brief Tope duro del arena (instancias): la primera reserva salta directamente a él y

@@ -1,7 +1,7 @@
 // ================================================================================================
-// EL AGUA EN CPU que queda tras borrar las olas escritas (14-11): la octava fina del terreno, la marea, los
-// cuerpos que flotan y son arrastrados por la corriente (con un agua de juguete), y el relleno de lagos.
-// Las olas son de la física (columnas + mar abierto): sus tests están en Physics/Fluid y World/Water/OpenSea.
+// CPU WATER: the terrain's fine octave, the tide, floating bodies carried by the current (with a toy
+// water), and the lake fill. Waves come from physics (columns + open sea): their tests are in
+// Physics/Fluid and World/Water/OpenSea.
 // ================================================================================================
 #include "World/Water/OceanTestCommon.h"
 
@@ -38,13 +38,8 @@ void test_terrain_finest_octave() {
     CHECK(Haruka::World::Terrain::TERRAIN_TRIM_FLOOR_PIXEL >= (double)kFinestLambda / 4.0 - 1e-6,
           "y no baja de lambda/4 (por debajo se paga sin ganar amplitud)");
 
-    // (c) ⚠️ ESTA CONTRAPRUEBA SE DIO LA VUELTA AL BORRARSE EL CLIPMAP (2026-08-24), y el cambio ES
-    // el arreglo, no un efecto colateral.
-    //
-    // Exigia que con el piso de la GEOMETRIA la octava siguiera MUERTA: con quads de 4 m lo estaba, y
-    // por eso hacian falta dos pisos. Ahora la geometria de colision son celdas de 0,5 m, asi que esa
-    // octava SI cabe (Nyquist pide < 2,25 m) — y que entre es justo lo que hace que el suelo que se
-    // pisa tenga el relieve que se ve. Era la disparidad ver<->pisar de 0,15-0,25 m.
+    // (c) With 0.5 m collision cells the fine octave DOES fit (Nyquist asks < 2.25 m), and it must enter:
+    // that is what gives the walked ground the relief that is seen.
     std::printf("    con el piso de la geometria (%.2f m) el peso es %.3f\n", Haruka::World::Terrain::TERRAIN_TRIM_FLOOR, wGeom);
     CHECK(wGeom > 0.99f, "con la rejilla fina la octava tambien entra en la GEOMETRIA");
     // La contraprueba con dientes pasa a ser esta: con el piso VIEJO (el quad del clipmap) estaba

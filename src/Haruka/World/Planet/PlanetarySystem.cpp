@@ -1035,17 +1035,8 @@ PlanetarySystem::GroundCover PlanetarySystem::groundCoverAt(const glm::dvec3& wo
 }
 
 /**
- * ⚠️ ESTA FUNCIÓN ERA UN STUB, Y CON ELLA TODO EL AGUA DE LA FÍSICA.
- *
- * Buscaba el planeta más cercano y devolvía un `TerrainSample` RECIÉN CONSTRUIDO, sin tocar. Como el
- * valor por defecto de `waterType` es `None`, `sampleWaterLevel` salía por su primer `return` y
- * contestaba `kNoWater` en todo el universo. Cadena completa de lo que eso apagaba:
- *
- *     sampleSurface (stub) → waterType=None → sampleWaterLevel=kNoWater → Application::getWaterLevelAt
- *     → el juego nunca ve agua → no se nada, no se flota, no se ahoga
- *
- * Y de propina dejaba INALCANZABLE a `OceanWave.h`, el gemelo CPU del oleaje: su única llamada está
- * tres líneas después de ese `return`. Estaba escrito, documentado y verificado, y no se ejecutaba.
+ * The ground and the water as physics sees them: what the game asks to swim, float or drown, and what
+ * makes `OceanWave.h` (the CPU twin of the waves) reachable. See docs/history/2026-08-24-physics-water-stub.md
  *
  * Las dos decisiones de esta función, y por qué son ésas:
  *
@@ -1084,20 +1075,11 @@ Terrain::TerrainSample PlanetarySystem::sampleSurface(const glm::dvec3& worldPos
         s.waterType    = Terrain::WaterType::Ocean;
         s.waterLevelKm = seaKm;
     } else if (const auto* tpw = activeTerrestrial()) {
-        // ── Y LOS LAGOS, QUE AHORA SÍ SE DECIDEN AQUÍ ───────────────────────────────────────────
-        //
-        // ⚠️ EL COMENTARIO DE ARRIBA DECÍA QUE NO, Y TENÍA RAZÓN HASTA HOY: *"un lago NO se decide
-        // aquí — lo publica la simulación de aguas someras... meter lagos aquí sería una tercera
-        // respuesta a ¿hay agua?"*. Eso valía mientras el lago fuera un PARCHE de 420 m anclado al
-        // jugador: meterlo aquí habría hecho que `sampleSurface` dependiera del observador.
-        //
-        // Ya no lo es. `bakeWaterMap` rellena las cuencas del planeta ENTERO una vez, así que el
-        // lago es función pura de la posición igual que el océano — y por eso puede vivir en el
-        // mismo sitio que él, que es lo que evita la tercera respuesta. La simulación de aguas
-        // someras sigue existiendo, pero para lo DINÁMICO (lluvia, caudal), no para decir dónde hay
-        // una lámina quieta.
-        // The DRAWN level (the shore band included): where you see a lake you can swim in it. With
-        // `lakeLevelAt` the band was water on screen and dry ground for the body (12-10).
+        // ── AND THE LAKES, decided here too ───────────────────────────────────────────────────────
+        // `bakeWaterMap` fills the WHOLE planet's basins once, so a lake is a pure function of position like
+        // the ocean and lives in the same place (no third answer to "is there water?"). The shallow-water
+        // simulation is for DYNAMIC water (rain, flow), not for where still water lies.
+        // The DRAWN level (the shore band included): where you see a lake you can swim in it.
         const float lakeM = tpw->lakeDrawnLevelAt(dir);
         if (lakeM > Water::WATER_FILL_DRY && s.elevKm * 1000.0f < lakeM) {
             s.waterType    = Terrain::WaterType::Lake;
@@ -1187,12 +1169,11 @@ double PlanetarySystem::sampleTerrainHeight(const glm::dvec3& worldPos) const {
 }
 
 PlanetarySystem::TerrainSampler PlanetarySystem::terrainSampler(const glm::dvec3& nearWorldPos) const {
-    // SimplePlanet: el suelo sale de SU retícula base + el detalle compartido con la GPU. Va antes
-    // que la superficie de referencia porque ésta cuelga de `sampleTerrainV2`, que en esta rama es
-    // un stub que devuelve 0 — con ella la física caminaba sobre una esfera lisa.
-    // (1) El planeta ACTIVO por nombre. ⚠️ El nombre cruza DOS listas distintas (`m_planets`, que
-    // son los cuerpos, y `m_simplePlanets`, que son los renderizables): si no casan exactamente, esto
-    // no encuentra nada y antes se caía a la esfera lisa SIN DECIR NADA.
+    // SimplePlanet: the ground comes from ITS base lattice + the detail shared with the GPU, before the
+    // reference surface (which hangs from `sampleTerrainV2`, a stub returning 0 in this branch).
+    // (1) The ACTIVE planet by name. ⚠️ The name crosses TWO lists (`m_planets`, the bodies, and
+    // `m_simplePlanets`, the renderables): if they do not match exactly, say so — never fall back to the
+    // smooth sphere silently.
     const std::string& activeName = getActivePlanetName();
     for (const auto& sp : m_simplePlanets)
         if (sp && sp->config().name == activeName) return { sp.get(), sp->config().position };

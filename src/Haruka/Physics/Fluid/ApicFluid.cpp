@@ -77,9 +77,8 @@ bool ApicFluid::init(RHI::Device* dev, const Config& cfg) {
     // UN NIVEL INTEGRADO (`Config::integratedOnly`, opción C): todas las columnas nacen integradas — sin partículas, con su cota.
     const bool formsAtInit = cfg.integratedOnly;
     if (formsAtInit) std::fill(m_bandFloor.begin(), m_bandFloor.end(), 0.0f);
-    // EL LECHO DE LAS PARTÍCULAS, bilineal entre centros de columna: el mismo que `bedAt` del shader (celdas cortadas, 22-11). Se siembra en
-    // toda celda con agua y solo por encima de él. (Antes: se saltaba la celda con el centro bajo el lecho — la regla de SÓLIDO de entonces —
-    // y en las demás se sembraba también por debajo del lecho, partículas que luego subían al lecho y se apiñaban.)
+    // THE PARTICLES' BED, bilinear between column centres: the same as the shader's `bedAt` (cut cells).
+    // Seeded in every cell with water and only above the bed. See docs/history/2026-11-20-apic-fluid-changes.md
     auto bedBil = [&](float x, float z) {
         const float gx = cfg.periodicX ? x / dx - 0.5f : std::clamp(x / dx - 0.5f, 0.0f, (float)(nx - 1));
         const float gz = z / dx - 0.5f;
@@ -239,8 +238,8 @@ bool ApicFluid::init(RHI::Device* dev, const Config& cfg) {
     for (int k = 0; k < nz; ++k) for (int i = 0; i < nx; ++i) {
         const float top = (cfg.fill.size() == (size_t)nx * nz) ? cfg.fill[(size_t)k * nx + i] : cfg.fillLevel;
         zeroS[(size_t)3 * nx * nz + (size_t)k * nx + i] = top;
-        // La cota media de partida (criterio del nivel integrado): la de VERDAD, en seco el lecho (27-11: con el agua de partida — el nivel
-        // del mar, bajo tierra — "ola = cota − media" era la altura del terreno y cualquier película de agua "rompía": niveles en cascada).
+        // Starting mean height (integrated-level criterion): the TRUE one — the bed when dry, not the starting
+        // water level. See docs/history/2026-11-20-apic-fluid-changes.md
         zeroS[(size_t)21 * nx * nz + (size_t)k * nx + i] = std::max(top, m_cfg.bed[(size_t)k * nx + i]);
         // Y la PROFUNDIDAD de partida (`S_DEPTH`, la escribe `P_FORM` cada `kFormEvery` pasos): a 0, durante los primeros pasos de un nivel
         // nuevo todas sus columnas parecían secas y el borde de sus hijos (`inflowSurfaceBase`) los vaciaba (27-11).
@@ -354,7 +353,7 @@ void ApicFluid::uploadParams() {
     // A/B: `APIC_RESAMPLE=0` apagado · `1` añadir + quitar (de serie) · `a` solo añadir · `m` mudar en vez de quitar.
     static const char s_res = std::getenv("APIC_RESAMPLE") ? std::getenv("APIC_RESAMPLE")[0] : '-';
     const bool on = s_res == '-' ? c.resample : s_res != '0';
-    // Quitar CON presupuesto (1) o sin él (6, lo de antes del 19-11): `Config::thinBudget`, que pone `LevelLoop`; `APIC_THIN_BUDGET=0|1` manda.
+    // Remove WITH a budget (1) or without (6): `Config::thinBudget`, set by `LevelLoop`; `APIC_THIN_BUDGET=0|1` overrides.
     static const int s_budget = std::getenv("APIC_THIN_BUDGET") ? (std::getenv("APIC_THIN_BUDGET")[0] == '0' ? 0 : 1) : -1;
     const bool budget = s_budget >= 0 ? s_budget == 1 : c.thinBudget;
     // 8: el que conserva el agua (partir y juntar, `Config::resampleConserve`, `APIC_RESAMPLE=c`).
@@ -377,9 +376,9 @@ void ApicFluid::uploadParams() {
     pu.vortInfo = glm::vec4((float)m_vortCount, m_vortReach, 0.0f, 0.0f);
     for (size_t q = 0; q < m_wx.size() && q < (size_t)(kWeatherMapSide * kWeatherMapSide); ++q) pu.wx[q] = m_wx[q];
     pu.air = m_air;
-    // LA FUENTE 3D (otro líquido): periódica (el azulejo de mar) o con paredes (20-11, el GRUESO de un fino anidado: su campo 3D
-    // tal cual en la franja, no una media por columna). (Antes aquí `inRate` = 0: resto de cuando era el ritmo de la entrada; hoy
-    // lleva el remuestreo, las celdas altas y la superficie, y lo apagaba.)
+    // THE 3D SOURCE (another liquid): periodic (the sea tile) or walled (the COARSE level of a nested fine
+    // one: its 3D field as-is in the band, not a column mean). `inRate` carries resampling, tall cells
+    // and the surface.
     if (m_inSrc) {
         const auto& sc = m_inSrc->m_cfg;
         pu.inDims = glm::ivec4(sc.nx, sc.ny, sc.nz, 1 + (sc.periodicX ? 0 : 2) + (sc.periodicZ ? 0 : 4));
@@ -598,9 +597,8 @@ bool ApicFluid::readField(std::vector<float>& field, bool withAeration) {
     if (RHI::Context* c = m_dev->beginFrame()) {
         buildField(c);
         c->memoryBarrier();
-        // ⚠️ GRABADA EN EL FRAME (`Context::copyBuffer`), no `Device::copyBuffer`: ésa sale en el acto (`submitOneShot`), ANTES
-        // que el `buildField` de este frame (se envía en `endFrame`), y devolvía el campo de la lectura ANTERIOR (17-11: la
-        // primera de cada fluido, vacía en Vulkan; en GL sí salía bien).
+        // ⚠️ RECORDED IN THE FRAME (`Context::copyBuffer`), not `Device::copyBuffer`: that one is submitted at
+        // once, BEFORE this frame's `buildField`, and would return the PREVIOUS read. See docs/history/2026-11-20-apic-fluid-changes.md
         c->copyBuffer(m_field, t, 0, 0, bytes);
         c->memoryBarrier();
         fence = c->signalFence();
@@ -782,10 +780,9 @@ void ApicFluid::dispatchPass(RHI::Context* ctx, int pass, int color, uint32_t th
 bool ApicFluid::shiftGrid(int rows, RHI::Context* inFrame) {
     // EL FONDO DE LA REJILLA SE MUEVE (ver `P_SHIFT`): sube `rows` filas (< 0 baja) sobre la celda alta. Por física lo pide quien
     // la usa (la superficie se aleja de la profundidad que necesita la ola, ~λ/2; la marea; el agua que se va).
-    // ⚠️ `inFrame` (20-11): con el frame de quien llama ABIERTO, se graba en él. Antes abría y cerraba uno propio: dentro del frame
-    // del juego, `beginFrame` devuelve el de ahora y `endFrame` lo CERRABA y presentaba a medias (`LiquidPatch` con celdas altas,
-    // `LiquidLevels`). Las filas van en el UBO de SU pase (`uPass.z`), no en los parámetros: reescribir éstos dos veces en un frame
-    // (filas y luego 0) hacía que en Vulkan el desplazamiento viera 0.
+    // ⚠️ `inFrame`: with the caller's frame OPEN, record into it (opening/closing our own would end and
+    // present the game's frame half-done). The rows go in THIS pass's UBO (`uPass.z`), not the params:
+    // rewriting those twice in a frame makes Vulkan see the last value.
     if (!m_dev || !RHI::valid(m_pipe) || rows == 0) return false;
     const int nx = m_cfg.nx, ny = m_cfg.ny, nz = m_cfg.nz;
     const size_t cells = (size_t)nx * ny * nz;

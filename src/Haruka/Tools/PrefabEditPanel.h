@@ -5,11 +5,9 @@
  *
  * ── POR QUÉ ESTÁ EN EL MOTOR Y NO EN EL EDITOR ──────────────────────────────────────────────────
  *
- * Empezó en `haruka/src/panels/` y ahí estaba mal por la misma razón que lo estaba `preview_render`
- * antes de moverse: **el juego no enlaza el editor**. Un panel de prefabricados que sólo existe en
- * el IDE obliga a salir del juego para tocar un montaje, y condena a que el día que el juego quiera
- * montar algo (un taller, un banco de vehículos) haya que escribir un SEGUNDO editor que diverja del
- * primero — que es exactamente la historia de las tarjetas de color contra las miniaturas.
+ * **The game does not link the editor**: a prefab panel that only exists in the IDE forces leaving the
+ * game to touch an assembly, and the day the game wants to assemble something (a workshop, a vehicle
+ * bench) a SECOND editor would diverge from the first.
  *
  * Aquí lo genérico: la lista, la selección, las poses, el guardado y la miniatura. Lo que cambia
  * entre anfitriones se INYECTA:

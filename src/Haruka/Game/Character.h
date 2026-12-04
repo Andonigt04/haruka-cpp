@@ -141,8 +141,7 @@ public:
     // velocidad del aire en m/s — de la que el motor saca el arrastre. En el juego esa función es
     // `PlanetarySystem::windAt`, que ya suma el viento de fondo y el de cualquier tornado cerca.
     //
-    // ⚠️ Sin esto, un tornado con un campo de 100 m/s perfectamente medido no movía al jugador ni un
-    // centímetro: el campo existía y nadie lo consultaba.
+    // Without it the wind field exists and nobody queries it. See docs/history/2026-09-13-wind-did-not-move-player.md
     using WindProvider = std::function<glm::dvec3(const glm::dvec3& worldPos)>;
     void setWindProvider(WindProvider p) { m_windProvider = std::move(p); }
 

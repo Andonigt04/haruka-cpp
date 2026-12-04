@@ -50,9 +50,8 @@ namespace Haruka::RHI
 
         // Color en sRGB: el HW linealiza (decode) ANTES de filtrar y al escribir. Para texturas de
         // COLOR (albedo, emisión). Los mapas de DATOS (normal, roughness, metallic, ao, height) van
-        // LINEALES (RGBA8/R8). Añadido aquí para poder corregir el filtrado del albedo: con RGBA8,
-        // como el shader linealiza en el último momento (pow 2.2), se filtra en sRGB y se linealiza
-        // DESPUÉS — media con gamma ≠ gamma de la media ("gamma-incorrect filtering").
+        // LINEAR (RGBA8/R8). With RGBA8 and the shader linearising at the end (pow 2.2), filtering happens in
+        // sRGB: mean of gamma ≠ gamma of mean ("gamma-incorrect filtering").
         SRGB8_ALPHA8,
 
         // Formato de VÉRTICE: 4 × int16 normalizados a [-1,1] (8 B). Lo usa el CUATERNIÓN de giro

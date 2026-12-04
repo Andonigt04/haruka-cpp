@@ -116,23 +116,10 @@ void EntitySync::interpolateAll(Core::Scene::SceneManager* scene, double nowSeco
     }
 }
 
-// ⚠️ ESTO VIVIA DENTRO DE `renderFrame()`, QUE EL JUEGO NO LLAMA NUNCA.
-//
-// El bucle principal (`Application::run`) llama a `renderFrameContent()`; `renderFrame()` es la ruta
-// del EDITOR, que lo invoca desde fuera. Así que todo lo que sigue — vaciar la cola de entidades del
-// cliente, crear el objeto de escena de cada jugador remoto, moverlo, y caducarlo — era codigo muerto
-// en el juego. Sintoma: te conectas, el cliente RECIBE a los demas (medido con una sonda plantada en
-// el punto exacto del spawn: 2 entidades), y en pantalla no hay nadie. Ni un error, ni un log.
-//
-// Peor que invisible: la cola de `pollEntities` es acotada (4096), asi que nadie la vaciaba y el
-// mundo entrante se descartaba en silencio en cuanto se llenaba.
-//
-// Ahora es una funcion, y la llaman LAS DOS rutas: el bucle del juego antes de dibujar (es
-// simulacion, no render) y `renderFrame()` para que el editor siga viendo lo mismo.
-// ⚠️ LA DEFINICIÓN VA DENTRO DEL GUARDIA, como su declaración. Estaba fuera, con un `#ifdef` sólo en
-// el cuerpo, y así el motor dejaba de compilar SIN red: "no declaration matches". No se vio en el
-// juego porque el juego siempre define `HARUKA_NETWORK` — quien lo compila sin red es el EDITOR, y
-// nadie lo había construido desde entonces.
+// Called by BOTH paths: the game loop (`renderFrameContent()`, before drawing — it is simulation) and
+// `renderFrame()` (the editor). It must also drain `pollEntities` every frame: the queue is bounded.
+// ⚠️ THE DEFINITION GOES INSIDE THE GUARD, like its declaration: the editor builds WITHOUT
+// `HARUKA_NETWORK`. See docs/history/2026-09-21-entity-sync-dead-in-game.md
 void EntitySync::adoptWorldObject(uint32_t uuid, Core::Scene::SceneManager* scene) {
     if (!uuid) return;
     m_locallyOwnedWorld.insert(uuid);
@@ -186,11 +173,8 @@ void EntitySync::sync(DGS::Client& dgs, Core::Scene::SceneManager* scene) {
             m_kind[transfer.uuid] = (transfer.state & DGS::STATE_WORLD_OWNED) ? 2
                                   : (transfer.type == DGS::ENT_NPC) ? 1 : 0;
 
-            // ⚠️ EL OBJETO YA NO SE DESPLAZA AQUI. Antes, cada snapshot (~10 Hz de egress) hacia
-            // `existing->position = where`: salto directo a la ultima posicion = el "a tirones" con un
-            // server remoto. Ahora el snapshot va al historial y la posicion la pone POR FRAME
-            // `interpolateAll` (ritmo de render, retardo fijo de `kInterpDelayS` contra la cola).
-            // Un objeto ya creado se mueve SOLO desde ahi.
+            // The object is NOT moved here: the snapshot goes to the history, and `interpolateAll` sets the
+            // position PER FRAME with a fixed delay (`kInterpDelayS`). See docs/history/2026-09-24-remote-entities-jerky.md
             pushSample(transfer.uuid, nowSeconds,
                        where.x, where.y, where.z, yawDeg * (kPi / 180.0));
             if (scene->getObject(name)) continue;

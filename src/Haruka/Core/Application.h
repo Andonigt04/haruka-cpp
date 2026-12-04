@@ -376,9 +376,8 @@ public:
     }
     /** @brief ¿Está el SUELO recortado aquí (boca de cueva, lo picado)? Si sí, la altura del
      *  heightfield NO es suelo: debajo hay aire y el jugador puede estar más abajo que ella.
-     *  ⚠️ Es lo que el jugador tiene que consultar antes de "subirse al suelo" como red de
-     *  seguridad: sin esto, dentro de un foso el script lo empujaba cada frame a la cota del
-     *  heightfield — "flota" sobre la boca (Andoni lo vio). */
+     * ⚠️ The player must check this before "snapping to the ground" as a safety net: otherwise inside a
+     * pit the script pushes them to the heightfield every frame and they float over the opening. */
     bool isTerrainCutAt(const glm::dvec3& worldPos) const {
         if (!_planetarySystem) return false;
         const auto s = _planetarySystem->terrainSampler(worldPos);
@@ -564,9 +563,8 @@ public:
 #endif
 
     /// "Este objeto del mundo YA LO TENGO YO": el juego lo colocó al pedirlo, con su física, y el
-    /// servidor lo devuelve por el feed como cualquier otro. Sin esto aparecen DOS — el tuyo, que
-    /// cae y rueda, y el del servidor, clavado donde lo pediste y sin físicas. Medido soltando una
-    /// mesa: la copia quieta es la que se ve, y parece que el objeto se ha "estancado".
+    /// Without this there are TWO — yours, which falls and rolls, and the server's, fixed where you asked
+    /// and without physics (the still copy is the one that shows).
     /// Se llama con el uuid que trae el acuse de la acción; si la entidad ya había llegado antes
     /// que el acuse, retira la copia que se creó.
 #ifdef HARUKA_NETWORK
@@ -589,9 +587,8 @@ public:
                     const std::string& apiHost = "", int apiPort = 0);
     bool isNetworkConnected() const;
     int  getGhostCount()      const;
-    /// ⚠️ "¿LA ZONA ME OYE?" — la prueba que no existia (ver `EntitySync::selfEchoAgeS`). Edad en
-    /// segundos del ultimo eco que la zona devolvio de TU transform; -1 mientras no llegue ninguno.
-    /// El panel de depuracion lo dibuja como "zona te oye: si/no".
+    /// ⚠️ "DOES THE ZONE HEAR ME?" (see `EntitySync::selfEchoAgeS`): age in seconds of the last echo the
+    /// zone returned of YOUR transform; -1 until one arrives. The debug panel shows it as "zone hears you".
     double networkSelfEchoAgeS() const { return m_entitySync.selfEchoAgeS(); }
 #endif
 
@@ -800,12 +797,6 @@ private:
     // (_compositeShader eliminado: el present dibuja por PSO/Context — m_presentPSO.)
     std::unique_ptr<Renderer::Shader> _flatShader;
     std::unique_ptr<Renderer::Shader> _cascadeShadowShader;
-    // (_bloomExtractShader/_bloomBlurShader eliminados: el bloom ya dibuja por PSO/Context —
-    //  el shader vive dentro del PipelineHandle, no en un objeto Shader suelto.)
-    // (`_pointShadowShader` y `_instancingShader` vivían aquí: dos unique_ptr que NUNCA se
-    //  construían — su único rastro era el `.reset()` del destructor. Sus shaders
-    //  (point_shadow.*, instancing.*) se han borrado con ellos; el instancing real de las piezas de
-    //  construcción va por GPUInstancing + mesh_inst.vert/prop_inst.frag.)
     // Pase de ESCENA (objetos) migrado a PSO/Context. Dos variantes de fragment (final/preview)
     // → el pipeline se recrea si cambia useFinalLook.
 

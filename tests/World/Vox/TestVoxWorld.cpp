@@ -82,7 +82,7 @@ void test_vox_world() {
 
     // ── (2) SIN CUEVA: todo roca (y no cuesta nada) ────────────────────────────────────────────
     CHECK(w.density(p0) > 0.0f, "donde no hay cueva, bajo tierra el campo es roca");
-    // Y NO OCUPA: un chunk de roca maciza no reserva vóxel (antes: 131 KB de "+24" repetido). El
+    // AND IT TAKES NO SPACE: a solid rock chunk reserves no voxel. El
     // chunk de prueba tiene cueva sembrada (la de abajo), así que se mide en otro sin nada.
     {
         World::Vox::VoxWorld w0; w0.configure(1234u, kR, tmp + "/bakes0", "", nullptr); w0.setSynchronousBake(true);

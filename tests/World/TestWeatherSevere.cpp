@@ -687,7 +687,7 @@ void test_weather_water_cycle() {
     CHECK(w2.moistureAt(hielo) < 0.01f, "CONTRAPRUEBA: donde nunca llovio ni hay agua, nada");
 }
 
-// (27-11) LOS RAYOS salen de la tormenta y son puros (`WeatherSystem::lightningStrikes`).
+// LIGHTNING comes from the storm and is pure (`WeatherSystem::lightningStrikes`).
 void test_weather_lightning() {
     beginTest("weather_lightning");
     WeatherSystem W;
@@ -758,7 +758,7 @@ void test_weather_lightning() {
     CHECK(same, "puros: la misma consulta da los mismos rayos");
 }
 
-// (27-11) EL CANAL Y EL TRUENO de un rayo (`World::Lightning`): el canal baja de la nube y TOCA el suelo, es el mismo para el mismo rayo y
+// A lightning bolt's CHANNEL AND THUNDER (`World::Lightning`): the channel comes down from the cloud and TOUCHES the ground, it is the same for the same
 // tiene la tortuosidad de un rayo (más largo que la recta); el trueno llega a d/343 del tramo más cercano, dura lo que tarda en llegar el más
 // lejano, y de lejos es más flojo y más grave.
 void test_lightning_channel_thunder() {

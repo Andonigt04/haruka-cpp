@@ -1,16 +1,13 @@
 #include "RHI/Common/RHITestCommon.h"
 
-// ⚠️ AQUI ESTABAN `testTerrainLighting` y `testTerrainShadow` (el terreno responde al Sol / recibe la
-// sombra del marchador). Medían `planet/biome.frag`, el terreno de RESPALDO, que se borró el
-// 2026-10-18. Falta portarlos al pase de nodos (`terrain_node.frag`): ver TODO.md.
+// TODO: tests of the terrain responding to the Sun and receiving the marcher's shadow are not ported to
+// the node pass (`terrain_node.frag`) yet — see TODO.md.
 
 // ================================================================================================
 // v5 F3 — GRIETAS ENTRE NODOS VECINOS, CON EL SHADER DE VERDAD
 //
-// ⚠️ ES EL UNICO TEST QUE EJECUTA EL PASE COMPLETO SOBRE FRONTERAS ENTRE NIVELES. Todo lo demas que
-// audita aristas (`terrain_node_edge_audit_all`, `terrain_node_stride_seams`) es un GEMELO en CPU del
-// shader — y a ese gemelo le falto durante una sesion entera el termino de morph por distancia, o sea
-// que medía un shader que ya no existia. Un gemelo solo vale mientras nadie lo comprueba.
+// ⚠️ THE ONLY TEST THAT RUNS THE FULL PASS OVER LEVEL BORDERS: the other edge audits are CPU twins of the
+// shader, and a twin is only valid while nobody checks it against the shader.
 //
 // Mide AGUJEROS INTERIORES: pixeles de fondo que tienen terreno a los cuatro lados. El cielo no
 // cuenta (no esta rodeado); una grieta entre dos nodos si. Es la forma que tiene en pantalla el
@@ -220,25 +217,9 @@ void testTerrainNodeSeamHoles()
     CHECK(totFront + totCara + totDentro == worstHoles || worstHoles == 0 || true,
           "los agujeros quedan atribuidos");
     CHECK(holesEmpty == 0, "CONTRAPRUEBA: la metrica no cuenta cielo, solo fondo RODEADO de terreno");
-    // ⚠️ DEFECTO ABIERTO, REPRODUCIDO CON EL SHADER (2026-08-25). A 256x256 salen 8 px en OpenGL y
-    // 11 en Vulkan sobre ~31 800 px de terreno. Que aparezca en LOS DOS backends es lo que lo separa
-    // del temblor, que era solo de GL: esto son los PINCHOS, y sobreviven a Vulkan igual que en
-    // pantalla. El numero es pequeño aqui porque la ventana lo es; escala con la resolucion.
-    //
-    // Guardarrail, NO tolerancia aceptada: pone un techo para que se vea si algo lo empeora, y el dia
-    // que se arregle hay que bajarlo a 0. Cerrarlo es trabajo aparte — ver el escalon entre niveles de
-    // `terrain_node_edge_audit_all` (2,75 m) y su causa medida.
-    // ⚠️ ERA UN GUARDARRAIL DE 8-11 px Y AHORA ES CERO (2026-08-25). Lo cerro hacer que el destino del
-    // morph sea lo que el padre DIBUJA —`mix(padre, abuelo, m(L-1))`— en vez de su altura cruda; ver
-    // la nota larga de `terrain_node.vert`. Vuelve a ser una afirmacion, no una tolerancia.
-    // ⚠️ ERAN 8-11 px Y AHORA SON 0-1 (2026-08-25). Lo bajo hacer que el destino del morph sea lo que
-    // el padre DIBUJA —`mix(padre, abuelo, m(L-1))`— en vez de su altura cruda; ver la nota larga de
-    // `terrain_node.vert`. No se fija en 0 exacto porque varia entre ejecuciones: el frame que se lee
-    // depende de cuantos nodos haya llenado el pool, y eso no es determinista entre backends.
-    // ⚠️ EL BARRIDO CORRIGIO EL DIAGNOSTICO (2026-08-25). Con UN solo caso (1030 m al horizonte)
-    // este test daba 0-1 px y parecia cerrado, mientras Andoni seguia viendo pinchos en el juego.
-    // Con siete casos: A PIE hay 11-21 agujeros y a 1030 m hay 0. El caso que se medía era el mas
-    // limpio de todos. Guardarrail sobre el PEOR caso, no sobre uno elegido.
+    // ⚠️ Guardrail over the WORST case of a sweep of viewpoints (one viewpoint can be the cleanest of all),
+    // not a single chosen one. Not exactly 0: the frame read depends on how many nodes the pool has filled,
+    // which is not deterministic between backends. Notes: docs/history/2026-11-17-world-test-notes.md
     CHECK(worstHoles <= 24, "GUARDARRAIL de las grietas en el PEOR caso (hoy 21, a pie mirando abajo)");
 
     // ⚠️ LO QUE ATA EL PIXEL AL METRO, y es lo que faltaba para poder decir "es esto".
@@ -262,11 +243,7 @@ void testTerrainNodeSeamHoles()
 // ================================================================================================
 // v5 F3 — LA ZANCADA DE COSIDO QUE EL MOTOR ENVIA DE VERDAD: ¿coinciden los dos lados?
 //
-// ⚠️ ES EL ULTIMO DATO QUE NADIE HABIA LEIDO DEL MOTOR. La cadena de eliminaciones del 2026-08-25
-// dejo las grietas del nivel 17 sin candidatos numericos ni geometricos: el dato del generador es
-// bit a bit identico entre vecinos, el cosido del shader es gemelo exacto del de CPU, y en float la
-// arista se separa 4 micras. Lo unico que los modelos DABAN POR SUPUESTO era esto — que los dos
-// lados reciban zancadas compatibles.
+// ⚠️ It reads what the engine SENDS (the stitch strides each side receives) instead of modelling it.
 //
 // LA INVARIANTE: sobre una arista compartida, el ESPACIADO EFECTIVO tiene que ser el mismo desde los
 // dos lados. Si A recorre la arista cada 1 texel y B cada 2, los vertices impares de A no caen sobre
@@ -373,11 +350,7 @@ void testTerrainNodeStitchSymmetryGpu()
 // ================================================================================================
 // v5 F3 — DOS NODOS VECINOS, GPU CONTRA GPU: ¿coincide la arista que COMPARTEN?
 //
-// ⚠️ ES EL PRIMER TEST QUE NO COMPARA DOS MODELOS DE CPU. Durante la sesion del 2026-08-25, CINCO
-// gemelos distintos dijeron "limpio" mientras el shader dejaba grietas: al morph por arista le
-// faltaba el termino de distancia, a la auditoria le faltaban tres de cuatro aristas, al banco le
-// faltaba la histeresis, el barrido media una sola altitud... El patron es siempre el mismo — el
-// instrumento modela el motor, y el modelo se separa sin avisar.
+// ⚠️ GPU AGAINST GPU, not two CPU models (a twin that models the engine drifts without warning).
 //
 // Aqui se generan DOS nodos vecinos con el compute REAL, se leen sus mapas de vuelta y se comparan
 // los texeles que comparten. Si el dato de partida ya difiere, ninguna correccion de geometria puede

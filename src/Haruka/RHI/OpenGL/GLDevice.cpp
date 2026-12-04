@@ -112,10 +112,8 @@ namespace Haruka::RHI::OpenGL
         const std::string inPath  = std::string(tmp) + "/haruka_" + std::to_string(hash) + ".glsl";
         const std::string outPath = std::string(tmp) + "/haruka_gl_" + std::to_string(hash) + ".spv";
 
-        // ⚠️ MISMO ARREGLO QUE EN VULKAN: el .spv se reutiliza entre ejecuciones en vez de borrarse.
-        // Era un fork de `glslangValidator` (6 ms medidos) por shader y por arranque. El nombre lleva
-        // `gl_` porque este usa `-G` (SPIR-V para OpenGL) y el otro `-V`: comparten hash de fuente
-        // pero NO el binario, y mezclarlos daria un modulo con el dialecto equivocado.
+        // The .spv is reused between runs (see VKPipeline.cpp). Named `gl_` because this uses `-G` (SPIR-V
+        // for OpenGL) and Vulkan `-V`: same source hash, NOT the same binary. See docs/history/2026-09-01-spirv-cache-per-run.md
         {
             std::ifstream f(outPath, std::ios::binary | std::ios::ate);
             if (f) {
@@ -401,28 +399,13 @@ namespace Haruka::RHI::OpenGL
 
             // ── COMBINACIÓN CONOCIDA COMO ROTA: AMD + OpenGL DEGRADA EL fp64 ────────────────────
             //
-            // ⚠️ NO ES UNA SOSPECHA, ESTÁ MEDIDO, y no tiene arreglo por código. Con las entradas
-            // opacas (`fp64_probe.comp`, y opacas es la clave: escritas como literales el driver las
-            // plegaba en el host y los nueve casos pasaban en cualquier hardware), el compilador de
-            // GLSL de este driver degrada la aritmética de doble a precisión de float:
-            //
-            //     residuo sub-float del PRODUCTO   0,000000000  (debería ser 0,015189648)
-            //     residuo sub-float de la DIVISIÓN 0,000000000  (debería ser -0,083333333)
-            //     inversesqrt(double)              3,4e-8 de error relativo
-            //
-            // O sea que sobreviven la suma y la resta, y poco más. Se intentó rodearlo reescribiendo
-            // la raíz de `harukaCubeFaceToDir` con Newton desde una semilla en float —sólo `+`, `*` y
-            // `/`— y el bake mejoró de 0,0253 a 0,0070 m, pero **no se cierra**: no se puede hacer la
-            // proyección cara→esfera sin multiplicar.
-            //
-            // La misma GPU con Vulkan da 0,0001 m, igual que NVIDIA con los dos backends. No es el
-            // hardware: es el front-end de GLSL, que Vulkan no usa (glslang produce el SPIR-V y el
-            // driver nunca ve el GLSL).
-            //
-            // ⚠️ POR QUÉ IMPORTA Y NO ES COSMÉTICO: el terreno de este cliente NO ES EL MISMO que el
-            // de los demás. Andoni lo fijó como requisito — *"como tienen que ser multijugador las
-            // colisiones tienen que ser las mismas"*. Se avisa y no se bloquea: elegir OpenGL es una
-            // decisión explícita del usuario y NVIDIA+OpenGL está limpio.
+            // ⚠️ MEASURED, and not fixable in code: with opaque inputs (`fp64_probe.comp`) this driver's GLSL
+            // compiler degrades double arithmetic to float precision (product and division lose their sub-float
+            // residue; inversesqrt(double) has 3.4e-8 relative error). Rewriting the cube→sphere projection with
+            // Newton and float seeds narrows it but cannot close it (it needs multiplication). The same GPU on
+            // Vulkan is exact (glslang produces the SPIR-V; the driver never sees GLSL).
+            // ⚠️ WHY IT MATTERS: this client's terrain is NOT the same as everyone else's, and multiplayer
+            // collisions must match. Warned, not blocked: choosing OpenGL is explicit and NVIDIA+OpenGL is clean.
             const std::string vs = vend ? vend : "";
             const std::string rs = rend ? rend : "";
             auto has = [](const std::string& h, const char* n) {
@@ -444,9 +427,8 @@ namespace Haruka::RHI::OpenGL
         // z_ndc ∈ [0,1], así que GL DEBE mapear [0,1]→depth (glClipControl(GL_ZERO_TO_ONE)); sin
         // esta llamada GL asume [-1,1] y comprime toda la profundidad a [0.5,1] — el z-buffer pierde
         // la mitad de su precisión a escala planetaria (z-fight del clipmap y del agua↔lecho).
-        // ⚠️ SI NO ESTA, HAY QUE DECIRLO. El `if` silencioso era el fallo: sin `glClipControl` el
-        // motor sigue dibujando —el ORDEN de profundidad es correcto— y solo se nota como z-fighting
-        // donde no deberia haberlo. Un modo degradado que no se anuncia es indistinguible de un bug.
+        // ⚠️ IF IT IS MISSING, SAY SO: without `glClipControl` the engine still draws (depth ORDER is right)
+        // and it only shows as z-fighting where there should be none.
         if (glad_glClipControl) {
             glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
         } else {
@@ -729,8 +711,7 @@ namespace Haruka::RHI::OpenGL
                 p.strides[i] = (GLsizei)d.vertexLayout.strides[i];
                 // INSTANCING: el divisor va en el BINDING del VAO (no por atributo) → es estado del
                 // PIPELINE, no del draw. Así el instancer no tiene que tocar glVertexAttribDivisor
-                // (ni acordarse de RESETEARLO, que era la trampa: el divisor se queda pegado al VAO
-                // y contamina los draws normales que vengan detrás).
+                // (nor remember to RESET it: the divisor sticks to the VAO and contaminates the draws after it).
                 const bool perInstance = (i < d.vertexLayout.rates.size()) &&
                                          (d.vertexLayout.rates[i] == InputRate::Instance);
                 glVertexArrayBindingDivisor(p.vao, i, perInstance ? 1u : 0u);

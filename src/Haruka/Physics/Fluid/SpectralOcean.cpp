@@ -84,9 +84,8 @@ void SpectralOcean::propagate(double dt) {
                 const double th = G.theta(j), cl = cg * std::cos(th), cp = cg * std::sin(th);
                 for (int b = 0; b < NP; ++b)
                     for (int a = 0; a < NL; ++a) old[(size_t)b * NL + a] = m_E[((size_t)b * NL + a) * nb + (size_t)i * nd + j];
-                // λ (periódica): u = c_λ/(R cos φ) rad/s. TVD de segundo orden (Lax-Wendroff limitado con van Leer):
-                // el primer orden ensanchaba el paquete ~1000 km en 4 días con celdas de 3° y su frente llegaba
-                // DÍAS antes (medido en `spectral_ocean_swell_dispersion`).
+                // λ (periodic): u = c_λ/(R cos φ) rad/s. Second-order TVD (Lax-Wendroff limited with van Leer): first
+                // order widens a packet ~1000 km in 4 days at 3° cells (`spectral_ocean_swell_dispersion`).
                 for (int b = 0; b < NP; ++b) {
                     const double u = cl / (R * cosc[b]), cr = std::abs(u) * h / dl;
                     const float* row = &old[(size_t)b * NL];

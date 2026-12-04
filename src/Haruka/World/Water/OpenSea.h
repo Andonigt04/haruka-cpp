@@ -6,14 +6,11 @@
  * @brief EL MAR ABIERTO EN EL JUEGO (H4): el mar de viento de agua honda, del HOS (`Physics::Fluid::HosOcean`)
  *        avanzado en la GPU (`Renderer::GpuHosOcean`), servido sobre las columnas del planeta.
  *
- * UN MAR VIVO CON MEMORIA (Andoni, 2026-11-04: "clima a ritmo físico" y el mar con su pasado). El mar se arranca UNA
- * vez (física pura, horas de CPU: `bakes/hos_sea.bin`) y por semejanza de Froude (exacta, `HosOcean::froudeScale`)
- * empieza al viento que haga; desde ahí es UN fluido que avanza con su física bajo el viento REAL de su sitio (el del
- * clima junto a la cámara: velocidad y dirección), que cambia con el tiempo. Si arrecia, el mar crece y el trozo se
- * dobla con la regla del arranque (`HosOcean::needsDoubling`); si amaina, las olas que había siguen y se apagan por
- * su física: el MAR DE FONDO que deja el temporal.
- * ⚠️ ANTES (27-10 … 04-11) eran 4 mares a vientos FIJOS (2,5/5/10/20 m/s) y en cada punto se mezclaban los dos más
- * cercanos a su viento DE AHORA: el mar no tenía memoria (amainaba y desaparecía en el acto) y eran dos mares sumados.
+ * A LIVE SEA WITH MEMORY: started ONCE (pure physics, hours of CPU: `bakes/hos_sea.bin`) and, by
+ * Froude similarity (exact, `HosOcean::froudeScale`), starting at the current wind; from then on ONE
+ * fluid advancing under the REAL wind at its place (the climate's near the camera), which changes. If it
+ * strengthens the sea grows and the patch doubles (`HosOcean::needsDoubling`); if it eases, existing
+ * waves remain and die by their physics: the SWELL a storm leaves. See docs/history/2026-11-27-liquid-sea-changes.md
  *
  * ── LA DIRECCIÓN ────────────────────────────────────────────────────────────────────────────────────
  * El trozo no se gira punto a punto (al recentrar saltaría lejos de la cámara): el viento de SU física es el que hay
@@ -28,7 +25,7 @@
  * La cota del mar vive en un buffer de la GPU (`surface`) que lee el pase de agua (`lib/open_sea.glsl`) y se
  * devuelve a la CPU un frame después (`elevationAt`, para la física). Las MISMAS cuentas en los dos lados.
  *
- * ── LO CORTO: LA ESCALERA DE LUPAS (F4, Andoni 2026-11-01: "parar en 10 cm y F4") ─────────────────
+ * ── SHORT WAVES: THE LADDER OF MAGNIFIERS (down to ~10 cm) ─────────────────────────────────────
  * Bajo el mar vivo, una `Physics::Fluid::SeaLadder` en la CPU (niveles de 8-32 celdas, hasta ~10 cm: lo que el
  * grueso no resuelve). El grueso que ven es un ESPEJO del de la GPU: su estado vuelve cada `kMirrorS` y entre
  * vueltas se lleva con la parte lineal (`HosOcean::carryLinear`, solo los modos que dan el marco). Un paso de la
@@ -39,7 +36,7 @@
  * no resuelve ni la forma de la ola ni lo que la frena) el grueso de la GPU apaga su viento y toma las tasas que el
  * nivel 0 mide en sí mismo, ola a ola (`pushRates`, `GpuHosOcean::setBandRates`).
  *
- * Encendido por defecto (con el agua de columnas) desde el 14-11; `HARUKA_WATER_HOS=0` lo apaga para comparar.
+ * On by default (with column water); `HARUKA_WATER_HOS=0` turns it off to compare.
  */
 #include <array>
 #include <complex>

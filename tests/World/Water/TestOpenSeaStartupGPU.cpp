@@ -1,9 +1,9 @@
 /**
  * @file TestOpenSeaStartupGPU.cpp
- * @brief EL ARRANQUE DEL MAR ABIERTO (17-11, Andoni: test antes de volver al juego). El mar abierto (`OpenSea`, HOS en la
- *        GPU) arranca en un trozo de 7 m y lo dobla hasta que le cabe el MAR DE FONDO (`PlanetSwell`); hasta entonces el
- *        arranque del agua no empieza y la franja 3D no se siembra (medido en el juego: ~21 s de dobleces de uno en uno).
- *        Con doblarlo de una (17-11) hubo un cuelgue de GPU (`ring gfx timeout`) 2,5 min después: revertido hasta tener esto.
+ * @brief THE OPEN SEA START-UP. The open sea (`OpenSea`, HOS on the GPU) starts in a 7 m patch and
+ *        doubles it until the SWELL (`PlanetSwell`) fits; until then water start-up does not begin and
+ *        the 3D band is not seeded. Doubling at once once hung the GPU (`ring gfx timeout`): hence this.
+ *        Notes: docs/history/2026-11-17-world-test-notes.md
  *
  * Lo esperado, acotado, en la costa del spawn (31,0899 / 126,0716) con el campo de alturas horneado del juego:
  *  1. la GPU no se cuelga (una fence por segundo, esperada con tope);

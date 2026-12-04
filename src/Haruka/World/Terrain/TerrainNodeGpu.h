@@ -35,30 +35,8 @@ class TerrainNodeGpu {
 public:
     /// Téxeles de un nodo (TEXELS²) y bytes que ocupa su hueco.
     static constexpr size_t kTexelsPerNode = (size_t)TERRAIN_NODE_TEXELS * TERRAIN_NODE_TEXELS;
-    /// ⚠️ TRES alturas por téxel: la propia, la del PADRE y la del ABUELO. El hueco `k` ocupa
-    /// `[k·3·TEXELS², …)` en ese orden.
-    ///
-    /// La del padre cierra el escalón de 2,4 m al cambiar de nivel (geomorphing). La del ABUELO se
-    /// añadió el 2026-08-25 y cierra el que quedaba: el nodo fino morfeaba hacia la altura CRUDA de
-    /// su padre, pero el vecino grueso —que ESTÁ en ese nivel— se morfea a su vez hacia el suyo, así
-    /// que los dos lados dibujaban superficies distintas sobre la arista compartida. Medido: 2,747 m
-    /// de escalón, y el 100 % de las grietas en pantalla caían en fronteras de nivel
-    /// (`v5 F3: grietas entre nodos vecinos`). Con el abuelo, el fino puede apuntar a lo que el
-    /// grueso DIBUJA —`mix(padre, abuelo, m(L−1))`— en vez de a su altura cruda.
-    ///
-    /// ⚠️ Cuesta un 50 % más de VRAM: 130 → 195 KB por nodo, o sea 260 → 390 MB con 2048 huecos.
-    /// Se probaron antes DOS alternativas sin memoria extra —estrechar las rampas del morph por
-    /// arista, y apagar el morph del grueso junto a un vecino fino— y las dos cambiaron un pincho por
-    /// otro. La razón es estructural y está en `terrain_node.vert`: el morph tiene que ser función
-    /// SOLO de (nivel, posición del vértice), y toda solución sin el abuelo depende de los vecinos.
-    /// ⚠️ UNO, no tres. Cada hueco guardaba tambien el mapa del PADRE y el del ABUELO —copias del
-    /// mismo terreno con el corte de octavas al doble y al cuadruple— porque el vertex shader solo
-    /// sabia leer su propio hueco para morfear hacia arriba. Costaban 195 KB por nodo: **390 MB para
-    /// 2 048 huecos**, contra un pico medido de **2 445 nodos VIVOS a la vez**. No cabian, y de no
-    /// caber salen las caidas por ancestro que se ven como parpadeo.
-    ///
-    /// Desde el 2026-08-26 el .vert lee el sub-rectangulo del hueco del padre (`harukaNodeSample`),
-    /// asi que las copias sobran: 65 KB por nodo y el triple de huecos por la misma VRAM.
+    /// ⚠️ ONE height per texel: the vertex shader reads the PARENT's (and grandparent's) slot sub-rectangle
+    /// (`harukaNodeSample`) for the morph instead of storing copies. See docs/history/2026-09-01-terrain-node-renderer-changes.md
     static constexpr size_t kFloatsPerNode = kTexelsPerNode;
     static constexpr size_t kBytesPerNode  = kFloatsPerNode * sizeof(float);
 
@@ -156,9 +134,8 @@ public:
         ctx->bindTexture(15, baseFieldOrDummy());
         ctx->bindTexture(16, heightTexOrDummy());
 
-        // ⚠️ EL TOPE SE APLICA AQUI TAMBIEN. `prioritisePending` lo recorta antes, pero si alguien
-        // genera sin ordenar (un test, otro llamador) el presupuesto no puede saltarse en silencio:
-        // 170 nodos a 0,27 ms serian 45 ms de frame.
+        // ⚠️ THE CAP APPLIES HERE TOO: `prioritisePending` trims first, but a caller that generates unsorted (a
+        // test, another caller) must not silently exceed the budget.
         const size_t budget = pool.genPerFrame();
         size_t issued = 0;
         for (const NodeId& n : pending) {

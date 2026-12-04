@@ -2,15 +2,10 @@
  * @file cloud_vol.frag
  * @brief NUBES VOLUMÉTRICAS: el cúmulo bajo como medio participativo, no como telón.
  *
- * ── QUÉ CAMBIA RESPECTO AL CIELO ────────────────────────────────────────────────────────────────
- * El cúmulo se pintaba en `sky.frag`, que es un pase de FONDO: sin profundidad, antes que la
- * escena. Eso tenía dos consecuencias que no se arreglan retocando el fondo:
- *   · cualquier objeto de la escena tapaba la nube, estuviera donde estuviera;
- *   · **no existía un "dentro"** — un telón no tiene interior, así que atravesar una nube era
- *     imposible por construcción.
- * Aquí la nube se RECORRE. Si el rayo empieza dentro de la losa, la marcha empieza dentro y la
- * pérdida de visibilidad sale de la propia integración: no hay ningún efecto de "blanqueo" que
- * programar ni activar.
+ * ── WHY A VOLUME, NOT THE SKY PASS ──────────────────────────────────────────────────────────
+ * A backdrop pass (no depth, before the scene) lets any object cover the cloud wherever it is, and has
+ * *no "inside"**. Here the cloud is TRAVERSED: if the ray starts inside the slab the march starts
+ * inside, and visibility loss comes from the integration itself (no "whiteout" effect to program).
  *
  * ── CÓMO ────────────────────────────────────────────────────────────────────────────────────────
  * La nube es la cáscara entre las esferas de radio R+base y R+techo. Se corta el rayo contra las
@@ -59,18 +54,9 @@ layout(binding = 0) uniform sampler2D u_sceneDepth;
 
 /// ── LA COBERTURA, POR DIRECCION ────────────────────────────────────────────────────────────────
 ///
-/// ⚠️ ERA UN ESCALAR PARA TODA LA PANTALLA (`u_slab.z`), muestreado en el punto que la camara tiene
-/// DEBAJO. A ras de suelo se nota poco: lo que ves cabe en unas decenas de km y el tiempo no cambia
-/// tanto. Desde orbita es otra cosa — a 557 km ves miles de kilometros de planeta, y todos recibian
-/// el tiempo de UN punto. Por eso no podia parecer un planeta desde el espacio: no hay frentes, hay
-/// un valor. Reportado mirando la pantalla ("desde orbita deberian de verse") y confirmado con la
-/// linea del log: `cobertura=0.10 -> SE DIBUJA`, o sea que el pase corria y pintaba un 10 % de nube
-/// uniforme sobre el hemisferio entero.
-///
-/// Ahora la cobertura viaja como una equirect pequeña (`u_coverTex`) horneada del MISMO
-/// `WeatherSystem` que ya decide el tiempo — el shader sigue sin inventar cuanta nube hay. `u_slab.z`
-/// pasa a ser el MAXIMO del planeta, y solo se usa para la salida rapida: si en ningun sitio hay
-/// nube, no hay nada que marchar.
+/// Coverage travels as a small equirect (`u_coverTex`) baked from the SAME `WeatherSystem` that decides the
+/// weather (from orbit you see thousands of km: one scalar under the camera would paint uniform cloud on
+/// the whole hemisphere). `u_slab.z` is the planet's MAXIMUM, used only for the early-out. Notes: docs/history/2026-11-27-shader-notes.md
 layout(binding = 1) uniform sampler2D u_coverTex;
 /// LAS CAPAS ALTAS, horneadas aparte y DESFASADAS del frente: x = cirro (frentes adelantados
 /// `kCirrusLeadS`), y = nivel medio (frentes atrasados), z = humedad que ve el cielo. Ver
@@ -149,19 +135,11 @@ vec4 harukaStormImprint(vec4 sky, vec3 p) {
 // ════════════════════════════════════════════════════════════════════════════════════════════════
 // UNA CASCARA DE NUBE, MARCHADA. Se saco a funcion para poder recorrer VARIAS.
 //
-// ⚠️ POR QUE. El cirro (8 km) y el altocumulo (4 km) los pintaba `sky.frag`, que es un pase de FONDO:
-// sin profundidad, sin poder componerse sobre la escena, y con la puerta `t > 0.02` que solo deja
-// mirar HACIA ARRIBA. Consecuencia medida: al pasar de 4 km el altocumulo **se esfuma**, al pasar de
-// 8 el cirro, y nunca se ven por debajo de ti. Reportado como "se desvanecen con la subida de altura
-// como si estuvieran pegados al fondo" — porque lo estaban.
-//
-// Aqui las tres capas son cascaras de verdad: se cortan contra el rayo, se recortan contra la
-// profundidad de la escena y se componen encima. Se pueden atravesar y se ven desde arriba, que es lo
-// que `cloud_vol.frag` ya sabia hacer para el cumulo (tiene el caso `hitBase && b0 > 0` que invierte
-// el orden de entrada al mirar desde encima de la capa).
-//
-// ⚠️ EL PRESUPUESTO DE PASOS NO SUBE: los 64 de antes se REPARTEN. El cumulo es el cuerpo y se lleva
-// la mayoria; las dos altas son velos finos y con pocos pasos ya quedan resueltas.
+// ⚠️ WHY: cirrus (8 km) and altocumulus (4 km) are real SHELLS here too — clipped against the scene depth,
+// composited on top, crossable and visible from above (a backdrop pass makes them vanish when you climb
+// past them and never shows them below you).
+// ⚠️ THE STEP BUDGET DOES NOT GROW: it is SHARED. Cumulus is the body and takes most; the two high
+// layers are thin veils resolved with few steps.
 //
 // Las globales evitan una funcion con quince parametros; se fijan una vez en `main`.
 vec3  g_ro, g_dir;
@@ -207,10 +185,9 @@ float harukaCloudPhase(float c, float g) {
     return mix(harukaHG(c, g), harukaHG(c, HARUKA_CLOUD_HG_B), HARUKA_CLOUD_HG_MIX);
 }
 /// Σᵢ aⁱ·exp(−τ·bⁱ)·p(cⁱ·g), tres octavas (a = c = 0,5; b = 0,7).
-/// ⚠️ b ERA 0,5 (Hillaire): la tercera octava se atenuaba con τ/4 y, con la fase hacia delante casi
-/// alineada con el Sol, el NÚCLEO grueso de un cúmulo a contraluz devolvía casi tanta luz como el
-/// borde: la nube entera brillaba en crema, plana (captura a contraluz, 18-10). Un cúmulo real a
-/// contraluz es gris oscuro con el borde fino plateado; con 0,7 el núcleo se apaga y el borde sigue.
+/// ⚠️ b = 0.7, not Hillaire's 0.5: with 0.5 the third octave is attenuated by τ/4 and, with forward
+/// phase nearly aligned with the Sun, a backlit cumulus core returns almost as much light as its edge
+/// (flat cream). A real backlit cumulus is dark grey with a thin silver edge.
 float harukaMultiScatterSun(float tau, float cosTh) {
     float sum = 0.0, a = 1.0, b = 1.0, c = 1.0;
     for (int i = 0; i < 3; ++i) {
@@ -879,9 +856,8 @@ void main()
         g_jit = float(hsh & 0xffffffu) / 16777216.0;
     }
     g_ro = ro; g_dir = dir;
-    // ⚠️ AQUI SE CONSTRUIA EL MARCO TANGENTE DE LA CAMARA (`g_e1`/`g_e2`) Y ERA EL BUG: el campo se
-    // indexaba proyectando cada punto sobre él, así que el cielo viajaba con el jugador. Ya no hay
-    // marco que construir — el campo se indexa por la posición. Ver `lib/cloud_volume.glsl`.
+    // No camera tangent frame: the field is indexed by POSITION (a frame from the camera would make the sky
+    // travel with the player). See `lib/cloud_volume.glsl`.
     g_wind  = u_wind.xy;
     g_sunUp = max(dot(up0, u_sun.xyz), 0.10);
     g_sceneT = sceneT;

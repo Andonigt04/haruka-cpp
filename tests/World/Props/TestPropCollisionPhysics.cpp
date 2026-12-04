@@ -1,13 +1,10 @@
 // ================================================================================================
 // THE PROPS COLLIDE: registry -> `PropSystem::refreshColliders` -> Jolt -> a character stops.
 //
-// Why this exists (12-10): Andoni, "los props no tienen colision". `PropSystem.cpp` tested
-// `#ifdef HARUKA_MOD_PHYSICS` without including "Haruka/Core/Modules.h", the only place that macro is
-// defined, so `refreshColliders` and `meshShapesFor` compiled to NOTHING: its object file held no call
-// to the physics at all. `prop_collider` checks the geometry of the colliders and passed throughout,
-// because nothing ran the path from the registry into the physics. This test runs it, end to end,
-// with the prop's real mesh and the player's capsule. (The build now also refuses a file that tests
-// HARUKA_MOD_* without that include: `cmake/check_modules_include.cmake`.)
+// Runs the path from the registry into the physics end to end, with the prop's real mesh and the player's
+// capsule (geometry-only checks pass even if `refreshColliders` compiles to nothing — e.g. testing
+// `HARUKA_MOD_PHYSICS` without including "Haruka/Core/Modules.h"; the build now refuses that:
+// `cmake/check_modules_include.cmake`). Notes: docs/history/2026-11-28-engine-test-notes.md
 //
 // CONTROLS, in the same test: the same walk passes where the tree was FELLED (state Destroyed: the
 // stump does not block), and passes when `refreshColliders` is not called — so what stops the

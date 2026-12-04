@@ -7,9 +7,7 @@
  * ojo. Por eso una montaña lejana se funde EXACTAMENTE con el cielo de su direccion, al atardecer se
  * tiñe de naranja y de noche no brilla.
  *
- * ⚠️ AQUI HABIA un `mix(colorDelCielo, col, exp(-d/L))` con el color del cielo sacado de la paleta de
- * cuatro colores y una visibilidad L elegida (60 km seco, 18 km humedo). Andoni (17-10): "la
- * atmosfera los colores estan harcodeados no por atmosfera".
+ * (Not a fog `mix` with a hand-picked sky colour and visibility.) Notes: docs/history/2026-11-27-shader-notes.md
  *
  * Usa la luz del frame (`lib/sky_light.glsl`, binding 31) y la tabla de dispersion multiple (binding 20).
  */

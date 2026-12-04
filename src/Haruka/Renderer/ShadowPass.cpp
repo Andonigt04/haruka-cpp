@@ -95,10 +95,8 @@ void ShadowPass::draw(RHI::Context* ctx, const Frame& f) {
         }
     }
 
-    // El SUELO ya sabe que está mojado (`f.weather->groundWetness` se integra arriba) pero hasta ahora
-    // eso no llegaba al shader del terreno: el suelo se mojaba en la simulación y no cambiaba
-    // de aspecto. Se reparte aquí, DESPUÉS del pase de máscara cenital, porque la silueta seca
-    // bajo los árboles sale de esa misma textura — la que la lluvia ya usa por gota.
+    // Ground wetness (`f.weather->groundWetness`) goes to the terrain shader here, AFTER the overhead
+    // mask pass, because the dry silhouette under trees comes from that same texture.
     if (f.planets) {
         f.planets->setGroundWet(
             f.weather->groundWetness, f.weather->snowAccum,

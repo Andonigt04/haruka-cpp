@@ -4,8 +4,8 @@
 // `m_heightCPU` del que sale el lecho de las columnas) y el viento de `WeatherSystem` con la semilla del
 // planeta del juego.
 //
-// Andoni (14-11): en la costa de 31,08 N / 126,06 (donde aparece) el mar sale LISO: viento ~1 m/s, porque a
-// 30° el zonal cruza cero. Lo que se mide aquí, con el mismo camino que irá al juego:
+// At the spawn coast (31.08 N / 126.06) the local wind is ~1 m/s (the zonal wind crosses zero at 30°),
+// so the sea is flat without swell. Measured here, on the path the game uses:
 //   · cuánto cuesta ARRANCAR (días de oleaje del planeta) y mantenerlo (un paso de `stepS`);
 //   · que el océano del planeta tiene un oleaje de planeta: Hs media del océano (Tierra ~2,5 m, con su viento
 //     de ~7 m/s; aquí 5,8 m/s, así que algo menos) y en las franjas de poniente más que en las de calma;

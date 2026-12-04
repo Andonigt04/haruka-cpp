@@ -143,9 +143,9 @@ std::vector<std::vector<LiquidLevels::Rect>> layoutFor(const std::vector<LiquidL
                 }
             }
         }
-        // Los que se tocan, uno (y los que se acercan a menos de una banda: el solape de dos bandas no es de nadie). Sin volver a empezar
-        // tras cada unión ni borrar en medio (27-11: era O(K³) + copias): el resultado es el MISMO — el cierre de las uniones es único (las
-        // cajas solo crecen: lo que se solapa sigue solapándose) y cada grupo queda en el sitio de su miembro de menor índice, como antes.
+        // Those that touch become one (and those closer than a band: the overlap of two bands is nobody's), in
+        // one pass: the closure of the unions is unique (boxes only grow) and each group stays at its
+        // lowest-index member.
         const double mergeM = 2.0 * bandCells * dxP * 0.5;
         dead.assign(kept.size(), 0);
         for (bool merged = true; merged;) {
@@ -185,10 +185,9 @@ std::vector<std::vector<LiquidLevels::Rect>> layoutFor(const std::vector<LiquidL
 std::vector<std::vector<LiquidLevels::Rect>> LiquidLevels::plan(const std::vector<Need>& needsIn, const Rect& root, double dxRoot,
                                                                 int maxLevels, int bandCells, int nyPerLevel, long maxCells,
                                                                 const double* levelWeight) {
-    // EL ORDEN EN QUE SE DEGRADAN (la última primero): por prioridad y, a igual prioridad, la que MÁS CUESTA al final (27-11). Por orden de
-    // llegada, en el juego las peticiones de rotura de la PROPIA agua (bloques de 4 columnas, baratas, `gpuNeeds`) iban detrás de las del
-    // estado del mar (319 m de radio pidiendo 0,12 m: no caben nunca) y se degradaban antes: solo quedaba la cadena del cuerpo, sin 3D en
-    // las crestas que rompen. Coste ~ columnas pedidas · pasos (2^profundidad).
+    // DEGRADE ORDER (last first): by priority and, at equal priority, the one that COSTS MOST last (by
+    // arrival, cheap breaking requests would be degraded behind impossible sea-state ones). Cost ~
+    // requested columns · steps (2^depth). See docs/history/2026-11-27-liquid-levels-changes.md
     auto cost = [&](const Need& n) {
         const double c = 2.0 * n.radius / std::max(n.wantDx, 1e-9);
         return c * c * std::pow(2.0, (double)depthFor(n.wantDx, dxRoot, maxLevels));
@@ -244,7 +243,7 @@ std::vector<std::vector<LiquidLevels::Rect>> LiquidLevels::plan(const std::vecto
     };
     auto best = at(0);
     if (fits(best) || steps.empty()) return trim(std::move(best));
-    // [lo, hi]: `lo` no cabe, `hi` cabe (el último paso deja solo la raíz: siempre cabe, o se devuelve igual que antes al vaciarse).
+    // [lo, hi]: `lo` does not fit, `hi` fits (the last step leaves only the root: it always fits).
     size_t lo = 0, hi = steps.size();
     best = at(hi);
     while (hi - lo > 1) {
@@ -384,18 +383,16 @@ bool LiquidLevels::makeLevel(Level& L, int parent, const Rect& r, int depth) {
                              depth, dx, integrated ? "integrado" : "3D", hMax, dt, allowed, ratio);
     L.sim = std::make_unique<ApicFluid>();
     if (!L.sim->init(m_dev, c)) { L.sim.reset(); return false; }
-    // NACE SABIENDO SU REPOSO, la lluvia y el clima de ahora (27-11): que no dependa de que el bucle de `step` que da las fuentes corra antes
-    // de su primer paso (con el reposo sin poner, 1e9, `relaxTo` le copiaría la COTA del padre también en tierra). Medido: hoy ese bucle ya
-    // corre antes en todos los caminos (juego y test); esto es para que siga siendo así sin depender del orden.
+    // BORN KNOWING ITS REST LEVEL, the rain and the current climate: it must not depend on the source loop
+    // of `step` running before its first step (with rest unset, `relaxTo` would copy the parent's HEIGHT
+    // on land too).
     L.sim->setSources(m_rain, m_evap, (float)(m_cfg.restY - yb), nullptr, 0);
     if (m_wxN > 0) L.sim->setWeatherMap(m_wxCells.data(), m_wxN, glm::vec2((float)(m_wxOrigin.x - r.x0), (float)(m_wxOrigin.y - r.z0)), (float)m_wxCell);
     L.parent = parent; L.depth = depth; L.ratio = ratio; L.rect = { r.x0, r.z0, r.x0 + nx * dx, r.z0 + nz * dx };
     L.originSea = glm::dvec2(r.x0, r.z0); L.y0Init = yb; L.dx = dx; L.surfStale = 0;
     L.seaT0 = std::numeric_limits<double>::quiet_NaN();
     L.loop = {}; L.surf.clear(); L.vel.clear(); L.flags.clear(); L.drawSurf.clear(); L.children.clear(); L.rbNext = 0; L.stepsDone = 0;
-    // (Con celdas altas iba SIN corrección de compresión desde el 20-11: la ganancia fija realimentaba la ola. Era la FUGA de masa al
-    // suelo de la banda — `P_SPLIT` mudaba partículas a celdas solo rejilla y `P_G2P` las quitaba sin crédito —, arreglada el 22-11:
-    // con la ganancia de serie `ApicFluidCoarseSwell` deja el nivel a −2/+12 cm de 1/4 m de ola, periodo +0,5 %, estable.)
+    // (Tall cells use the default compression gain; see docs/history/2026-11-27-liquid-levels-changes.md)
     L.needsSeed = parent >= 0;
     if (parent < 0) L.sim->setInflowColumns((float)(m_cfg.rootBandM > 0.0 ? m_cfg.rootBandM : m_cfg.bandCells * dx));   // la raíz: el estado del mar
     return true;
@@ -436,8 +433,8 @@ void LiquidLevels::setLayout(RHI::Context* ctx, const std::vector<std::vector<Re
 
 bool LiquidLevels::replan(RHI::Context* ctx, const std::vector<Need>& needs, double frameDt, int nyPerLevel) {
     if (!ready()) return false;
-    // Con el coste de la raíz ya medido, lo previsto es en ms de verdad: el presupuesto SIN la escala del lazo (que deriva mientras la
-    // disposición no cambia — llegó a 1,45 y dejó crecer a una de 5,06 ms en 5). Antes de medir, la escala.
+    // With the root's cost measured, the forecast is in real ms: the budget WITHOUT the loop's scale (which
+    // drifts while the layout does not change). Before measuring, the scale.
     const long budget = m_nsPerCell[0] > 0.0 ? (long)(m_cfg.budgetMs * 1e6 / kNsPerCellStep * std::max(m_dtRoot / std::max(frameDt, 1e-4), 1.0))
                                              : cellBudget(frameDt);
     // LO QUE CUESTA CADA NIVEL, MEDIDO (`m_nsPerCell`): una celda fina cuesta más que una de la raíz y el modelo uniforme se quedaba
@@ -455,11 +452,10 @@ bool LiquidLevels::replan(RHI::Context* ctx, const std::vector<Need>& needs, dou
         }
         if (all > 0.0) w[d] *= eff / all;
     }
-    // LOS PASOS POR PASO DE LA RAÍZ (27-11): `plan` cuenta 2^profundidad (cada nivel, el doble que su padre), pero un nivel da `ratio` pasos
-    // por cada uno de su padre y muchos integrados van a x1 (su paso lo fija la onda larga): en el juego, la cadena 2·1·2·1·2·2·2·1 = 32 pasos
-    // en el 3D de 0,48 m, no 256 — los niveles hondos se cobraban hasta 8 veces de más y un 3D de 12 m sobre la rompiente (9,3 M de 14 M)
-    // nunca cabía. Lo MEDIDO en los niveles de ahora (el producto de los `ratio` hasta la raíz; el mayor de los de esa profundidad), y sin
-    // ninguno, el del más hondo medido × 2 por nivel (lo de antes: conservador). El lazo del presupuesto corrige lo que se pase.
+    // STEPS PER ROOT STEP: a level takes `ratio` steps per parent step and many integrated ones run at ×1
+    // (their step is set by the long wave), so 2^depth overcharges deep levels. Use what is MEASURED in
+    // the current levels (product of `ratio` to the root; the largest at that depth); with none, the
+    // deepest measured × 2 per level (conservative). The budget loop corrects any excess. See docs/history/2026-11-27-liquid-levels-changes.md
     {
         double steps[kMaxDepths]{};
         for (const Level& L : m_levels) {
@@ -871,12 +867,12 @@ void LiquidLevels::returnToParent(RHI::Context* ctx, int child) {
     // 1 celda + reparto B-spline de 1,5): con solo banda + 1 celda del hijo, la banda leía caras del padre hechas con partículas que el
     // retorno había relajado al hijo — se copiaban el uno al otro y un flujo medio se sostenía solo (`LiquidLevelsSeaWaves` 3D: corriente
     // de −0,31/+0,22 m/s a media profundidad y cúpula de +5 cm; sin retorno, ±0,02 m/s y plano).
-    static const bool s_oldMargin = std::getenv("LVL_RET_MARGIN_OLD") != nullptr;   // diagnóstico: el margen de antes del 22-11
+    static const bool s_oldMargin = std::getenv("LVL_RET_MARGIN_OLD") != nullptr;   // diagnostics: the older margin
     const double m = s_oldMargin ? (m_cfg.bandCells + 1) * C.dx : m_cfg.bandCells * C.dx + 3.0 * P.dx;
     const double ox = C.originSea.x - P.originSea.x, oz = C.originSea.y - P.originSea.y;
     const glm::vec4 rect((float)(ox + m), (float)(ox + cc.nx * C.dx - m), (float)(oz + m), (float)(oz + cc.nz * C.dx - m));
     static const bool s_retNoSea = std::getenv("LVL_RET_NOSEA") != nullptr;   // diagnóstico: el retorno sin quitar las olas del hijo
-    // (en tierra el retorno no toca al padre: ver `fluid_relax_to`; `LVL_LAND_RETURN=1` = lo de antes, para comparar)
+    // (on land the return does not touch the parent: see `fluid_relax_to`; `LVL_LAND_RETURN=1` = it does, to compare)
     static const bool s_landReturn = std::getenv("LVL_LAND_RETURN") != nullptr;
     P.sim->relaxTo(ctx, *C.sim, glm::vec2((float)-ox, (float)-oz), (float)(y0(P) - y0(C)), rect, (float)(2.0 * P.dx), 1.0f, s_retNoSea ? 0 : -1,
                    !s_landReturn);
@@ -1021,12 +1017,12 @@ LiquidLevels::View LiquidLevels::view(int i) const {
     v.surface = &L.surf; v.velocity = &L.vel; v.flags = &L.flags; v.drawSurface = &L.drawSurf;
     v.integrated = L.sim && L.sim->config().integratedOnly;
     v.ready = L.sim && L.stepsDone > 0 && !L.surf.empty();
-    // Los hijos como agujeros, hasta donde acaba su malla (ver abajo). (Antes media banda, 2 celdas: dos superficies translúcidas a la vez
-    // en esa franja, el doble de opacas — líneas oscuras en cada costura.)
+    // Children as holes, up to where their mesh ends (see below) — not less, or two translucent surfaces
+    // overlap in the strip (dark seams).
     for (int c : L.children) {
         const Level& C = m_levels[(size_t)c];
-        // Solo un hijo que YA tiene superficie (21-11: al girar la cámara se crean hijos nuevos y su agujero aparecía antes que su agua —
-        // un frame o varios sin mar cerca, el fondo a la vista). Hasta entonces este nivel sigue tapando su sitio.
+        // Only a child that ALREADY has a surface (a new child's hole must not appear before its water).
+        // Until then this level keeps covering its place.
         if (C.stepsDone == 0 || C.surf.empty()) continue;
         // Una celda del hijo: su malla no llega más cerca de su borde (27-11: con 0,45 de celda quedaban RENDIJAS con el fondo a la vista).
         // En la franja que se solapan, una sola lámina: `LiquidSea::draw` pinta primero los hijos (escriben profundidad) y el padre queda

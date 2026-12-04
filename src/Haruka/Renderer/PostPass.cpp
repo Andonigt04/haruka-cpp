@@ -16,9 +16,8 @@
 namespace Haruka::Renderer {
 
 namespace {
-// UBO del bloom (binding 2) — antes eran uniforms sueltos (glUniform1f/1i), que NO existen en
-// Vulkan. Compartido por bloom_extract.frag y bloom_blur.frag (cada pase usa un campo). std140
-// alinea el bloque a vec4 → padding explícito a 16 B para que C++ y GLSL coincidan.
+// Bloom UBO (binding 2): loose uniforms (glUniform*) do not exist in Vulkan. Shared by
+// bloom_extract.frag and bloom_blur.frag. std140 aligns the block to vec4 → explicit padding to 16 B.
 struct BloomParams {
     float threshold;   // bright-pass: umbral de luminancia
     float horizontal;  // blur: 1 = horizontal, 0 = vertical
@@ -26,10 +25,9 @@ struct BloomParams {
 };
 static_assert(sizeof(BloomParams) == 16, "BloomParams std140 size mismatch");
 
-// UBO del present/composite (binding 3) — antes uniforms sueltos (glUniform1i/2f/1f). Flags como
-// FLOAT (no int/bool): el empaquetado de int/bool en std140 difiere entre GL y Vulkan. std140
-// redondea el bloque a múltiplo de 16 → 5 floats ocupan 32 B, no 20: el padding es OBLIGATORIO
-// o C++ y GLSL leen campos desalineados.
+// Present/composite UBO (binding 3). Flags as FLOAT (not int/bool): std140 packing of int/bool
+// differs between GL and Vulkan. std140 rounds the block to a multiple of 16 → 5 floats take 32 B:
+// the padding is MANDATORY or C++ and GLSL read misaligned fields.
 struct PresentParams {
     float texel[2];        // 0..8    1.0 / sceneResolution
     float bloomStrength;   // 8..12
@@ -93,10 +91,8 @@ void PostPass::shutdown() {
     m_active = false; m_w = m_h = 0;
 }
 
-// === BLOOM: primer pase migrado a PSO/Context (ruta Vulkan) ===================================
-// Antes: glUseProgram + glBindVertexArray + glUniform1f/1i + glBindTexture + glDrawArrays.
-// Ahora: pipelines horneados (shader × vertex-layout × estado) + comandos por RHI::Context. Los
-// uniforms SUELTOS pasaron al UBO BloomParams (binding 2) — glUniform* no existe en Vulkan.
+// === BLOOM via PSO/Context: baked pipelines (shader × vertex layout × state) + commands through
+// RHI::Context; parameters in the BloomParams UBO (binding 2) ===
 RHI::TextureHandle PostPass::renderBloom(RHI::TextureHandle srcColorTex) {
     // Bloom runs at HALF resolution: ~4x fewer pixels through the blur ping-pong
     // for a near-identical look (bloom is low-frequency). The composite samples it
@@ -273,14 +269,9 @@ if (m_active && m_scene) {
         p.mediumColor[3] = m_mediumAspect;
         dev->updateBuffer(m_presentUBO, 0, sizeof(p), &p);
 
-        // ⚠️ SE LIMPIA, aunque el quad cubra la pantalla entera. Antes ponía `clearColor=false`
-        // razonando justo eso, y en OpenGL es correcto. En Vulkan NO: desde que las render
-        // passes tienen variante `loadOp LOAD` (necesaria para que el motor pueda reabrir un
-        // pase sin borrar lo dibujado), no limpiar significa CONSERVAR lo que había en ESA
-        // imagen del swapchain — que con 3 imágenes rotando es el frame de hace 2 o 3 turnos.
-        // Cualquier píxel que el quad no cubra exactamente enseña ese frame viejo: el "frame
-        // fantasma". Limpiar aquí no cuesta nada (el quad lo sobreescribe igual) y elimina la
-        // posibilidad por construcción.
+        // ⚠️ CLEARED, even though the quad covers the whole screen: in Vulkan not clearing (loadOp LOAD) KEEPS
+        // that swapchain image's old contents (2-3 frames ago with 3 images), and any pixel the quad misses
+        // shows it. Free, and removes the possibility by construction. See docs/history/2026-09-21-vulkan-ghost-frame-composite.md
         RHI::ClearValues clr;
         clr.clearColor = true;
         clr.color[0] = 0.0f; clr.color[1] = 0.0f; clr.color[2] = 0.0f; clr.color[3] = 1.0f;

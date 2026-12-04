@@ -10,13 +10,9 @@
  * @file CaveSystem.h
  * @brief Cuevas: volúmenes de aire BAJO la superficie, definidos por MAPAS EN FICHEROS.
  *
- * Ver `docs/guides/PLAN_CUEVAS_ISLAS.md` §A. Aquel plan (2026-07-05) es anterior a la reescritura
- * del 2 de agosto y da por existentes cosas que ya no están —`sampleTerrainV2` es hoy un stub y la
- * altura dejó de ser una fórmula para ser un CAMPO horneado (`PlanetFields`)—, así que esto se
- * escribe de cero. Se conservan sus decisiones (heightfield = suelo; determinismo; colisión contra
- * el campo y no contra la malla; todos los huecos conectados) y se cambia UNA, por indicación del
- * usuario:
- *
+ * Ver `docs/guides/PLAN_CUEVAS_ISLAS.md` §A for the decisions kept (heightfield = ground; determinism;
+ * collision against the field, not the mesh; all holes connected); `sampleTerrainV2` is a stub and the
+ * height is a baked FIELD (`PlanetFields`). One decision differs, by the user's choice:
  * ⚠️ **LA CUEVA LA DEFINEN MAPAS EN DISCO, NO UNA FÓRMULA.** Igual que el terreno: una función pura
  * hornea, el resultado se persiste (`bakes/`) con una clave que incluye todo lo que lo afecta, y a
  * partir de ahí **el fichero es la fuente de verdad**. Tres cosas salen gratis de hacerlo así:

@@ -14,17 +14,10 @@
 #include <vector>
 
 
-// ⚠️ ¿ESTE BINARIO ESTA OPTIMIZADO? SE LE PREGUNTA AL COMPILADOR, NO A UNA VARIABLE.
-//
-// `CMakeLists.txt` ya avisa cuando `CMAKE_BUILD_TYPE=Debug`, y su propia nota cuenta que eso "paso
-// cinco veces en la sesion del 2026-08-31: la suite paso de ~1 min a no acabar en 4". El aviso salta
-// al CONFIGURAR — y despues se compila con `ninja` mil veces sin volver a verlo. Paso una sexta vez:
-// el arbol quedo en Debug, la suite dejo de terminar en 900 s, y estuve buscando la regresion en el
-// codigo. No habia regresion: habia -O0.
-//
-// `__OPTIMIZE__` lo define el compilador cuando de verdad optimiza, asi que esto no puede quedarse
-// desincronizado de la realidad como si se leyera `CMAKE_BUILD_TYPE`. Y sale en la PRIMERA linea de
-// cada corrida: cualquier tiempo raro se explica solo.
+// ⚠️ IS THIS BINARY OPTIMISED? Ask the compiler, not a variable: `__OPTIMIZE__` is defined when it
+// really optimises, so this cannot drift from reality like `CMAKE_BUILD_TYPE`. It prints on the FIRST line
+// of every run: a Debug tree makes the suite many times slower (CMake's warning shows only at configure).
+// Notes: docs/history/2026-11-28-engine-test-notes.md
 static void harukaPrintBuildMode() {
 #ifdef __OPTIMIZE__
     std::printf("== build: optimizado ==\n");
@@ -37,11 +30,10 @@ static void harukaPrintBuildMode() {
 
 // ── LOS TESTS, POR GRUPOS ───────────────────────────────────────────────────────────────────────
 //
-// Andoni (20-09): "marcar por terreno, nubes, agua... agrupados, contador secundario de la cantidad de
-// estos grupos, ordenados de mas simples a mas complejos". Desde el 10-10 el GRUPO ES LA CARPETA: los
-// tests viven en `tests/<Modulo>/` reflejando `src/Haruka/<Modulo>/` y se registran solos
-// (HARUKA_REGISTER_TESTS, Common/TestCommon.h). Aqui solo queda el ORDEN de las carpetas —de la que no
-// depende de nada a la que depende de todo— con su descripcion y las claves viejas del filtro.
+// Tests grouped and ordered from simplest to most complex. The GROUP IS THE FOLDER: tests live in
+// `tests/<Module>/` mirroring `src/Haruka/<Module>/` and register themselves (HARUKA_REGISTER_TESTS,
+// Common/TestCommon.h). Only the folder ORDER lives here — from the one that depends on nothing to the
+// one that depends on everything — with descriptions and the old filter keys.
 //
 // Filtro: `./haruka_tests <palabra>` corre los grupos cuya carpeta, descripcion o clave la contenga, Y
 // ademas cualquier test cuyo nombre la contenga. `./haruka_tests --group World/Terrain` corre ESA

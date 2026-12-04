@@ -107,10 +107,9 @@ void test_cloud_formation() {
         CHECK(std::fabs(Haruka::World::airTempC(c, 5000.0f) - (15.0f - 32.5f)) < 0.01f, "gradiente estandar: -17,5 C a 5 km con 15 C en el suelo");
     }
 
-    // ── 6. EL BUEN TIEMPO ES CÚMULO Y POCO; EL VAPOR EN ALTURA ES DE LOS FRENTES (2026-10-18) ───
-    // El fondo de buen tiempo (por humedad, sin frente) es `kFairWeatherCover·H` y es cumulo entero;
-    // sin frente NO hay vapor de nivel medio (antes la mitad del fondo iba a velo medio y, dibujado,
-    // el cielo salia cerrado siempre). Lo que anade un frente es convectivo entero.
+    // ── 6. FAIR WEATHER IS LITTLE CUMULUS; HIGH VAPOUR BELONGS TO FRONTS ──────────────────────────
+    // Fair-weather cover (by humidity, no front) is `kFairWeatherCover·H`, all cumulus; without a front there
+    // is NO mid-level vapour. What a front adds is all convective.
     {
         Haruka::World::WeatherSystem w; w.configure(1234u); w.setTime(30.0);
         // Se buscan un punto SIN frente (cobertura == fondo) y el punto MAS cubierto (frente).

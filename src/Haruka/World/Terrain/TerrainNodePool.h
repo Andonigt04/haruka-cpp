@@ -93,9 +93,8 @@ public:
         for (size_t i = 0; i < capacity; ++i) m_free.push_back((int)i);
     }
 
-    /// Política de cadena: encolar también los ancestros no residentes de lo que se pide, y
-    /// generarlos ANTES que sus hijos. Encendida por defecto; apagarla reproduce el comportamiento
-    /// anterior al 2026-08-25 y existe para que el test pueda medir el A/B en vez de afirmarlo.
+    /// Chain policy: also queue the non-resident ancestors of what is requested, and generate them BEFORE
+    /// their children. On by default; off exists so the test can measure the A/B.
     void setChainAncestors(bool on) { m_chainAncestors = on; }
     bool chainAncestors() const { return m_chainAncestors; }
 
@@ -198,7 +197,7 @@ public:
                       const glm::dvec3 da = pa - camPos, db = pb - camPos;
                       return glm::dot(da, da) < glm::dot(db, db);
                   });
-        if (!m_chainAncestors) {                       // comportamiento anterior al 2026-08-25
+        if (!m_chainAncestors) {                       // chain policy off (A/B)
             if (m_pending.size() > m_genPerFrame) m_pending.resize(m_genPerFrame);
             return;
         }

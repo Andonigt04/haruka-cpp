@@ -118,21 +118,11 @@ layout(location = 10) out float vMapF;   // vista 12: indice fraccionario del ma
 layout(location = 7) flat out int vFace;    // cara del cubo (vista 5: atribuir un agujero)
 layout(location = 11) out float vCrater;   // 0..1: cuánto de cuenco de cráter hay aquí (tierra desnuda)
 
-// ── LEER UN SLOT QUE NO ES EL MIO: EL SUB-RECTANGULO ────────────────────────────────────────────
-//
-// ⚠️ ESTO ES EL ARREGLO DE ARQUITECTURA DEL 2026-08-26. Antes, si la hoja pedida no estaba residente,
-// el pool devolvia un ANCESTRO y se dibujaba la huella del ancestro — que cubre 4^k hojas. Dos hojas
-// que faltaban rompian el 101,66 % de lo visible frente al 0,12 % que ocupan ellas (medido en
-// `terrain_node_fallback_footprint`): **820 veces su propia area**. Y no habia salida decidiendo
-// "dibujar o no": quitar el ancestro deja agujero, dejarlo tapa media pantalla; las dos se probaron
-// en el juego y las dos se vieron mal.
-//
-// Ahora la hoja se dibuja SIEMPRE en su propia huella, y si los datos vienen de `k` niveles mas
-// arriba lee solo el trozo que le corresponde: en coordenadas normalizadas del ancestro ocupa el
-// cuadrado `[sub/2^k, (sub+1)/2^k]`, con `sub = indice mod 2^k`. En texeles del ancestro, el texel
-// `t` de la hoja cae en `(cells*sub + t) / 2^k` — que es fraccionario, de ahi la bilineal.
-//
-// Con `k = 0` (el caso normal) se lee el texel exacto, sin tocar nada: misma ruta de antes.
+// ── READING A SLOT THAT IS NOT MINE: THE SUB-RECTANGLE ────────────────────────────────────────
+// The leaf is ALWAYS drawn in its own footprint; if its data come from `k` levels up it reads only its
+// part: in the ancestor's normalised coordinates it occupies `[sub/2^k, (sub+1)/2^k]`, `sub = index mod
+// 2^k`. In ancestor texels, the leaf's texel `t` falls at `(cells*sub + t) / 2^k` — fractional, hence the
+// bilinear. With `k = 0` (the normal case) the exact texel is read. See docs/history/2026-09-01-terrain-node-renderer-changes.md
 float harukaNodeSample(uint base, int tu, int tv, int kUp, int subI, int subJ) {
     const int N1 = uGrid.x;
     if (kUp <= 0) return uHeights[base + uint(tv) * uint(N1) + uint(tu)];
@@ -391,17 +381,12 @@ void main() {
         const vec3  pRel = (uCenter.xyz + uCenterLo.xyz) + dir * uMisc.x;
         const float dist = max(length(pRel), 1.0);    // al radio BASE: la del morph (ver abajo)
         {
-            // ⚠️ LA LEY DE ZANCADA MIDE AL TERRENO, NO A LA ESFERA LISA. La CPU decide la zancada con
-            // la cota del nodo (`nodeStrideWant`, `nodeElevM`); esto media `dir·R` y con el terreno a
-            // +286 m creia estar a 339 m del ojo estando a 59, y leia el mapa del abuelo bajo los
-            // pies (lo cazo `v5 F3`: los tres strides daban la misma cifra). A 1 000 m de cota, todo
-            // el campo cercano se dibujaba con el corte de 1 km mas lejos. La cota sale del mapa del
-            // ABUELO (o del mas fino residente): es funcion de la posicion —las dos caras de una
-            // arista leen el mismo texel bilineal—, asi que la ley sigue dando lo mismo a ambos lados.
-            // ⚠️ EN EL VERTICE COLAPSADO (u0, v0), NO EN (u, v): la posicion del vertice cosido es la
-            // del grueso, y la cota tiene que ser la de ESE punto o el mismo punto se evalua con dos
-            // cotas —dos `f`, dos alturas— a cada lado de una frontera de nivel. Regla 1 del 25-08
-            // ("funcion solo de (nivel, posicion)"); la rompi con (u, v) y volvieron los pinchos.
+            // ⚠️ THE STRIDE LAW MEASURES TO THE TERRAIN, NOT THE SMOOTH SPHERE (like the CPU's `nodeStrideWant`
+            // with `nodeElevM`). The height comes from the GRANDPARENT map (or the finest resident): a function of
+            // position, so both faces of an edge read the same bilinear texel.
+            // ⚠️ AT THE COLLAPSED VERTEX (u0, v0), NOT (u, v): the stitched vertex's position is the coarse one's, and
+            // the height must be of THAT point, or the same point is evaluated with two heights on either side of a
+            // level border. Rule: "a function of (level, position) only".
             const int   kElev = (kUp > 0) ? 0 : ((int(IN.misc.y) >= 0) ? 2 : ((int(IN.misc.x) >= 0) ? 1 : 0));
             const float hElev = HARUKA_NODE_AT(kElev, int(u0), int(v0));
             const float distT = max(length(pRel + dir * hElev), 1.0);
@@ -429,11 +414,9 @@ void main() {
             if (distT > 2.0 * uStrideRamp.x) {
                 const float texelPx = texOwn / max(distT * uLod.x, 1e-12);
                 const float fPx = log2(max(uStrideRamp.z * uLod.y / max(texelPx, 1e-9), 1.0));
-                // ⚠️ IT COMES IN OVER [2D, 4D], NOT AT 2D (11-10). At 2D the near law is at 2 and this
-                // one at log2(vertexPx/8) + 2: equal with `vertexPx` 8, but with 24 (23-09) the read
-                // map dropped 1.6 levels in one pixel at 300 m — a ring where the relief loses detail
-                // (measured in `v5: los circulos de zancada`: 1.66, and 0.16 with 8). Gemelo de
-                // `nodeStrideMapF`.
+                // ⚠️ IT COMES IN OVER [2D, 4D], NOT AT 2D: at 2D the near law is 2 and this one log2(vertexPx/8) + 2;
+                // they only match with `vertexPx` 8, otherwise the read map drops levels within one pixel (a ring).
+                // Twin of `nodeStrideMapF`.
                 const float w = clamp((distT - 2.0 * uStrideRamp.x) / (2.0 * uStrideRamp.x), 0.0, 1.0);
                 f = max(f, mix(f, min(fPx, 6.0), w));
             }
@@ -480,77 +463,23 @@ void main() {
         if (parSlot  < 0) { morph = 0.0; morphPar = 0.0; }
         if (granSlot < 0) { morphPar = 0.0; }
 
-        // ⚠️ AQUI SE PROBO APAGAR EL MORPH JUNTO A UN VECINO MAS FINO, Y SE REVIRTIO CON MEDIDA.
-        //
-        // La idea era buena y el numero tambien: el vecino fino morfea hacia MI altura cruda mientras
-        // yo morfeo hacia la de mi padre, asi que apagarme aqui deberia cerrar el escalon. Y lo cierra:
-        // entre NIVELES pasa de 2,747 m a 0,692 m. Pero abre 2,517 m entre nodos del MISMO nivel,
-        // donde antes habia 0,000 m — o sea cambia un pincho por otro, igual que hizo el
-        // estrechamiento de rampas antes que el.
-        //
-        // LA REGLA QUE LO EXPLICA, y que conviene no volver a romper: para que dos vecinos coincidan,
-        // el morph tiene que ser funcion SOLO de (nivel, posicion del vertice). En cuanto depende de
-        // la configuracion de vecinos del nodo, dos nodos del mismo nivel con vecindarios distintos
-        // evaluan distinto el MISMO punto compartido. Por eso funciono el morph por vertice y por eso
-        // fallan todos los parches por arista.
-        //
-        // Medido con `terrain_node_edge_audit_all`. La unica salida que respeta la regla es que el
-        // fino apunte a lo que el grueso DIBUJA —`mix(padre, abuelo, m(L-1))`—, y para eso hace falta
-        // el mapa del abuelo en el hueco: +65 KB por nodo, +130 MB de pool.
+        // ⚠️ THE RULE (do not break it again): for two neighbours to coincide the morph must be a function ONLY of
+        // (level, vertex position). As soon as it depends on the node's neighbour configuration, two same-level
+        // nodes with different neighbourhoods evaluate the SAME shared point differently (every per-edge patch
+        // tried traded one spike for another). See docs/history/2026-09-01-terrain-node-renderer-changes.md
     }
-    // ⚠️ AQUI VIVIA EL MORPH POR ARISTA, Y SE BORRO POR MEDIDA (2026-08-25).
-    //
-    // Era una rampa que entraba `kMorphCells` desde cada arista con vecino mas grueso, mas un
-    // "estrechamiento" contra las aristas que no morfeaban. Dos capas de parche. Medido sobre 2 910
-    // parejas adyacentes de un frame real, en LOS DOS ejes, con `terrain_node_edge_audit_all`:
-    //
-    //                            MISMO nivel   DISTINTO nivel
-    //     rampas estrechadas       0,000 m        2,747 m
-    //     rampas SIN estrechar     0,470 m        2,747 m
-    //     SIN morph por arista     0,000 m        2,747 m   <- lo que queda ahora
-    //
-    // **La columna que importa es identica en los tres.** No cerraba nada: el caso de mismo nivel lo
-    // cierra el morph POR VERTICE, y el de distinto nivel no lo tocaba. Lo unico que aportaba era la
-    // grieta de esquina que el estrechamiento venia a tapar — un problema que se causaba a si mismo.
-    //
-    // ⚠️ Lo que SI hace falta y sigue: el COSIDO (`uEdgeCoarser`, arriba), que coloca los vertices
-    // sobrantes sobre la recta del vecino grueso. Eso mide 0,5533 m sin el y 0,000 m con el, y tiene
-    // contraprueba. Cosido y morph son cosas distintas; venian confundidas porque los dos leian
-    // `edge`.
+    // ⚠️ What IS needed: the STITCH (`uEdgeCoarser`, above), which places the extra vertices on the coarse
+    // neighbour's line. Stitching and morph are different things.
 
     // ── EL DESTINO DEL MORPH ES LO QUE EL PADRE *DIBUJA*, NO SU ALTURA CRUDA ────────────────────
     //
-    // ⚠️ ESTE ERA EL FALLO QUE PRODUCIA LOS PINCHOS, y sobrevivio a cuatro intentos de arreglarlo por
-    // otro sitio. Aqui ponia `mix(propia, padre, morph)`: el nodo fino, al llegar a una frontera de
-    // nivel, apuntaba a la altura CRUDA de su padre. Pero el vecino que dibuja al otro lado ESTA en
-    // el nivel del padre y se esta morfeando a su vez hacia el ABUELO. Los dos lados apuntaban a
-    // superficies distintas sobre el MISMO punto.
-    //
-    // Medido: 2,747 m de escalon entre niveles, y el 100 % de las grietas de pantalla caian en
-    // fronteras de nivel (0 en cruces de cara, 0 dentro de un nivel).
-    //
-    // La correccion es recursiva y cierra por construccion: el destino es `mix(padre, abuelo,
-    // m(L-1))`, que es EXACTAMENTE lo que el vecino de nivel L-1 evalua en ese punto. Con `morph = 1`
-    // las dos caras dan el mismo valor; con `morph = 0` sale la altura propia, como antes.
-    //
-    // Y respeta la regla que las otras tres soluciones rompian: sigue siendo funcion SOLO de
-    // (nivel, posicion del vertice). No mira a los vecinos, asi que no puede desacordar con ellos.
-    // ⚠️ POR QUE NO SE FUERZA `morph = 1` EN LA ARISTA. Probado y medido (2026-08-25), 5º intento.
-    //
-    // UN NODO DIBUJADO EN SU NIVEL SIEMPRE TIENE morph < 1, y es estructural: para estar dibujado,
-    // su padre tiene que ser demasiado grueso (`e_padre > errPx`), y como `e_padre = 2·e`, eso obliga
-    // a `e > errPx/2`, que es exactamente la condicion de `morph < 1`. Medido: 0,7744 en la peor
-    // pareja. O sea que morfear hacia el padre tiene un SUELO de `(1-m)·(padre-propia)` y no puede
-    // cerrar la costura por si solo. No es un ajuste pendiente: es el techo del esquema.
-    //
-    // Forzarlo a 1 en la fila de la arista (sin rampa, para no repetir el fallo del morph por arista)
-    // se probo: entre NIVELES baja de 0,785 a 0,073 m, y abre 0,470 m entre nodos del MISMO nivel
-    // —en las esquinas, donde un vecino de mi nivel no comparte mi vecino grueso—. En GPU no cambia
-    // nada: 0-1 px de grieta con y sin el. Cambia un pincho por otro sin comprar nada medible.
-    //
-    // Es el QUINTO parche de esta familia que hace lo mismo. La regla que los explica todos: el morph
-    // tiene que ser funcion SOLO de (nivel, posicion del vertice); en cuanto mira a los vecinos, dos
-    // nodos del mismo nivel con vecindarios distintos evaluan distinto el punto que comparten.
+    // The fine node at a level border targets what its coarse neighbour DRAWS there: `mix(parent,
+    // grandparent, m(L-1))`, exactly what the level L-1 neighbour evaluates at that point (with `morph = 1`
+    // both faces match; with `morph = 0`, the own height). Still a function ONLY of (level, vertex position).
+    // ⚠️ WHY `morph = 1` IS NOT FORCED AT THE EDGE: a node drawn at its level always has morph < 1 (its
+    // parent must be too coarse: `e_parent = 2·e > errPx`), so morphing has a floor of
+    // `(1-m)·(parent-own)`; forcing 1 on the edge row trades a level-border step for a same-level one.
+    // See docs/history/2026-09-01-terrain-node-renderer-changes.md
     const int sOwn = iMap;                          // el stride (y su rampa) sube de nivel, no de "mapa"
     const int sPar = min(iMap + 1, 6);
     const int sGr  = min(iMap + 2, 6);
@@ -563,23 +492,10 @@ void main() {
 
     // ── EL VERTICE SOBRANTE SE COLAPSA, NO SE INTERPOLA ─────────────────────────────────────────
     //
-    // ⚠️ AQUI SE INTERPOLABA SOBRE LA RECTA DEL VECINO GRUESO, Y ERA CORRECTO EN EL MUNDO Y ROTO EN
-    // PANTALLA. El vertice quedaba EXACTAMENTE sobre esa recta —los tests de CPU lo miden en
-    // 0,000000 m, y el careo GPU↔GPU da 0 bits— pero topologicamente seguia siendo un vertice que el
-    // otro lado NO tiene: una T-junction. El rasterizador cuantiza posiciones a una rejilla
-    // sub-pixel, asi que dos aristas que coinciden matematicamente pueden separarse una fraccion de
-    // pixel. Eso son pinholes, y es lo unico que ningun modelo de world-space puede ver.
-    //
-    // Se descartaron antes, con medida: el dato del generador (0 bits entre vecinos), la formula del
-    // cosido (gemela exacta), la precision float (4 micras), el morph (vale 0 en el nivel 17), la
-    // histeresis del stride y la zancada que se envia (0 desajustes en 224 parejas).
-    //
-    // La solucion no es mover el vertice: es no tener T-junction. Colapsandolo sobre el vertice del
-    // grueso (`t = 0`), los triangulos que lo usaban quedan DEGENERADOS —area cero, ni un fragmento—
-    // y la silueta de la arista pasa a ser exactamente la del vecino, con su mismo numero de
-    // vertices. Cuesta unos pocos triangulos degenerados por arista cosida y ni un buffer nuevo.
-    //
-    // (`u1`,`v1`,`st` siguen calculandose: los usa la NORMAL, y quitarlos cambiaria el sombreado.)
+    // ⚠️ NOT INTERPOLATED ON THE COARSE NEIGHBOUR'S LINE: exact in the world but still a vertex the other
+    // side does NOT have — a T-junction — and the rasteriser's sub-pixel grid opens pinholes. Collapsed onto
+    // the coarse vertex (`t = 0`), the triangles using it become DEGENERATE (zero area) and the edge has
+    // exactly the neighbour's vertices. (`u1`,`v1`,`st` are still computed: the NORMAL uses them.)
     if (st > 0.0) {
         // Nada que hacer con la posicion: `u0,v0` YA es el vertice del grueso sobre el que colapsa.
     }
@@ -722,10 +638,8 @@ void main() {
                                : normalize(abs(dirF.y) < 0.99 ? cross(dirF, vec3(0, 1, 0))
                                                               : cross(dirF, vec3(1, 0, 0)));
     t2 = (dot(t2, t2) > 1e-20) ? normalize(t2) : cross(dirF, t1);
-    // ⚠️ EL DENOMINADOR ES LA SEPARACION REAL, NO "2 texeles". Con el paso al stride ya no son dos, y
-    // en los BORDES tampoco lo eran antes: `um`/`up_` se recortan al rango, asi que junto al borde la
-    // separacion es 1 texel y se estaba dividiendo por 2 igualmente. Eso inclinaba la normal el doble
-    // de lo debido en la primera fila de cada nodo — otra fuente de pico, esta ya arreglada de paso.
+    // ⚠️ THE DENOMINATOR IS THE REAL SEPARATION, not "2 texels": with the stride it is not two, and at the
+    // BORDERS `um`/`up_` are clamped (1 texel).
     const float duM = float(up_ - um) * stepM;
     const float dvM = float(vp  - vm) * stepM;
     vNormal = normalize(dirF - t1 * ((hR - hL) / max(duM, 1e-6)) - t2 * ((hU - hD) / max(dvM, 1e-6)));

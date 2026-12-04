@@ -17,8 +17,8 @@ struct WaterMaterial {
     /// La gota de agua que cae atrapa aire a partir de ~1 m/s (la rociada de una rompiente va a 5-7 m/s; el ruido de una superficie
     /// que no rompe, ≤ 0,4 m/s: `ApicFluidCalmFoam`).
     static constexpr float kAerationSprayV = 1.0f;
-    /// Lo que tarda en asentarse un agua recién sembrada (s): mientras, su movimiento no es un desgarro y no gana espuma. Con 4 /s de
-    /// umbral y sin esto la franja salía blanca entera al nacer (14-11); con 10 /s solo cuenta el labio que cae.
+    /// Lo que tarda en asentarse un agua recién sembrada (s): mientras, su movimiento no es un desgarro y
+    /// no gana espuma (without it a freshly seeded strip comes out all white).
     static constexpr double kAerationSettleS = 4.0;
 
     /// LO QUE EL MATERIAL (`water_surface.frag`) LEE DEL MAR ABIERTO (`lib/open_sea.glsl`: UBO 27, SSBO 22 y 23) para el grano que la

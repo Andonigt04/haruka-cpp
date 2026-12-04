@@ -12,8 +12,7 @@ namespace Haruka::Physics::Fluid::AirOnWater {
 /// ABRIGO de Jeffreys, p = s·ρa·(U − c)·|U − c|·∂η/∂ξ. Andoni, 2026-10-24: s de las MEDIDAS, no de
 /// la teoría. Plant (1982) recopila la presión del aire medida sobre olas: γ/ω = 0,04·(u*/c)² para la
 /// energía. Con u*² = Cd·U² y la Cd de Wu a 10 m/s (1,45e-3), eso es s·(ρa/ρw) = 0,04·Cd → s ≈ 0,047.
-/// ⚠️ El 0,3 de antes (la teoría de Jeffreys) metía ~6 veces más en las olas cortas que lo medido, y el
-/// mar arrancado desde la calma reventaba en g·t/U ≈ 30 (`hos_spinup`).
+/// (Jeffreys' theoretical 0.3 overfeeds short waves. See docs/history/2026-11-14-hos-ocean-changes.md)
 constexpr double kShelter = 0.047;
 /// LA LEY MEDIDA, en el mar abierto (`HosOcean`, CPU y GPU; Andoni 2026-11-01): γ/ω = β·(u*/c)²·cos θ, Plant (1982),
 /// para la energía de cada ola, mientras la ola vaya más despacio que el viento en su dirección (c < U·cos θ; como en

@@ -93,11 +93,8 @@ public:
     /** @brief Velocidad MEDIA de avance de un frente sobre el suelo (m/s): la de las borrascas de verdad
      *  (10-15 m/s, ~1 000 km al día). Cada frente va a 0,55-1,45 veces esta (6,6-17,4 m/s).
      *
-     *  ⚠️ ANTES (hasta 04-11) ERA UN RITMO DE JUEGO: una vuelta al planeta en 1 800 s = 22 km/s de avance.
-     *  Medido (seed 0, 4 h, 2 000 puntos): el viento de > 10 m/s duraba en un punto 60 s de mediana y 4 min
-     *  como mucho. El mar necesita HORAS de viento para crecer (g·t/U ~ 2·10⁴ a 10 m/s son 5,7 h) y el mar de
-     *  fondo sale de borrascas que duran días: con aquel ritmo ningún mar con memoria física podía crecer en
-     *  ninguna parte. Andoni (04-11): "clima a ritmo físico". Una tormenta tarda ahora DÍAS en pasar. */
+     *  ⚠️ PHYSICAL PACE: a sea needs HOURS of wind to grow (g·t/U ~ 2·10⁴ at 10 m/s is 5.7 h) and swell
+     *  comes from storms lasting days; a storm takes DAYS to pass. See docs/history/2026-08-17-weather-calibration.md */
     static constexpr double kFrontAdvanceMS = 12.0;
 
     /** @brief Segundos que tarda un frente (a la velocidad media) en dar la vuelta al planeta: 2πR / avance,
@@ -134,13 +131,11 @@ public:
     /// Viento de GIRO de una borrasca a media distancia de su centro (m/s, a fuerza 1): las
     /// extratropicales de la Tierra soplan 10-20 m/s en superficie. Ver `windAtWith`.
     static constexpr float kCycloneWindMS = 15.0f;
-    /// ── LOS REMOLINOS SINÓPTICOS (14-11) ─────────────────────────────────────────────────────────────
-    /// Altas y bajas de 750-1 900 km que viajan con el viento de su latitud y viven 2-5 días: la variabilidad que en
-    /// la Tierra tiene el viento en todas partes, también en las CALMAS donde cambia la célula (30°, 60°, ecuador).
-    /// Sin ellas la franja de 30° era una calma muerta (medido en la costa de 31° N: 0,8-1,1 m/s días seguidos) y el
-    /// mar salía liso aunque toda la física del agua estuviera (Andoni 14-11: "no hay ni olas ni oleaje"). Solo VIENTO:
-    /// no llevan vapor ni nube (las nubes son de los frentes). Deterministas por hash, como los frentes (el servidor
-    /// ve el mismo viento). Las bajas giran ciclónicas, las altas anticiclónicas y más flojas.
+    /// ── SYNOPTIC EDDIES ─────────────────────────────────────────────────────────────────────────────
+    /// Highs and lows of 750-1 900 km travelling with their latitude's wind, living 2-5 days: the
+    /// variability Earth's wind has everywhere, also in the CALMS where cells change (30°, 60°, equator).
+    /// Wind ONLY (clouds belong to fronts). Deterministic by hash, like fronts (the server sees the same
+    /// wind). Lows spin cyclonically, highs anticyclonically and weaker. See docs/history/2026-08-17-weather-calibration.md
     static constexpr int    kEddies = 80;
     static constexpr float  kEddyWindMS = 9.0f;            ///< giro máximo de una baja (a media distancia del centro)
     static constexpr double kEddyLifeMinS = 2.0 * 86400.0, kEddyLifeSpanS = 3.0 * 86400.0;
@@ -168,12 +163,8 @@ public:
     /** @brief Escala del campo horizontal de nube, en 1/metros. Su inversa es el ANCHO típico de un
      *  cúmulo (0.0007 ⇒ ~1430 m).
      *
-     *  ⚠️ Vive aquí, y no como literal en el pase de render, porque forma PAREJA con el grosor que
-     *  calcula `sampleAt`: juntos deciden si una nube se lee como cuerpo o como lámina. Con la
-     *  escala vieja (0.00035 ⇒ 2857 m) y el cuerpo viejo (260 + 900·cover ⇒ 440-980 m) el cúmulo de
-     *  buen tiempo era 3-6 veces más ancho que alto, y eso se ve exactamente como lo que se
-     *  reportó: una sábana. Un test (`cloud_shape`) fija la relación para que un retoque futuro de
-     *  cualquiera de los dos no la rompa en silencio. */
+     *  ⚠️ It lives here because it PAIRS with the thickness `sampleAt` computes: together they decide
+     *  whether a cloud reads as a body or a sheet. `cloud_shape` pins the ratio. */
     static constexpr float kFieldScale = 0.0007f;
 
     /** @brief Ancho típico de un cúmulo en metros: la inversa de la escala del campo. */
@@ -289,16 +280,9 @@ public:
 
     /** @brief Humedad EFECTIVA para el cielo sobre el agua.
      *
-     *  ⚠️ EL MAR SALÍA CUBIERTO PERMANENTEMENTE, Y LLOVIENDO. La humedad del campo sobre el agua es
-     *  ~1,0 (el horneado imprime `media 0.637 · max 1.000` contando el mar, contra los 0,286 de la
-     *  tierra con los que se calibró `cloudCoverAt`). Con el fondo `0,73·H` el mar arranca en 0,7
-     *  antes de que llegue ningún frente, y cualquier frente lo lleva por encima del umbral de
-     *  lluvia. Pero el aire marino húmedo NO da cielo cerrado: da cúmulos de alisio dispersos y
-     *  claros anticiclónicos enormes, con una media real de ~0,6 y mucha estructura. Lo que cierra
-     *  el cielo sobre el mar son los frentes, y ya están. Así que sobre el agua la humedad que ve el
-     *  CIELO se comprime a [0,28, 0,42]: fondo 0,20-0,31 y el resto lo ponen los frentes.
-     *  ⚠️ Probé [0,40, 0,60] primero: media 0,644 pero **0,0 % de claros** (el fondo era 0,44 y por
-     *  debajo de él no baja nadie) y lloviendo en el 32 % del mar. `sky_bake` lo mide.
+     *  ⚠️ Field humidity over water is ~1.0, but humid marine air does NOT give closed sky: scattered trade
+     *  cumulus and huge anticyclonic clear areas (real mean ~0.6). Fronts close it. So over water the
+     *  humidity the SKY sees is compressed to [0.28, 0.42] (`sky_bake` measures it). See docs/history/2026-08-17-weather-calibration.md
      *  `water` es el complemento del `landMask` del terreno (0 tierra, 1 mar). */
     static float skyHumidity(float humidity, float water) {
         const float marine = 0.28f + 0.14f * glm::clamp(humidity, 0.0f, 1.0f);
@@ -535,7 +519,7 @@ public:
                        Vortex* out, int maxOut, float tempC, float humidity, bool overWater) const;
 
     // ════════════════════════════════════════════════════════════════════════════════════════════
-    //  RAYOS (27-11) — como los vórtices: SALEN DE LA TORMENTA y son PUROS
+    //  LIGHTNING — like vortices: IT COMES FROM THE STORM and is PURE
     // ════════════════════════════════════════════════════════════════════════════════════════════
     // Un rayo cae porque en ese punto, en ese medio segundo, hay una torre de nube descargando: no hay `spawnLightning()`. Función de
     // (semilla, tiempo, sitio): dos clientes ven el mismo rayo y el servidor lo valida sin replicar nada. La retícula es la de los
@@ -599,11 +583,8 @@ public:
      *  hueco de frente vive `kFrontLifeMinS + kFrontLifeSpanS·hash` y al morir nace OTRA en otro sitio
      *  (eje, punto, velocidad, tamaño y fuerza nuevos, del hash de la seed y de su generación).
      *
-     *  ⚠️ POR QUÉ (04-11): con los frentes eternos, cada uno sobre SU círculo máximo, el ritmo de media hora lo
-     *  disimulaba (cada frente barría su carril 48 veces al día). A ritmo físico (`kFrontAdvanceMS`), medido en
-     *  120 días: el 14 % del planeta NUNCA tenía viento de > 10 m/s y la racha sin borrasca más larga era de 33
-     *  días de mediana (en latitudes medias de la Tierra pasa una cada 3-7 días). Siguen vivos `kFronts` a la vez
-     *  (nacimientos escalonados), con los mismos radios y fuerzas: la cobertura media no cambia de escala. */
+     *  ⚠️ At physical pace eternal fronts on fixed great circles leave regions without storms for weeks.
+     *  `kFronts` stay alive at once (staggered births), same radii and strengths. See docs/history/2026-08-17-weather-calibration.md */
     static constexpr double kFrontLifeMinS  = 3.0 * 86400.0;
     static constexpr double kFrontLifeSpanS = 4.0 * 86400.0;
     /// Fracción de la vida en la que crece (y la del final en la que se deshace): la fuerza va de 0 a la suya

@@ -152,16 +152,9 @@ namespace Haruka::RHI::Vulkan
         const std::string inPath  = std::string(tmp) + "/haruka_" + std::to_string(hash) + ".glsl";
         const std::string outPath = std::string(tmp) + "/haruka_" + std::to_string(hash) + ".spv";
 
-        // ── EL .spv SE REUTILIZA ENTRE EJECUCIONES ──────────────────────────────────────────────
-        //
-        // ⚠️ ESTO ERA UN SEGUNDO DE ARRANQUE. Cada shader que no viene precompilado se traducia
-        // forkeando `glslangValidator` con `std::system` —escribir .glsl, fork+exec, leer .spv— y
-        // **el .spv se borraba al terminar**. La unica cache era un `std::map` en memoria, que muere
-        // con el proceso: se pagaba entero en CADA arranque. Medido en esta maquina: **6 ms por
-        // fork**, y en el log de Andoni salen ~30 shaders por arranque en Vulkan.
-        //
-        // El SPIR-V es independiente del fabricante, asi que la cache sirve igual al cambiar de GPU
-        // — que es justo cuando el se lo encontro (AMD -> NVIDIA -> AMD).
+        // ── THE .spv IS REUSED BETWEEN RUNS ─────────────────────────────────────────────────────────
+        // Translating a shader forks `glslangValidator`, so the SPIR-V is cached on disk, keyed by source.
+        // SPIR-V is vendor-independent: the cache survives GPU changes. See docs/history/2026-09-01-spirv-cache-per-run.md
         if (std::vector<uint32_t> pre = readSpv(outPath); !pre.empty()) {
             cache.emplace(hash, pre);
             return pre;
@@ -378,16 +371,10 @@ namespace Haruka::RHI::Vulkan
         ia.topology = toTopology(d.topology);
         ia.primitiveRestartEnable = VK_FALSE;
 
-        // ⚠️ ORIGEN DEL DOMINIO DE TESELACIÓN: OpenGL usa LOWER_LEFT, Vulkan usa UPPER_LEFT.
-        //
-        // Sin declararlo, `gl_TessCoord.y` llega INVERTIDO respecto a lo que esperan unos shaders
-        // escritos para GL, y cada parche se evalúa espejado en v. El síntoma no se parece a la
-        // causa: la geometría normal sale perfecta y SOLO el terreno teselado aparece donde no debe
-        // —"terreno en el cielo"—, porque es lo único que pasa por el teselador. Se acorraló con
-        // `HARUKA_NO_TESS=1`: sin teselar, todo correcto.
-        //
-        // `VkPipelineTessellationDomainOriginStateCreateInfo` es core desde Vulkan 1.1
-        // (antes `VK_KHR_maintenance2`) y deja la convención igual que GL sin tocar un shader.
+        // ⚠️ TESSELLATION DOMAIN ORIGIN: OpenGL uses LOWER_LEFT, Vulkan UPPER_LEFT. Undeclared,
+        // `gl_TessCoord.y` arrives inverted for shaders written for GL and every patch is mirrored in v.
+        // `VkPipelineTessellationDomainOriginStateCreateInfo` (core since 1.1) keeps the GL convention.
+        // See docs/history/2026-08-17-vulkan-tess-domain-origin.md
         VkPipelineTessellationDomainOriginStateCreateInfo tdo{
             VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO };
         tdo.domainOrigin = VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;   // la de OpenGL

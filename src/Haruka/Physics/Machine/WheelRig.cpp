@@ -51,9 +51,9 @@ bool buildWheelRig(const VehicleDef& v, const RoadDrive& drive, PhysicsEngine& p
         auto k = std::make_shared<RigidBody>();
         k->name = chassis.name + "_mangueta_" + std::to_string(i);
         k->shape = RigidBody::Shape::Compound;
-        // Sus CAJAS DE VERDAD (en el marco de la mangueta, que nace en el buje con el giro del chasis): las piezas `hubOf` — semieje,
-        // diferencial, mangueta. Con un núcleo de 12 cm y cientos de kg su inercia de giro era
-        // ~0,5 kg·m², y entre la rueda y el puntal el solver no la sujetaba (la rueda saltaba del suelo).
+        // Its REAL BOXES (in the knuckle's frame, born at the hub with the chassis rotation): the `hubOf` pieces
+        // — half-shaft, differential, knuckle. A tiny core with hundreds of kg would have too little spin
+        // inertia for the solver to hold between wheel and strut. See docs/history/2026-11-29-vehicle-physics-changes.md
         double km = 0.0;
         glm::dvec3 lo(1e30), hi(-1e30);
         auto addBox = [&](const VehiclePart& p, double kg) {

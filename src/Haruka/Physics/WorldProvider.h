@@ -4,7 +4,7 @@
  *
  * La física (`PhysicsEngine`) necesita tres cosas del mundo: la gravedad (posiciones y masas de los
  * cuerpos celestes), el nivel del mar del planeta activo (buoyancy) y la altura del terreno (ground).
- * Antes las pedía directamente a `WorldSystem`/`PlanetarySystem`, que arrastran el motor entero (y GL).
+ * Asking `WorldSystem`/`PlanetarySystem` directly would drag in the whole engine (and GL).
  *
  * Esta interfaz corta ese lazo: la física solo depende de `IWorldProvider` + glm. Así se compila:
  *   - en el CLIENTE, implementada sobre `WorldSystem` + la altura de la malla (F10), y
@@ -26,11 +26,9 @@ namespace Haruka { namespace Physics {
 
 /** @brief Un cuerpo que ejerce gravedad.
  *
- *  Es un ALIAS de `Haruka::World::Planet::GravityBody`, no una copia reducida. Antes era un struct propio
- *  `{worldPos, mass}` y el motor tenía que traducir; con dos definiciones de "cuerpo que ejerce
- *  gravedad" cualquier campo nuevo hay que añadirlo dos veces y convertirlo en medio. Ese header es
- *  matemática pura (sin dependencias del motor ni del render), así que la física puede incluirlo sin
- *  romper el aislamiento que esta interfaz existe para mantener.
+ * An ALIAS of `Haruka::World::Planet::GravityBody`, not a reduced copy (two definitions would need
+ * every new field added twice). That header is pure maths, so physics can include it without
+ * breaking the isolation this interface exists for.
  *
  *  Los campos `radius`, `soiRadius` y `parent` no son adorno: sin ellos la física no puede responder
  *  dentro de qué cuerpo estás (la gravedad de una esfera uniforme DECRECE hacia el centro; con GM/r²
@@ -78,9 +76,8 @@ public:
      * @brief Cota de la SUPERFICIE DEL AGUA en `worldPos`: metros sobre la esfera de referencia,
      *        las mismas unidades que `terrainHeightAt`. `kNoWater` si aquí no hay agua.
      *
-     * ⚠️ ES LA COTA CON LA OLA PUESTA, no el nivel del mar en reposo. Ésa es toda la diferencia entre
-     * flotar sobre el mar que se ve y flotar sobre la esfera de radio R — que es lo que hacía la
-     * física antes de existir esta consulta (ver `PhysicsEngine::integrateForces`).
+     * ⚠️ THE HEIGHT WITH THE WAVE, not the sea at rest: floating on the visible sea, not on the sphere of
+     * radius R.
      *
      * El default devuelve `kNoWater`: un proveedor que no sepa de agua (el DGS, los tests) deja la
      * flotación apagada en vez de inventarse un mar. Un cero aquí sería un dato falso con pinta de

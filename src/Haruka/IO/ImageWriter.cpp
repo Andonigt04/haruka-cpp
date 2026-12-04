@@ -68,34 +68,10 @@ void chunk(std::vector<uint8_t>& out, const char type[4], const std::vector<uint
 // DEFLATE de verdad (RFC 1951), Huffman FIJO + LZ77
 // =================================================================================================
 //
-// ⚠️ POR QUÉ ESTO EXISTE, Y POR QUÉ ANTES NO.
-//
-// Este escritor nació para GUARDAR CAPTURAS DE PANTALLA, y para eso su cabecera decía la verdad:
-// «self-contained encoder (uncompressed zlib "stored" blocks) … not size-optimised». Una captura de
-// 8 MB en vez de 2 MB no le importa a nadie.
-//
-// Después se reutilizó para la CACHÉ DE HORNEADO del planeta, y ahí el mismo código pasó a escribir
-// mapas de 18750×9375. Medido en el proyecto: un bake de bioma RGBA de **703 MB** y uno de altura de
-// 16 bits de **351 MB**, con ratio de compresión exactamente 1,00× — el fichero era PNG por fuera y
-// píxeles crudos por dentro. Había 3,7 GB de caché acumulada.
-//
-// Cuánto se pierde, medido re-comprimiendo esos mismos ficheros con un PNG normal:
-//     macro 2048×1024 RGBA :  8,4 MB -> 0,2 MB   (41,8x)
-//     height 512×256 16-bit:  0,3 MB -> 0,04 MB  ( 8,4x)
-//
-// Y no es solo disco: el bake se RELEE en cada arranque, así que son cientos de MB de E/S por
-// lanzamiento para datos que caben en decenas.
-//
-// Se mantiene sin dependencias (ni zlib ni stb_image_write) porque hay una razón real para el
-// escritor a mano: **stb_image_write no sabe escribir PNG de 16 bits**, y el bake de altura lo
-// necesita — a 8 bits la cuantización de la elevación sería de 78 m. Así que en vez de traer una
-// dependencia se implementa el DEFLATE que faltaba.
-//
-// SEGUNDA VUELTA: EL TIEMPO, NO EL TAMAÑO. Con la compresión ya puesta, el horneado de altura medía
-// «muestreo 2475 ms (16 hilos) · guardar PNG 8704 ms»: el 78 % del tiempo de una etapa que BLOQUEA el
-// hilo principal se iba en escribir, y el usuario veía la ventana congelada. Filtrado y DEFLATE están
-// ahora repartidos entre núcleos (ver `filterScanlines` y `deflateFixed`); medido en el mismo mapa de
-// 18750×9375: 8704 ms -> 2156 ms, con el fichero 509 bytes más grande sobre 64 MB (+0,0008 %).
+// Real DEFLATE, without zlib or stb_image_write: **stb_image_write cannot write 16-bit PNG**, and
+// the planet's height bake needs it (at 8 bits elevation would quantise to 78 m). The bake cache is
+// large and re-read on every start, so size and write time both matter; filtering and DEFLATE are
+// split across cores (see `filterScanlines` and `deflateFixed`). See docs/history/2026-08-12-png-writer-uncompressed.md
 //
 // Se usa Huffman FIJO (BTYPE=01) y no dinámico: las tablas dinámicas darían un 5-15 % más, pero
 // obligan a un histograma y a construir códigos canónicos con su recorte de longitudes, que es donde
@@ -151,11 +127,9 @@ constexpr int kChainLimit = 8;
 /**
  * @brief Emite UN bloque DEFLATE (Huffman fijo) con los bytes `raw[begin,end)`.
  *
- * ⚠️ Ninguna referencia LZ77 sale del rango. Es lo que permite comprimir varios trozos EN PARALELO y
- * pegar los bloques resultantes: el descompresor los lee como un flujo normal porque el formato ya
- * admite muchos bloques seguidos. Se paga en ratio —cada frontera arranca con la ventana vacía— y
- * con trozos de decenas de MB eso es ruido; se gana el factor entero del número de núcleos en la
- * etapa que MEDIDA era el 78 % del horneado (8,7 s de 11,2 s en el mapa de altura).
+ * ⚠️ No LZ77 reference leaves the range: that is what lets several chunks be compressed IN PARALLEL
+ * and their blocks concatenated (the format allows many blocks in a row). Each boundary starts with
+ * an empty window — noise with chunks of tens of MB.
  */
 void deflateBlockRange(const std::vector<uint8_t>& raw, size_t begin, size_t end, BitWriter& bw) {
     bw.bits(0, 1);   // BFINAL = 0: el bloque final lo pone quien concatena
@@ -372,10 +346,8 @@ std::vector<uint8_t> zlibStored(const std::vector<uint8_t>& raw) {
 
 /// Comprime y, si el resultado no mejora al dato crudo, lo guarda sin comprimir.
 ///
-/// El Huffman FIJO hace CRECER un ~6 % los datos incompresibles (un literal de 144-255 ocupa 9 bits
-/// en vez de 8: medido, ruido blanco pasaba de 162 708 a 171 804 B). Con este respaldo el peor caso
-/// vuelve a ser ~1,00x, así que el cambio no puede empeorar NINGÚN fichero respecto al escritor
-/// anterior — que era exactamente esta rama, siempre.
+/// Fixed Huffman GROWS incompressible data by ~6% (a literal of 144-255 takes 9 bits instead of 8).
+/// With this fallback the worst case is ~1.00×, so no file can get bigger than a plain stored PNG.
 std::vector<uint8_t> zlibBest(const std::vector<uint8_t>& raw) {
     std::vector<uint8_t> comp = deflateFixed(raw);
     if (comp.size() >= raw.size()) {

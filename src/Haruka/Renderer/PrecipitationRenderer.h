@@ -2,11 +2,8 @@
  * @file PrecipitationRenderer.h
  * @brief La lluvia y la nieve, DIBUJADAS EN EL MUNDO (con profundidad), no sobre la imagen.
  *
- * ── QUÉ CAMBIA RESPECTO AL PASE ANTERIOR ────────────────────────────────────────────────────────
- * El pase de lluvia era un triángulo a pantalla completa mezclado sobre la escena YA compuesta. No
- * tenía profundidad ni posición, así que caía igual dentro de una cueva, tras un muro o bajo un
- * techo: no era lluvia, era un filtro de imagen. Este pase dibuja gotas y copos como GEOMETRÍA
- * dentro del pase de escena, con el depth buffer del mundo → lo que está delante las tapa.
+ * Drops and flakes are GEOMETRY inside the scene pass, with the world's depth buffer: what is in front
+ * covers them (a fullscreen overlay would fall the same inside a cave or behind a wall).
  *
  * Lo que este pase NO resuelve por sí solo: estar BAJO un tejado con la lluvia entre el tejado y tu
  * cara. Ahí no hay nada delante de la gota, así que el depth no la descarta. Eso lo resuelve la

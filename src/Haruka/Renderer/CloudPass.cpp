@@ -55,16 +55,9 @@ constexpr int kCloudMaxVortices = 4;
 
 /** @brief EXTINCIÓN por metro del volumen de nube: el mando de la DENSIDAD.
  *
- *  Empezó en 0.004 y la nube se veía translúcida — se leía el cielo a través de ella, que es lo que
- *  delata que no hay cuerpo. Subir esto hace que la profundidad óptica llegue antes a saturación
- *  (Beer-Lambert), o sea que atravesar el mismo espesor tape más.
- *
- *  ⚠️ BAJÓ de 0.014 a 0.008 y NO es que la nube tape menos: cambió lo que multiplica. Antes la
- *  densidad era `max(campo − umbral, 0)`, que sobre el campo real vale 0,05-0,21 — un factor de
- *  escala accidental que había que compensar aquí. Ahora `harukaCloudStrength` normaliza a [0,1], el
- *  núcleo de una nube vale 1 y esto vuelve a ser un coeficiente por metro de verdad. Medido con la
- *  fórmula nueva: con 0.008 un cúmulo de 1060 m sale opaco (alpha 0,96 en el cénit) y los bordes
- *  siguen suaves porque la suavidad la da la rampa del umbral, no la transparencia global. */
+ * Raising it makes optical depth saturate sooner (Beer-Lambert). Density is normalised to [0,1]
+ * (`harukaCloudStrength`: a cloud core is 1), so this is a real per-metre coefficient; edge softness
+ * comes from the threshold ramp, not global transparency. See docs/history/2026-09-21-cloud-pass-bugs.md */
 constexpr float kCloudExtinction = 0.008f;
 
 /** @brief Pasos del raymarch de nubes (el presupuesto de la losa convectiva; las capas altas son
@@ -88,9 +81,7 @@ constexpr float kCloudExtinction = 0.008f;
 constexpr int kCloudStepsDefault = 48;
 
 /// `HARUKA_CLOUD_STEPS=N` sobreescribe los pasos (8..128) sin recompilar: para el A/B en el juego
-/// con la misma sonda (`HARUKA_PROF_LOG`). Nació cuando el banco (`nubes.pase_64pasos_ms_1080p`)
-/// marcó 567,8 ms equivalentes contra 302,9 aprobados tras la luz física del 19-09 (marcha al Sol +
-/// octavas de dispersión); `HARUKA_CLOUD_STEPS=64` es el antes.
+/// Bench: `nubes.pase_64pasos_ms_1080p`. See docs/history/2026-09-21-cloud-pass-bugs.md
 int cloudStepsImpl() {
     static const int s_steps = [] {
         const char* e = std::getenv("HARUKA_CLOUD_STEPS");
@@ -485,20 +476,9 @@ void CloudPass::draw(const Frame& f) {
                     if (RHI::valid(m_cloudCoverTex))     { dev->destroy(m_cloudCoverTex);     m_cloudCoverTex = {}; }
                     if (RHI::valid(m_cloudCoverTexPrev)) { dev->destroy(m_cloudCoverTexPrev); m_cloudCoverTexPrev = {}; }
                 } else {
-                    // ⚠️ ESTA CADENCIA SE MEDIA EN UN RELOJ QUE EL MUNDO YA NO SIGUE, y con el reloj
-                    // del cluster acelerado eso se ve. El campo se horneaba cada 2 segundos REALES;
-                    // con `WORLD_TIME_SCALE=120` el mundo avanza 240 s entre horneados, o sea el 13 %
-                    // de una vuelta completa de frente (`kFrontRevolutionS`, entonces 1800 s). El cielo se
-                    // queda congelado dos segundos y luego SALTA — y como un tercio de los frentes
-                    // giran al reves por diseno (`sign = hashf < 0.35`), dos saltos seguidos pueden
-                    // ir en sentidos opuestos. Se ve exactamente como lo que es: rapido, se para, y
-                    // vuelve para atras.
-                    //
-                    // La cadencia se mide ahora en tiempo de MUNDO, que es lo que el campo dibuja, con
-                    // un suelo en tiempo real para que acelerar el reloj no multiplique el coste: este
-                    // horneado es CPU (128x64 muestras del campo de humedad) y a x120 pedirlo 120 veces
-                    // mas costaria 120 veces mas. Ese suelo es el limite real de lo rapido que el cielo
-                    // puede cambiar de forma continua, y decirlo aqui es mejor que fingir que no existe.
+                    // The cadence is measured in WORLD time (what the field draws), with a real-time floor so a faster
+                    // clock does not multiply the cost (this bake is CPU: 128x64 samples). That floor is the real limit
+                    // of how fast the sky can change shape continuously. See docs/history/2026-09-21-cloud-pass-bugs.md
                     static double s_lastBakeWorld = -1e18;
                     static auto   s_lastBake = std::chrono::steady_clock::now() - std::chrono::hours(1);
                     const auto   now = std::chrono::steady_clock::now();
@@ -514,18 +494,9 @@ void CloudPass::draw(const Frame& f) {
                         // lado, que es justo lo que se quiere ver. 32768 muestras cada 2 s de mundo.
                         const int CW = 256, CH = 128;
                         std::vector<float> sky((size_t)CW * CH * 4, 0.0f);
-                        // ⚠️⚠️ ESTO ERA UN `static` HORNEADO UNA SOLA VEZ Y SIN VALIDAR, Y APAGABA LAS
-                        // NUBES ENTERAS. La humedad sale de `fieldSampleAt`, que necesita el planeta
-                        // con su campo de clima YA horneado; el pase de nubes corre desde el primer
-                        // frame, asi que si se adelanta a eso el campo sale a CERO — y al ser `static`
-                        // se cachea PARA SIEMPRE. Cobertura 0 en todo el planeta, umbral 0,58, cielo
-                        // vacio. Y el pase sigue corriendo (su puerta usa el maximo, que incluye la
-                        // cobertura bajo la camara), asi que el log sale limpio: "SE DIBUJA", atmosfera
-                        // intacta, ni una nube. Reportado como "no hay nubes".
-                        //
-                        // Ahora: miembro (no `static`, que ademas se lo llevaba de un mundo a otro) y
-                        // **no se acepta un horneado degenerado** — si la media sale ~0 el campo no
-                        // estaba listo, no se cachea, y se reintenta en la siguiente pasada.
+                        // ⚠️ A MEMBER, and a degenerate bake is NOT accepted: humidity comes from `fieldSampleAt`, which
+                        // needs the planet's climate field already baked, and this pass runs from the first frame. If the
+                        // mean comes out ~0 the field was not ready: do not cache, retry next pass. See docs/history/2026-09-21-cloud-pass-bugs.md
                         std::vector<float>& humField  = m_cloudHumField;
                         std::vector<float>& tempField = m_cloudTempField;
                         std::vector<float>& waterField = m_cloudWaterField;
@@ -563,8 +534,7 @@ void CloudPass::draw(const Frame& f) {
                                         hmn, hmean, hmx,
                                         (hmean < 0.02) ? "  <- DEGENERADO: el clima aun no estaba listo,"
                                                          " se reintenta" : "");
-                            // ⚠️ Un campo plano a cero no se cachea: significa que el clima del planeta
-                            // todavia no existia. Cachearlo dejaba el cielo vacio el resto de la partida.
+                            // ⚠️ A flat zero field is not cached: it means the planet's climate did not exist yet.
                             if (hmean < 0.02) { humField.clear(); tempField.clear(); waterField.clear(); groundField.clear(); }
                             // EL CICLO DEL AGUA arranca con los mismos campos: el clima guarda su copia
                             // de temperatura y máscara de agua y desde ahí evapora, llueve y difunde.
@@ -576,13 +546,9 @@ void CloudPass::draw(const Frame& f) {
                             m_cloudCoverMax = std::max(m_cloudCoverMax, coverC);
                         } else {
                         // ── EL CIELO ENTERO, POR DIRECCION, EN UN HILO ──────────────────────
-                        // ⚠️ Antes aqui solo se horneaba la COBERTURA, y base/techo/lluvia salian
-                        // del punto bajo la camara para todo el planeta: una sola losa, y el pase
-                        // rellenaba con capas fijas. Ver `WeatherSystem::bakeSky`.
-                        // ⚠️ Y EN UN HILO: 134 ms medidos a 256x128, que en el hilo de render son
-                        // ocho frames parados cada dos segundos de mundo. Se lanza con copias y se
-                        // recoge cuando este; entre medias se ve el cielo anterior, que a 2 s de
-                        // mundo de distancia es indistinguible.
+                        // Coverage, base, top and rain are baked PER DIRECTION (see `WeatherSystem::bakeSky`), ON A THREAD
+                        // (it costs frames on the render thread): launched with copies and collected when ready; meanwhile
+                        // the previous sky shows. See docs/history/2026-09-21-cloud-pass-bugs.md
                         // El ciclo del agua avanza con el reloj del CLIMA (el mismo que mueve los
                         // frentes), no con el del render.
                         {
@@ -745,13 +711,11 @@ void CloudPass::draw(const Frame& f) {
                     coverMax = std::max(m_cloudCoverMax, coverC);
                 }
 
-                // ⚠️ LA SALIDA RAPIDA VA POR EL MAXIMO DEL PLANETA, no por el punto de la camara.
-                // Con el escalar, estando sobre un claro el pase se saltaba entero y no se dibujaba
-                // la tormenta que tenias a 300 km — que desde orbita es media pantalla.
-                // ⚠️ CON LOS CÚMULOS DE MALLA ACTIVOS LA MARCHA NO PINTA NADA. Se dejó pintando el vapor
-                // en altura (máscara 6) y se veía como lo que era: las nubes VIEJAS, difusas, detrás de
-                // las nuevas (Andoni, 18-10: "hay nubes antiguas"). El horneado de arriba sigue: es el
-                // clima del que salen los racimos. `HARUKA_CLOUD_MODES` la vuelve a encender (diagnóstico).
+                // ⚠️ THE EARLY-OUT USES THE PLANET'S MAXIMUM, not the point under the camera (a storm 300 km away
+                // is half the screen from orbit).
+                // ⚠️ WITH MESH CUMULUS ACTIVE THE MARCH PAINTS NOTHING (it would show the old diffuse clouds behind
+                // the new ones). The bake above still runs: it is the climate the clusters come from.
+                // `HARUKA_CLOUD_MODES` turns it back on (diagnostics).
                 static const bool s_modesForced = std::getenv("HARUKA_CLOUD_MODES") != nullptr;
                 const bool marchOff = m_clumpsActive && !s_modesForced;
                 if (!marchOff && (coverMax > 0.01f || (f.planets && !f.planets->activeVortices().empty()))) {
@@ -801,13 +765,9 @@ void CloudPass::draw(const Frame& f) {
                     // unidades del campo (metros x escala), calculado en doble para no perder el
                     // desplazamiento en la suma con un `ct` grande.
                     const double simT = f.planets ? f.planets->simulationTime() : (double)ct;
-                    // ⚠️ ERA `viento(ahora) x simT`, Y ESO DA TIRONES. El viento que devuelve el clima
-                    // cambia cada frame (rachas, y con la camara, porque se lee en `camD`); multiplicado
-                    // por un simT de horas, una variacion de 0,1 m/s movia el campo cientos de km de
-                    // golpe: "las nubes van a tirones" (Andoni). La deriva es la INTEGRAL del viento,
-                    // asi que se acumula en doble frame a frame con el dt del mundo; el viento de hoy
-                    // solo decide cuanto avanza HOY. El primer frame arranca en viento x simT para que
-                    // el cielo no empiece en el origen del campo en cada partida.
+                    // ⚠️ THE DRIFT IS THE INTEGRAL OF THE WIND, accumulated in double frame by frame with the world dt;
+                    // `wind(now) × simT` would jump hundreds of km on any gust. The first frame starts at wind × simT so
+                    // the sky does not start at the field's origin every game. See docs/history/2026-09-21-cloud-pass-bugs.md
                     {
                         const glm::dvec3 wcl = glm::dvec3(f.windVec) * (double)World::WeatherSystem::kCloudLevelWindMul
                                              * (double)World::WeatherSystem::kFieldScale;
@@ -828,23 +788,10 @@ void CloudPass::draw(const Frame& f) {
                     }
                     cp.wind = glm::vec4((float)m_cloudDrift.offset.x, (float)m_cloudDrift.offset.y, ct, altEye);
 
-                    // ⚠️⚠️ ESTO APAGABA LAS NUBES DESDE ORBITA, Y SU PREMISA ERA FALSA POR LOS DOS
-                    // LADOS. Era `1 - smoothstep(0, radio*0.02, altitud)`: en la Tierra eso vale CERO
-                    // a partir de **127 km**, y el shader hace `alpha * u_misc.x`, o sea que a 249 km
-                    // (donde Andoni lo reporto) las nubes se multiplicaban por cero. El comentario
-                    // decia *"en orbita no hay nube que atravesar (y el fondo ya se encarga)"*:
-                    //   · desde fuera no se ATRAVIESAN, pero se VEN — la capa de nubes sobre el
-                    //     planeta es lo mas reconocible de un mundo visto desde el espacio;
-                    //   · y el fondo NO se encarga: `sky.frag` con `u_atmo -> 0` pinta ESPACIO, no
-                    //     nubes, asi que no habia nadie dibujandolas.
-                    //
-                    // La geometria del pase ya soportaba mirar desde ARRIBA de la capa —`cloud_vol.frag`
-                    // tiene el caso `if (hitBase && b0 > 0.0)` que invierte el orden de entrada— y el
-                    // corte contra la profundidad de la escena recorta la cara lejana de la cascara.
-                    // O sea que lo unico que faltaba era dejar de multiplicar por cero.
-                    //
-                    // El campo se conserva (esta en el UBO y el shader lo lee) por si alguna vez hace
-                    // falta atenuar por otra razon; hoy no hay ninguna.
+                    // No altitude fade: from outside the layer clouds are not crossed but they are SEEN, and `sky.frag`
+                    // paints space there. The pass handles viewing from ABOVE the layer (`cloud_vol.frag`, case
+                    // `if (hitBase && b0 > 0.0)`) and the scene-depth clip cuts the far side of the shell. The field
+                    // stays in the UBO in case some other attenuation is ever needed. See docs/history/2026-09-21-cloud-pass-bugs.md
                     const float atmoC = 1.0f;
                     (void)altEye;
                     // Pasos: pocos. Esto corre a pantalla completa y lo que hace falta es que el

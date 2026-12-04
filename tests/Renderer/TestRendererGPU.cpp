@@ -131,10 +131,8 @@ void testItemPreviewShader()
 // ================================================================================================
 // EL PASE DE ESCENA DIBUJA CADA OBJETO CON SUS DATOS, en los DOS backends.
 //
-// ⚠️ FALLO MEDIDO (17-10): `ScenePass` reescribia UN solo UBO por objeto antes de cada draw. En GL
-// `glBufferSubData` queda ordenado entre draws; en Vulkan el buffer es memoria mapeada y la escritura
-// es un `memcpy` inmediato, asi que todos los draws del frame leian los datos del ULTIMO objeto. En el
-// juego el Sol y la Luna salian con la matriz de otro y no se veian (y en GL si).
+// One UBO rewritten per draw would make every draw read the LAST object's data on Vulkan (mapped
+// memory, immediate memcpy). See docs/history/2026-10-19-vulkan-one-ubo-rewritten-per-draw.md
 //
 // Tres objetos emisivos con el pase REAL (`ScenePass::begin` + `drawObjects`): uno a cada lado y una
 // "Luna" a 384 400 km en el centro, a su escala real. Tienen que salir los tres. Con el UBO compartido
@@ -270,9 +268,7 @@ void testEnginePipelines()
     const std::vector<Case> cases = {
         { "planeta/respaldo",      sh+"planet/simple.vert", sh+"planet/simple.frag", "", "", false },
         { "planeta/nodos (v5)",    sh+"terrain_node.vert", sh+"terrain_node.frag", "", "", false },
-        // ⚠️ AQUI HABIA DOS ENTRADAS DE MAR (`ocean.*` teselado y `ocean_far.*`) Y SUS SHADERS YA NO
-        // EXISTEN. El agua se migro al pase de nodos el 2026-09-01: dejo de tener geometria propia,
-        // asi que dejo de tener pipelines propios. La entrada nueva es la que hay que vigilar.
+        // Water is drawn by the node pass (no sea pipelines of its own); this entry is the one to watch.
         { "agua/nodos (v5)",       sh+"terrain_node_water.vert", sh+"terrain_node_water.frag",
           "", "", false },
         { "cielo",                 sh+"sky.vert",  sh+"sky.frag",  "", "", false },
@@ -318,11 +314,7 @@ void testEnginePipelines()
     }
 }
 
-// (Aqui vivia `testOceanShading`, que dibujaba un triangulo a pantalla completa con
-// `ocean_far.vert` + `ocean.frag` para comprobar que el mar dibuja agua y DESCARTA la tierra. Los dos
-// shaders se borraron al migrar el agua al pase de nodos el 2026-09-01, y la propiedad que probaba la
-// cubre ahora `testNodeWaterDraws`: la misma pregunta, pero sobre el pase REAL, con contraprueba de
-// tierra y con centinela del readback.)
+// (That the sea draws water and DISCARDS land is covered by `testNodeWaterDraws`, on the real pass.)
 
 
 // ================================================================================================
@@ -669,15 +661,10 @@ void testPropLighting()
     const int lumDark = dark[0] + dark[1] + dark[2];
     CHECK(lumLit > lumDark + 15, "con el sol de FRENTE el prop es MAS CLARO que a contraluz");
 
-    // ⚠️ AQUÍ HABÍA UNA ASERCIÓN DE "NO SE QUEMA" Y ERA UNA ALARMA FALSA. Falló en OpenGL, donde los
-    // props se ven bien — porque `prop_inst.frag` escribe HDR: en el motor va a un target
-    // `R11G11B10F` y pasa DESPUÉS por tonemapping. Este banco escribe a RGBA8 sin tonemapear, así que
-    // saturar es el comportamiento CORRECTO y asertar sobre ello acusaría a un inocente.
-    //
-    // Para medir de verdad la saturación de los props haría falta un render target HDR y leer
-    // floats, no el backbuffer de 8 bits. Se deja anotado en vez de dejar un test que miente: un
-    // instrumento que da falsos positivos hace más daño que no tenerlo, porque el siguiente que lo
-    // vea rojo va a buscar el bug donde no está.
+    // ⚠️ NO "NOT BURNT" ASSERTION: `prop_inst.frag` writes HDR (an `R11G11B10F` target, tonemapped
+    // later); this bench writes RGBA8 without tonemapping, so saturation is CORRECT here. Measuring props'
+    // saturation needs an HDR target and float readback — a test that gives false positives does more harm
+    // than none.
     CHECK(lumDark > 4, "a contraluz el prop NO es negro absoluto (le llega el ambiente)");
 }
 
@@ -685,9 +672,7 @@ void testPropLighting()
 // ================================================================================================
 // LO QUE CUESTA SOMBREAR DE VERDAD.
 //
-// Los 16,75 ms medidos hasta ahora eran GEOMETRIA SOLA: el fragment del pase de nodos era una
-// direccional fija de cuatro lineas. Con el material por clima y el triplanar esa cifra sube, y sin
-// medirla no se puede decidir si el v5 cabe en el presupuesto.
+// Geometry-only cost is not the whole story: the climate material and triplanar raise it.
 //
 // A/B en la MISMA ejecucion, misma camara y mismos nodos: `uShade.w` conmuta entre la luz plana y
 // `harukaTerrainAlbedo`. Sin un "antes" medido aqui mismo, el "despues" no significa nada.
@@ -937,11 +922,9 @@ void testInstancingRing()
     CHECK(bytes3 == bytes1, "los frames siguientes no reservan nada mas");
     CHECK(msPerFrame < 8.0, "subir 2,1 MB en 60 lotes baja de 8 ms (con una entrada por draw eran ~22)");
     baselineMetric("instancias.subida_60_lotes_ms", msPerFrame, 1.50, true, true);   // 0,4-0,8 ms de un frame a otro: es ruido de subida
-    // Contraprueba: un frame que no cabe crea un arena mayor (el viejo se retira hasta el frame
-    // siguiente), y solo entonces. ⚠️ EXACT, NOT DOUBLED (11-10): the arena grows to what is asked
-    // for (doubling recreated huge host-visible buffers, 157 -> 278 -> 671 ms measured), so the old
-    // "37 040 -> 65 536" no longer applies; what holds is: it grows to hold the frame, not to twice
-    // it, and within a frame or two it stops growing.
+    // Counter-proof: a frame that does not fit creates a larger arena (the old one retired the next frame),
+    // and only then. ⚠️ EXACT, NOT DOUBLED: it grows to hold the frame, not twice it, and within a frame or two
+    // it stops growing (doubling recreates huge host-visible buffers).
     lotes[0] = 20000;
     size_t total2 = 0; for (size_t n : lotes) total2 += n;
     frame();

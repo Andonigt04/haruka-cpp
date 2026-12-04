@@ -140,20 +140,11 @@ namespace Haruka::RHI::Vulkan
         sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;   // una sola familia graphics+present
         sci.preTransform = caps.currentTransform;
         sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-        // ▸ MODO DE PRESENT del ajuste `VSync` del juego. Antes era SIEMPRE FIFO y el ajuste solo
-        // ataba a GL vía `SDL_GL_SetSwapInterval` — Vulkan lo ignoraba y con una pantalla a baja
-        // frecuencia de refresco el bucle quedaba engarzado en 2-3 vblanks (60-100 ms) con el
-        // "VSync" del panel en OFF (medido en la 3050 Laptop: F5 leía 10 fps / 100 ms clavados).
-        // `HARUKA_NO_VSYNC=1` lo fuerza SUELTO siempre: es el mando de medir, y con FIFO el tiempo
-        // por frame queda clavado en 1/refresco y deja de medir la GPU — mide la presentacion
-        // (el coste del terreno en Vulkan salía 16,61 -> 16,68 ms, el número no significaba nada).
-        //
-        // AHORA, `vsync=true` NO es FIFO: el acoplamiento FIFO al refresh es el bug de los 100 ms
-        // (con GPU a ~33 ms y el panel a 60 Hz, la cola de 2 imágenes engarzaba cada frame a 2-3
-        // vblanks y el F5 leía 50-100 ms clavados pese a estar "sincronizado"). Para "sin tearing
-        // pero sin stall" el modo correcto es MAILBOX: presenta el frame completado más reciente,
-        // como los vsync adaptativos — el bucle corre a su ritmo natural y el confort del portátil
-        // lo cubre el cap `maxFps` del juego, no el vblank. `vsync=false` → IMMEDIATE (lo suelto).
+        // ▸ PRESENT MODE from the game's `VSync` setting. `HARUKA_NO_VSYNC=1` forces IMMEDIATE always (the
+        // measuring switch: with FIFO the frame time is locked to 1/refresh and stops measuring the GPU).
+        // `vsync=true` is MAILBOX, not FIFO: FIFO coupling to the refresh locks the loop to 2-3 vblanks when
+        // the GPU is slower than the panel; MAILBOX presents the most recent completed frame and the laptop's
+        // comfort comes from the game's `maxFps` cap. `vsync=false` → IMMEDIATE. See docs/history/2026-09-23-vulkan-vsync-ignored.md
         const bool forceSuelto = [] {
             const char* nv = std::getenv("HARUKA_NO_VSYNC");
             return nv && nv[0] == '1';

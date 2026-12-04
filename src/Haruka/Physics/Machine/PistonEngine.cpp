@@ -381,7 +381,7 @@ void PistonEngine::step(double dt, const EngineControl& ctl, const LoadFn& load)
         const bool lastSub = k == n - 1;   // las fuerzas de biela/camisa solo se LEEN: se calculan al final
         for (int i = 0; i < S.cylinders; ++i) {
             const double th = localDeg(i) * kDeg;
-            // s', s'' y el ángulo de biela con UN seno, UN coseno y UNA raíz (antes, tres veces cada uno).
+            // s', s'' and the rod angle with ONE sine, ONE cosine and ONE root.
             const double sn = std::sin(th), cs = std::cos(th), r = m_kin.r, l = m_kin.l;
             const double q2 = l * l - r * r * sn * sn, q = std::sqrt(q2);
             const double sp  = r * sn + r * r * sn * cs / q;

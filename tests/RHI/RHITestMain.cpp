@@ -462,8 +462,7 @@ static int runBackend(Backend backend)
         if (d.backend != backend)                            continue;
         if (g_curDevice.find(d.device) == std::string::npos) continue;
         if (d.hits > 0)                                      continue;
-        // ⚠️ Solo si SU test corrió (19-11): con un filtro (un test suelto) todas las entradas de los demás salían como "no se usó"
-        // y cualquier tanda corta en GL+AMD daba 4 FAIL falsos.
+        // ⚠️ Only if ITS test ran: with a filter (a single test) the other entries would report "unused".
         bool ran = false;
         for (const std::string& b : g_begun) if (b.find(d.test) != std::string::npos) { ran = true; break; }
         if (!ran)                                            continue;

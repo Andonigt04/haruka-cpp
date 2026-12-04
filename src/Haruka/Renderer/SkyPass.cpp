@@ -19,9 +19,8 @@ namespace {
 /// Escala de altura del aire para la perspectiva aerea (m). Ver lib/aerial.glsl.
 constexpr float kAerialScaleHeightM = 4000.0f;
 
-// UBO del cielo (binding 5) — compartido por sky.vert (la mat4) y sky.frag (el resto). Antes eran
-// uniforms sueltos (glUniformMatrix4fv/3fv/1f). Truco std140: un vec3 tiene alineación 16 pero
-// tamaño 12 → el float que le SIGUE cabe en el mismo slot de 16 B. Por eso los pares vec3+float.
+// Sky UBO (binding 5), shared by sky.vert (the mat4) and sky.frag (the rest). std140 trick: a vec3
+// has alignment 16 but size 12 → the float AFTER it fits in the same 16 B slot (vec3+float pairs).
 struct SkyParams {
     glm::mat4 invViewProjRot; //   0..64
     glm::vec3 sunDir;         //  64..76
@@ -31,9 +30,8 @@ struct SkyParams {
     glm::vec3 sunColor;       //  96..108
     float     time;           // 108..112  (segundos; para el MOVIMIENTO de las nubes)
     glm::vec4 weather;        // 112..128  x=humedad[0,1] · y=tempC · z=precipitación[0,1] · w=COBERTURA de nube[0,1]
-    // El VIENTO del clima, en el plano tangente del observador (este/norte). Antes las nubes derivaban
-    // con una constante hardcodeada (0.012, 0.006) y el follaje con su propio reloj → cada cosa soplaba
-    // por su lado. Un solo vector para todos. w = 1 si lo que cae es NIEVE (nube gris ≠ nube de nieve).
+    // Climate WIND in the observer's tangent plane (east/north): ONE vector for clouds, foliage and rain.
+    // w = 1 if what falls is SNOW.
     glm::vec4 wind;           // 128..144  x=este(m/s) · y=norte(m/s) · z=racha · w=esNieve
     // GEOMETRÍA DEL PLANETA para las capas de nube. Sin esto el cielo solo puede proyectar las nubes
     // sobre un plano falso (`tangente / (t + 0.22)`), que no tiene altitud: todas las capas se
@@ -102,10 +100,8 @@ void SkyPass::draw(const Frame& f) {
             const float skyTime = std::chrono::duration<float>(std::chrono::steady_clock::now() - s_skyT0).count();
 
             // ── CLIMA: se LEE del mundo, no se inventa aquí ─────────────────────────────────────
-            // Antes este bloque calculaba la lluvia con `0.5+0.5·sin(t·0.05)` mientras sky.frag
-            // calculaba SUS nubes con `fbm(t·0.008)`. Dos fórmulas sin relación → llovía con el
-            // cielo despejado. Ahora ambos leen el MISMO `WeatherSample`: la cobertura que el shader
-            // dibuja es la que produjo la lluvia, y la precipitación existe solo bajo esa nube.
+            // Clouds and rain read the SAME `WeatherSample`: the coverage the shader draws is the one that made
+            // the rain, and precipitation exists only under that cloud. See docs/history/2026-09-21-rain-under-clear-sky.md
             World::WeatherSample wx;
             if (f.planets) wx = f.planets->weatherAt(camD);
             if (f.clearWeather) {                   // vista de edicion: el cielo de un dia despejado
@@ -192,15 +188,10 @@ void SkyPass::draw(const Frame& f) {
                 // z = BASE DE LA NUBE del clima (`WeatherSample::cloudBaseM`), no una constante del
                 // shader: es la misma altura que ya define el techo de la lluvia, así que la panza
                 // de los cúmulos y el punto donde nacen las gotas coinciden por construcción.
-                // ⚠️ `w` ERA EL CONMUTADOR DEL CÚMULO PLANO Y YA NO EXISTE TAL COSA. Decía "0 = lo
-                // dibuja el pase volumétrico; > 0 = píntalo tú plano, y este valor es su techo".
-                // `sky.frag` ya no pinta NINGUNA nube: las tres capas viven en `cloud_vol.frag` como
-                // cáscaras marchadas. Se deja el campo a 0 y no se recicla para otra cosa — un
-                // hueco de UBO reutilizado es cómo un shader acaba leyendo el dato de otro.
-                //
-                // CONSECUENCIA DELIBERADA: apagar el pase (ajustes o `HARUKA_CLOUD_VOL=0`) deja el
-                // cielo SIN nubes. Antes el respaldo las repintaba planas y apagar no se notaba, que
-                // es justo lo que impedía saber cuál de los dos caminos estabas mirando.
+                // `w` is unused and stays 0: `sky.frag` paints NO clouds (the three layers live in `cloud_vol.frag`),
+                // and a reused UBO slot is how a shader ends up reading another's data.
+                // DELIBERATE: turning the pass off (settings or `HARUKA_CLOUD_VOL=0`) leaves the sky WITHOUT clouds,
+                // so it is always clear which path you are looking at.
                 sp.planet = glm::vec4(rad, alt, wx.cloudBaseM, 0.0f);
             }
             skyDev->updateBuffer(m_skyUBO, 0, sizeof(sp), &sp);

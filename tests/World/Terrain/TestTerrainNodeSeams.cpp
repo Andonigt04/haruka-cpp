@@ -299,15 +299,10 @@ void test_terrain_node_face_seam() {
 /**
  * @brief EL BOBINADO DE LA REJILLA ES CCW DESDE FUERA — EN LAS SEIS CARAS.
  *
- * Es el requisito para poder dibujar el pase v5 con `CullMode::Back`. Hasta el 2026-08-25 iba con
- * `CullMode::None`, así que **cada nodo rasterizaba sus dos caras**: en el limbo y a distancia
- * rasante la cara de delante y la de detrás del mismo relieve compiten por el depth, que es
- * parpadeo, y además se paga el doble de fragmentos.
- *
- * El comentario del bobinado en `TerrainNodeRenderer.h` razona sobre la cara FRONT. Eso no basta:
- * las seis caras tienen su propia orientación y reflejo, y con una sola mal el culling BORRARÍA el
- * terreno de esa cara. Por eso se comprueban las seis, a varios niveles y strides, con la normal
- * geométrica del triángulo contra la radial.
+ * The requirement for drawing the v5 pass with `CullMode::Back` (with `None` each node rasterises both
+ * faces: limb flicker and double fragments). Each of the six faces has its own orientation and
+ * reflection, and one wrong face would ERASE that face's terrain when culled, so all six are checked at
+ * several levels and strides, geometric triangle normal against the radial. Notes: docs/history/2026-09-19-terrain-test-notes.md
  */
 void test_terrain_node_winding() {
     beginTest("terrain_node_winding");
@@ -598,19 +593,13 @@ void test_terrain_node_neighbours() {
 /**
  * @brief El STRIDE POR NODO: ¿cierra la disparidad ver↔pisar sin abrir grietas?
  *
- * ── QUÉ SE MIDE Y POR QUÉ ───────────────────────────────────────────────────────────────────────
+ * ── WHAT IS MEASURED ─────────────────────────────────────────────────────────────────────────
  *
- * El render dibuja un vértice cada `téxel · stride`, no cada téxel. Con el stride GLOBAL de 4 el
- * nodo bajo los pies daba vértices cada 2,386 m contra celdas de colisión de 0,5 m, y el triángulo
- * se separaba 0,0727 m del campo. Ese era el término dominante de la disparidad — diez veces el
- * twist— y estuvo sin medir porque se dio por hecho que el render dibujaba al téxel.
- *
- * Tres preguntas, y la tercera es la que puede tumbar el arreglo:
- *   1. ¿el nodo bajo la cámara baja de verdad a stride 1, y el lejano se queda en 4? (si no, o no
- *      arregla nada o cuesta el triple)
- *   2. ¿cuánto cae el error de cuerda donde se pisa?
- *   3. ⚠️ ¿el cosido aguanta entre dos nodos del MISMO nivel con strides distintos? Esa T-junction
- *      no existía antes —el stride global la hacía imposible— y es el riesgo que introduce esto.
+ * The render draws a vertex every `texel · stride`; underfoot it must not be coarser than collision.
+ *   1. does the node under the camera really go to stride 1, and the far one stay at 4?
+ *   2. how much does the chord error fall where you step?
+ *   3. ⚠️ does stitching hold between two nodes of the SAME level with different strides (a T-junction
+ *      only per-node stride can create)? Notes: docs/history/2026-09-19-terrain-test-notes.md
  */
 void test_terrain_node_stride_per_node() {
     beginTest("terrain_node_stride_per_node");
@@ -921,14 +910,8 @@ void test_terrain_node_stride_seams() {
         const double texM = nodeTexelM(n, R);
         const double parM = texM * 2.0;                      // el padre: escalera de octavas al doble
         auto hMorphed = [&](const glm::dvec3 d, uint32_t u, uint32_t v) {
-            // ⚠️ AQUI SE MODELABA EL MORPH POR ARISTA. El shader ya no lo tiene: se borro el
-            // 2026-08-25 tras medir que no cerraba nada (2,747 m entre niveles con y sin el, y
-            // 8/11 px de grieta en GPU antes y despues). Modelarlo aqui seria auditar un shader
-            // inexistente — el fallo que este mismo comentario denuncia dos parrafos mas arriba.
-            //
-            // El unico morph que queda es el de DISTANCIA, y en una COSTURA no entra: es funcion del
-            // vertice, asi que los dos lados de la arista compartida dan el MISMO valor y se cancela
-            // en la resta. Por eso aqui vale 0 y no porque se ignore.
+            // The only morph is the DISTANCE one, a function of the vertex: both sides of a shared edge give the
+            // SAME value and it cancels in the subtraction — hence 0 here, not ignored.
             const double morph = 0.0;
             (void)u; (void)v; (void)coarseLv;
             const double hOwn = (double)terrainDetail(d, R, (float)texM);
@@ -985,12 +968,7 @@ void test_terrain_node_stride_seams() {
             const double d = glm::length(polyAt(a, TERRAIN_NODE_CELLS, stA, lvA, sA, vNom)
                                        - polyAt(b, 0,                  stB, lvB, sB, vNom));
             if (d > worst) { worst = d; worstA = a; }
-            // ⚠️ CONTRAPRUEBA NUEVA (2026-08-25): SIN COSER.
-            //
-            // La anterior era "decidir el morph con la zancada en vez de con el nivel", que era el bug
-            // real de su dia. Pero el morph por arista se BORRO del shader tras medir que no cerraba
-            // nada, asi que esa contraprueba paso a dar 0,0000 m: no puede fallar, o sea que dejo de
-            // ser una contraprueba. La sustituye la del COSIDO, que es lo que este test audita ahora.
+            // ⚠️ COUNTER-PROOF: WITHOUT STITCHING (what this test audits).
             const uint32_t none[4] = { 0u, 0u, 0u, 0u };
             const double dBug = glm::length(polyAt(a, TERRAIN_NODE_CELLS, none, lvA, sA, vNom)
                                           - polyAt(b, 0,                  none, lvB, sB, vNom));
@@ -1087,14 +1065,8 @@ void test_terrain_node_spike_hunt() {
 
     RangeFnCtx rc{ R };
     std::vector<NodeId> sel;
-    // ⚠️ 4096 y no 1536: desde que el horizonte lleva la cota del nodo (18-09) la demanda a 1 km de
-    // altura supera 1536 y el presupuesto SATURA; saturado, el selector deja nodos bastos cerca y el
-    // morph (por distancia) no los ve, y el escalon medido pasaba de 0,785 a 7,9 m. Eso es un hecho
-    // del presupuesto, no de las costuras, que es lo que audita este test.
-    // ⚠️ 2048 y no 1536: desde que el horizonte lleva la cota del nodo (18-09) entran ~400 nodos
-    // que asoman mas alla del horizonte liso, y con 1536 el presupuesto SATURA — el campo cercano
-    // sale mas basto y el escalon medido pasaba de 0,785 a 7,9 m por el presupuesto, no por las
-    // costuras. Con 2048 la poblacion cercana es la de siempre (y los lejanos se filtran abajo).
+    // ⚠️ A large budget: with the node's height in the horizon test more far nodes enter, and a saturated
+    // selector leaves coarse nodes near the camera — that is about the budget, not the seams audited here.
     nodeSelectVisible(R, cam, center, radPerPx, sel, 2048, TERRAIN_NODE_ERROR_PX,
                       nullptr, 0.0, 5000.0, &spikeHuntRangeFn, &rc);
     std::printf("    seleccionados %zu nodos (presupuesto 2048)\n", sel.size());
@@ -1166,17 +1138,9 @@ void test_terrain_node_spike_hunt() {
         }
         auto vertexPos = [&](uint32_t u, uint32_t v) {
             const StitchRef s2 = nodeStitchStep(u, v, step);
-            // ⚠️ AQUI HABIA UN GEMELO DEL MORPH POR ARISTA, Y EL SHADER YA NO LO TIENE.
-            //
-            // El morph por arista se borro de `terrain_node.vert` el 2026-08-25 tras medir que no
-            // cerraba nada (2,747 m entre niveles con y sin el, y 8/11 px de grieta en GPU antes y
-            // despues). Este test lo seguia modelando, o sea que auditaba un shader inexistente —
-            // el MISMO fallo que ya costo una sesion con `terrain_node_edge_audit_all`.
-            //
-            // Ahora el unico morph es el de DISTANCIA, y es funcion del vertice: los dos lados de una
-            // arista compartida dan el mismo valor, asi que no puede abrir grieta y no hace falta
-            // modelarlo para medir el cosido, que es lo que este test audita. Lo que si entra es el
-            // morph POR VERTICE, porque varia dentro del nodo y este test mide un laplaciano.
+            // The only morph is the DISTANCE one, a function of the vertex: it cannot open a crack across a shared
+            // edge and need not be modelled to measure stitching. The PER-VERTEX morph does enter, because it
+            // varies inside the node and this test measures a Laplacian.
             auto hOf = [&](uint32_t uu, uint32_t vv) {
                 const glm::dvec3 d = nodeTexelDir(n, uu, vv);
                 const double morph = (double)nodeVertexMorph(n.level, d, R, cam, center, radPerPx);
@@ -1355,11 +1319,9 @@ void test_terrain_node_edge_audit_all() {
             coarse[e] = (c[e] > 0) ? 1 : 0;
         }
     };
-    // Punto de la arista de `n` (u fijo) en el parametro `tGlobal` de 0..1 a lo largo de la arista.
-    // `mode`: 0 = rampas ESTRECHADAS (lo que corre) · 1 = rampas SIN estrechar · 2 = SIN morph por
-    // arista (solo el de distancia, que desde el 2026-08-25 es por vértice) · 3 = SIN MORPH NINGUNO,
-    // que es lo que hace `HARUKA_TERRAIN_V5_NOMORPH=1` en el juego. El 3 es la referencia: dice
-    // cuánto cierra el morph DE VERDAD, en vez de darlo por hecho.
+    // Point on `n`'s edge (u fixed) at parameter `tGlobal` 0..1 along the edge. `mode`: 0 = NARROWED ramps
+    // · 1 = ramps NOT narrowed · 2 = distance morph only (per vertex) · 3 = NO MORPH AT ALL
+    // (`HARUKA_TERRAIN_V5_NOMORPH=1`). 3 is the reference: how much the morph REALLY closes.
     auto edgePoint = [&](const NodeId& n, uint32_t uEdge, double tGlobal, int mode,
                          bool vertical = false) {
         const uint32_t sOwn = strideOf(n);
@@ -1374,10 +1336,8 @@ void test_terrain_node_edge_audit_all() {
         (void)coarse; (void)fine;
         const double texM = nodeTexelM(n, R), parM = texM * 2.0;
         auto vert = [&](uint32_t idx) {
-            // ⚠️ LAS CUATRO ARISTAS, NO SOLO LAS VERTICALES. Hasta el 2026-08-25 esto solo sabía
-            // recorrer aristas de u constante (izq/der), y las tres auditorías solo pedían el vecino
-            // de la DERECHA. O sea que el eje v —cuyo cosido va por otra rama del `else if` del
-            // shader, y cuyas rampas usan los otros dos bits de la máscara— no lo miraba NADIE.
+            // ⚠️ ALL FOUR EDGES, NOT ONLY THE VERTICAL ONES: the v axis's stitching goes through another branch of
+            // the shader's `else if` and its ramps use the other two mask bits.
             const uint32_t u = vertical ? idx   : uEdge;
             const uint32_t v = vertical ? uEdge : idx;
             const StitchRef sr = nodeStitchStep(u, v, st);
@@ -1389,8 +1349,7 @@ void test_terrain_node_edge_audit_all() {
                                                    R, cam, center, radPerPx);
             // `mode` 0 = lo que se dibuja · 1 = SIN morph (contraprueba) · 2 = este nodo sin su
             // morph por distancia (solo se usa en el lado GRUESO: es la causa medida del escalon).
-            // ⚠️ Las rampas por arista se BORRARON del shader el 2026-08-25 tras medir que no
-            // cerraban nada; modelarlas aqui seria auditar un shader que ya no existe.
+            // (There are no per-edge ramps in the shader; do not model them.)
             const double morph = (mode == 1 || mode == 2) ? 0.0 : mDist;
             // El morph un nivel MAS ARRIBA: decide a que superficie apunta el padre, y por tanto el
             // vecino grueso. Gemelo de `morphPar` en `terrain_node.vert`.
@@ -1401,9 +1360,8 @@ void test_terrain_node_edge_audit_all() {
                 const glm::dvec3 d = nodeTexelDir(n, uu, vv);
                 const double own = (double)terrainDetail(d, R, (float)texM);
                 const double par = (double)terrainDetail(d, R, (float)parM);
-                // ⚠️ El destino es lo que el padre DIBUJA, no su altura cruda: `mix(padre, abuelo,
-                // m(L-1))`. Gemelo del bloque largo de `terrain_node.vert` — el arreglo de los
-                // pinchos del 2026-08-25.
+                // ⚠️ The target is what the parent DRAWS, not its raw height: `mix(parent, grandparent, m(L-1))`. Twin
+                // of the long block in `terrain_node.vert`.
                 const double gran = (double)terrainDetail(d, R, (float)(texM * 4.0));
                 const double tgt  = par + (gran - par) * mPar;
                 return own + (tgt - own) * morph;
@@ -1577,15 +1535,10 @@ void test_terrain_node_edge_audit_all() {
     }
 
     CHECK(gap[0][0] < 0.01, "MISMO nivel: lo que se dibuja hoy no deja grieta");
-    // ⚠️ ERA 2,75 m HASTA EL 2026-08-25. Bajo a 0,785 m al hacer que el destino del morph sea lo que
-    // el padre DIBUJA —`mix(padre, abuelo, m(L-1))`— en vez de su altura cruda. Lo que queda es el
-    // mismo termino un nivel mas arriba: el abuelo tambien se morfea hacia el bisabuelo. La serie
-    // converge (cada nivel aporta ~3,5x menos), asi que un mapa mas lo bajaria a ~0,2 m — a otros
-    // 65 KB por nodo. Guardarrail, no tolerancia: si sube, algo lo ha roto.
-    // ⚠️ 18-09: con el horizonte por cota la seleccion cambia (entran nodos lejanos y el presupuesto
-    // sube a 2048 para no saturar): la peor pareja pasa a ser una 12/11 a 15 km con 0,936 m, y esa
-    // no es del morph (quitarle el morph al grueso no la cambia). Guardarrail a 1,0; la media
-    // entre niveles queda impresa y es la que vigila la contraprueba del abuelo.
+    // ⚠️ Guardrail, not a tolerance: the morph targets what the parent DRAWS, so what remains is the same term
+    // one level up (the grandparent morphs toward the great-grandparent; the series converges ~3.5× per
+    // level). With the horizon test by height the worst pair is a far one not caused by the morph. If it
+    // rises, something broke. Notes: docs/history/2026-09-19-terrain-test-notes.md
     std::printf("    MEDIA del escalon entre niveles: hoy %.4f m · sin morph %.4f · el grueso sin su morph %.4f (%zu parejas)\n",
                 gapN ? gapSum[0] / gapN : 0.0, gapN ? gapSum[1] / gapN : 0.0, gapN ? gapSum[2] / gapN : 0.0, gapN);
     CHECK(gap[0][1] < 1.0, "GUARDARRAIL del escalon entre niveles (era 0,785 m; hoy 0,936 en una 12/11 a 15 km)");
@@ -1606,26 +1559,13 @@ void test_terrain_node_edge_audit_all() {
 /**
  * @brief EL MORPH POR DISTANCIA ES POR VÉRTICE, Y POR ESO CASA EN LAS ARISTAS.
  *
- * ── LA PREGUNTA QUE LO DESTAPÓ ─────────────────────────────────────────────────────────────────
+ * The classic geomorph is **per vertex**: each vertex blends toward the coarse level by ITS distance,
+ * so a shared vertex has one distance and one morph. A per-NODE scalar (`nodeParentMorph`, `g.misc[0]`)
+ * gives two neighbours different morphs for the same edge point: a crack of
+ * `|morphA − morphB| · (parent − own)`.
  *
- * "¿Por qué el geomorph no se hace como en el otro sitio?" El geomorph clásico (el del clipmap) es
- * **por vértice**: cada vértice se funde hacia el nivel grueso según SU distancia, así que dos
- * parches vecinos coinciden en la frontera por construcción — el vértice compartido tiene una sola
- * distancia y por tanto un solo morph.
- *
- * El pase v5 lo hacía **por NODO**: `nodeParentMorph` devolvía un escalar por instancia
- * (`g.misc[0]`), calculado con el error en pantalla del nodo entero. Dos nodos vecinos a distancias
- * ligeramente distintas recibían morphs distintos, y el MISMO punto 3D de la arista compartida se
- * evaluaba como `mix(propia, padre, morphA)` por un lado y `mix(propia, padre, morphB)` por el otro.
- * La grieta era `|morphA − morphB| · (padre − propia)`: **10,07 m** medidos sobre un frame real, con
- * 1175 de 1327 parejas adyacentes discrepando. No dependía del stride ni del cosido: era estructural.
- *
- * ── LO QUE MIDE AHORA ──────────────────────────────────────────────────────────────────────────
- *
- * Desde el 2026-08-25 el morph sale de `nodeVertexMorph`, con la dirección del VÉRTICE. Este test
- * comprueba que las dos caras de cada arista compartida devuelven EL MISMO valor —exacto, no
- * parecido— y conserva la regla vieja como **contraprueba**: si aquélla no discrepara, el cambio no
- * estaría arreglando nada.
+ * This checks that both faces of every shared edge return EXACTLY the same value from
+ * `nodeVertexMorph`, and keeps the per-node rule as the **counter-proof**. Notes: docs/history/2026-09-19-terrain-test-notes.md
  */
 void test_terrain_node_distance_morph_per_vertex() {
     beginTest("terrain_node_distance_morph_per_vertex");
@@ -1642,8 +1582,7 @@ void test_terrain_node_distance_morph_per_vertex() {
     std::unordered_map<uint64_t, uint32_t> lv;
     for (const NodeId& n : sel) lv[nodeKey(n)] = n.level;
 
-    // La regla VIEJA — un escalar por nodo. Se queda SOLO como contraprueba: es lo que hacía el
-    // motor hasta el 2026-08-25 y es lo que abría la grieta.
+    // The per-node scalar rule — kept ONLY as the counter-proof (it opens the crack).
     auto morphOf = [&](const NodeId& n) {
         const NodeRange r = spikeHuntRangeFn(n, &rc);
         return (double)nodeParentMorph(n, R, cam, center, radPerPx, TERRAIN_NODE_ERROR_PX,
@@ -1807,7 +1746,7 @@ void test_terrain_node_stride_ramp_continuity() {
     };
     // Lo que dibuja un nodo CAIDO `kUp` niveles a su ancestro (gemelo del `kUp > 0` del .vert): el
     // mapa base es el del ancestro, la ley se mide desde el (f − kUp) y los mapas por encima son los
-    // ancestros kUp + S. Con `oldRule` = lo de antes: el ancestro crudo (f = 0).
+    // ancestros kUp + S. With `oldRule`: the raw ancestor (f = 0).
     auto drawnFallen = [&](const NodeId& n, int tu, int tv, int kUp, bool oldRule) -> double {
         // Un caido mide la cota en su mapa base (kUp): a un nivel de diferencia del abuelo del
         // vecino, centimetros de cota, ~1e-4 de mapa en la ley.

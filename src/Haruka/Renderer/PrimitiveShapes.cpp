@@ -499,15 +499,8 @@ void PrimitiveShapes::createCylinder(float radius, float height, int sectors,
             else      indices.insert(indices.end(), { center, a, b });
         }
     };
-    // ⚠️ LAS DOS TAPAS ESTABAN DEL REVÉS, y no se notó porque hasta hoy ningún cilindro llegaba a
-    // dibujarse: las columnas del juego (y las ruedas) se pintaban como CAJAS porque nadie
-    // interpretaba la forma declarada del item.
-    //
-    // La cuenta, para la tapa de arriba con el bobinado anterior (`center, a, b`):
-    //     u = a - centro = (r, 0, 0)          v = b - centro = (r·cos t, 0, r·sin t)
-    //     u x v = (0, -r²·sin t, 0)           → la cara mira a -Y
-    // O sea que la tapa SUPERIOR miraba hacia ABAJO, y con descarte de caras traseras se veía desde
-    // dentro y faltaba desde fuera. La de abajo, igual pero al revés. Se intercambian los sentidos.
+    // ⚠️ CAP WINDING: for the top cap, (a - centre) × (b - centre) must point +Y, or with back-face
+    // culling the cap is seen from inside and missing from outside (the bottom cap, the opposite).
     cap( h, glm::vec3(0, 1, 0), true);   // top
     cap(-h, glm::vec3(0,-1, 0), false);  // bottom
 }

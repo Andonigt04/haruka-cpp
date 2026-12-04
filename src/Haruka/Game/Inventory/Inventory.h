@@ -26,11 +26,9 @@ struct ItemDef {
     // Free-form tags/values the game interprets (tool, food value, damage, calidad…). SOLO NÚMEROS:
     // los valores no numéricos de "stats" se ignoran aquí y se leen en su campo propio (ver `affinity`).
     std::unordered_map<std::string, float> stats;
-    // AFINIDAD por NOMBRE (clave de elements.json: "fire"/"wind"/"land"/"water"/"void"…), no por índice.
-    // Antes era un entero dentro de `stats` y había DOS numeraciones incompatibles bajo el mismo nombre
-    // (materials.json contaba fuego,viento,tierra,agua,vacío; elements.json fire,water,ice,wind,land…),
-    // así que una gema podía "casar" con el elemento equivocado sin que nada lo cantara. Un string no
-    // se desalinea en silencio. "any" = conducto neutro (cuarzo/cristal: vale para todo, más débil).
+    // AFFINITY by NAME (elements.json key: "fire"/"wind"/"land"/"water"/"void"…), not by index: a string
+    // does not silently misalign. "any" = neutral conduit (quartz/crystal: fits everything, weaker).
+    // See docs/history/2026-08-17-inventory-two-element-numberings.md
     std::string affinity;
     std::vector<std::string> tags;  // usos/etiquetas (construccion, polvora, magia…)
     // --- ASPECTO: un item se ve de UNA de estas dos formas ---------------------------------------
@@ -38,8 +36,6 @@ struct ItemDef {
     // (b) `shape` + `size` + `material`: una FORMA PROCEDURAL de un material. Es lo que permite definir
     //     MILES de items sin arte: baldosa/columna/viga/bloque × piedra/madera/ladrillo/mármol… Mismo
     //     principio que los edificios (forma tejida de un material), reutilizando su lista de materiales.
-    // Antes había cuatro campos (`sizeMax`, `bulk`, `variants`, `proc`) que NADIE leía: se parseaban y se
-    // guardaban sin más. Los sustituye esto, que sí tiene consumidor.
     std::string modelPath;          // (a) modelo .glb — solo para lo que de verdad necesita malla a mano
     std::string shape;              // (b) forma; "" = sin forma. DOS familias:
                                     //   · PRIMITIVA (cosas rectas): block/tile/column/beam/slab/plank →
@@ -58,13 +54,9 @@ struct ItemDef {
     /// A QUÉ EJE DE LA CAJA VA CADA EJE DE LA MALLA. `modelAxes[i]` = eje de la caja al que va el eje
     /// `i` del .glb. Una permutación de {0,1,2}; `{-1,-1,-1}` (el defecto) = emparejar POR RANGO.
     ///
-    /// ⚠️ EL RANGO NO SIEMPRE PUEDE. `makePieceObject` empareja el eje más largo de la malla con el
-    /// más largo de la caja, el más corto con el más corto. Eso acierta mientras la malla y la caja
-    /// tengan la misma "forma", y no hay manera de que ponga el eje MÁS CORTO de la malla en el lado
-    /// MÁS LARGO de la caja. Medido en un eslabón de oruga: `CaterpillarTrack.glb` es un anillo de
-    /// 2,30 x 2,00 con el agujero atravesando su eje de 1,00, y el pasador de una oruga tiene que ir
-    /// ATRAVESADO al vehículo, que es su lado ancho. Por rango es imposible, y la pieza salía girada
-    /// con el agujero mirando al cielo.
+    /// RANK CANNOT ALWAYS DO IT: `makePieceObject` pairs the mesh's longest axis with the box's longest,
+    /// so it can never put the mesh's SHORTEST axis on the box's LONGEST side (e.g. a track link whose pin
+    /// hole must cross the vehicle's wide side).
     ///
     /// Sólo lo declaran las piezas donde el rango se equivoca; el resto no cambia ni una línea.
     glm::ivec3  modelAxes{-1, -1, -1};
@@ -100,9 +92,8 @@ private:
 
 /** @brief One slot: item id + count + CALIDAD.
  *
- *  La calidad es un valor CONTINUO (el juego usa 1..10000): dos objetos del mismo material pueden
- *  diferir un 40 % y eso tiene que notarse. Antes era un entero de 0 a 4 y todo lo que cayera en el
- *  mismo cajón era literalmente el mismo item.
+ * Quality is CONTINUOUS (the game uses 1..10000): two items of the same material may differ by 40%
+ * and that has to show.
  *
  *  ⚠️ APILADO: si dos calidades apilan juntas NO lo decide el motor, que no sabe qué es "raro".
  *  Lo decide `setStackPolicy` (el juego instala su regla de bandas). Sin política, apila solo lo

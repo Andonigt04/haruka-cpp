@@ -32,11 +32,9 @@ void testTerrainNodeRender()
     pool.request(node);
     const size_t issued = gpu.generatePending(g_dev->beginFrame(), pool, R);
     g_dev->endFrame();
-    // ⚠️ YA NO ES 1, Y NO ES UN BUG (2026-08-25): `TerrainNodePool::request` encola tambien los
-    // eslabones que le faltan a la cadena raiz->nodo, porque el selector solo pide HOJAS y sin eso
-    // la caida por ancestro se saltaba niveles. Un nodo de nivel 14 arrastra su cadena, asi que con
-    // 4 huecos se generan 4. Lo que este test necesita no es cuantos, sino que el PEDIDO este entre
-    // ellos — y eso lo comprueba el `slot >= 0` de aqui debajo, que lo busca por identidad.
+    // ⚠️ `TerrainNodePool::request` also queues the missing links of the root→node chain, so a level-14
+    // node drags its chain and with 4 slots 4 are generated. What matters is that the REQUESTED one is among
+    // them — the `slot >= 0` below, looked up by identity.
     CHECK(issued >= 1, "se ha generado en GPU");
     // ⚠️ NO se asume el hueco 0: la lista de libres del pool es LIFO, así que el primer nodo cae en
     // el último hueco. Que el índice sea impredecible es correcto —el pool es quien manda— y el
@@ -87,17 +85,9 @@ void testTerrainNodeRender()
     const glm::mat4 view = glm::lookAt(glm::vec3(0.0f), glm::vec3(target - cam), glm::vec3(upv));
     const glm::mat4 proj = glm::perspective(glm::radians(60.0f), 1.0f, 1.0f, 20000.0f);
 
-    // ⚠️ ESTE BLOQUE ESTABA DESCUADRADO Y EL TEST NO PODIA VERLO.
-    //
-    // Era `{ mat4 mvp; vec4 center; ivec4 node; ivec4 grid; ivec4 edge; vec4 misc; }`, y el bloque
-    // real de `terrain_node.vert` es `{ mvp, center, centerLo, lod, grid, edgeUnused, misc, shade,
-    // texAnchor, lightDir }`. Faltaban `centerLo` y `lod`, asi que TODO lo de despues caia 32 bytes
-    // antes: el `grid` del test aterrizaba en `uLod`, y su `misc[0] = R` en `uEdgeUnused`. **El
-    // shader leia el radio del planeta como 0.**
-    //
-    // Un bloque uniforme mal copiado no da error de compilacion —lee el campo de al lado— y aqui
-    // encima el test seguia pasando, porque lo que comprueba despues es el SSBO de alturas y no lo
-    // dibujado. Dibujaba basura y nadie miraba. El `static_assert` es lo que impide que vuelva.
+    // ⚠️ THIS BLOCK MUST MATCH `terrain_node.vert` EXACTLY (`{ mvp, center, centerLo, lod, grid,
+    // edgeUnused, misc, shade, texAnchor, lightDir }`): a miscopied uniform block compiles fine and reads the
+    // neighbouring field. The `static_assert` guards it. Notes: docs/history/2026-11-28-engine-test-notes.md
     struct DrawUBO {
         glm::mat4 mvp; glm::vec4 center; glm::vec4 centerLo;
         float lod[4]; int32_t grid[4]; int32_t edge[4];
@@ -168,20 +158,10 @@ void testTerrainNodeRender()
     Haruka::World::Terrain::nodeFillHeights(node, R, ref.data());
     BufferHandle rb = g_dev->createBuffer(BufferUsage::Storage, ref.size() * sizeof(float), nullptr,
                                           BufferMemory::Readback);
-    // ⚠️ `copyBuffer` VA FUERA DE TODO FRAME, Y METERLO DENTRO PIERDE EL DISPOSITIVO.
-    //
-    // En Vulkan `VKDevice::copyBuffer` hace `submitOneShot`: un envío inmediato a la cola. Estaba
-    // entre `beginFrame` y `endFrame`, así que enviaba con el command buffer del frame todavía
-    // abierto y su semáforo de `vkAcquireNextImageKHR` sin esperar. La validación lo cantaba en
-    // cadena ("Semaphore must not have any pending operations", "command buffer is in use") y
-    // acababa en `VK_ERROR_DEVICE_LOST`.
-    //
-    // Y el daño no se quedaba aquí: una vez perdido el dispositivo, TODOS los tests de Vulkan
-    // posteriores medían sobre una GPU muerta. El de cobertura leía 0 % y yo estuve un buen rato
-    // buscando en el pase un fallo que no existía. Un test que corrompe el estado global no falla
-    // solo él — falsifica a los que vienen detrás.
-    //
-    // `submitOneShot` espera a que su propio envío acabe, así que aquí no hace falta ninguna fence.
+    // ⚠️ `copyBuffer` GOES OUTSIDE ANY FRAME: on Vulkan it is `submitOneShot`, an immediate submit; inside
+    // a frame it submits with the frame's command buffer still open and the acquire semaphore unwaited
+    // (`VK_ERROR_DEVICE_LOST`), and every later Vulkan test then measures a dead GPU. `submitOneShot` waits
+    // for its own submit, so no fence is needed. Notes: docs/history/2026-11-28-engine-test-notes.md
     copyThenWait(gpu.heights(), rb, (size_t)slot * Haruka::World::Terrain::TerrainNodeGpu::kBytesPerNode,
                  ref.size() * sizeof(float));
     const float* got = (const float*)g_dev->mappedData(rb);
@@ -913,9 +893,7 @@ void testStrideRingsOnLand()
             if (d0 < 100.0 || d1 < 100.0 || d0 > 1500.0 || d1 > 1500.0) continue;   // 8 m de resolucion: a 100 m son 0,1 de log2
             const double A0 = (pxMap[k0] / 255.0 - 0.1) / 0.08 + 6.0, A1 = (pxMap[k1] / 255.0 - 0.1) / 0.08 + 6.0;
             const double dA = A1 - A0;   // nivel absoluto del mapa: decrece con la distancia segun la ley
-            // ⚠️ `screenWant` IS THE RENDERER'S `vertexPx / errorPx`, NOT A WRITTEN 4.0 (11-10). The 4.0
-            // was 8 px / 2 px; since `vertexPx` went to 24 (23-09) the shader gets 12, and the test
-            // compared the GPU with a law the game no longer uses (measured: 1.66 against 0.16).
+            // ⚠️ `screenWant` IS THE RENDERER'S `vertexPx / errorPx`, not a written constant.
             const double screenWant = Haruka::World::Terrain::TerrainNodeRenderer::vertexPx()
                                     / std::max(Haruka::World::Terrain::TerrainNodeRenderer::errorPx(), 1e-3);
             // La ley, en nivel absoluto: la misma `nodeStrideMapF` (con el texel del nivel 17, que es
@@ -1172,14 +1150,11 @@ void testTerrainNodeCoverage()
     if (readbackOk) CHECK(allCovered, "la cobertura en pantalla casa con el horizonte a TODAS las altitudes");
     else std::printf("    (omitido: sin readback de color no hay nada que afirmar en este backend)\n");
 
-    // ── ⚠️ DESDE ORBITA EL PLANETA NO ES DEL COLOR DEL AIRE (2026-09-18) ────────────────────────
-    //
-    // Andoni: "en orbita esta todo en blanco". No eran las nubes: la perspectiva aerea del terreno
-    // extinguia por la DISTANCIA geometrica (e^{-dist/L}, L = 18-60 km), y desde 2 000 km eso es
-    // cero: todo el planeta del color del aire bajo el horizonte. Ahora la extincion integra el aire
-    // atravesado con una atmosfera exponencial (lib/aerial.glsl, `aerial.w` = escala de altura).
-    // Se mide el desvio del color del planeta al nadir desde 2 000 km respecto a SIN aire:
-    // con el aire de verdad tiene que quedar cerca; con el camino plano (w = 0, el bug) se va entero.
+    // ── ⚠️ FROM ORBIT THE PLANET IS NOT THE COLOUR OF THE AIR ─────────────────────────────────────
+    // Aerial perspective integrates the air crossed with an exponential atmosphere (lib/aerial.glsl,
+    // `aerial.w` = scale height), not geometric distance (which goes to zero from 2 000 km and paints the
+    // planet the colour of air). Measures the nadir colour deviation from 2 000 km vs NO air: close with real
+    // air; with the flat path (w = 0) it goes entirely.
     if (readbackOk) {
         const double altO = 2000000.0;
         const glm::dvec3 cam = pc + up0 * (R + altO);

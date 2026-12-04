@@ -115,10 +115,8 @@ std::vector<glm::dvec3> Propagation::path(const Scene& s, const glm::dvec3& a, c
     if (!segmentBlocked(s, a, b)) return { a, b };     // recto: ni obstáculo ni colina en medio
 
     // Nodos = A, B + esquinas de los obstáculos CERCANOS del tramo + waypoints de rodeo de terreno.
-    // ⚠️ LOS MÁS CERCANOS, por distancia al tramo. Antes se cortaba al pasar de 40 nodos en el ORDEN
-    // de la lista de la física: en una habitación (paredes + techo + puerta) las esquinas de las
-    // jambas podían quedarse fuera y el sonido "no encontraba" la puerta abierta según el orden en
-    // que se hubieran colocado las piezas.
+    // ⚠️ THE NEAREST, by distance to the segment, not the first 40 in physics-list order (the jamb
+    // corners of a door must not depend on placement order). See docs/history/2026-11-29-sound-propagation-nodes.md
     std::vector<glm::dvec3> nodes = { a, b };
     // Los obstáculos que pueden importar a ESTE tramo: cerca de él. Con ellos se generan los nodos (los
     // 12 más cercanos) y con ellos —todos, sin truncar— se prueba el bloqueo de cada arista: probar
@@ -134,13 +132,9 @@ std::vector<glm::dvec3> Propagation::path(const Scene& s, const glm::dvec3& a, c
         std::sort(near.begin(), near.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
         for (const auto& [d, o] : near) blockers.push_back(o);
         const size_t kMaxObstacles = 12;   // 12 × 20 nodos: medido en `propagation_cost`
-        // Nodos en las 8 ESQUINAS y en los puntos medios de las 12 ARISTAS, apartados 0,3 m hacia fuera
-        // POR EJE. ⚠️ Antes eran solo las esquinas, apartadas en DIAGONAL (`normalize(local)·0,6`): en
-        // un muro fino esa diagonal casi no se aparta del plano (2,5 cm en un muro de 20 cm → el nodo
-        // caía dentro del margen del propio muro, inservible), y no había ningún nodo a la altura de
-        // un hueco: las esquinas quedan arriba (dentro del techo) y abajo (bajo tierra). Una puerta en
-        // medio de un muro solo se rodea por las ARISTAS VERTICALES de sus jambas — lo que mide
-        // `propagation_room_geometry`, que con las esquinas solas oía "de lado" a través de la piedra.
+        // Nodes at the 8 CORNERS and the midpoints of the 12 EDGES, pushed 0.3 m out PER AXIS (a diagonal
+        // push barely leaves a thin wall's plane, and corners alone have no node at the height of an
+        // opening: a door is gone around by the VERTICAL edges of its jambs). See docs/history/2026-11-29-sound-propagation-nodes.md
         const double kMargin = 0.3;
         for (size_t k = 0; k < near.size() && k < kMaxObstacles; ++k) {
             const StaticOBB& o = *near[k].second;
@@ -258,9 +252,8 @@ Propagation::Scene Propagation::engineScene() {
     Application* app = Renderer::MotorInstance::getInstance().getApplication();
     if (!app) return s;
     if (auto* phys = app->getPhysicsEngine()) {
-        // Colocados (muros, mesas) Y transitorios (PUERTAS que se abren y cierran, muros de hechizo): un
-        // sonido no distingue una pared fija de una puerta cerrada. Antes solo contaban los colocados,
-        // así que una puerta —que es transitoria porque se mueve— no tapaba nada.
+        // Placed (walls, tables) AND transient (DOORS that open and close, spell walls): sound does not tell
+        // a fixed wall from a closed door.
         thread_local std::vector<Physics::StaticOBB> merged;
         const auto& placed = phys->getPlacedOBBs();
         const auto& trans  = phys->getTransientOBBs();

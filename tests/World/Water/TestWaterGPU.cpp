@@ -402,18 +402,11 @@ void testNodeWaterDraws()
     std::printf("    con TIERRA (fondo +5000 m): %zu px de agua (%.1f %%) · centinela %zu\n",
                 blueLand, 100.0 * (double)blueLand / (double)total, sLand);
 
-    // ── ⚠️ ANILLOS DE ZANCADA EN EL MAR (19-09) ────────────────────────────────────────────────
-    //
-    // Andoni: "un bug del terreno que hace circulos; la vista de depuracion en azul claro y oscuro lo
-    // muestra". Esa vista colorea por ZANCADA, y las zancadas son bandas CONCENTRICAS alrededor de la
-    // camara. La pregunta que importa no es si la vista las ensena —las ensena por definicion— sino
-    // si se notan SIN ella. Y hay un mecanismo para que se noten: la ola apaga cada tren cuando su
-    // longitud baja de dos quads (`harukaShortWaveFade(k, quadM)`) y `quadM = texel x ZANCADA`, que
-    // salta al DOBLE en cada banda. Al cruzar una, media docena de trenes se apagan de golpe: el mar
-    // cambia de rugosidad en un circulo.
-    //
-    // Se mide la RUGOSIDAD (desviacion de luminancia en 3x3) por banda de distancia, desde 200 m
-    // mirando 35 grados abajo, y se busca el mayor SALTO entre bandas contiguas.
+    // ── ⚠️ STRIDE RINGS ON THE SEA ──────────────────────────────────────────────────────────────
+    // Strides are CONCENTRIC bands around the camera, and the wave turns off each train below two quads
+    // (`harukaShortWaveFade(k, quadM)`, `quadM = texel x STRIDE`), which doubles at each band: the sea
+    // could change roughness on a circle. Measures ROUGHNESS (3x3 luminance deviation) per distance band,
+    // from 200 m looking 35° down, and the largest jump between bands.
     {
         Haruka::World::Water::OceanState stR = Haruka::World::Water::oceanDefaultState();
         stR.seaLevelM = 0.0f;
@@ -539,13 +532,9 @@ void testNodeWaterDraws()
             CHECK(cS > 0, "en la costa la zancada se acota (si no, el tope no hace nada)");
             CHECK(cD == 0, "CONTRAPRUEBA: en mar abierto NO se acota ni un nodo (el tope es de 200 m alli)");
             CHECK(tS >= tD, "y el coste va donde el agua es somera: mas triangulos en la costa que en mar abierto");
-            // ⚠️ THE NODE COUNT IS NO LONGER COMPARED WITH THE OPEN SEA (11-10). It was "the coast costs
-            // more nodes than the open sea", and that only held because the open sea was selected by its
-            // SEABED (-2 000 m, far away, coarse nodes) — the bug that left the water sheet with 50 m
-            // quads and no waves. Now a node under water is judged by the water level, so the open sea
-            // is refined like land at sea level (139 nodes vs 99, measured) and is no cheap reference.
-            // What the shallow-water rule does is ask splits the screen did not: some on the coast, none
-            // in the open sea.
+            // ⚠️ A node under water is judged by the WATER level, so the open sea is refined like land at sea level
+            // and is not a cheap reference. The shallow-water rule asks splits the screen did not: some on the coast,
+            // none in the open sea.
             CHECK(pS > 0 && pD == 0, "en la costa el agua pide particiones que la pantalla no pedia, y en mar abierto ninguna");
             CHECK(pD == 0, "CONTRAPRUEBA: en mar abierto (presupuesto 500 m) el agua no pide ni una particion");
 
@@ -619,8 +608,8 @@ void testNodeWaterDraws()
                 g_dev->destroy(fl);
             }
         }
-        // Sin olas escritas (14-11) el agua de este banco es quieta: su "rugosidad" es ruido de cuantización (< 1 nivel
-        // de luz) y el salto no dice nada. Solo se juzga si hay rugosidad de verdad que medir.
+        // Without written waves this bench's water is still: its "roughness" is quantisation noise, so it is
+        // only judged when there is real roughness to measure.
         if (rMax > 1.0)
             CHECK(jump < 0.25 * rMax, "el mar NO cambia de rugosidad en un escalon (anillo de zancada): el mayor salto entre filas es menos del 25 % del maximo");
         else
@@ -779,15 +768,12 @@ void testNodeWaterDraws()
 }
 
 // ================================================================================================
-// UN CRÁTER QUE BAJA DE LA COTA DEL MAR SE LLENA DE MAR — TAMBIÉN EN PANTALLA (2026-10-17).
+// A CRATER BELOW SEA LEVEL FILLS WITH SEA — ON SCREEN TOO.
 //
-// El terreno hunde el cuenco (`lib/surface_bowls.glsl`) y la física también (`TerrainSampler::
-// heightAt` suma `surfaceDeltaM`), pero `terrain_node_water.vert` medía la profundidad contra el
-// suelo SIN el hoyo: el cuerpo nadaba en un agua que no se dibujaba, y un cráter en el fondo del mar
-// conservaba la profundidad de antes. Escena: suelo seco a +3500 m (± 915 m de relieve, así que
-// nunca baja de +2585), mar a +2000 m, y un cráter de 4500 m de hondo y 2500 m de radio bajo la
-// cámara. Su fondo queda a −1000 ± 915 m: mar. CONTRAPRUEBA: la misma escena sin el cráter no tiene
-// ni una gota — lo único que cambia entre las dos es el hoyo.
+// `terrain_node_water.vert` must measure depth against the ground WITH the bowl (`lib/surface_bowls.glsl`,
+// like `TerrainSampler::heightAt` with `surfaceDeltaM`). Scene: dry ground at +3500 m (± 915 m relief),
+// sea at +2000 m, and a 4500 m deep, 2500 m radius crater under the camera (its floor at −1000 ± 915 m:
+// sea). COUNTER-PROOF: the same scene without the crater has no water.
 void testNodeWaterCrater()
 {
     BEGIN("agua: un crater bajo la cota del mar se LLENA (el fondo del agua baja con el hoyo)");

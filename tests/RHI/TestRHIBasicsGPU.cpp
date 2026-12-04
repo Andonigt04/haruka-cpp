@@ -227,9 +227,8 @@ void testFrameCycle()
 // descriptor set es una TABLA COMPLETA, y el backend consume un set nuevo del ring en cada batch de
 // binds: sin cuidado, el segundo draw ve un set con basura.
 //
-// Ocurrió de verdad: los draws de escena acababan leyendo el UBO del planeta (176 B) como si fuera
-// `PerFrameData` (240 B) → `view`/`projection` basura → pantalla NEGRA. Y ninguno de los tests de
-// este banco lo cazó, porque todos probaban piezas AISLADAS y el fallo era de encadenado.
+// (Chained draws: a set with garbage made scene draws read the planet's UBO as `PerFrameData` — black
+// screen — while tests of isolated pieces passed.) See docs/history/2026-08-17-vulkan-black-world.md
 //
 // CONTRAPRUEBA incluida: se dibuja primero con un color y luego con otro y se comprueba que el
 // píxel CAMBIA. Sin eso, "sale rojo" podría ser una casualidad de un framebuffer sin tocar.
@@ -398,8 +397,7 @@ void testDispatchInsideRenderPass()
 // BLIT CON EL PASE ABIERTO: nubes y fluido copian la escena (`blitColor`/`blitDepth`) justo tras
 // `beginFrame`, con el pase de la escena SIN CERRAR. En GL es legal (un blit no depende del FBO atado);
 // en Vulkan `vkCmdCopyImage` y sus barreras dentro de un pase son ilegales (VUID-vkCmdCopyImage-
-// renderpass, -PipelineBarrier-None-07889), y lo ilegal es lo que pierde el dispositivo. Lo destapo
-// la capa de validacion en el juego (17-10), tras un cuelgue de GPU que tumbo el escritorio.
+// renderpass, -PipelineBarrier-None-07889), and illegal is what loses the device.
 //
 // Ademas la profundidad va con el formato POR DEFECTO (D24S8), que AMD no tiene en Vulkan: ejerce la
 // caida a D32F_S8 y la copia de profundidad entre dos targets de ese formato.

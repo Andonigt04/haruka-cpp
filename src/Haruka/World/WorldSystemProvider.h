@@ -165,47 +165,12 @@ public:
         // colisión debe pisar EXACTAMENTE esa misma superficie (regla de paridad §5/§9, no se
         // negocia). Ya no se escribe la fórmula aquí: `terrainTriM` es la única definición, y es la
         // que llaman también el test y (como gemelo declarado) los shaders.
-        // ── LA DIRECCIÓN SE CALCULA COMO LA CALCULA EL SHADER, no "equivalente" ──────────────────
-        //
-        // Aquí había DOS fallos que juntos separaban el suelo que se pisa del que se ve (los medía
-        // `clipmap_dir_parity`, borrado junto con el clipmap: las cifras son históricas):
-        //
-        //  1. ORIGEN SIN ANCLAR (0,58 m de altura). La línea era
-        //         normalize(rel + t1*x + t2*z)
-        //     con `rel = center - pc`, la dirección SIN anclar — mientras `t1`/`t2` venían del marco
-        //     ANCLADO. Ejes de una retícula y origen de otra. El comentario de arriba dice la intención
-        //     («MISMO marco ANCLADO … si la colisión usara un marco sin anclar, las dos retículas
-        //     nacerían desfasadas») y la línea hacía justo lo contrario: el anclaje se calculaba y se
-        //     tiraba. El desfase es de hasta medio quad TANGENCIAL, así que las dos retículas no
-        //     comparten vértices y la separación pasa de la sagita a la pendiente local por 2 m.
-        //
-        //  2. PRECISIÓN DISTINTA (0,145 m). El tese llega a su dirección en FLOAT desde el marco
-        //     (`normalize(uClipOrigin + uClipTanU*loc.x/R + uClipTanV*loc.y/R)`, y el marco viaja en el
-        //     UBO como `vec3`). Calcularla en double da OTRA dirección: un ulp de un unitario son
-        //     ~0,4-0,9 m sobre la superficie, y la altura se muestrea EN ese punto.
-        //
-        // Se replica el shader exactamente: origen = `up` ANCLADO y unitario, marco recortado a float
-        // como lo recorta el UBO, y el MISMO orden de operaciones —`(tan*loc)/R`, no `tan*(loc/R)`—
-        // porque en float no son la misma cuenta. Así la colisión no se aproxima a la superficie
-        // dibujada: es la superficie dibujada.
-        // ── LA DIRECCION EN DOUBLE. Antes se cuantizaba a float PARA CASAR CON EL CLIPMAP. ──────
-        //
-        // ⚠️ ESTO ERA LA DISPARIDAD ENTRE LO QUE SE VE Y LO QUE SE PISA, Y SOBREVIVIO AL CLIPMAP.
-        //
-        // El calculo se hacia en float replicando bit a bit el `tese` del clipmap —marco recortado
-        // como lo recorta el UBO, y el orden `(tan*loc)/R` en vez de `tan*(loc/R)`, que en float no
-        // son la misma cuenta— para que la colision no se aproximara a la superficie dibujada sino
-        // que FUERA la superficie dibujada. Era correcto mientras el clipmap dibujara.
-        //
-        // El clipmap se borro el 2026-08-24 y lo sustituyo el pase v5, que calcula su direccion desde
-        // las coordenadas ENTERAS del nodo y en DOUBLE (`terrain_node.vert`: "LA DIRECCION EN DOUBLE,
-        // Y AQUI ESTABA EL PINCHO"). O sea que la colision se quedo casada con un shader que ya no
-        // existe, y desde entonces muestrea el terreno en un punto desplazado del que se dibuja.
-        //
-        // Medido sobre un parche de ±256 m: **0,15 m de media y 0,47 m en el peor caso** de
-        // separacion LATERAL. Sobre terreno inclinado eso es la mitad de un metro de diferencia entre
-        // el suelo que ves y el que pisas — y era invisible a cualquier comprobacion que evaluara la
-        // altura en la MISMA direccion en los dos lados, porque ahi los dos son autoconsistentes.
+        // ── THE DIRECTION IN DOUBLE, from the ANCHORED frame ─────────────────────────────────────────
+        // The node pass (`terrain_node.vert`) computes its direction from the node's INTEGER coordinates in
+        // DOUBLE; collision must sample the terrain at that same point. A float direction is a ulp of
+        // ~0.4-0.9 m on the surface, independent per sample: noise at grid frequency. And the origin must be
+        // the ANCHORED `up` (axes of one lattice with the origin of another never share vertices).
+        // See docs/history/2026-08-12-ground-collision-changes.md
         for (double z : zs) for (double x : xs) {
             // ⚠️ RENORMALIZAR EN DOUBLE, y no es redundante aunque `dirF` ya venga de un `normalize`.
             //
@@ -358,23 +323,9 @@ public:
                      const glm::dvec3& pc, double R, const glm::dvec3& up,
                      const glm::dvec3& t1d, const glm::dvec3& hzd,
                      const glm::dvec3& org, double x, double z) const {
-        // ⚠️ LA DIRECCION VA EN DOUBLE. ANTES SE CALCULABA EN FLOAT A PROPOSITO, Y ESE ERA EL SUELO
-        // QUE SE PISABA.
-        //
-        // El comentario original decía: *"se calcula EN FLOAT con el orden de operaciones del tese"*,
-        // para casar bit a bit con `clipmap.tese`. **Ese shader se borró el 2026-08-24**: hoy el
-        // render es el pase de nodos, que saca la dirección de ENTEROS en double y es exacta. Así que
-        // la razón para bajar a float desapareció, y lo que quedó fue solo su coste.
-        //
-        // Y el coste no es teórico: un ulp de un vector unitario en float son **0,38-0,76 m de
-        // superficie** (`float-ulp-precision-wall`), y el redondeo es INDEPENDIENTE muestra a
-        // muestra. Sobre una rejilla de colisión de 0,5-4 m eso no es una deformación suave: es ruido
-        // a la frecuencia de la rejilla — micro-pendientes que el controlador del personaje pelea
-        // frame a frame. Reportado como "me atasco, me deslizo y va pesado", con el terreno REAL
-        // midiendo 13,8° de pendiente máxima entre celdas (`terrain_collision_walkability`).
-        //
-        // Es el MISMO fallo que se acaba de arreglar en `terrain_node.vert`, por el otro lado: allí
-        // deformaba lo que se ve, aquí lo que se pisa.
+        // ⚠️ THE DIRECTION IS IN DOUBLE: a float ulp of a unit vector is 0.38-0.76 m of surface
+        // (`float-ulp-precision-wall`), rounded independently per sample — micro-slopes the character
+        // controller fights every frame. The same rule as `terrain_node.vert`. See docs/history/2026-08-12-ground-collision-changes.md
         const glm::dvec3 dir = glm::normalize(up + (t1d * x) / R + (hzd * z) / R);
         // ⚠️ EL CORTE VA CON LA CELDA DE ESTE ANILLO, NO CON EL TÉXEL DEL RENDER. NO REINTENTARLO.
         //
@@ -603,11 +554,7 @@ public:
     // SONDA DE PARIDAD (ver IWorldProvider): qué suelo hay bajo `worldPos` según la función continua
     // y según la superficie que Jolt DE VERDAD colisiona.
     //
-    // ⚠️ REESCRITA SOBRE LOS ANILLOS (2026-08-10). Reconstruía una celda de `terrainRingGrid` e
-    // interpolaba BILINEAL — o sea medía la malla de triángulos, que ya no colisiona nada desde que el
-    // suelo son heightfields. Su columna `malla=` describía una superficie inexistente, que es peor
-    // que no tener sonda: un instrumento que sigue dando números después de que su objeto desaparezca.
-    //
+    // ⚠️ IT REPRODUCES WHAT JOLT REALLY COLLIDES WITH (the heightfield rings), not a bilinear mesh cell:
     // Ahora reproduce la aritmética de `HeightFieldShape::GetSurfacePosition`, que NO es bilineal:
     // Jolt parte cada celda en dos triángulos por la diagonal (x,y)→(x+1,y+1) y elige según
     // `y_frac >= x_frac`. La diferencia entre bilineal y triangulado es justo el twist del quad

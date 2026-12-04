@@ -475,12 +475,10 @@ void OpenSea::update(const Frame& f) {
             if (r == 1) {
                 B.asked = false;
                 B.mirrorT = f.time;
-                // ¿Ha crecido el mar más que su trozo? (la regla del arranque; amainando no pasa nunca).
-                // ⚠️ Si el estado es sobre todo MAR DE FONDO (ya puesto, ver `initSwellModes`), mandan sus reglas: le bastan
-                // `kSwellHoldWaves` olas y el trozo no pasa de `kSwellMaxL` (`updateSwell`). Con la del viento (N/16 olas: 16 en
-                // malla 256) el trozo seguía doblándose tras ponerlo, hasta 4,5-6,7 km (17-11, `OpenSeaStartup`).
-                // Por VARIANZA, no por pico: el modo más alto de la malla cae a ola más larga que λp del espectro (E(kx,ky) =
-                // E(k,θ)/k, y con ruido): 155-232 m para λp 107 m (19-11), así que comparar picos nunca acertaba.
+                // Has the sea outgrown its patch? (the start-up rule; never while easing).
+                // ⚠️ If the state is mostly SWELL (see `initSwellModes`), its rules apply: `kSwellHoldWaves` waves are
+                // enough and the patch does not exceed `kSwellMaxL` (`updateSwell`). By VARIANCE, not peak (the mesh's
+                // top mode falls at a longer wave than the spectrum's λp). See docs/history/2026-11-27-liquid-sea-changes.md
                 double var = 0.0;
                 for (size_t c = 1; c < eh.size(); ++c) var += std::norm(eh[c]);
                 const double swellVar = (m_swellHs / 4.0) * (m_swellHs / 4.0);
@@ -813,12 +811,8 @@ void OpenSea::updateSwell(const Frame& f) {
     Band& B = *m_band[0];
     if (m_swellHs > kSwellMinHs && m_swellLp > 0.0 && B.L < kSwellHoldWaves * m_swellLp && B.L * 2.0 <= kSwellMaxL &&
         !B.doubling && !B.resizeTo) {
-        // DE UNA (17-11, de serie): todas las veces que hagan falta en el mismo rehecho (en el juego, de 7 a
-        // 1670 m eran 8 rehechos de uno en uno, ~21 s de arranque; hubo un cuelgue de GPU con esto: `OpenSeaStartup` lo mide).
-        // DE SERIE (17-11). Se apagó un rato porque en la costa salía la mitad de ola que de uno en uno: era al revés, de uno en
-        // uno el estado acababa con ×1,6 de mar de fondo (cada doblez lo volvía a meter encima; arreglado en `initSwellModes`,
-        // por casillas del espectro). De una: estado/cabe 1,06 (`OpenSeaStartup`); de uno en uno aún 1,46 (los cambios de malla
-        // del lazo de ms lo vuelven a meter con mallas gruesas). `HARUKA_SEA_DOUBLE_AT_ONCE=0` = de uno en uno.
+        // AT ONCE (default): as many doublings as needed in the same rebuild (one by one is slow at start-up
+        // and re-adds swell on every doubling). `HARUKA_SEA_DOUBLE_AT_ONCE=0` = one by one. See docs/history/2026-11-27-liquid-sea-changes.md
         static const bool s_atOnce = !(std::getenv("HARUKA_SEA_DOUBLE_AT_ONCE") && std::getenv("HARUKA_SEA_DOUBLE_AT_ONCE")[0] == '0');
         int times = 1; double L = 2.0 * B.L;
         while (s_atOnce && L < kSwellHoldWaves * m_swellLp && L * 2.0 <= kSwellMaxL) { L *= 2.0; ++times; }
@@ -833,7 +827,7 @@ void OpenSea::ladderJob(Band& B, int b, double target, const LadderPending& pend
     auto& m = *B.mirror;
     if (!B.ladder) {
         B.ladder = std::make_unique<SeaLadder>();
-        SeaLadder::Params lp;   // los de las carreras (31-10): N ≤ 32, orden 3, F3 con τ 20 s, saturación
+        SeaLadder::Params lp;   // N ≤ 32, order 3, F3 with τ 20 s, saturation
         lp.level.fine.n = kLevelNMax; lp.level.fine.order = 3; lp.level.exchangeS = 20.0;
         lp.level.measureCascade = false;   // nadie la lee aquí
         lp.coarseRates = true;             // F4b: el grueso de la GPU las toma (`pushRates`)

@@ -1001,17 +1001,12 @@ void test_terrain_node_pool() {
     {
         TerrainNodePool pool(8, 3);
         pool.beginFrame();
-        // ⚠️ EL CONTRATO CAMBIO (2026-08-24): el presupuesto ya NO se aplica al encolar, sino
-        // DESPUES de ordenar por cercania. Antes se cortaba en `request`, asi que los que se
-        // generaban eran los que el recorrido visito primero — un orden espacial arbitrario. Al
-        // girar 90 grados entran 935 nodos nuevos y solo caben 170 por frame: cuales de esos 170 se
-        // eligen es la diferencia entre que se resuelva lo cercano o lo lejano.
+        // ⚠️ CONTRACT: the budget applies AFTER sorting by closeness (not at queue time, which would follow an
+        // arbitrary traversal order).
         for (uint32_t i = 0; i < 10; ++i) pool.request(NodeId{ PlanetFace::FRONT, 4, i, 0 });
-        // ⚠️ EL CONTRATO VOLVIO A CAMBIAR (2026-08-25): se encola tambien LA CADENA DE ANCESTROS.
-        // El selector solo pide HOJAS, asi que un nodo interior solo era residente por accidente —de
-        // cuando el mismo fue hoja— y la caida por ancestro podia saltarse hasta 4 niveles. El
-        // geomorph solo sabe cerrar UNO (apunta al padre), asi que lo demas quedaba como pincho.
-        // 10 hojas de nivel 4 (i=0..9) arrastran 5 padres + 3 abuelos + 2 bisabuelos + la raiz.
+        // ⚠️ And the ANCESTOR CHAIN is queued too (the selector only asks for LEAVES; the geomorph closes only
+        // one level). 10 level-4 leaves (i=0..9) drag 5 parents + 3 grandparents + 2 great-grandparents + the
+        // root. Notes: docs/history/2026-11-28-engine-test-notes.md
         std::printf("    10 pedidos -> %zu encolados (las hojas MAS su cadena de ancestros)\n",
                     pool.takePending().size());
         CHECK(pool.takePending().size() == 21, "se encola cada hoja Y los eslabones que le faltan");
@@ -1148,29 +1143,14 @@ void test_terrain_node_pool_reuse() {
 /**
  * @brief LA CAÍDA POR ANCESTRO NO PUEDE SALTARSE NIVELES, Y ESO LO DECIDE LA POLÍTICA DEL POOL.
  *
- * El geomorph cierra el escalón contra el vecino grueso apuntando a la altura del **padre**. Eso solo
- * vale si el vecino está a UN nivel: con dos quedan 0,339 m y con cuatro **1,372 m**, que es lo que
- * se ve como pinchos.
+ * The geomorph closes the step against a coarse neighbour by targeting the **parent**'s height, valid
+ * only one level away. The selected tree is 2:1; what is DRAWN is not when a node falls to a deep
+ * ancestor. `request` queues the missing root→node chain and `prioritisePending` emits it coarse to
+ * fine, so the resident set is a CONNECTED SUBTREE.
  *
- * El árbol que devuelve `nodeSelectVisible` ya es 2:1 (0 saltos de más de uno a cualquier
- * presupuesto). El que se DIBUJA no lo era, y la causa está en el pool: **el selector solo pide
- * HOJAS**, así que un nodo interior solo llegaba a ser residente por accidente —de cuando él mismo
- * fue hoja— y un nodo sin hueco caía al ancestro residente más profundo, que podía estar a cuatro.
- *
- * Desde el 2026-08-25 `request` encola también los eslabones que le faltan a la cadena raíz→nodo y
- * `prioritisePending` los emite de grueso a fino, así que lo residente es un SUBÁRBOL CONEXO desde
- * la raíz y el ancestro más profundo de una hoja pedida es su padre.
- *
- * ⚠️ Se mide el A/B con `setChainAncestors`, no se afirma. Y con el presupuesto REAL del motor: con
- * uno infinito todo es residente y no hay caída que medir — el test pasaría sin comprobar nada.
- *
- * ── ⚠️ LO QUE LA MEDIDA CORRIGIÓ (2026-08-25) ──────────────────────────────────────────────────
- *
- * `TODO.md` daba por hecho que *"el arreglo va en la política del POOL"*. La medida dice otra cosa:
- * **en reposo la política vieja también converge a 0 caídas profundas.** No eran un estado estable,
- * son transitorias — del presupuesto, mientras entran nodos nuevos. La cadena baja la caída peor
- * girando de **11 a 5 niveles** (9 nodos → 4), que es una mejora real del transitorio, pero no es
- * la causa de un pincho que se vea estando quieto. Para eso hay que mirar a otro sitio.
+ * ⚠️ Measured as an A/B with `setChainAncestors`, with the engine's REAL budget (an infinite one makes
+ * everything resident). At rest both policies converge to 0 deep falls: deep falls are TRANSIENT (budget
+ * while new nodes enter); the chain reduces the worst fall while turning. Notes: docs/history/2026-11-28-engine-test-notes.md
  */
 void test_terrain_node_pool_chain() {
     beginTest("terrain_node_pool_chain");

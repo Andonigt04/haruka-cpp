@@ -152,10 +152,8 @@ void test_terrain_render_vs_collision() {
         const float hRing = terrainDetail(dir, R, (float)triRing);
         const double diff = std::fabs((double)hNode - (double)hRing);
 
-        // ⚠️ Y EL MORPH, QUE ES RENDER-ONLY. La fisica no lo aplica: muestrea el campo y ya. Asi que
-        // donde el morph vale >0, lo DIBUJADO se aparta de lo que se PISA a proposito — y esa es
-        // justo la clase de fallo invisible que tenia el v4 (se veia bien y la colision decia otra
-        // cosa). Hasta el 2026-08-25 este test no lo modelaba, o sea que no podia verlo.
+        // ⚠️ AND THE MORPH, RENDER-ONLY: physics does not apply it, so where it is >0 what is DRAWN departs
+        // from what is WALKED on — modelled here so it can be seen.
         const double m0 = (double)nodeVertexMorph((uint32_t)lv, dir, R, cam, pc, radPerPx);
         const double m1 = (lv <= 1) ? 0.0
                         : (double)nodeVertexMorph((uint32_t)lv - 1, dir, R, cam, pc, radPerPx);
@@ -962,17 +960,12 @@ void test_terrain_node_radial_noise_shift() {
 /**
  * @brief LA NORMAL TIENE QUE DESCRIBIR LA SUPERFICIE QUE SE DIBUJA, NO OTRA MÁS FINA.
  *
- * ── EL PINCHO QUE NO ERA UNA GRIETA ─────────────────────────────────────────────────────────────
+ * ── NOT A CRACK: LIGHTING DESCRIBING A SURFACE THAT DOES NOT EXIST ───────────────────────────
  *
- * `terrain_node.vert` calculaba la diferencia finita de la normal SIEMPRE a ±1 téxel, mientras la
- * geometría se dibuja cada `stride` téxeles. Con stride 2 o 4, un triángulo abarca 2-4 téxeles y sus
- * vértices recibían normales de rugosidad SUB-TRIÁNGULO: al interpolarlas a lo largo del triángulo,
- * el sombreado salta. Se lee como pinchos **dentro de cada nodo**, y por eso ningún instrumento de
- * costuras lo veía — no es una grieta, es iluminación describiendo una superficie que no existe.
- *
- * Aquí se mide el ángulo entre la normal SOMBREADA y la GEOMÉTRICA del quad que de verdad se
- * rasteriza, con la regla vieja (±1) y con la nueva (±stride). La contraprueba es la propia regla
- * vieja: si no empeorara con el stride, este cambio no estaría arreglando nada.
+ * The normal's finite difference must span `stride` texels, the drawn triangle: at ±1 texel vertices get
+ * sub-triangle roughness and shading jumps inside each node (seam tools cannot see it). Measures the
+ * angle between the SHADED normal and the rasterised quad's GEOMETRIC one, with ±1 (the counter-proof)
+ * and ±stride. Notes: docs/history/2026-11-28-engine-test-notes.md
  */
 void test_terrain_node_normal_matches_geometry() {
     beginTest("terrain_node_normal_matches_geometry");
@@ -1124,18 +1117,12 @@ void test_terrain_prop_anchor_mismatch() {
 /**
  * @brief ¿CUÁNTO DEPENDE DEL OBSERVADOR EL SUELO QUE SE PISA? El requisito de multijugador, medido.
  *
- * Andoni fijó el requisito el 2026-08-31: **lo visible tiene que ser colisionable, 10-100 km.** Eso
- * convierte esta medida en un criterio de aceptación y no en una curiosidad.
+ * Requirement: **what is visible must be collidable, 10-100 km** — an acceptance criterion.
  *
- * `terrainTriM(radM) = max(radM·0.002, 0.5)` es el corte de octavas de la colisión, y su entrada es
- * **la distancia al jugador**. O sea que la altura del MISMO punto del mundo depende de dónde esté
- * mirando quien pregunta. Dos clientes a distinta distancia pisan suelos distintos, y a un mismo
- * jugador el suelo le sube o baja mientras se acerca.
- *
- * ⚠️ LA MEDIDA ANTERIOR LLEGABA A 2500 m Y SE LEYÓ COMO SI FUERA EL TOPE. Daba 0,313 m y "satura",
- * pero no satura: es que entre 1200 y 2500 m no se apaga ninguna octava nueva. Con el requisito a
- * 10-100 km el barrido tiene que llegar ahí, porque cada octava que cruza su guarda de Nyquist añade
- * su amplitud entera de golpe.
+ * `terrainTriM(radM) = max(radM·0.002, 0.5)` is the collision octave cut, and its input is **the
+ * distance to the player**: the same world point's height depends on who asks from where. The sweep must
+ * reach 10-100 km (between 1200 and 2500 m no new octave turns off, which looks like saturation but is
+ * not; each octave crossing its Nyquist guard adds its whole amplitude at once).
  *
  * Referencia = el corte del PIE (`terrainTriM(0)`), que es la superficie que de verdad se pisa.
  */
@@ -1214,20 +1201,13 @@ void test_terrain_collision_observer_dependence() {
 /**
  * @brief EL CRITERIO DE VERDAD: ¿coincide el suelo de un cliente LEJANO con el de uno CERCANO?
  *
- * Requisito de Andoni (2026-08-31): **lo visible tiene que ser colisionable, 10-100 km**, y las
- * colisiones tienen que ser las mismas entre clientes. Eso es UN numero, no dos, y hay que medirlo
- * como uno.
+ * Requirement: **visible must be collidable, 10-100 km**, the same for all clients — ONE number.
  *
- * ⚠️ MEDIRLO POR SEPARADO ENGANA, Y CASI ME COME. Hay dos mecanismos:
- *
- *   · **el CORTE** — `terrainTriM(radM)` apaga octavas segun la distancia AL JUGADOR;
- *   · **la REJILLA** — `terrainRingNode` coloca los nodos en `k·cell` DESDE EL ANCLA, asi que al
- *     caminar la rejilla se desplaza y la bilineal entre nodos cambia bajo un objeto quieto.
- *
- * Medidos aparte, "cortar por la celda del anillo" baja el termino de rejilla 7x (4,12 -> 0,58 m a
- * 10 km) y parece el arreglo. Pero encarece el otro —la celda es MAS GRUESA que el corte de hoy, o
- * sea menos octavas— y el total puede empeorar. Un arreglo que mejora un sumando y empeora el otro
- * mas no es un arreglo; es un numero correcto contando media verdad.
+ * ⚠️ MEASURING THE TWO MECHANISMS SEPARATELY MISLEADS:
+ *   · **the CUT** — `terrainTriM(radM)` drops octaves by distance TO THE PLAYER;
+ *   · **the GRID** — `terrainRingNode` places nodes at `k·cell` FROM THE ANCHOR, so walking shifts the grid.
+ * Cutting by the ring cell lowers the grid term but coarsens the cut; a fix that improves one term and
+ * worsens the other more is no fix. Notes: docs/history/2026-11-28-engine-test-notes.md
  *
  * Asi que esto compara contra LA SUPERFICIE QUE SE PISA (el corte del pie, funcion pura de la
  * posicion) la superficie que un cliente lejano presenta de verdad: bilineal sobre su rejilla, con
@@ -1319,7 +1299,7 @@ void test_terrain_collision_client_agreement() {
 /**
  * @brief ¿CUÁNTO CUESTA resolver el suelo por CONSULTA en vez de contra la malla?
  *
- * Andoni, 2026-08-31: *"¿tiene buen rendimiento y es replicable en clientes? entonces es un sí"*.
+ * Requirement: good performance and replicable on clients.
  * La replicabilidad es estructural —`terrainTriM(0)` es constante, así que la consulta es función
  * pura de la posición— pero el coste hay que medirlo, porque de él depende cuántos objetos caben.
  *

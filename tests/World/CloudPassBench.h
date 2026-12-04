@@ -5,15 +5,9 @@
 #include "RHI/Common/RHITestCommon.h"
 
 // ── EL BANCO DEL PASE VOLUMETRICO ──────────────────────────────────────────────────────────────
-// Antes era UNA funcion de ~2 200 lineas (`testCloudVolumeDraws`): la preparacion y diez casos que se
-// pasaban el estado por variables capturadas — la camara (`ojoA`, `mira`, `upCur`), la losa, los
-// modos, `pasos`/`marcos`/`leer`, la profundidad atada. Cada caso tenia que DEVOLVER lo que tocaba
-// para no contaminar al siguiente, y no todos lo hacian (el de profundidad dejaba `depthTex` y los
-// targets de blit; el de coste, `marcos`/`leer`/`pasos`/`hCur`; el de convergencia, `ojoA = 1030`).
-// Y un `return` temprano en un caso se saltaba todos los de detras.
-// Ahora cada caso es un test con su PROPIO banco recien montado: el orden no cambia el resultado y un
-// caso que aborta no se lleva a los demas. Los casos son metodos para que su codigo no cambie: lo que
-// antes era una variable capturada es un miembro.
+// Each case is a test with its OWN freshly built bench: order does not change results and an aborted
+// case does not take the others with it. Cases are methods so their code reads the same; what would be a
+// captured variable is a member. Notes: docs/history/2026-11-28-engine-test-notes.md
 struct CloudPassBench {
     double R = 0.0; float baseA = 0.0f, topA = 0.0f, eyeA = 0.0f;
     int w = 256, h = 256;

@@ -86,7 +86,7 @@ bool loadVehicleJson(const std::string& path, VehicleDef& out, std::string* erro
             }
         }
     }
-    // LOS PIVOTES (28-11): antes que las piezas, que los nombran.
+    // PIVOTS: before the pieces, which name them.
     if (j.contains("pivots") && j["pivots"].is_array()) {
         for (const auto& pj : j["pivots"]) {
             VehiclePivot pv;

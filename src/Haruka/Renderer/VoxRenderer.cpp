@@ -67,9 +67,7 @@ void VoxRenderer::update(World::Vox::VoxWorld& world, const glm::dvec3& camRelPl
     for (const World::Vox::VoxKey& k : keys) {
         World::Vox::VoxChunk* c = world.get(k);
         if (!c || !c->dirty) continue;
-        // Presupuesto por TIEMPO, no por número: un chunk todo roca sale en microsegundos y uno
-        // con isla en ~2 ms; con "3 por frame" una isla de 20 chunks tardaba 7 s en aparecer (y el
-        // jugador que caía sobre ella la atravesaba antes de que existiera).
+        // Budget by TIME, not count: an all-rock chunk takes microseconds and an island one ~2 ms.
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tRemesh0).count();
         if (remeshed >= kMaxRemeshPerFrame || (remeshed > 0 && ms > kRemeshBudgetMs)) break;
         // La malla se construye DIRECTAMENTE en el objeto que se publica: una vez publicado no se toca
@@ -87,8 +85,8 @@ void VoxRenderer::update(World::Vox::VoxWorld& world, const glm::dvec3& camRelPl
             const double ang = std::acos(std::clamp(glm::dot(camRelPlanet / glm::length(camRelPlanet), cc), -1.0, 1.0));
             if (ang * world.planetRadius() < kCutHalfM * 1.7) m_cutDirty = true;
         }
-        // PUBLICAR, no subir: el almacén central la sube con el presupuesto común del frame y destruye
-        // la versión vieja cuando ningún frame en vuelo la usa (antes se destruía aquí, en el acto).
+        // PUBLISH, do not upload: the central store uploads with the frame's common budget and destroys the
+        // old version when no frame in flight uses it.
         // La copia de CPU se queda (`keepCpu`): la física la lee por revisión.
         Renderer::ResourceId& id = m_ids[k];
         if (!id) id = Renderer::resources().create("vox", true);
@@ -132,10 +130,9 @@ void VoxRenderer::update(World::Vox::VoxWorld& world, const glm::dvec3& camRelPl
         rebuildCut(world, camRelPlanet, surfaceElevM);
         upload = true;
     }
-    // ⚠️ LA MATRIZ SE REHACE CADA FRAME, LA TEXTURA NO. `vFragPos` es relativo a la cámara de ESTE
-    // frame; la textura se rehace cada 40 m. Con la matriz congelada en el rehecho, la ventana se
-    // movía con la cámara hasta 40 m antes de volver a su sitio: el agujero se desplazaba al andar.
-    // El marco (e1, e2, up, pie) es el del rehecho; sólo la traslación cambia.
+    // ⚠️ THE MATRIX IS REBUILT EVERY FRAME, THE TEXTURE IS NOT: `vFragPos` is relative to THIS frame's
+    // camera and the texture is rebuilt every 40 m. The frame (e1, e2, up, foot) is the rebuild's; only the
+    // translation changes. See docs/history/2026-10-10-vox-cut-per-chunk-cache.md
     else refreshCutSpace(camRelPlanet);
     }
 
@@ -559,10 +556,9 @@ void VoxRenderer::draw(const World::Vox::VoxWorld& world, const glm::mat4& rotVP
     RHI::Device* dev = RHI::device();
     RHI::Context* ctx = dev->beginFrame();
     if (!ctx) return;
-    // FRUSTUM: la pirámide de la vista del frame (`ViewCull`, el recorte único), en ejes del mundo y
-    // relativa al ojo, que es el espacio de las posiciones (rotVP = proj·rot(view), sin giro del
-    // planeta). Antes salían seis planos de `rotVP` (Gribb-Hartmann) aquí mismo. Cada chunk se prueba
-    // como ESFERA (centro + radio de su diagonal/2): conservador, nunca descarta algo visible.
+    // FRUSTUM: the frame's view pyramid (`ViewCull`, the single cull), in world axes relative to the eye
+    // (rotVP = proj·rot(view), no planet rotation). Each chunk is tested as a SPHERE (centre + half its
+    // diagonal): conservative, never discards something visible.
     ctx->bindPipeline(m_pipe);
     for (const auto& [key, id] : m_ids) {
         if (!m_drawCoarse) break;

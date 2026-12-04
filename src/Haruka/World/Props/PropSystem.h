@@ -6,8 +6,7 @@
  *        las capas que COLISIONAN o reclaman sitio —arboles/rocas/casas por celda del mundo—,
  *        registro de instancias, mallas y materiales de prototipo, pase instanciado de color y de
  *        sombra, colliders por parte, rotura (talar / arrancar una rama) y el estado persistente
- *        de lo roto. Todo esto vivia en `Application` (ApplicationRender.cpp, ~900 lineas y 18
- *        miembros `m_prop*`); Andoni (21-09): "los modulos todos estan en application_*".
+ *        de lo roto.
  *
  * Dos ganchos por frame, como cualquier modulo del render:
  *   · `refreshScatter()` ANTES de abrir ningun render pass (re-siembra por demanda, colliders).

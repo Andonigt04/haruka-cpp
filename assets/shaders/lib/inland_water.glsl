@@ -19,20 +19,12 @@
 #ifndef HARUKA_INLAND_WATER_GLSL
 #define HARUKA_INLAND_WATER_GLSL
 
-/// ── LOS LAGOS DEL MUNDO, HORNEADOS CON EL PLANETA (2026-09-01) ─────────────────────────────────
+/// ── THE WORLD'S LAKES, BAKED WITH THE PLANET ───────────────────────────────────────────────
 ///
-/// Cota de la lámina por téxel equirect, misma retícula que `uHeightTex`. Sale de `bakeWaterMap`,
-/// que rellena las cuencas del planeta ENTERO hasta su punto de derrame una sola vez.
-///
-/// ⚠️ ESTO ES LO QUE ARREGLA LAS TRES LIMITACIONES DEL PARCHE, y la cabecera de arriba las cuenta
-/// como si fueran inevitables: *"el parche de la sim es local (420 m alrededor del jugador): fuera
-/// de él no hay agua interior"*. Ya no. Fuera del parche manda este campo, que existe en todo el
-/// planeta, no depende del observador —así que dos clientes ven los mismos lagos— y no tiene un
-/// BORDE por el que el agua se fugue, que era lo que hacía aparecer un lago al caminar.
-///
-/// El parche NO desaparece: sigue siendo quien manda donde está, porque es el que lleva lo DINÁMICO
-/// (lluvia, caudal, una presa que revienta). Este campo es el suelo sobre el que se apoya.
-/// R = cota de la lámina (el fetch que iba en G se fue con las olas escritas, 14-11).
+/// Sheet height per equirect texel, same lattice as `uHeightTex`, from `bakeWaterMap` (fills the WHOLE
+/// planet's basins once): it exists everywhere, does not depend on the observer (clients agree) and has
+/// no BORDER for water to leak through. Where the dynamic liquid is, it rules (rain, flow, a bursting
+/// dam); this field is the ground under it. R = sheet height.
 layout(binding = 18) uniform sampler2D uLakeTex;
 /// Gemelo de `Haruka::Planet::WATER_FILL_DRY`. Cualquier cosa por debajo es "aquí no hay lago".
 const float HARUKA_LAKE_DRY = -1.0e30;
@@ -59,16 +51,15 @@ float harukaBakedLakeAt(vec3 dir) {
     return (lv > HARUKA_LAKE_DRY) ? lv : HARUKA_NO_INLAND;
 }
 
-/// ── LA VENTANA FINA DE LAGOS (2026-09-01) ──────────────────────────────────────────────────────
+/// ── THE FINE LAKE WINDOW ──────────────────────────────────────────────────────────────────
 ///
 /// ⚠️ `uLakeTex` NO PUEDE TENER LAGOS y esta medido: es una equirect de 512, o sea **78,2 km por
 /// texel** en la Tierra. Una cuenca menor que eso no existe en el — da mares interiores. Esta es la
 /// segunda mitad: un recuadro de ±8 km alrededor del observador, inundado sobre el terreno de verdad
 /// a 62 m/texel, con el campo global de condicion de contorno (ver `core/planet/water_fill.h`).
 ///
-/// ⚠️ ESTA AQUI Y NO SOLO EN LA FISICA POR UNA RAZON QUE ESTE MOTOR YA HA PAGADO TRES VECES: si la
-/// fisica nadara en un lago que el render no dibuja, seria otra respuesta mas a "¿aqui hay agua?".
-/// `TerrestrialPlanet::lakeWindowLevelAt` es el gemelo EXACTO de lo de abajo.
+/// ⚠️ IT IS HERE, NOT ONLY IN PHYSICS: physics swimming in a lake the render does not draw would be
+/// another answer to "is there water here?". `TerrestrialPlanet::lakeWindowLevelAt` is the EXACT twin.
 layout(binding = 19) uniform sampler2D uLakeWinTex;
 layout(std140, binding = 26) uniform LakeWindowParams {
     /// xy = centro (lon, lat) en radianes · zw = 1/(2·medio lado) para pasar a UV.

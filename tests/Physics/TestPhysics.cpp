@@ -298,13 +298,10 @@ void test_physics_transient_wall() {
     CHECK(eng.getTransientOBBs().empty(), "removeTransientOBB lo quita de la lista");
 }
 
-// EL PERSONAJE ANDA AUNQUE EL ORIGEN DE JOLT LO HAYA FIJADO ALGO LEJOS (17-10).
-//
-// "El jugador no se puede mover, pero volando si". Jolt simula en float relativo a un origen que fijaba
-// el PRIMER cuerpo y no se movia nunca; en la partida el jugador quedo a 9 407 km de el, donde un float
-// resuelve 1 m y un paso de andar (2,5 cm) se redondea a cero. Se reproduce igual: un cuerpo anclado a
-// 9 407 km entra primero, y despues el personaje anda 5 s a 1,5 m/s. CONTRAPRUEBA: el mismo paseo sin
-// el cuerpo lejano (origen en el personaje) — los dos tienen que recorrer lo mismo.
+// THE CHARACTER WALKS EVEN IF JOLT'S ORIGIN WAS FIXED FAR AWAY: Jolt simulates in float relative to an
+// origin; 9 407 km away a float resolves 1 m and a 2.5 cm walking step rounds to zero. A body anchored at
+// 9 407 km enters first, then the character walks 5 s at 1.5 m/s. COUNTER-PROOF: the same walk without
+// the far body (origin at the character) — both must cover the same distance. Notes: docs/history/2026-11-28-engine-test-notes.md
 void test_physics_far_origin_walk() {
     beginTest("physics_far_origin_walk");
     auto walk = [](bool farFirst) {
@@ -663,10 +660,8 @@ void test_rail_mechanism_jolt() {
 // ================================================================================================
 // EL SUELO DE LOS CUERPOS LEJANOS SALE DE LA CONSULTA, NO DE LA MALLA
 //
-// Requisito de Andoni (2026-08-31): lo visible tiene que ser colisionable a 10-100 km, y las
-// colisiones tienen que ser LAS MISMAS entre clientes. `terrain_collision_client_agreement` mide que
-// la malla de anillos no puede darlo —a 10 km presenta un suelo 8,12 m distinto del que se pisa, y
-// las tres politicas de corte posibles dan lo mismo porque el error es la CELDA, no el corte.
+// Requirement: what is visible must be collidable at 10-100 km, and collisions must be THE SAME for all
+// clients; a ring mesh cannot give that (`terrain_collision_client_agreement`: the error is the CELL).
 //
 // Aqui se monta esa discrepancia a proposito y en pequeno: la malla esta a altitud 0 y la consulta
 // dice 8 m. Un cuerpo LEJANO tiene que acabar en la consulta; uno CERCANO, en la malla.
@@ -766,16 +761,10 @@ void test_physics_far_ground_from_query() {
 // ================================================================================================
 // LA PREMISA DEL SERVIDOR AUTORITATIVO: ¿dan lo mismo dos Jolt con las mismas entradas?
 //
-// El diseño que se quiere —el DGS corriendo LA MISMA física que el cliente para validar, persistir y
-// corregir— se apoya entero en esta afirmación, y hasta ahora nadie la había medido. El módulo de
-// reglas de hoy la esquiva: `step` está a nulo y `validateMove` valida contra el sampler ANALÍTICO,
-// no contra Jolt, con una caché de suelo mínimo para no expulsar a jugadores legítimos.
-//
-// ⚠️ Y HAY UN MOTIVO CONCRETO PARA DUDAR, MEDIDO HOY: la malla de colisión se construye alrededor de
-// un ANCLA (`terrainClipFrame`, cuantizada a 4 m) y cliente y servidor no tendrán la misma. Con las
-// celdas lejanas de 256 m, mover el ancla media celda mueve la superficie **4,12 m a 10 km**
-// (`terrain_collision_grid_anchor_dependence`). Dos Jolt sobre mallas distintas no son la misma
-// física por mucho que compartan el binario.
+// The DGS running THE SAME physics as the client (to validate, persist and correct) rests on this claim.
+// ⚠️ The collision mesh is built around an ANCHOR (`terrainClipFrame`), and client and server will not
+// share it; with far cells moving the anchor moves the surface metres at 10 km
+// (`terrain_collision_grid_anchor_dependence`). Notes: docs/history/2026-11-28-engine-test-notes.md
 //
 // Esto lo mide donde importa: DOS motores idénticos, mismos cuerpos, mismo `dt`, y la única
 // diferencia es el ancla del suelo — exactamente la asimetría que habrá entre cliente y servidor.

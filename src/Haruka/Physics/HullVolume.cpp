@@ -175,13 +175,11 @@ std::vector<RigidBody::HullSegment> buildHullSegments(const std::vector<RigidBod
         });
         if (touchIn[c] && !touchOut[c]) { inside[c] = 1; bfs.push_back(c); }
     }
-    // (28-11) UNA PARED ENTRE DOS COMPARTIMENTOS NO LOS UNE: la celda que toca huecos de cotas DISTINTAS (una cubierta entre el casco
-    // estanco y una caseta con ventanas) se queda la menor para su propio aire, pero no la PROPAGA por lo macizo. Si no, la de la caseta
-    // corría por cubiertas, mamparos y máquinas: medio acorazado "inundable por la chimenea" (estanco 32 613 → 20 429 m³ al dibujar las
-    // casetas con chapas huecas, `TestAcorazado`).
-    // Y LO MACIZO de dentro toma la cota del compartimento MÁS CERCANO (relleno por capas de distancia; empate: la menor). Antes, el
-    // mínimo de todas las procedencias a cualquier distancia: con celdas de 1 m cubiertas, mamparos y máquinas son un solo bloque, y la
-    // cota de una chimenea abierta (~24 m) bajaba por la cubierta a TODAS las máquinas del barco.
+    // A WALL BETWEEN TWO COMPARTMENTS DOES NOT JOIN THEM: a cell touching voids at DIFFERENT levels (a deck
+    // between the watertight hull and a deckhouse with windows) keeps the lower one for its own air but
+    // does not PROPAGATE it through solid. And SOLID inside takes the level of the NEAREST compartment
+    // (layered distance fill; tie: the lower) — with 1 m cells decks, bulkheads and machinery are one
+    // block, and an open funnel's level must not reach all the ship's machinery. See docs/history/2026-11-29-vehicle-physics-changes.md
     std::vector<int> dist(N, -1);
     for (size_t c : bfs) dist[c] = 0;
     for (size_t h = 0; h < bfs.size(); ++h) {

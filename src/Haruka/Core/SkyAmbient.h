@@ -3,11 +3,9 @@
  * @brief La luz AMBIENTE del cielo en armónicos esféricos (SH), para quien la evalúa por normal
  *        (`lib/sky_sh.glsl`, el planeta lejano de `biome.frag`).
  *
- * ⚠️ AQUÍ VIVÍA EL GEMELO DE UNA PALETA: cuatro colores de cielo (`sky_palette.glsl`) integrados a
- * SH. La paleta ya no existe — el cielo sale de la atmósfera (`World/Planet/Atmosphere.h`) y su luz
- * difusa la calcula `Renderer/SkyLight` como irradiancia sobre una cara que mira ARRIBA y otra que
- * mira ABAJO. Este módulo solo pasa esas dos cifras a SH y evalúa el SH, que es lo que los shaders
- * leen.
+ * The sky comes from the atmosphere (`World/Planet/Atmosphere.h`) and its diffuse light is computed by
+ * `Renderer/SkyLight` as irradiance on an UP-facing and a DOWN-facing face. This module only turns
+ * those two values into SH and evaluates the SH, which is what the shaders read.
  */
 #pragma once
 

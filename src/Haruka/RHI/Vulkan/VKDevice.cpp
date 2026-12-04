@@ -300,8 +300,7 @@ namespace Haruka::RHI::Vulkan
                     break;
                 }
             }
-            // UNA linea: la elegida, por que, y que otras habia. Antes eran cuatro bloques entre
-            // el RHI y la aplicacion diciendo lo mismo (Andoni, 21-09: "limpia los logs del selector").
+            // ONE line: the chosen GPU, why, and which others there were.
             HARUKA_LOGI("RHI/VK", "GPU = %s (%s) · vistas: %s", chosen_name.c_str(),
                         (env && env[0]) ? "via HARUKA_VK_GPU"
                                         : (m_preferredGpus.empty() ? "automatica" : "ajuste del juego"),
@@ -979,11 +978,10 @@ namespace Haruka::RHI::Vulkan
         const VKBuffer* d = buffer(dst);
         if (!s || !d || bytes == 0) return;
         submitOneShot([&](VkCommandBuffer c) {
-            // ⚠️ SIN ESTA BARRERA LA COPIA LEIA A DESTIEMPO. El origen lo escribe casi siempre un compute
-            // de un frame ya ENVIADO, y el orden de envio en la cola no da visibilidad de memoria: hace
-            // falta una dependencia. Era una carrera, y salia o no segun el tiempo: el gemelo CPU<->GPU
-            // del bake del terreno daba 0 m de la GPU (1 891 m de error) con solo meter un frame mas
-            // antes del test (17-10). Una barrera en la misma cola cubre todo lo enviado antes.
+            // ⚠️ THE COPY NEEDS THIS BARRIER: the source is usually written by a compute of an already SUBMITTED
+            // frame, and submission order does not give memory visibility. Without it the result depends on
+            // timing (a CPU↔GPU twin test read stale data). A barrier on the same queue covers everything
+            // submitted before.
             VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
             mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
             mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1155,25 +1153,9 @@ namespace Haruka::RHI::Vulkan
                         r.imageExtent = { d.width, d.height, 1 };
                         vkCmdCopyBufferToImage(c, staging, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
 
-                        // ── LOS MIPS SE GENERAN AQUI, Y ANTES NO SE GENERABAN EN ABSOLUTO ──────
-                        //
-                        // ⚠️ ESTE ERA EL BUG QUE SE VEIA COMO "los arboles lejanos salen BLANCOS, y
-                        // solo en Vulkan". Se reservaban `mipLevels` niveles, el muestreador los
-                        // permitia (`maxLod = mipLevels`) y **nadie escribia ninguno**: memoria
-                        // INDEFINIDA. Como el nivel lo elige la DISTANCIA, de cerca se veia bien
-                        // (nivel 0, el unico subido) y de lejos salia basura. OpenGL no lo sufria
-                        // porque llama a `glGenerateTextureMipmap`.
-                        //
-                        // Confirmado capando el muestreo al nivel 0 (`HARUKA_VK_MIP0=1`), color medio
-                        // de los arboles lejanos:
-                        //     Vulkan normal          123,1 121,8 129,2   <- verde el canal MAS BAJO
-                        //     Vulkan capado a mip 0  128,4 134,1 122,1
-                        //     OpenGL (referencia)    125,8 130,5 118,2
-                        // Con el tope, Vulkan reproduce OpenGL.
-                        //
-                        // Afecta a todo lo que pide `mipmaps`: props, las cuatro capas de terreno, el
-                        // IBL y las texturas procedurales.
-                        //
+                        // ── MIPS ARE GENERATED HERE ───────────────────────────────────────────────────────────────
+                        // Allocated levels must be WRITTEN (the sampler allows `maxLod = mipLevels`), or distant samples read
+                        // undefined memory. OpenGL does it with `glGenerateTextureMipmap`. See docs/history/2026-08-29-vulkan-mips-never-generated.md
                         // La cadena es la estandar: cada nivel se blitea del anterior a la mitad de
                         // tamano, con el origen en TRANSFER_SRC y el destino en TRANSFER_DST, y cada
                         // nivel ya consumido pasa a SHADER_READ_ONLY. `layerCount` cubre los arrays
@@ -1596,10 +1578,9 @@ namespace Haruka::RHI::Vulkan
     }
 
     // ------------------------------------------------------------------ destrucción
-    // ⚠️ DESTRUIR = APLAZAR (frames en vuelo). El handle se libera YA (se puede reciclar) y el
-    // estado pegajoso del contexto lo olvida YA; los objetos de Vulkan se destruyen cuando acabe el
-    // último frame que pudo usarlos (`deferDestroy`). Destruirlos al momento era correcto sólo porque
-    // cada frame esperaba a la GPU entera.
+    // ⚠️ DESTROY = DEFER (frames in flight): the handle is freed NOW (can be recycled) and the context's
+    // sticky state forgets it NOW; the Vulkan objects are destroyed when the last frame that could use
+    // them finishes (`deferDestroy`).
     void VKDevice::destroy(BufferHandle h)
     {
         if (h.id == 0 || h.id > m_buffers.size()) return;
@@ -2149,11 +2130,9 @@ namespace Haruka::RHI::Vulkan
         if (vkBeginCommandBuffer(m_frameCmd, &bi) != VK_SUCCESS) return nullptr;
         ++m_frameIndex;   // el frame que se graba es el m_frameIndex (1-based: 0 = ninguno)
 
-        // ⚠️ BARRERA DE MEMORIA COMPLETA AL EMPEZAR. Sin `vkDeviceWaitIdle` entre frames, nada
-        // ordenaba las escrituras de un frame (el pool de alturas del terreno que escribe un compute,
-        // la hierba, los contadores indirectos) con las lecturas del siguiente, ni al revés. La
-        // primera mitad de una barrera abarca TODO lo enviado antes a la cola: esto encadena los
-        // frames en la GPU (que ya iban en serie) sin que la CPU espere.
+        // ⚠️ FULL MEMORY BARRIER AT FRAME START: orders one frame's writes (terrain height pool from a
+        // compute, grass, indirect counters) with the next frame's reads and vice versa. Its first half
+        // covers EVERYTHING submitted before, chaining frames on the GPU without the CPU waiting.
         {
             VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
             mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
@@ -2258,11 +2237,9 @@ if (m_swapchain && m_swapchain->valid())
             // SU wait haya consumido la señal antes de re-signalizarla en el próximo submit. Sin esto
             // la sem repite la señal sin espera → VVL 00067 → cuelga la GPU → NVIDIA TDR ~5s/frame.
             //
-            // ⚠️ EL RESULTADO SE MIRA Y LA ESPERA SE CRONOMETRA. Un `VK_ERROR_DEVICE_LOST` aqui volvia en
-            // silencio y solo se veia frames despues, en el primer `submitOneShot` (readPixels) con
-            // "-4", sin saber que frame lo perdio ni cuanto tardo. Con esto el log dice EN QUE FRAME
-            // se fue el dispositivo y si la GPU tardo segundos (un shader que no acaba) o se cayo en
-            // seco (un fallo de acceso).
+            // ⚠️ THE RESULT IS CHECKED AND THE WAIT TIMED: a `VK_ERROR_DEVICE_LOST` must be reported in the frame
+            // that lost the device, with how long the GPU took (seconds = a shader that never ends; instantly =
+            // an access fault).
             ++m_framesSubmitted;
             // Con UN frame en vuelo (HARUKA_VK_FRAMES=1) se conserva el modelo viejo: espera total.
             // Con dos, NO se espera aquí — la espera es la del hueco en el próximo `beginFrame`.
@@ -2460,21 +2437,10 @@ if (m_swapchain && m_swapchain->valid())
         { vkDestroyBuffer(m_device, staging, nullptr); return; }
         vkBindBufferMemory(m_device, staging, mem, 0);
 
-        // ⚠️ AQUÍ HABÍA TRES FALLOS QUE DABAN UNA CAPTURA EN NEGRO ABSOLUTO (0,0,0,0), y ninguno
-        // tenía que ver con lo que se dibuja: el render podía estar perfecto y el PNG salía vacío.
-        //
-        //  1. `image(0)`: la imagen 0 estaba CABLEADA. Con un swapchain de 3 imágenes, la que se
-        //     está usando casi nunca es la 0.
-        //  2. `oldLayout = UNDEFINED`: transicionar DESDE `UNDEFINED` autoriza explícitamente al
-        //     driver a DESCARTAR el contenido — es lo que significa ese layout como origen. La
-        //     barrera tiraba el frame justo antes de copiarlo.
-        //  3. Se leía la imagen del frame EN CURSO, cuyo command buffer sigue abierto y sin enviar
-        //     cuando `readPixels` se llama (la captura ocurre a mitad de frame): no se había
-        //     ejecutado ni un draw sobre ella.
-        //
-        // Se copia por tanto la última imagen PRESENTADA, que sí está completa —los dos caminos de
-        // present hacen `vkDeviceWaitIdle` justo después— y está en `PRESENT_SRC_KHR`. La captura
-        // queda un frame por detrás, que para una foto es exactamente lo que se quiere.
+        // Copies the last PRESENTED image: it is complete (both present paths wait for idle right after) and
+        // in `PRESENT_SRC_KHR`. Not image 0 (with 3 swapchain images the one in use is rarely 0), not from
+        // UNDEFINED (that lets the driver discard the contents), and not the frame in progress (its command
+        // buffer is still open). One frame behind, which for a screenshot is what is wanted. See docs/history/2026-08-29-capture-before-present-vulkan.md
         if (m_lastPresentedImage == UINT32_MAX) {
             HARUKA_LOGW("RHI/VK", "readPixels: todavia no se ha presentado ningun frame; sin captura");
             vkDestroyBuffer(m_device, staging, nullptr);

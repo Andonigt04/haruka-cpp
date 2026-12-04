@@ -203,69 +203,13 @@ float WeatherSystem::coverWith(const glm::dvec3& d, float humidity, const Front*
     // vacío. Y un fondo de nube proporcional a la humedad (la selva rara vez está del todo despejada).
     const float H = glm::clamp(humidity, 0.0f, 1.0f);
 
-    // ⚠️ EL FONDO ERA `0.12·H` Y ESO DEJABA EL PLANETA DESPEJADO. Los frentes cubren una fracción
-    // pequeña de la esfera, así que fuera de ellos la cobertura caía al fondo: con humedad 0,65 eran
-    // **0,078**. Medido sobre 24 000 muestras, la MEDIANA del planeta salía 0,111 y el 60 % estaba
-    // por debajo de 0,20 — la Tierra real ronda 0,67 de media. Con esos números NINGUNO de los dos
-    // sistemas de nube dibuja nada: el umbral del cúmulo volumétrico queda en 0,54 y el del cirro de
-    // fondo en 0,68, contra un campo cuyo máximo es 0,836. O sea que el cielo salía vacío por
-    // aritmética, y cualquier ajuste del render se estaba probando sobre un planeta sin nubes.
-    //
-    // El fondo pasa a ser el término DOMINANTE y los frentes lo que lo cierra del todo. Sigue
-    // habiendo días despejados (aire seco) y sigue mandando la humedad, que es lo que hacía que el
-    // desierto y la selva no tuvieran el mismo cielo.
-    // ⚠️ El fondo es CONSTANTE para una humedad dada, así que actúa como un SUELO plano: por debajo
-    // de él no baja nadie. Por eso se deja bajo y se refuerzan los FRENTES en su lugar — ellos sí
-    // varían en espacio y tiempo, que es de donde tiene que salir "hoy está despejado y mañana no".
-    // Un fondo alto daba cielo permanentemente cubierto, que aburre igual que el cielo vacío.
-    // ⚠️⚠️ Y SEGUIA CORTO, PORQUE SE CALIBRO CON UNA HUMEDAD QUE EL MUNDO NO TIENE. El arreglo de
-    // arriba se valido con `cloud_shape`, que muestrea con `humidity = 0.65` escrita a mano. La
-    // humedad REAL del planeta la imprime el propio motor al cargarlo:
-    //
-    //     clima del planeta: humedad [0.059, 0.882] media 0.286
-    //
-    // O sea que la calibracion se hizo a 2,3 veces la humedad que hay. Con `0.06 + 0.30·H` y la media
-    // real, el fondo vale **0,146** — y la Tierra ronda **0,67** de cobertura media. De ahi que
-    // Andoni viera "motas" desde orbita: fuera de los frentes el planeta esta practicamente
-    // despejado, igual que antes del arreglo anterior pero por otra via.
-    //
-    // ⚠️ NO SE PONE LINEAL. Con `a + b·H` ajustado para dar 0,67 en la media (H = 0,286) hace falta
-    // b ≈ 2,07, y entonces la mitad humeda del mundo (H hasta 0,882) satura a 1,0: cielo cubierto
-    // PERMANENTE, que es justo lo que el parrafo de arriba dice que aburre igual que el vacio. La
-    // humedad esta sesgada a la baja (media 0,286 con maximo 0,882), asi que una recta que acierte en
-    // la media falla en la cola.
-    //
-    // Con raiz cuadrada la curva sube deprisa donde hay poca humedad y se aplana arriba:
-    //     H = 0,059 (desierto)  -> 0,19    sigue habiendo cielos despejados
-    //     H = 0,286 (la MEDIA)  -> 0,42    contra los 0,146 de antes
-    //     H = 0,882 (selva)     -> 0,73    sin saturar, los frentes aun tienen donde crecer
-    // Con los frentes encima, la media del planeta queda cerca de la terrestre sin cerrar el cielo.
-    //
-    // ⚠️ El 0,67 de la Tierra es una referencia REAL y por eso se usa; donde exactamente entre 0,42 y
-    // 0,67 debe quedar este mundo es una decision de diseño, no un dato. Queda escrito el numero para
-    // que se pueda mover a sabiendas.
-    // ⚠️ Y LA RAIZ TAMPOCO VALIA: dejaba el planeta SIN NINGUN SITIO DESPEJADO. `weather_fronts`
-    // barre humedad desde 0,15 y llama "despejado" a `cover < 0.15`; con `0.78·sqrt(0.15) = 0.302` no
-    // habia un solo punto limpio a ninguna hora, y el test lo casco (24 fallos). Es exactamente lo que
-    // el parrafo de arriba avisa: "un fondo alto daba cielo permanentemente cubierto, que aburre igual
-    // que el cielo vacio". La raiz sube demasiado deprisa en la parte baja, que es donde vive casi
-    // todo este mundo (humedad media 0,286).
-    //
-    // Lineal y SIN suelo constante: con poca humedad el cielo puede limpiarse de verdad
-    // (H = 0,15 -> 0,128, por debajo del umbral de despejado), y con mucha se cierra
-    // (H = 0,882 -> 0,75). La pendiente es 2,8 veces la que habia (0,30), que es lo que sube la
-    // cobertura sin romper el invariante.
-    //
-    // ⚠️ Lo que de verdad levanta la MEDIA sin tocar ese suelo son los FRENTES —ellos varian en
-    // espacio y tiempo— y por eso se ensanchan abajo, en `configure`. El fondo solo pone el minimo.
-    // ⚠️ ERA 0,85 Y SE CALIBRO CONTRA UNA MEDIA MAL PONDERADA. La sonda de cobertura promediaba por
-    // TEXEL sobre una rejilla equirectangular, donde un texel polar cubre `cos(lat)` veces menos
-    // superficie: sobrepondera los polos. Al ponderar por AREA, la cobertura real del planeta salio
-    // **0,732**, no los 0,641 que se leian — o sea que la calibracion apuntaba a 0,67 y el mundo
-    // estaba en 0,73, mas cubierto que la Tierra. El coeficiente baja para cerrar esa diferencia.
-    // Ver la nota de `ApplicationRender.cpp`, que ahora imprime las dos medias.
-    // El valor sale de DOS medidas, no de una: con 0,85 la media por area era 0,732 y con 0,63 bajaba a
-    // 0,614, o sea 0,536 de cobertura por unidad de coeficiente. Para los 0,67 de la Tierra toca 0,73.
+    // ⚠️ BACKGROUND COVER: linear in humidity WITHOUT a constant floor, so dry air can really clear (a
+    // constant floor nobody drops below gives permanent overcast) and humid air closes. The world's
+    // humidity is skewed low (mean ~0.29, max ~0.88), so curves fitted at the mean fail in the tail; what
+    // raises the MEAN without touching the floor are the FRONTS (they vary in space and time; widened in
+    // `configure`). Coefficient set for an AREA-weighted mean near Earth's 0.67 (a per-texel mean on an
+    // equirect grid overweights the poles). Where exactly between ~0.4 and 0.67 this world sits is a design
+    // decision. See docs/history/2026-08-17-weather-calibration.md
     const float background = kFairWeatherCover * H;   // ver CloudColumn.h: solo cúmulo
     return glm::clamp(cover * (0.70f + 1.00f * H) + background, 0.0f, 1.0f);
 }
@@ -370,11 +314,8 @@ WeatherSample WeatherSystem::sampleAt(const glm::dvec3& dir, float tempC, float 
     //   · la PRECIPITACIÓN dispara la torre (es el término convectivo, el que hace el yunque).
     // La temperatura tapona: en aire frío la convección no sube igual, así que la tormenta polar es
     // más baja que la tropical.
-    // ⚠️ EL CUERPO SUBIÓ (era 260 + 900·cover) y no es un retoque estético. Con el remapeo de altura
-    // del shader (`harukaCloudDensity`), esta losa dejó de ser "la altura de la nube" para pasar a
-    // ser el TECHO POSIBLE: cada nube ocupa la fracción de abajo que le toca por su fuerza, así que
-    // con la losa vieja hasta el cúmulo más fuerte se quedaba en 620 m de alto contra ~1400 m de
-    // ancho. Dando margen aquí, el shader tiene sitio donde levantar las torres.
+    // ⚠️ This slab is the POSSIBLE TOP: with the shader's height remap (`harukaCloudDensity`) each cloud
+    // fills the bottom fraction its strength gives it, so the slab must leave room for towers.
     const float convect = glm::smoothstep(-10.0f, 24.0f, tempC);   // 0 = gélido, 1 = tropical
     const float body    = 500.0f + 1400.0f * w.cloudCover;
     // ⚠️ LA TORRE VA CON `precip²`, NO LINEAL. Con el termino lineal una lluvia MODERADA (precip 0,44)
@@ -439,10 +380,7 @@ glm::dvec3 WeatherSystem::windAtWith(const glm::dvec3& dir, const Front* fr, con
     //      60-90°  levante polar, flojo.
     //     Calmas en el ecuador, a 30° y a 60°, donde cambia la célula.
     //
-    //     ⚠️ ERA `−5,5·sin(2,6·lat)·cos(lat)`, con dos errores (medido en `weather_wind_climate`):
-    //     (a) es IMPAR en la latitud, así que en el hemisferio sur los alisios soplaban del OESTE;
-    //     (b) `2,6·lat` solo llega a 180° a los 69°, así que el poniente no existía: levante de ecuador
-    //     a casi el polo. El viento medio del planeta salía 3,4 m/s (la Tierra, ~7) y el mar, liso.
+    // ⚠️ EVEN in latitude (both hemispheres), with all three cells (`weather_wind_climate`). See docs/history/2026-08-17-weather-calibration.md
     const double lat  = std::asin(glm::clamp(glm::dot(d, kNorth), -1.0, 1.0));
     // LAS FRONTERAS ENTRE CÉLULAS ONDULAN (ondas planetarias, 14-11): la dorsal subtropical y la de 60° se desplazan
     // ±8° con la longitud y derivan en unos 12 días. Clavadas en 30° exactos, allí el viento de fondo era cero SIEMPRE

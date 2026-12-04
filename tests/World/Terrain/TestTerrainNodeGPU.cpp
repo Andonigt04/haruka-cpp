@@ -156,28 +156,10 @@ void testTerrainNodeGpuParity()
         // direccionamiento por enteros funciona) y entra en `harukaCubeFaceToDir`, a nivel ~1e-8
         // relativo.
         //
-        // ⚠️⚠️ LA EXPLICACION QUE HABIA AQUI ERA FALSA, Y DECIDIA ARQUITECTURA. Decia: "eso es `sqrt`
-        // sobre `double`; GLSL no exige redondeo correcto para dobles, así que el driver puede
-        // resolverlo con iteraciones y no coincidir con la CPU — y por eso el v5 exige **GPU también
-        // en el servidor**, porque la identidad alcanzable es GPU↔GPU y no CPU↔GPU".
-        //
-        // Medido el 2026-08-31 en las cuatro combinaciones de este equipo (`testGpuFp64` con las
-        // entradas por SSBO, y `testBakeStageBisect` sobre los 16 641 téxeles):
-        //
-        //     AMD RENOIR + OpenGL   bake peor 0,0253 m · 85 % de téxeles > 1 mm   <- el unico roto
-        //     AMD RENOIR + Vulkan   bake peor 0,0001 m · 0 téxeles > 1 mm
-        //     NVIDIA 3050 + OpenGL  bake peor 0,0002 m · 0 téxeles > 1 mm
-        //     NVIDIA 3050 + Vulkan  bake peor 0,0001 m · 0 téxeles > 1 mm
-        //
-        // El `sqrt` de doble NO es el problema: en tres de las cuatro celdas `harukaCubeFaceToDir`
-        // casa con `cubeFaceToDir` de C++ **hasta el ultimo bit** (residuo sub-float identico). Lo
-        // que rompia era el compilador de GLSL del driver de OpenGL de AMD, que degrada
-        // `inversesqrt(double)` a precision de float. Ver [[amd-opengl-degrada-fp64]].
-        //
-        // ⚠️ CONSECUENCIA PARA EL PLAN: **el servidor NO necesita GPU.** Lo que queda entre CPU y GPU
-        // son 0,0001-0,0002 m, y eso es el redondeo en float de la suma de octavas, no la geometria.
-        // La premisa de "GPU obligatoria en el servidor" se apoyaba en una medida de una sola maquina
-        // con el unico backend roto de los cuatro.
+        // ⚠️ Double `sqrt` is NOT the problem: on three of the four GPU/backend combinations
+        // `harukaCubeFaceToDir` matches C++'s `cubeFaceToDir` to the last bit. Only AMD + OpenGL's GLSL compiler
+        // degrades `inversesqrt(double)`. Consequence: **the server does NOT need a GPU** — what remains between
+        // CPU and GPU (0.0001-0.0002 m) is float rounding of the octave sum, not geometry. Notes: docs/history/2026-11-28-engine-test-notes.md
         //
         // Así que se exige (a) que la GPU se reproduzca a sí misma —eso sí es requisito— y (b) que
         // la desviación contra el oráculo esté DENTRO DE UNA TOLERANCIA DECLARADA.
@@ -971,9 +953,7 @@ void testNodeGpuAdapterBisect()
                                               BufferMemory::Readback);
         g_dev->copyBuffer(gpu.heights(), rb, (size_t)slot * Haruka::World::Terrain::TerrainNodeGpu::kBytesPerNode, 0,
                           count * sizeof(float));
-        // ⚠️ LA FENCE VA **DESPUES** DE LA COPIA, NO ANTES. Esta es LA causa de todo el enredo del
-        // "bug 9": con la fence antes, `mappedData` leia el destino a medio llenar y salian 399 m de
-        // divergencia contra la CPU — solo en OpenGL. La generacion SIEMPRE fue correcta.
+        // ⚠️ THE FENCE GOES **AFTER** THE COPY: before it, `mappedData` reads a half-filled destination.
         {
             FenceHandle fc{};
             if (Context* c = g_dev->beginFrame()) {

@@ -354,10 +354,9 @@ void test_terrain_node_budget_starvation() {
                     "ellas no puede hacer saltar el terreno");
     }
 
-    // ⚠️ HALLAZGO (18-09): con el horizonte POR COTA la demanda a 2 m es de 6 215 nodos (relieve de
-    // 915 m: horizonte a 107 km) contra los 3 072 del juego: SATURA. Con el horizonte liso (cota 0)
-    // eran ~2 900 y no saturaba. En el juego el pool da la cota REAL de cada nodo (el mar a 0 no
-    // amplia nada), asi que la demanda real esta entre las dos y hay que leerla del log (`sel N`).
+    // ⚠️ With the horizon BY HEIGHT the demand at 2 m saturates the game's budget (relief pushes the horizon
+    // out); with a smooth horizon it does not. The game's pool gives each node's REAL height, so real demand
+    // lies in between — read it from the log (`sel N`).
     {
         std::vector<NodeId> flat;
         static const auto zeroRange = [](const NodeId&, void*) { NodeRange r; r.minM = 0.0f; r.maxM = 0.0f; return r; };
@@ -787,10 +786,9 @@ void test_terrain_node_orbit_coverage() {
         const glm::dvec3 up = glm::normalize(glm::dvec3(1.0, 0.3, 0.2));
         const glm::dvec3 cam = pc + up * (R + altKm * 1000.0);
         const glm::dvec3 fwd = glm::normalize(pc - cam);          // mirando al planeta (nadir)
-        // ⚠️ LA BASE NO PUEDE SALIR DE `up`. Mirando al nadir `fwd == -up`, asi que `cross(fwd, up)`
-        // es CERO y `normalize` devuelve NaN: los rayos salen NaN, las comparaciones con NaN son
-        // todas falsas y el test contaba 2401 agujeros de 2401 — "no se ve el planeta" cuando lo que
-        // no existia era el rayo. Se elige el eje mundial MENOS alineado con `fwd`.
+        // ⚠️ THE BASIS CANNOT COME FROM `up`: looking at the nadir `fwd == -up`, the cross product is ZERO and
+        // `normalize` gives NaN (NaN rays, every comparison false: "the planet is not visible"). Use the world
+        // axis LEAST aligned with `fwd`.
         glm::dvec3 seed(0.0);
         { int small = 0;
           for (int k = 1; k < 3; ++k) if (std::fabs(fwd[k]) < std::fabs(fwd[small])) small = k;
@@ -838,12 +836,9 @@ void test_terrain_node_orbit_coverage() {
     CHECK(worstHolesBudget == 0, "y con el presupuesto del juego tampoco (si esto falla, las esquinas "
                                  "que faltan son de PRESUPUESTO, no de recorte)");
 
-    // ── LOS CONTADORES DE DESCARTE, QUE MENTIAN ─────────────────────────────────────────────────
-    //
-    // El log del juego decia `horizonte 0` en TODOS los frames. No era un hallazgo: el renderer
-    // sacaba el desglose llamando dos veces mas al selector con los MISMOS argumentos y restando
-    // tamaños, asi que la resta del horizonte era 0 por construccion y el cono se llevaba la culpa
-    // de todo. Ahora los cuenta el selector por dentro. Aqui se comprueba que dan algo real.
+    // ── THE DISCARD COUNTERS ───────────────────────────────────────────────────────────────────
+    // Counted inside the selector (computing them outside by re-running it with the same arguments gives 0
+    // by construction). Here it is checked that they give something real.
     {
         const glm::dvec3 up = glm::normalize(glm::dvec3(1.0, 0.3, 0.2));
         const glm::dvec3 cam = pc + up * (R + 140000.0);
@@ -919,14 +914,11 @@ void test_terrain_node_range_published() {
 /**
  * @brief LA DEMANDA CON RANGO VÁLIDO: ¿cuántos nodos pide ahora el selector?
  *
- * Publicar el rango de verdad (antes salía vacío) hace que el criterio mida la distancia al TERRENO
- * y no al mar. Eso es correcto — y multiplica la demanda, porque el error de un nodo bajo los pies
- * pasa de 0,53 px a 634 px. Si la demanda se dispara muy por encima del presupuesto, el selector
- * queda permanentemente hambriento y eso produce los DOS sintomas reportados a la vez:
+ * With a real range the criterion measures distance to the TERRAIN, not the sea: correct, and it
+ * multiplies demand. A permanently starved selector produces both reported symptoms at once:
  *
- *   · **PINCHOS** — vecinos con más de un nivel de diferencia; el geomorph solo cierra uno.
- *   · **PARPADEO** — quién se queda sin dividir cambia con el menor movimiento de cámara.
- *
+ *   · **SPIKES** — neighbours more than one level apart; the geomorph closes only one.
+ *   · **FLICKER** — who stays unsplit changes with the slightest camera move.
  * Aquí se mide cuánto pide de verdad, con una cota de terreno realista.
  */
 void test_terrain_node_demand_with_range() {
@@ -1028,8 +1020,7 @@ void test_terrain_node_demand_with_range() {
     //
     // Todo lo de arriba mide 360 grados. El motor recorta con el cono del frustum, asi que el pool
     // solo tiene que aguantar lo que cabe en pantalla. Este es el numero del que sale el valor por
-    // defecto de `capacity`, y hasta ahora ese valor (1024 -> presupuesto 768) era heredado de
-    // cuando el criterio media al nivel del mar y pedia mucho menos.
+    // defecto de `capacity`.
     {
         const double fovY = 60.0 * 3.14159265358979 / 180.0;
         const double cone = nodeFrustumConeHalfAngle(fovY, 1920.0 / 1080.0);

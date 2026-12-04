@@ -3,12 +3,9 @@
  * @file JobSystem.h
  * @brief EL ÚNICO SITIO DEL MOTOR QUE TIENE HILOS DE TRABAJO. Un pool para todo el proceso.
  *
- * Antes cada subsistema creaba los suyos: cuatro pools en `Planet.cpp` de `hardware_concurrency()`
- * hilos cada uno, otro en `WorldSystemProvider`, otro en `ImageWriter`, y una docena de
- * `std::async(std::launch::async)` —que en libstdc++ crea un hilo del sistema POR LLAMADA—. Sin
- * nadie que los coordinara: si coincidían un horneado del planeta, el reparto de props y el horneado
- * del cielo había varias veces más hilos que núcleos, y un trabajo que el frame necesitaba ya
- * competía de igual a igual con escribir un PNG.
+ * Subsystems must not create their own threads (pools, `std::async(launch::async)` = one OS thread
+ * per call): uncoordinated, they oversubscribe the cores and frame work competes with a PNG write.
+ * See docs/history/2026-10-10-one-job-system.md
  *
  * Aquí hay un número FIJO de hilos y tres colas por prioridad:
  *   · Frame      — lo que el frame actual espera (el suelo de colisión cercano).
@@ -53,9 +50,8 @@ struct JobStats {
     size_t   queued[kPriorityCount] = {};       ///< en cola ahora mismo
     unsigned peakActive = 0;                    ///< máximo de trabajos corriendo a la vez (desde `resetWindow`)
     double   maxWaitMs[kPriorityCount] = {};    ///< mayor espera en cola de un TRABAJO, encolar → empezar (desde `resetWindow`)
-    /// Lo mismo para los ayudantes de `parallelFor`, aparte: uno que llega tarde espera detrás de sus
-    /// hermanos y, al empezar, ya no encuentra nada que hacer. Mezclado con los trabajos de verdad,
-    /// inflaba la espera de prioridad Frame del juego (4-7 ms) sin que ningún trabajo urgente esperase.
+    /// The same for `parallelFor` helpers, kept apart: a late helper waits behind its siblings and finds
+    /// nothing left to do; mixed with real jobs it would inflate the Frame-priority wait.
     double   helperMaxWaitMs = 0.0;
     size_t   mainPending = 0;                   ///< continuaciones esperando a `drainMain`
 };

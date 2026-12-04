@@ -23,10 +23,8 @@ void FrameLights::fill(PerFrameUBOData& fd, const Frame& f) {
     else
         fd.sunDirection  = glm::vec3(-0.55f, 0.69f, -0.41f); // reasonable fallback
 
-    // ⚠️ AQUI VIVIAN TRES NUMEROS ELEGIDOS: el color del Sol era el de su objeto de escena, el
-    // ambiente un `mix(0.11, 0.28, dia)` ("suelo nocturno subido para que no fuera negro") y la Luna
-    // un 0,22 por la fase, "estilizado". Ahora es la misma luz que pintan el cielo y el terreno
-    // (`SkyLight`: cuerpo negro, 1/d², aire, exposicion), y estos campos solo la reparten.
+    // The same light the sky and terrain paint (`SkyLight`: black body, 1/d², air, exposure); these
+    // fields only distribute it — no chosen colours or "stylised" factors.
     glm::vec3 sunG(1.0f), moonG(0.0f), ambUp(0.2f), ambDown(0.05f);
     if (f.sky) {
         sunG = glm::vec3(f.sky->sunGround); moonG = glm::vec3(f.sky->moonGround);

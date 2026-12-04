@@ -1,4 +1,4 @@
-// lib/sea_waves.glsl — LAS OLAS DEL ESTADO DEL MAR QUE UN LÍQUIDO PONE COMO FÍSICA (21-11): una lista de olas lineales (aguas hondas:
+// lib/sea_waves.glsl — LAS OLAS DEL ESTADO DEL MAR QUE UN LÍQUIDO PONE COMO FÍSICA: una lista de olas lineales (aguas hondas:
 // (kx, kz, ω, a), (fase, λ)), de la que quien incluye esto usa las de λ en [uSwB.x, uSwB.y), con el calado de cada punto (dispersión de
 // Fenton, asomeramiento). La usan `apic_fluid.comp` (lo que entra por el borde abierto) y `fluid_relax_to.comp` (sembrar un nivel nuevo
 // con ellas; y en el retorno al padre, quitarlas: el padre no las resuelve y se contaban dos veces). La declara aquí (binding 6).
@@ -28,10 +28,10 @@ float seaWaveShoal(float omega, float k, float h, float g) {
     const float cg = 0.5 * (omega / k) * (1.0 + 2.0 * kh / sinh(2.0 * kh));
     return min(sqrt((0.5 * g / omega) / max(cg, 1e-4)), 2.0);
 }
-// LA HORA DE LAS OLAS (22-11): la del ESTADO de quien las usa, no la del frame. `uSwA.y` es la hora del mar cuando su tiempo simulado
-// era 0; quien incluye esto define `SEA_WAVES_TIME` sumándole su tiempo simulado (`apic_fluid.comp`: `uState.x`, paso a paso en la GPU).
-// Antes era la hora del FRAME para todos los pasos de ese frame: los pasos van a ráfagas y un nivel va hasta un paso de raíz por detrás
-// (0,13 s → ~10° de fase con una ola de 4,5 s, la que medía `LiquidLevelsSeaWaves`), y sin límite si va lento por presupuesto.
+// THE WAVES' TIME: that of the user's STATE, not the frame. `uSwA.y` is the sea time when its simulated
+// time was 0; the includer defines `SEA_WAVES_TIME` adding its simulated time (`apic_fluid.comp`:
+// `uState.x`, step by step on the GPU). Frame time would be wrong: steps come in bursts and a level may
+// lag up to a root step (a phase error).
 #ifndef SEA_WAVES_TIME
 #define SEA_WAVES_TIME uSwA.y
 #endif

@@ -511,11 +511,9 @@ void caveBakeVolume(const CaveBox& box, const CaveMap& planta, const CaveMap& pe
     // que se pasa a metros con el lado MENOR — así el campo nunca dice que la pared está más lejos
     // de lo que está, que es el error que atraviesa paredes.
     const float voxM = std::min(2.0f * box.radiusM / (float)n, box.depthM / (float)n);
-    // ⚠️ LA SIEMBRA VA CRUZADA, y esto ya me mordió: `din` es "cuánto aire hay hasta la pared" y
-    // por tanto arranca en CERO SOBRE LA ROCA y se propaga hacia dentro del aire; `dout` al revés.
-    // Sembrando cada uno sobre su propio medio, todo vóxel de aire salía a distancia 0 — o sea el
-    // campo era idénticamente cero dentro de la cueva: sin gradiente, sin pared y sin boca (el banco
-    // lo cazó: "0 de 4096 puntos de superficie con aire").
+    // ⚠️ THE SEEDING IS CROSSED: `din` is "how much air to the wall", so it starts at ZERO ON THE ROCK and
+    // propagates into the air; `dout` the opposite. Seeding each on its own medium makes the field zero
+    // everywhere inside the cave (no gradient, no wall, no mouth).
     std::vector<float> din((size_t)n * n * n, 1e9f), dout((size_t)n * n * n, 1e9f);
     for (size_t k = 0; k < air.size(); ++k) { (air[k] ? dout : din)[k] = 0.0f; }
     auto chamfer = [&](std::vector<float>& f) {

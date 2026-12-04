@@ -137,12 +137,11 @@ public:
         /// `MatchesSea`, `Body` 0,062 m/s, `SeaTile` sin energía de la nada. Vigilar: partículas +8 % en 2 min (sin él +4,9 %) y
         /// cresta 1,24 a. `APIC_RESAMPLE=0|1|a|m` para A/B (manda sobre esto).
         bool resample = true;
-        /// EL REMUESTREO QUE CONSERVA EL AGUA (19-11, punto 8): las partículas llevan su MASA (`x.w`); donde el muestreo se estira,
-        /// una se PARTE en dos mitades (no se crea agua) y donde se apiña, una se JUNTA con otra (no se destruye). Ver
-        /// `ApicFluidMassConserved`. Con él el nivel lo lleva la VÁLVULA del borde en los dos sentidos (`LevelLoop::drive`); el de
-        /// antes solo sabe subirlo (`ApicFluidNested`: el fino se llenaba +2 cm). Lo piden los niveles anidados (`LiquidLevels`).
-        /// ⚠️ NO de serie (20-11, probado y vuelto atrás): con CELDAS ALTAS pierde masa en el suelo de la banda (`ApicFluidCoarseSwell`
-        /// −1,5 % de partículas en 120 s) y `ApicFluidTallCell` pasaba de 10/10 a 8/10 (nivel y energía 0,91). `APIC_RESAMPLE=c` (A/B).
+        /// THE MASS-CONSERVING RESAMPLING: particles carry their MASS (`x.w`); where sampling stretches, one
+        /// SPLITS into two halves (no water created), where it crowds, one MERGES with another (none destroyed).
+        /// See `ApicFluidMassConserved`. With it the level is driven by the border VALVE both ways
+        /// (`LevelLoop::drive`). Requested by nested levels (`LiquidLevels`).
+        /// ⚠️ NOT default: with TALL CELLS it loses mass at the band floor. `APIC_RESAMPLE=c` (A/B). See docs/history/2026-11-20-apic-fluid-changes.md
         bool resampleConserve = false;
         /// LA REJILLA DE CELDAS ALTAS (20-11, paso 1 del agua fina en todas partes; Chentanez y Müller 2011): por columna, una
         /// banda de `tallCellBand` celdas finas alrededor de la superficie (con partículas) y UNA celda alta del lecho a la banda
@@ -181,9 +180,8 @@ public:
                          kPartSoil = 27,   ///< (27-11) el agua que guarda el SUELO bajo la columna (m de lámina, `setWeatherMap`)
                          kPartSnow = 28;   ///< (27-11) la NIEVE sobre la columna (m de agua equivalente): cuaja con la nevada, se funde con °C
     /// Por debajo de tantas celdas de fondo el 3D no resuelve la vertical: la columna va integrada (lo mismo que `kMin3DCells` del shader).
-    /// 5 desde el 22-11 (Andoni, opción 1; antes 3): la corrección de la compresión mide la densidad en celdas cuyo núcleo no ve lecho ni
-    /// superficie (`kernelClear`: ~5 celdas de calado). Con menos no hay ninguna y las partículas se apiñaban sin corrección (un 3D de
-    /// 3,84 m en 13 m de fondo, −0,2 m de cota con su masa justa: `LiquidLevelsIntegratedGameLike`). Integrado no tiene ese problema.
+    /// 5: the compression correction measures density in cells whose kernel sees neither bed nor surface
+    /// (`kernelClear`: ~5 cells deep); with fewer there are none. Integrated has no such problem.
     static constexpr float kMin3DCells = 5.0f;
     /// Tope de la relajación de zona por PASO (rate·dt): medido estable 0,48, diverge 0,72; con margen.
     static constexpr float kZoneRelaxMaxPerStep = 0.3f;
@@ -236,10 +234,11 @@ public:
     /// por columna de ESTE líquido. Nada de olas aquí: si la fuente trae una, entra; lo que haga después es de este solver.
     /// `width` = ancho de la franja (m). `width` ≤ 0 la quita.
     void setInflowColumns(float width, bool gpuFed = false);
-    /// LOS NIVELES ANIDADOS (20-11, paso 2): este líquido (el FINO) toma su entrada del GRUESO que lo contiene, en la GPU
-    /// (`fluid_nest_feed.comp`): la superficie, la horizontal MEDIA de la columna y la vertical bajo la superficie, a sus columnas de
-    /// entrada (A/B `APIC_NEST_UMEAN=0`: la horizontal bajo la superficie, la de antes del 20-11). `originInCoarse` = su origen en
-    /// coordenadas locales del grueso. Requiere `setInflowColumns(ancho, true)`. Se llama entre pasos (fuera de `step`).
+    /// NESTED LEVELS: this liquid (the FINE one) takes its inflow from the COARSE one containing it, on the
+    /// GPU (`fluid_nest_feed.comp`): the surface, the column's MEAN horizontal velocity and the vertical
+    /// under the surface, to its inflow columns (A/B `APIC_NEST_UMEAN=0`: horizontal under the surface).
+    /// `originInCoarse` = its origin in the coarse one's local coordinates. Requires
+    /// `setInflowColumns(ancho, true)`. Called between steps (outside `step`).
     void feedFrom(RHI::Context* ctx, const ApicFluid& coarse, const glm::vec3& originInCoarse);
     /// Cada frame, antes de `step` (nx·nz, índice k·nx + i). `eta`: cota de la superficie en m desde el fondo del parche
     /// (por debajo del lecho = seco). `vel`: (u, vertical EN LA SUPERFICIE, w).
@@ -395,20 +394,16 @@ public:
             else if (levelErrM < -budgetBelowM) thinBudget = true; else if (levelErrM > 0.0) thinBudget = false;
             return (float)std::clamp(kp * e + ki * integ, 0.0, (double)gainMax);
         }
-        /// Los dos mandos al líquido: la compresión (`densityGain`) y la masa (`thinBudget`, `massRate`). Con el remuestreo que
-        /// CONSERVA el agua (`conservesMass`), la masa la pone SIEMPRE este lazo, proporcional y en los dos sentidos: rellena si
-        /// falta y quita si sobra (el borde abierto mete donde falta y no saca lo que sobra: `MatchesSea` subía 2,8 cm en 2 min).
-        /// En el modo que conserva, la compresión va con su PROPIA medida (la media de las celdas hondas, en la GPU, ver `P_DIV`):
-        /// `densityGain` fija (fracción de la compresión media por paso; A/B `APIC_COMP_GAIN`), no el PI del nivel. Los dos mandos
-        /// sobre el nivel se pisaban: la masa (τ 5 s) cerraba el error antes que la compresión y el agua acababa +2 % y +3,9 %
-        /// comprimida (`ApicFluidMassConserved`, 20-11).
+        /// The two controls: compression (`densityGain`) and mass (`thinBudget`, `massRate`). With mass-conserving
+        /// resampling (`conservesMass`) mass is ALWAYS set by this loop, proportional and both ways (the open
+        /// border only adds). In that mode compression has its OWN measure (the mean of deep cells, on the GPU,
+        /// see `P_DIV`): fixed `densityGain` (A/B `APIC_COMP_GAIN`), not the level PI — two controls on the
+        /// level fight each other. See docs/history/2026-11-20-apic-fluid-changes.md
         double compressionGain = 0.01;
-        /// Y la masa por la VÁLVULA DEL BORDE (20-11, ver `valveSpeed` en el shader): el ritmo de nivel que falta, PI, que el borde
-        /// abierto da como velocidad media normal (entra o sale agua por él; dentro no se crea ni se quita). `valveTauS` con integral
-        /// `valveTiS` (A/B `APIC_VALVE_TAU`, `APIC_VALVE_TI`): medido en `CalmFoam` 37×1 m mar de fondo, 20/80 s llegaba tarde (el
-        /// transporte de Stokes de la ola subía el nivel +31 mm antes); 5/20 s lo deja en ±5 mm sin oscilar (el seiche de 37 m es de
-        /// ~25 s). Integral acotada (`massIntegMaxM` m·s). (Antes, el mismo PI quitando partículas dentro: el borde, solo de meter,
-        /// reponía lo quitado — una bomba con corriente media que crecía la ola.)
+        /// And mass through the BORDER VALVE (see `valveSpeed` in the shader): the missing level rate, PI,
+        /// given by the open border as mean normal velocity (water enters or leaves through it; none created or
+        /// removed inside). `valveTauS` with integral `valveTiS` (A/B `APIC_VALVE_TAU`, `APIC_VALVE_TI`): 5/20 s
+        /// holds ±5 mm without oscillating (the 37 m seiche is ~25 s). Integral bounded (`massIntegMaxM` m·s).
         double valveTauS = 5.0, valveTiS = 20.0, massInteg = 0.0, massIntegMaxM = 0.05 * 20.0;
         /// SIN INTEGRAR mientras el nivel se asienta (22-11, `LiquidLevelsSeaWaves` 3D): el padre recién sembrado nace +0,24 m alto, el
         /// integral se cargaba a −0,7 m·s en esos segundos y luego METÍA agua 60 s con el hijo ya por encima (+10 cm a los 200 s, la ola
@@ -442,9 +437,9 @@ private:
     std::vector<float> m_bandFloor;   ///< el suelo de la banda por columna (celdas altas, `Config::tallCellBand`; 0 = sin)
     bool m_hasTall = false;           ///< alguna columna sigue por debajo de la rejilla (lecho < 0): la CELDA ALTA colapsada
     static constexpr int kTallPre = 4;   ///< pasadas rojo-negro de la celda alta por vuelta (antes de la presión 3D; dos tandas)
-    /// Vueltas (rojo-negro + corrección barotrópica por multigrid 2D, `m_tallMg`) por paso; A/B `APIC_TALL_MG=<n>`. La corrección
-    /// vaciaba el agua con la sobrecorrección de serie del multigrid (1,8: DIVERGE con este operador casi singular, test
-    /// `GridMultigrid2D`); con 1,3 converge (×0,35 por ciclo) y `ApicFluidTallCell` pasa 9/9 con 1 ciclo (20-11).
+    /// Rounds (red-black + 2D multigrid barotropic correction, `m_tallMg`) per step; A/B `APIC_TALL_MG=<n>`.
+    /// Over-relaxation 1.3: the multigrid default 1.8 DIVERGES with this near-singular operator
+    /// (`GridMultigrid2D`). See docs/history/2026-11-20-apic-fluid-changes.md
     static constexpr int kTallMgCycles = 1;
     std::unique_ptr<Renderer::GpuGridMultigrid> m_tallMg;   ///< la corrección barotrópica de la celda alta (nx × 1 × nz)
     void tallBarotropic(RHI::Context* ctx);
@@ -498,10 +493,9 @@ private:
     int m_iters = 40;
     PressureResidual m_lastResid;
     bool m_fieldFresh = false;   ///< el campo suave (`uNodeAcc`) está al día con las partículas (ver `step`)
-    /// Las cuentas y tipos por celda (los del P2G anterior) NO valen: al crear el líquido (aún no hubo P2G: cuentas a 0, tipos sin marcar)
-    /// y tras desplazar la rejilla (son de las filas de antes). Ese paso ni emite ni remuestrea (22-11: en el primer paso el borde veía sus
-    /// celdas vacías y las rellenaba todas — también las sembradas y las de bajo el lecho —: el hijo de `LiquidLevelsIntegratedGameLike`
-    /// nacía con +7 544 partículas de más).
+    /// Per-cell counts and types (from the previous P2G) are NOT valid after creating the liquid or
+    /// shifting the grid: that step neither emits nor resamples (the border would see its cells empty and
+    /// refill them all).
     bool m_countsStale = true;
     void pollResidual(RHI::Context* ctx);
     void queueResidual(RHI::Context* ctx, int iters);

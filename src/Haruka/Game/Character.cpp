@@ -155,15 +155,9 @@ void Character::applyWind(float deltaTime) {
 
     constexpr double kDrag     = 0.00525;  // ½·ρ·Cd·A/m, ver arriba
     constexpr double kMaxAccel = 60.0;     // techo de cordura: ni el peor vórtice rompe la integración
-    // ⚠️ ERA 8,0 (μ = 0,8, el rozamiento de una suela agarrando) Y ESO DEJA AL TEMPORAL SIN EFECTO:
-    // el arrastre a 35 m/s son 0,00525·35² = **6,4 m/s²**, por debajo de 8, así que un viento de
-    // 126 km/h no movía al jugador ni un centímetro. Medido en `wind_pushes_character`, que imprime
-    // la deriva a cuatro vientos justo para que esto no se pueda decidir a ojo.
-    //
-    // El fallo era de modelo, no de número: a una persona el viento no la hace DESLIZAR, la hace
-    // PERDER PIE — vuelca antes de que la suela patine. 4,5 m/s² es el umbral efectivo de eso: a
-    // 25 m/s (90 km/h) aguantas de pie con esfuerzo y a 35 empiezas a ser arrastrado, que es lo que
-    // pasa de verdad.
+    // 4.5 m/s² is the effective threshold of LOSING FOOTING (wind does not make a person slide, it
+    // tips them over before the sole slips): at 25 m/s (90 km/h) you stand with effort, at 35 you start
+    // being dragged. See docs/history/2026-09-13-wind-did-not-move-player.md
     constexpr double kFriction = 4.5;      // m/s²: no es la suela, es perder pie
 
     const glm::dvec3 rel = vAir - glm::dvec3(physicsBody->velocity);

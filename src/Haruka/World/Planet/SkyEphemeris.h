@@ -3,9 +3,8 @@
  * @file SkyEphemeris.h
  * @brief EL SOL QUIETO Y EL PLANETA QUE SE MUEVE: donde estan el Sol y la Luna vistos desde el planeta.
  *
- * Andoni (17-10): "haz que el sol este quieto y que el planeta se mueva y la luna". Antes el dia era un
- * apaño: `WorldSystem` hacia girar el SOL alrededor del planeta sobre un eje inclinado cualquiera, y la
- * Luna giraba por su orbita sin salir ni ponerse cada dia (no la afectaba el giro del planeta).
+ * The Sun is fixed and the planet orbits and rotates (not the Sun turning around the planet), so the
+ * Moon rises and sets daily and seasons come from a fixed tilted axis. See docs/history/2026-10-19-physical-sky-and-light.md
  *
  * El modelo, en un marco INERCIAL con el Sol quieto en el origen y la ecliptica en el plano XZ:
  *  - el planeta ORBITA el Sol (un año) y GIRA sobre su eje (un dia), con el eje inclinado `tilt`
@@ -24,9 +23,8 @@
  * el norte): el suelo va hacia -Z y el Sol sale por ahi y se pone por +Z.
  *
  * ⚠️ EL MAPA ESTA EN ESPEJO respecto a eso: la longitud del juego es `atan2(z, x)` y crece hacia +Z, que
- * es el OESTE que se ve. Es un defecto anterior de la convencion de longitud (horneados, shaders, red);
- * aqui manda lo que ve el jugador: mirando al norte, el Sol sale por la DERECHA. La primera version
- * siguio al mapa y en el juego el amanecer salia por el oeste (captura del 17-10, rumbo 145).
+ * es el OESTE que se ve (a legacy longitude convention: bakes, shaders, network). What the player sees
+ * rules here: facing north, the Sun rises on the RIGHT.
  *
  * Todo es funcion del tiempo de simulacion (`PlanetarySystem::simulationTime`, el reloj compartido):
  * sin acumular `dt`, igual en todos los clientes.

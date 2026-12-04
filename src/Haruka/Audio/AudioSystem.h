@@ -38,7 +38,7 @@ public:
     /// Disparo con la ganancia YA atenuada (rolloff 0) y tono propio: los grupos de SoundPoints.
     void playOneShotFlat(uint32_t buffer, const glm::vec3& relPos, float gain, float pitch);
 
-    /// Volumen general (AL_GAIN del listener). Antes `masterVolume` no se aplicaba en ningun sitio.
+    /// Master volume (the listener's AL_GAIN).
     void setMasterGain(float g);
 
 private:

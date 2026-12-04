@@ -126,10 +126,10 @@ void test_swell_forcing() {
     CHECK(std::abs(q.significantHeight() / s0.targetHs - 1.0) < 0.05, "el estado inicial tiene la Hs del mar de fondo (5 %)");
     CHECK(std::abs(dq - dirIn) < 15.0 * kPi / 180.0, "y su direccion");
 
-    // AL DOBLAR EL TROZO, NO SE CUENTA DOS VECES (17-11): `OpenSea::resizeBand` dobla (`doubleDomain` + `seedQuietModes`) y vuelve
-    // a poner lo que llega. La energía de antes queda en 1 de cada 4 modos; comparando modo a modo los otros 3 se llenaban
-    // enteros (+75 % del objetivo por doblez): en el juego, de 7 a 1670 m el estado acababa con ×1,6 de Hs. Tras los dobleces la
-    // Hs del estado sigue en lo que cabe en el trozo (15 %). Dos dobleces: el tercero, a malla fija, ya pierde las olas cortas.
+    // DOUBLING THE PATCH DOES NOT COUNT TWICE: `OpenSea::resizeBand` doubles (`doubleDomain` +
+    // `seedQuietModes`) and re-adds what arrives; the old energy sits in 1 of 4 modes, so a mode-by-mode
+    // comparison would refill the other 3. After the doublings the state's Hs stays at what fits the patch
+    // (15%). Two doublings: the third, at fixed mesh, already loses short waves. Notes: docs/history/2026-11-28-engine-test-notes.md
     for (int d = 1; d <= 2; ++d) {
         q.doubleDomain();
         seedQuietModes(q, 1e-6, 0x5EA5EEDull ^ (uint64_t)d);

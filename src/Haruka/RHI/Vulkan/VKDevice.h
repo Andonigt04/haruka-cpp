@@ -260,10 +260,8 @@ namespace Haruka::RHI::Vulkan
             uint32_t                     m_setBase = 0;   // primer set del tramo de ESTE frame en vuelo
 
             // ── FRAMES EN VUELO ─────────────────────────────────────────────────────────────────
-            // ⚠️ ANTES: `vkDeviceWaitIdle` al final de CADA frame. La CPU no empezaba el frame N+1 hasta
-            // que la GPU acababa el N, así que el frame costaba CPU + GPU (medido 26-09: ~7 + ~18 ms).
-            // Con dos en vuelo la CPU graba el N+1 mientras la GPU dibuja el N: cuesta el MAYOR de los
-            // dos. Lo que eso exige, y dónde está:
+            // Two frames in flight: the CPU records N+1 while the GPU draws N, so a frame costs the LARGER of
+            // the two, not their sum. What that requires, and where:
             //   · un command buffer, semáforo de adquisición, fence y query pool por frame (m_slots);
             //   · un tramo del anillo de descriptor sets por frame (m_setBase);
             //   · `updateBuffer` no puede pisar lo que lee el frame en vuelo: copia por frame
@@ -271,7 +269,7 @@ namespace Haruka::RHI::Vulkan
             //   · `destroy` se aplaza hasta que acabe el último frame que pudo usarlo (m_pending);
             //   · al empezar cada frame, una barrera de memoria completa: lo que un compute escribió
             //     en el frame N está escrito antes de que el N+1 lo lea (y al revés).
-            // `HARUKA_VK_FRAMES=1` vuelve al modelo anterior (espera total por frame) para comparar.
+            // `HARUKA_VK_FRAMES=1` waits for the GPU every frame (for comparison). See docs/history/2026-10-10-vulkan-frames-in-flight.md
             static constexpr uint32_t kMaxFrames = 2;
             uint32_t m_framesInFlight = kMaxFrames;
             uint64_t m_frameIndex = 0;            ///< frames EMPEZADOS; el que se graba es m_frameIndex - 1

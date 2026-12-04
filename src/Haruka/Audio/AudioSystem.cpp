@@ -20,7 +20,7 @@ bool AudioSystem::init(const std::string& outputDevice) {
         return false;
     }
     m_device = dev; m_context = ctx;
-    // Antes solo se escribia al FALLAR: con exito el log no decia ni que dispositivo se abrio.
+    // Log the opened device on success too, not only on failure.
     const char* nm = alcGetString(dev, ALC_ALL_DEVICES_SPECIFIER);
     if (!nm || !*nm) nm = alcGetString(dev, ALC_DEVICE_SPECIFIER);
     std::cerr << "[audio] OpenAL abierto: '" << (nm ? nm : "?") << "' (" << alGetString(AL_RENDERER) << " " << alGetString(AL_VERSION) << ")\n";

@@ -50,8 +50,8 @@ namespace Haruka::World { namespace Terrain {
 class TerrainNodeRenderer {
 public:
     /** @brief ¿Está activado el camino v5? Se lee UNA vez (getenv por frame es búsqueda lineal). */
-    /// ⚠️ ACTIVO POR DEFECTO desde el 2026-08-24: el pase de nodos ES el terreno. `HARUKA_TERRAIN_V5=0`
-    /// lo apaga, pero ya no hay clipmap detrás — sin él no se dibuja suelo.
+    /// ⚠️ ON BY DEFAULT: the node pass IS the terrain. `HARUKA_TERRAIN_V5=0` turns it off, and then no
+    /// ground is drawn.
     static bool enabled() {
         static const bool s_on = [] {
             const char* e = std::getenv("HARUKA_TERRAIN_V5");
@@ -80,13 +80,9 @@ public:
     /**
      * @brief Píxeles que se quieren entre VÉRTICES al dibujar (`HARUKA_TERRAIN_V5_VERTPX`).
      *
-     * ⚠️ ES OTRA COSA QUE `errorPx`, Y CONFUNDIRLAS ERA EL BUG. `errorPx` decide cuánto DETALLE
-     * necesita el heightmap (a qué nivel se subdivide); esto decide cuántos TRIÁNGULOS se dibujan de
-     * él. Estaban acoplados —un vértice por téxel— así que con un téxel de 1 px salía **un vértice
-     * por píxel**: 1 011 nodos × 32 768 triángulos = 33 M por frame, y el pase a 53 ms contra los 26
-     * del clipmap.
-     *
-     * El clipmap dibuja quads de 4,1 px, y por eso 4 es el valor que hace la comparación justa.
+     * ⚠️ NOT THE SAME AS `errorPx`: `errorPx` decides how much DETAIL the heightmap needs (subdivision
+     * level); this decides how many TRIANGLES are drawn from it. Coupled (one vertex per texel) they give
+     * a vertex per pixel. See docs/history/2026-09-01-terrain-node-renderer-changes.md
      */
     /** @brief Vista de depuración del pase (`HARUKA_TERRAIN_V5_DEBUG`). Ver `terrain_node.frag`. */
     /// Fuerza la vista de depuración desde código (>=0). `debugView()` la lee de una variable de
@@ -119,18 +115,10 @@ public:
      * @brief INTERRUPTORES DE BISECCION (`HARUKA_TERRAIN_V5_*`). Existen para responder "¿desde
      *        cuando?" en una ejecucion en vez de en una tarde de hipotesis.
      *
-     * ⚠️ Se anadieron el 2026-08-25 porque los pinchos reportados sobrevivieron a CUATRO causas
-     * medidas y descartadas (caida profunda a ancestro, hambre del selector, rango vacio, el
-     * `SwapWindow` del generador). Reconstruir los 3,07 M de vertices en CPU da **+0,0000 m** de
-     * exceso sobre el campo, asi que la aritmetica no es. Lo que queda es aislar POR SUBSISTEMA.
-     *
-     *   · `STRIDE=n`  fija el stride de TODOS los nodos a n (1,2,4…), como antes de que fuera por
-     *                 nodo. Si los pinchos se van, son del stride por nodo o de su cosido.
-     *   · `MORPH=1`   DEVUELVE el geomorph, que ahora va apagado por defecto (ver `morphOn`). El
-     *                 aviso que habia aqui —"sin morph reaparecen los escalones entre niveles"— era
-     *                 cierto en metros y enganoso en pantalla: ese salto subtiende 0,03 px al
-     *                 relevo, y a cambio el morph desplazaba el suelo medio metro de forma
-     *                 permanente. Medido con la vista 10 y mirado: sin morph no aparece ni un pop.
+     *   · `STRIDE=n`  forces every node's stride to n (1,2,4…). If spikes go away, they come from the
+     *                 per-node stride or its stitching.
+     *   · `MORPH=1`   turns the geomorph back ON (off by default, see `morphOn`).
+     * See docs/history/2026-09-01-terrain-node-renderer-changes.md
      */
     static uint32_t forcedStride() {
         static const uint32_t s_v = []() -> uint32_t {
@@ -142,32 +130,12 @@ public:
         return s_v;
     }
     /**
-     * @brief ¿Se aplica el geomorph por distancia? **APAGADO POR DEFECTO desde el 2026-08-30.**
+     * @brief Distance geomorph? **OFF BY DEFAULT.**
      *
-     * ⚠️ EL MORPH TAPABA UN POP DE 0,03 PIXELES Y COSTABA 0,5 m DE SUELO. Existe para ocultar el
-     * salto del momento en que un nodo se funde con su padre, mezclando hacia la superficie del padre
-     * antes del relevo. Pero la rampa (`clamp(2(errPx - e)/errPx)`) llega a 1 en cuanto `e` baja de
-     * `errPx/2`, o sea que el nodo dibuja ENTERAMENTE la superficie de su padre durante casi toda su
-     * vida — no solo al fundirse.
-     *
-     * Las dos mitades de la cuenta, con cifras del propio banco:
-     *
-     *   · Lo que TAPA: `terrain_node_morph_no_pop` da 1,231 m como peor salto (nivel 11 -> 10). Ese
-     *     relevo ocurre a ~41 km (el texel del nivel 10 son ~76 m y el criterio es `errPx`), asi que
-     *     1,231 m ahi subtienden **0,03 px**. Invisible por tres ordenes de magnitud.
-     *   · Lo que CUESTA: el suelo dibujado se separa del dato propio 0,3-0,5 m de forma PERMANENTE.
-     *     Medido con la vista 10 (mapa de disparidad): con morph, manchas amarillas (0,5 m) por todo
-     *     el suelo; sin morph, **todo verde (<5 cm)**.
-     *
-     * Y se ve porque el terreno se morfea mientras los props, la colision y el agua NO: el suelo
-     * queda desplazado respecto a todo lo que se apoya en el. Andoni lo reporto como "disparidad de
-     * 0,5-2 m dentro de cada nodo", y confirmo mirando que sin morph no aparece ni un pop.
-     *
-     * El parpadeo al caminar, que es lo que de verdad se reportaba en su dia, lo resuelve la
-     * HISTERESIS del stride (`nodeStrideQuantise`), no esto.
-     *
-     * `HARUKA_TERRAIN_V5_MORPH=1` lo devuelve, para poder carear si alguna vez reaparece un pop.
-     */
+     * ⚠️ The morph hides a sub-pixel pop at node merge and costs a PERMANENT offset of the drawn ground
+     * (its ramp reaches 1 at `errPx/2`, so a node draws its parent's surface most of its life), while
+     * props, collision and water do not morph. Walking flicker is solved by stride HYSTERESIS
+     * (`nodeStrideQuantise`). `HARUKA_TERRAIN_V5_MORPH=1` turns it back on. See docs/history/2026-09-01-terrain-node-renderer-changes.md */
     static bool morphOn() {
         static const bool s_v = []() {
             const char* v = std::getenv("HARUKA_TERRAIN_V5_MORPH");
@@ -188,11 +156,10 @@ public:
     /// `strideMatchM()` cachea en un `static`, asi que sin esto un barrido mediria cuatro veces la
     /// primera pasada.
     void setStrideMatchOverride(double m) { m_strideMatchOverride = m; }
-    /// Fracción de la rampa del mapa por zancada (`TERRAIN_NODE_STRIDE_RAMP`); 0 = el escalón de
-    /// antes. Es la contraprueba del banco (`testStrideRingsOnLand`); <0 = la constante.
+    /// Fraction of the map ramp per stride (`TERRAIN_NODE_STRIDE_RAMP`); 0 = a hard step. Counter-proof of
+    /// the bench (`testStrideRingsOnLand`); <0 = the constant.
     void setStrideRampOverride(double f) { m_strideRampOverride = f; }
-    /// La rampa que corre: `HARUKA_TERRAIN_V5_STRIDE_RAMP` (fraccion; 0 = el escalon de antes) o la
-    /// constante. Para poder mirar el juego con y sin ella sin recompilar.
+    /// The ramp in effect: `HARUKA_TERRAIN_V5_STRIDE_RAMP` (fraction; 0 = hard step) or the constant.
     static double strideRamp() {
         static const double s_v = []() {
             const char* v = std::getenv("HARUKA_TERRAIN_V5_STRIDE_RAMP");
@@ -249,57 +216,21 @@ public:
     static double vertexPx() {
         static const double s_px = []() {
             const char* v = std::getenv("HARUKA_TERRAIN_V5_VERTPX");
-            // ⚠️ 8, NO 4, Y LA DECISION ES DE ANDONI MIRANDO. Con 4 px entre vertices el pase de
-            // terreno emite 6,9 M de triangulos y cuesta **~22 ms de GPU**; con 8 son 2,0 M y 4,3 ms.
-            // Medido con `HARUKA_NO_VSYNC=1` y el profiler (`present.swap`), Vulkan:
-            //
-            //     VERTPX=4   GPU 29,8-32,8 ms   frame 35,1 ms   6,9 M tris
-            //     VERTPX=8   GPU 12,2-12,6 ms   frame 16,9 ms   2,0 M tris
-            //     sin pase   GPU  7,9- 8,1 ms   frame 17,0 ms
-            //
-            // O sea: **18 ms de GPU** por un cambio que Andoni juzgo *"se sigue viendo bien"*. El coste
-            // del terreno NUNCA fue generarlo (85 nodos = 4,7 ms) sino dibujarlo.
-            //
-            // ⚠️ AHORA 24 (23-09): el objetivo era entrar en el presupuesto de 60 fps. Con 16 el pase
-            // de terreno quedaba en ~10,25 ms de GPU (medido con HARUKA_PROF_LOG=600); con 24 baja a
-            // **~8 ms** y el total de GPU de ~18,44 a ~16,2 ms — por debajo de los 16,67 del frame a
-            // 60 Hz. Andoni lo juzgó *"se sigue viendo bien"*. El stride de cerca NO cambia: bajo los
-            // pies la ley está bloqueada en 1 por paridad con colisión (`collWant`, `nodeStrideWant`),
-            // así que editar terreno no queda limitado. `HARUKA_TERRAIN_V5_VERTPX` vuelve a 16 (o 8)
-            // sin recompilar.
+            // ⚠️ 24 px between vertices: what DRAWS costs, not generation. Chosen to fit the 60 fps budget, judged
+            // visually. Near stride does NOT change: underfoot it is locked to 1 for collision parity (`collWant`,
+            // `nodeStrideWant`). `HARUKA_TERRAIN_V5_VERTPX` changes it without recompiling. See docs/history/2026-09-01-terrain-node-renderer-changes.md
             return v ? std::atof(v) : 24.0;
         }();
         return s_px;
     }
 
     /**
-     * @param capacity huecos del pool. ⚠️ **El selector solo usa el 75 %**: el resto es la cache de
-     *        lo que acaba de salir de cuadro. Con 1024 el juego medía `sel 1008 / residentes
-     *        1024/1024` — sin margen, y el nivel más fino se quedaba en 14 en vez de 17.
-     *        `HARUKA_TERRAIN_V5_POOL` lo cambia sin recompilar: cada hueco son 66,6 KB de VRAM.
+     * @param capacity pool slots. ⚠️ **The selector only uses 75%**: the rest caches what just left the
+     *        frame. `HARUKA_TERRAIN_V5_POOL` changes it; each slot is ~66 KB of VRAM.
      */
-    /**
-     * ⚠️ **EL 1024 DE ANTES SE QUEDO CORTO Y NO ERA OBVIO.** Venia de cuando el pool publicaba rangos
-     * vacios y el criterio media la distancia al NIVEL DEL MAR, o sea subdividiendo de menos. Con el
-     * rango de verdad la demanda REAL —ya recortada por el cono del frustum— es de **1 013 nodos a
-     * pie**, contra un presupuesto de 768 (el 75 % de 1024). Saturado permanentemente, y de un
-     * selector hambriento salen las dos cosas que se reportaron juntas: vecinos con mas de un nivel
-     * de diferencia (pinchos) y reparto que cambia con la camara (parpadeo). El log lo decia:
-     * `tope del selector 768 SATURADO · por ancestro 180` de 767.
-     *
-     * Medido en `terrain_node_demand_with_range`:
-     *
-     *     altura    demanda con cono    pool necesario (demanda / 0,75)
-     *        2 m         1 013                1 350
-     *      200 m           955                1 273
-     *    2 000 m           528                  704
-     *
-     * 2048 deja el presupuesto en 1 536, un 50 % por encima del pico medido — margen para girar (que
-     * mete nodos nuevos de golpe) y para mirar a una ladera, que pide mas. Son 399 MB a 195 KB/nodo (tres mapas: propio, padre y abuelo).
-     */
-    /// ⚠️ 4 096, Y BAJA LA VRAM IGUAL. Con tres mapas por nodo (195 KB) 2 048 huecos costaban 390 MB
-    /// y aun asi no cubrian el pico medido de **2 445 nodos VIVOS a la vez** — de ahi las caidas por
-    /// ancestro. Con un solo mapa (65 KB) 4 096 huecos son 266 MB: mas cobertura y menos memoria.
+    /// ⚠️ 4 096 slots with ONE map per node (65 KB, 266 MB): sized for the measured peak of live nodes,
+    /// with margin for turning and looking at a slope. A saturated selector produces spikes (neighbours
+    /// more than one level apart) and flicker. See docs/history/2026-09-01-terrain-node-renderer-changes.md
     bool init(RHI::Device* dev, const std::string& shaderDir, size_t capacity = 4096) {
         if (const char* e = std::getenv("HARUKA_TERRAIN_V5_POOL")) {
             const long v = std::strtol(e, nullptr, 10);
@@ -307,25 +238,11 @@ public:
         }
         if (m_ready || !dev) return m_ready;
         m_dev = dev;
-        // El presupuesto de generación escala con el pool: con más huecos que llenar, el mismo
-        // número por frame tardaría proporcionalmente más en converger.
-        // ── EL PRESUPUESTO NO SE ATA A LA CAPACIDAD ─────────────────────────────────────────────
-        //
-        // ⚠️ Era `capacity/24`, asi que al subir el pool a 4 096 huecos —que se hizo por COBERTURA, no
-        // por ritmo— el presupuesto salto solo de 85 a 170 nodos por frame, y con el el coste de
-        // generacion del frame. Son dos decisiones distintas y ahora estan separadas.
-        //
-        // El numero sale de la medida, no de una proporcion. Coste por nodo con fence, nivel 18,
-        // tanda amortizada (`v5 F1: coste de generar nodos en GPU`):
-        //
-        //     tres mapas por nodo (antes)   0,1393 ms/nodo  ->  85 nodos = 11,8 ms de frame
-        //     un mapa por nodo   (ahora)    0,0555 ms/nodo  ->  85 nodos =  4,7 ms
-        //                                                      170 nodos =  9,4 ms
-        //
-        // Con 85 se paga menos de la mitad que antes por el mismo ritmo de carga. Y el reparto dice
-        // que no hay mas que rascar por nodo: el 73 % es evaluar el relieve —56 hashes por texel, 8
-        // esquinas x 7 octavas— y eso no se abarata sin cambiar los valores, que romperia la paridad
-        // con la fisica. Lo que queda por rascar es CUANTOS nodos, no cuanto cuesta cada uno.
+        // ── THE GENERATION BUDGET IS NOT TIED TO CAPACITY ───────────────────────────────────────────
+        // Pool size is about COVERAGE; generation rate is a separate decision, from measured per-node cost
+        // (one map per node: ~0.055 ms). ~73% is relief evaluation (hashes per texel), which cannot be made
+        // cheaper without changing values and breaking physics parity: what can be tuned is HOW MANY nodes.
+        // See docs/history/2026-09-01-terrain-node-renderer-changes.md
         m_genPerFrameBase = 85;
         m_pool = TerrainNodePool(capacity, m_genPerFrameBase);
         const std::string comp = shaderDir + "terrain_node.comp";
@@ -342,22 +259,11 @@ public:
         pd.vertexLayout.strides = { (uint32_t)(2 * sizeof(float)) };
         pd.vertexLayout.attributes.push_back({ 0, 0, RHI::Format::RG32F, 0 });
         pd.depth.test = true; pd.depth.write = true;
-        // ⚠️ SIGUE EN `None`, Y NO POR DESCUIDO — ESTÁ PROBADO Y REVERTIDO (2026-08-25).
-        //
-        // Con `None` cada nodo rasteriza SUS DOS CARAS: en el limbo y a distancia rasante la de
-        // delante y la de detrás del mismo relieve compiten por el depth (parpadeo) y se pagan el
-        // doble de fragmentos sobre 9,8 M de triángulos. O sea que activarlo interesa.
-        //
-        // El bobinado NO es el problema: `terrain_node_winding` lo verifica CCW-desde-fuera en las
-        // seis caras, 612/612, con contraprueba. Aun así, con `CullMode::Back` medido en el banco:
-        //     OpenGL  cobertura en pantalla 97,4 %   (correcto)
-        //     Vulkan  cobertura en pantalla  3,4 %   (se descarta la cara BUENA)
-        // `VKPipeline.cpp` fija `VK_FRONT_FACE_COUNTER_CLOCKWISE`, y otros pipelines con
-        // `cull = Back` (props, malla base, `nearground.vert`) sí se ven bien en Vulkan — así que la
-        // causa es específica de este pase y no un fallo general del RHI. Sin entender ESO, activarlo
-        // deja el planeta casi vacío en un backend. Es la primera pregunta del hilo `vulkan-is-opengl-assumed`:
-        // ¿qué está asumiendo de GL este pase que los otros no?
-        // A/B sin recompilar mientras se investiga el descarte en Vulkan.
+        // ⚠️ STAYS `None`, TRIED AND REVERTED: `CullMode::Back` would halve fragments and remove limb
+        // flicker, and the winding is verified CCW-from-outside (`terrain_node_winding`), yet on Vulkan Back
+        // culls the GOOD face (coverage GL 97.4% vs VK 3.4%) while other `cull = Back` pipelines look fine there.
+        // Something in this pass assumes GL; until that is understood, enabling it empties the planet on one
+        // backend. `HARUKA_TERRAIN_V5_CULL=1` turns it on for the A/B.
         { static const bool s_cull = [] { const char* e = std::getenv("HARUKA_TERRAIN_V5_CULL");
                                           return e && e[0] == '1'; }();
           if (s_cull) pd.cull = RHI::CullMode::Back; }
@@ -383,7 +289,7 @@ public:
             wd.vertexPath   = wvs.c_str();
             wd.fragmentPath = wfs.c_str();
             wd.vertexLayout = pd.vertexLayout;
-            // ⚠️ AHORA SÍ ESCRIBE PROFUNDIDAD (2026-10-25). Lo que va DESPUÉS del agua se compone contra el
+            // ⚠️ WRITES DEPTH: lo que va DESPUÉS del agua se compone contra el
             // depth (las nubes volumétricas, la lluvia): sin él se pintaba ENCIMA de la superficie — las
             // nubes "a través del agua" en el horizonte y, bajo el mar, sobre el techo de reflexión total.
             // Lo que hay DEBAJO del agua ya está dibujado (terreno, fondo, props) y se ve igual por la
@@ -398,11 +304,8 @@ public:
 
             // ── RELLENOS: TODO LO QUE EL SHADER DECLARA SE ATA, SE USE O NO ─────────────────────
             //
-            // ⚠️ NO ES CELO, ES UN FALLO YA COMETIDO. La primera versión ataba el campo de lagos y el
-            // parche sólo `if (valid(...))`, y en un cuerpo sin ellos el shader leía descriptores SIN
-            // ESCRIBIR — indefinidos en Vulkan, no ceros. `harukaWaterLevelAt` devolvía basura y **el
-            // agua no dibujaba ni un píxel**. Lo cazó `testNodeWaterDraws`, que es justo el test que
-            // no existía. La misma advertencia está tres veces en el pase de terreno.
+            // ⚠️ In Vulkan an unwritten descriptor is UNDEFINED, not zero: binding only `if (valid(...))` makes a
+            // body without lakes/patch read garbage (the water drew nothing; `testNodeWaterDraws`).
             const float dryLake[1] = { -1.0e30f };   // sin lago
             RHI::TextureDesc dd;
             dd.width = 1; dd.height = 1; dd.format = RHI::Format::R32F;
@@ -428,22 +331,11 @@ public:
             const float zeroWaterDraw[16] = {};
             m_waterDrawUBO = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(zeroWaterDraw),
                                                zeroWaterDraw, RHI::BufferMemory::Dynamic);
-            // ── EL BLOQUE DEL MAR (29) TAMBIEN, Y ERA EL UNICO QUE NO LO TENIA ──────────────────
+            // ── THE SEA BLOCK (29) TOO ─────────────────────────────────────────────────────────────────
             //
-            // ⚠️ `oceanParams` se ataba SOLO `if (valid(...))`, mientras que sus tres vecinos (24, 25,
-            // 26) tienen relleno desde el dia que costo que el agua no dibujara. O sea que el pase de
-            // agua podia emitirse con el binding 29 SIN ESCRIBIR. `lib/ocean_params.glsl` lleva una
-            // red de seguridad para eso —si `uOceanMisc.y <= 0.5` usa una tabla de olas de
-            // referencia—, pero su nota dice literalmente *"un UBO sin atar lee CEROS"*, y eso es
-            // cierto en OpenGL y FALSO en Vulkan: ahi un descriptor sin escribir es INDEFINIDO. Con
-            // basura, `uOceanMisc.y` pasa el umbral y `uOceanWave[i].x` entra como lambda: el numero
-            // de onda `k = 2*pi/lambda` se dispara y el mar sale, en palabras del propio fichero,
-            // "como ruido blanco". Es el mismo error de fondo que ya cazamos nueve veces: dar por
-            // hecho que Vulkan inicializa a cero porque GL lo hacia.
-            //
-            // Con este relleno a ceros la red de seguridad del shader entra SIEMPRE que no haya
-            // estado del mar, y entra igual en los dos backends: el mar a su cota base en vez de basura.
-            // (Desde el 14-11 el bloque es solo `uOceanMisc`: los trenes se fueron con el Gerstner.)
+            // ⚠️ The shader's safety net (`lib/ocean_params.glsl`: if `uOceanMisc.y <= 0.5`, a reference wave
+            // table) assumes an unbound UBO reads ZEROS — true in OpenGL, FALSE in Vulkan, where garbage makes the
+            // sea white noise. With this zero filler the net kicks in on both backends. See docs/history/2026-09-01-terrain-node-renderer-changes.md
             const float oceanZeros[4] = { 0.0f };   // gemelo de `OceanParams`: misc
             m_oceanDummyUBO = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(oceanZeros),
                                                 oceanZeros, RHI::BufferMemory::Static);
@@ -478,9 +370,8 @@ public:
                     const uint32_t a = v * N + u, b = a + st, c = a + st * N, d = c + st;
                     // Bobinado (a,b,c): con `p = (1, ly, -lx)` en la cara FRONT, `∂lx × ∂ly` apunta
                     // hacia FUERA, así que recorrer +u antes que +v da CCW visto desde el exterior —
-                    // lo que espera el convenio del motor. El orden anterior era (a,c,b), o sea el
-                    // inverso. Hoy no descartaba nada porque el pipeline va con `CullMode::None`,
-                    // pero dejarlo mal impide activar el culling y esconde el error hasta entonces.
+                    // lo que espera el convenio del motor (the pipeline uses `CullMode::None` today; the winding must be
+                    // right for culling to be enabled).
                     idx.insert(idx.end(), { a, b, c, c, b, d });
                 }
             m_indexCount[k] = (uint32_t)idx.size();
@@ -572,13 +463,10 @@ public:
         double   dtSeen = 0.0, dtBest = 0.0;   ///< lo que ve el lazo: sin esto no se puede depurar
         uint32_t ancDepthMax = 0;   ///< la caida MAS profunda del frame (0 = ninguna)
         size_t   ancDeep = 0;       ///< nodos caidos DOS niveles o mas: los que dejan escalon
-        /// ⚠️ NODOS SALTADOS POR SER MESETA EN EL HORIZONTE. Un nodo MAS ALLA del horizonte de la
-        /// esfera lisa solo se ve por lo que su relieve levanta sobre la tangente; si se dibuja con
-        /// los datos de un ancestro lejano su superficie es casi PLANA, y esa meseta a cota constante
-        /// recorta el cielo en un rectangulo del ancho del nodo: la silueta del horizonte sale en
-        /// ESCALERA (capturas de Andoni, 19-09). Ahi es mejor no dibujar nada —el cielo, que es lo
-        /// que habia antes— y que aparezca cuando el nodo tenga SUS datos, un par de frames despues.
-        /// Cerca del observador NO se aplica: un hueco bajo los pies seria mucho peor.
+        /// ⚠️ NODES SKIPPED AS HORIZON PLATEAUS: beyond the smooth sphere's horizon a node is only visible by
+        /// what its relief rises above the tangent; drawn with a distant ancestor's data it is almost FLAT and
+        /// cuts the sky in a rectangle (a STAIRCASE horizon). Better to draw nothing (the sky) until it has
+        /// ITS data. Not applied near the observer (a hole underfoot would be far worse).
         size_t   plateauSkipped = 0;
         /// Nodos cuya zancada se acoto por estar bajo agua SOMERA (ver la nota en `draw`): es lo que
         /// quita los anillos de la costa, y lo que cuesta triangulos donde el agua es poco profunda.
@@ -615,21 +503,11 @@ public:
         double   farthestKm = 0.0;
     };
 
-    // ── POR QUÉ ESTO SON DOS FUNCIONES Y NO UNA ─────────────────────────────────────────────────
-    //
-    // ⚠️ EN VULKAN, DESPACHAR COMPUTE DENTRO DE UN RENDER PASS NO DIBUJA NADA. No es lento: es
-    // ILEGAL. `generatePending` emite un `vkCmdPipelineBarrier`, y una barrera dentro de un subpass
-    // sin self-dependency INVALIDA el command buffer entero — la capa de validación lo dice literal
-    // ("Barriers cannot be set during subpass 0 ... with no self-dependency"). Todo lo que venga
-    // detrás, incluido el dibujo del terreno, se descarta en silencio.
-    //
-    // Esto era una sola `render()` que hacía las dos cosas, llamada desde dentro del pase. En GL
-    // funcionaba —GL no tiene render passes— y en Vulkan el terreno no salía. Es EL MISMO patrón que
-    // los otros ocho bugs de "Vulkan asumido como OpenGL": la API tolerante enseña una costumbre que
-    // la estricta prohíbe.
-    //
-    // Partirlo obliga al orden correcto en el sitio de llamada, que es la única forma de que no
-    // vuelva a pasar. `render()` ya no existe a propósito: no se puede escribir el orden malo.
+    // ── WHY THIS IS TWO FUNCTIONS ─────────────────────────────────────────────────────────────
+    // ⚠️ IN VULKAN, COMPUTE INSIDE A RENDER PASS IS ILLEGAL: `generatePending` emits a
+    // `vkCmdPipelineBarrier`, and a barrier inside a subpass without self-dependency INVALIDATES the whole
+    // command buffer (everything after it, terrain included, is silently discarded). Two functions force
+    // the right order at the call site; there is deliberately no `render()` doing both.
 
     /**
      * @brief Fase 1 — seleccionar, pedir al pool y GENERAR en compute. **FUERA del render pass.**
@@ -652,11 +530,8 @@ public:
     /// El bake, o el 1x1 de relleno si todavía no lo hay. **Siempre válido** (mientras el pase esté
     /// inicializado), que es lo que necesita cualquier otro pase que declare la ranura 15.
     ///
-    /// ⚠️ Existe porque el ANILLO CERCANO de `Planet.cpp` ataba `m_baseFieldTex` a pelo: sin bake es
-    /// un handle inválido, y eso es justo lo que hace saltar el aviso `bindTexture(15): handle sin
-    /// textura` del backend de GL. El aviso no es cosmético — en Vulkan esa ranura queda sin escribir
-    /// y muestrear un descriptor indefinido puede perder el dispositivo. El relleno ya existía aquí
-    /// dentro; lo único que faltaba era poder alcanzarlo desde fuera.
+    /// ⚠️ Use this, never `m_baseFieldTex` directly: without a bake that is an invalid handle, and in
+    /// Vulkan an unwritten slot is an undefined descriptor (can lose the device).
     RHI::TextureHandle baseFieldOrDummy() const { return m_gpu.baseFieldOrDummy(); }
 
     /// El bake EQUIRECT de altura: la MISMA fuente de elevación que el clipmap y la física.
@@ -744,29 +619,15 @@ public:
         /// perdería, ver `v5.water.filtro`). Lo pone el planeta (junto a `lakeEpoch`).
         glm::vec4 lakeWindowRect{0.0f, 0.0f, -1.0f, -1.0f};
         /// ── EL AGUA CON SU PROPIA ZANCADA ─────────────────────────────────────────────────────
-        /// El agua reusaba la zancada del TERRENO, que cerca del jugador la fija la colision (celda
-        /// fina de 0,5 m) y en la costa la particion somera: quads de 0,5-2 m para una lamina cuyo
-        /// tren mas corto mide 8,7 m. Medido (20-09, `agua.costa_ms`): el 98 % del pase es vertice y
-        /// el 62 % de eso es el numero de vertices a secas. Un nodo de agua no baja de este quad:
-        /// se dibuja con `zancada = max(zancadaTerreno, la que da quad >= waveQuadMinM)`. La fisica
-        /// no se entera de nada porque lee el quad DIBUJADO (`waterQuadAt`), y el desvanecido de
-        /// Nyquist del shader ya recorta en `max(quad, 4 m)`: con 2 m el tren de 8,7 m conserva 4
-        /// muestras por longitud; con 4 m (el piso de la fisica) se queda en 2 y se ve facetado.
-        /// 0 = como antes (la zancada del terreno). `HARUKA_WATER_QUAD_MIN` lo cambia para medir.
+        /// Water does not reuse the terrain's stride (set near the player by fine collision cells): a water
+        /// node is drawn with `stride = max(terrainStride, the one giving quad >= waveQuadMinM)`. Physics reads
+        /// the DRAWN quad (`waterQuadAt`), and the shader's Nyquist fade already cuts at `max(quad, 4 m)`.
+        /// 0 = the terrain's stride. `HARUKA_WATER_QUAD_MIN` changes it.
         float     waveQuadMinM = 2.0f;
-        /// Y SU PROPIA LEY DE PANTALLA. La zancada del terreno la fijan su error de relieve y la
-        /// colision (`nodeStrideWant`: un tope CONSTANTE de 8/errorPx, la celda fina y el radio de
-        /// zancada 1), y por eso dibuja quads de menos de un pixel a 3 km. La lamina no tiene
-        /// relieve: solo olas, y un tren que en pantalla mide menos de `2 x waveVertexPx` pixeles no
-        /// se puede dibujar se muestree como se muestree (Nyquist en pixeles). Asi que el agua pone
-        /// un vertice cada `waveVertexPx` pixeles —nunca mas fino que el terreno, que ya lo dibuja—
-        /// y con eso el tren mas largo (137 m) sigue vivo hasta donde mide 4 px. Medido en el banco:
-        /// `agua.costa_ms` 4,96 -> ver linea base; con un tope FIJO de zancada 4 el test "la ola
-        /// viaja" desde 5 km caia (137 m = 7 px alli, y un quad de 160 m se la comia).
-        /// `HARUKA_WATER_VERTEX_PX` lo cambia para medir (0 = la zancada del terreno).
-        /// ⚠️ 2 → 16 (22-09, A/B cerrado): 2 px/vertice era la malla mas densa de la escena —el 98 %
-        /// del pase es vertice— y costaba 4,8 ms; con 16, 0,8 ms (frame total 25 → 18, ~54 FPS). El
-        /// tren largo sigue vivo hasta 32 px en pantalla; si el mar lejano se ve liso, baja a 8.
+        /// AND ITS OWN SCREEN LAW: the sheet has no relief, only waves, and a train under `2 x waveVertexPx`
+        /// pixels cannot be drawn however it is sampled (Nyquist in pixels). So water places a vertex every
+        /// `waveVertexPx` pixels — never finer than the terrain. `HARUKA_WATER_VERTEX_PX` (0 = terrain stride);
+        /// if the far sea looks smooth, lower it to 8. See docs/history/2026-09-01-terrain-node-renderer-changes.md
         float     waveVertexPx = 16.0f;
         float     seaLevelM       = 0.0f;   ///< la cota del mar (marea incluida)
     };
@@ -795,16 +656,10 @@ public:
         // mejorara ni una de las cifras del terreno. La palanca es hacer el FRAME mas rapido.
         // `dtSeconds` se queda como INSTRUMENTO: publica el ritmo real de nodos por segundo.
 
-        // ── LAS RAÍCES SE FIJAN, Y SIN ESTO HAY AGUJEROS ────────────────────────────────────────
-        //
-        // ⚠️ SÍNTOMA REPORTADO: "dentro del clipmap correcto, fuera no hay terreno". La causa no era
-        // el selector ni el recorte — era esto. El fallback por ancestro solo puede devolver algo si
-        // hay un ancestro RESIDENTE, y con el pool saturado (1 024 huecos, y el campo cercano pide
-        // ~1 010) los nodos lejanos no encontraban ninguno: `slot = -1`, no se dibujan, agujero.
-        //
-        // Las seis raíces se generan una vez y se marcan `pin`, así que el LRU no puede tocarlas.
-        // Cuestan seis huecos de 1 024 y garantizan que SIEMPRE haya algo que dibujar en cualquier
-        // dirección — la propiedad que el pool documenta y que el renderer no estaba cumpliendo.
+        // ── THE ROOTS ARE PINNED ────────────────────────────────────────────────────────────────────────
+        // Ancestor fallback needs a RESIDENT ancestor; with the pool full, far nodes would find none and leave
+        // holes. The six roots are generated once and `pin`ned (the LRU cannot evict them): there is always
+        // something to draw in any direction.
         if (!m_rootsPinned) {
             m_pool.beginFrame();
             for (int f = 0; f < 6; ++f) m_pool.request(NodeId{ (Tools::PlanetFace)f, 0, 0, 0 });
@@ -898,24 +753,9 @@ public:
             return !(e && e[0] == '0');
         }();
         if (s_elastic) {
-            // ⚠️ TOPE ACOTADO EN TIEMPO, NO UN LAZO. Se probo un lazo cerrado sobre el tiempo de
-            // frame y NO FUNCIONA en esta maquina: el frame va de 17 a 32 ms sin tocar nada, asi que
-            // la varianza se come la senal y "hay margen" no se cumple nunca. El presupuesto se
-            // quedaba en la base y la disparidad seguia (medido: dt 28,0 ms con el mejor en 20,0).
-            //
-            // Asi que el extra se declara en MILISEGUNDOS y punto: a 0,0555 ms por nodo (medido con
-            // fence, ver `init`), 2 ms son 36 nodos. Sube el ritmo un 42 % durante la rafaga por un
-            // coste conocido y pequeno — lejos de los 4,7 ms extra del intento anterior, que es lo
-            // que disparaba el `dt` y enganchaba al personaje.
-            // ⚠️ EL TECHO ES 2x LA BASE, y volvio a serlo por una razon medida: con 170 el terreno
-            // se veia CORRECTO (Andoni lo confirmo mirando) y con 121 volvia la caida a ancestro. La
-            // fidelidad SI depende de esta tasa, aunque suene a que no deberia.
-            //
-            // Se bajo a 121 porque 170 rompia el movimiento del personaje. Resulto no ser culpa del
-            // coste sino de la fisica: corria con UN solo paso de colision y el `dt` crudo, o sea ya
-            // fuera del rango que Jolt admite antes de tocar nada (el frame va de 17 a 32 ms).
-            // Cualquier cosa que encareciera el frame la rompia. Arreglado con sub-pasos en
-            // `PhysicsEngine.cpp`; con eso, el presupuesto puede ser el que la fidelidad pide.
+            // ⚠️ A CAP DECLARED IN MILLISECONDS, NOT A CLOSED LOOP on frame time (frame-time variance swamps the
+            // signal). The ceiling is 2× the base: terrain fidelity does depend on this rate (below it, ancestor
+            // fallback returns). See docs/history/2026-09-01-terrain-node-renderer-changes.md
             const size_t ceiling = m_genPerFrameBase * 2;
             // Solo mientras haya cola: sin nada pendiente el numero da igual y no se gasta nada.
             m_genAdaptive = m_pool.pendingCount() > 0 ? ceiling : m_genPerFrameBase;
@@ -933,63 +773,25 @@ public:
         { HARUKA_PROFILE("v5.gen"); fs.generated = m_gpu.generatePending(ctx, m_pool, planetRadiusM); }
         fs.nodesPerSec = (dtSeconds > 0.0) ? (double)fs.generated / dtSeconds : 0.0;
 
-        // ── VOLVER A RESOLVER CON LO QUE SE ACABA DE GENERAR ────────────────────────────────────
-        //
-        // Esto era el "aparece un segundo terreno encima al girar la cámara". La resolución de arriba
-        // es ANTERIOR a la generación, así que una hoja que entra nueva por el borde del frustum se
-        // resuelve contra un pool que todavía no la tiene, cae a un ancestro muy grueso, y **el
-        // ancestro se dibuja ENTERO**: cubre a sus cuatro hijos, no solo al que falta, y a 7 niveles
-        // eso es una sábana sobre toda la vista. Un frame después ya está generada y desaparece.
-        // Medido con la cámara girando y el pool CALIENTE (`terrain_node_overlap_on_turn`):
-        //
-        //     giro f1  tapados  59  caida 4 niveles      giro f4  tapados 274  caida 7 niveles
-        //     giro f2  tapados  18  caida 2 niveles      giro f5  tapados  35  caida 2 niveles
-        //
-        // El destello de un frame, cada dos frames, mientras giras. Y NO era falta de recursos: 0
-        // desalojos, 364 residentes de 2048, y 8-20 fallos por frame contra un presupuesto de 170.
-        // Lo que faltaba era usar lo que ya se había generado ANTES de dibujar.
-        //
-        //     girando, como estaba    499 emitidos · 457 tapados (91,6 %)
-        //     girando, re-resolviendo 252 emitidos ·   0 tapados     <- igual que estando quieto
-        //
-        // De regalo, casi la mitad de instancias: los ancestros gordos ya no se emiten.
+        // ── RESOLVE AGAIN WITH WHAT WAS JUST GENERATED ─────────────────────────────────────────────
+        // A new leaf at the frustum edge resolved before generation falls to a coarse ancestor drawn WHOLE
+        // (a sheet over the view for one frame while turning). Re-resolving uses what was just generated
+        // before drawing. See docs/history/2026-09-01-terrain-node-renderer-changes.md
         { HARUKA_PROFILE("v5.reparse");
         if (fs.generated > 0) {
             m_resolved.clear();
             for (const NodeId& n : m_sel) m_resolved.push_back(m_pool.request(n));
         }
 
-        // ── EL CONJUNTO DIBUJADO NO CUMPLE 2:1, Y EQUILIBRARLO AQUI NO ES LA SOLUCION ───────────
-        //
-        // El SELECTOR sale 2:1 (medido: 0 saltos de mas de un nivel a cualquier presupuesto). Lo que
-        // se DIBUJA no: un nodo sin hueco cae a un ancestro y aparecen saltos de hasta 4 niveles —
-        // 191 parejas de 11 304 con solo 23 nodos caidos. El cosido coloca bien la arista pero el
-        // geomorph apunta al PADRE, y a 4 niveles el padre no es el vecino: quedan **1,372 m** de
-        // escalon (0,339 m ya a dos niveles). Es una causa real de pinchos.
-        //
-        // ⚠️ SE PROBO A EQUILIBRARLO AQUI, BAJANDO DE NIVEL AL FINO, Y ES PEOR. Bajar un nodo lo
-        // convierte en ancestro de otros que siguen dibujandose, asi que hay que quitar tambien sus
-        // descendientes — y esa onda se propaga: medido, **2 902 nodos se quedan en 277**. Veintitres
-        // nodos caidos arrastran al 90 % del terreno. `terrain_node_level_balance` guarda la medida
-        // para que nadie lo vuelva a intentar por este lado.
-        //
-        // La direccion correcta es que no haya caidas profundas: que el pool garantice el PADRE de lo
-        // que se selecciona. Eso es politica del pool, no del renderer, y esta sin hacer.
-        // ── LA HUELLA ES LA DE LA HOJA, AUNQUE LOS DATOS VENGAN DE UN ANCESTRO ──────────────────
-        //
-        // ⚠️ ESTO ERA EL FALLO DE ARQUITECTURA. La identidad geometrica de un nodo estaba atada a su
-        // slot de datos: si la hoja no estaba residente, el pool devolvia un ancestro y se dibujaba
-        // **la huella del ancestro**, que cubre 4^k hojas. Medido con la camara girando y el pool
-        // caliente (`terrain_node_fallback_footprint`): **DOS** hojas sin residencia rompian el
-        // 101,66 % de lo visible, contra el 0,12 % que ocupan ellas — 820x su propia area.
-        //
-        // Y no habia salida decidiendo "dibujar o no": quitar el ancestro deja un agujero y dejarlo
-        // tapa media pantalla. Las dos se probaron en el juego y las dos se vieron mal. Lo que hay que
-        // cambiar es QUE SUPERFICIE OCUPA lo que se dibuja: la hoja se dibuja en SU sitio y lee el
-        // sub-rectangulo que le corresponde dentro de la rejilla del ancestro (ver `terrain_node.vert`).
-        //
-        // Aqui el conjunto dibujado pasa a ser el de las HOJAS pedidas. De paso el cosido deja de ver
-        // ancestros donde el selector pidio hojas, que era otra fuente de zancadas mal calculadas.
+        // ── THE DRAWN SET IS NOT 2:1, AND BALANCING IT HERE IS NOT THE ANSWER ──────────────────────
+        // The SELECTOR is 2:1; ancestor fallback is what creates deep jumps. ⚠️ Lowering the fine node here
+        // cascades through descendants and wipes out most of the terrain (`terrain_node_level_balance` keeps
+        // the measurement). The right direction is that the pool guarantees the PARENT of what is selected —
+        // pool policy, not done yet.
+        // ── THE FOOTPRINT IS THE LEAF'S, EVEN WHEN THE DATA COMES FROM AN ANCESTOR ─────────────────
+        // A leaf is drawn in ITS place and reads its sub-rectangle of the ancestor's grid (see
+        // `terrain_node.vert`); drawing the ancestor's footprint would cover 4^k leaves. The drawn set is the
+        // requested LEAVES, so stitching never sees ancestors where the selector asked for leaves. See docs/history/2026-09-01-terrain-node-renderer-changes.md
         m_drawn.clear(); m_drawn.reserve(m_resolved.size());
         for (size_t i = 0; i < m_resolved.size(); ++i)
             if (m_resolved[i].slot >= 0) m_drawn.push_back(m_sel[i]);
@@ -1001,14 +803,11 @@ public:
 
         // ── STRIDE POR NODO ─────────────────────────────────────────────────────────────────────
         //
-        // Era global, con el argumento de que el selector ya iguala el tamaño en pantalla de todos
-        // los nodos. Cierto para la pantalla; falso para la disparidad ver↔pisar, que solo importa
-        // donde pisas. Ver `nodeStrideIndex` para las cifras.
+        // Per node: the screen size is uniform, but walk/see disparity only matters where you step. See
+        // `nodeStrideIndex`.
         //
-        // ⚠️ CON HISTERESIS, Y POR ESO HACE FALTA MEMORIA. Sin ella el stride es funcion pura de la
-        // distancia y un nodo parado en un umbral parpadea CADA FRAME con el micro-temblor del
-        // personaje (medido: 119 de 120 frames), moviendo la superficie ~1 cm cada vez. Eso era el
-        // "el terreno tiembla al moverse".
+        // ⚠️ WITH HYSTERESIS, hence the memory: as a pure function of distance, a node at a threshold flips
+        // every frame with the character's micro-jitter (the terrain "trembles").
         //
         // ⚠️ Y el mapa se consulta TAMBIEN para el vecino al coser (ver `draw`). Recalcular alli el
         // stride del vecino daria el valor SIN historia, que puede no ser el que el vecino esta
@@ -1118,15 +917,10 @@ public:
         if (!m_ready || !ctx) return fs;
         const auto& index = m_index;
 
-        // ── UN SOLO DRAW INSTANCIADO. No es una optimización: es lo único correcto en Vulkan. ──
-        //
-        // ⚠️ Antes esto era un bucle de un draw por nodo con `m_dev->updateBuffer(m_ubo, ...)` entre
-        // medias. En Vulkan `updateBuffer` sobre memoria mapeada es un `memcpy` inmediato, así que
-        // los draws GRABADOS leen todos el ÚLTIMO valor: se dibuja N veces el mismo nodo. El test de
-        // cobertura lo midió — OpenGL 100 %, Vulkan 0,2 % (un parche) con las MISMAS cifras de CPU:
-        // 365 seleccionados, 365 dibujados, 747 520 triángulos emitidos y la pantalla negra.
-        //
-        // Los datos por nodo se suben de una vez a un SSBO y el shader los indexa por instancia.
+        // ── ONE INSTANCED DRAW. Not an optimisation: the only correct thing in Vulkan. ──────────────
+        // ⚠️ A per-node `updateBuffer` between draws is an immediate memcpy on mapped memory, so all RECORDED
+        // draws would read the LAST value. Per-node data goes to an SSBO once and the shader indexes it by
+        // instance. See docs/history/2026-09-01-terrain-node-renderer-changes.md
         // ⚠️ AGRUPADO POR STRIDE. Cada stride tiene su propio index buffer, así que un draw
         // instanciado solo puede cubrir nodos que compartan stride. Se ordenan por grupo y se emite
         // un draw por grupo — como mucho `m_strideCount` (7), no uno por nodo.
@@ -1182,46 +976,22 @@ public:
                 // como vecino: entonces vale el propio y no hay nada que coser.
                 const auto itNb = m_skPrev.find(nodeKey(nb[e]));
                 const uint32_t sNb = 1u << ((itNb == m_skPrev.end()) ? skOwn : itNb->second);
-                // ⚠️ LA DIFERENCIA DE NIVEL VA CON SIGNO, Y AQUI ESTABA EL PINCHO.
-                //
-                // `nodeNeighbourLevels` recorta `outCoarser` a 0 cuando el vecino es MAS FINO —
-                // correcto para el cosido por nivel, porque en ese caso cose el otro—. Pero la
-                // zancada del stride necesita la diferencia REAL: un vecino un nivel mas fino tiene
-                // texeles la mitad de grandes, asi que su stride en MIS unidades es `sNb/2`, no
-                // `sNb`. Usando el 0 recortado se sobreestima la zancada y se cose una arista que no
-                // habia que coser: yo mismo abro la T-junction que el cosido venia a cerrar.
-                //
-                // Y con stride por nodo el caso NO es raro, es el comun: el vecino mas fino esta mas
-                // cerca, su `collWant` dobla y le toca `sNb = 2·sOwn` — que en mis unidades es
-                // exactamente mi propia malla, o sea nada que coser.
-                //
-                // Con stride GLOBAL esto era invisible: `sNb == sOwn` siempre, y `sOwn << 0` da
-                // `sOwn`, que no supera a `sOwn` y no cose. Por eso los pinchos aparecieron con el
-                // stride por nodo y desaparecen con `HARUKA_TERRAIN_V5_STRIDE=4`.
+                // ⚠️ THE LEVEL DIFFERENCE IS SIGNED: `nodeNeighbourLevels` clips `outCoarser` to 0 for a FINER
+                // neighbour (right for level stitching, the other side stitches), but the stride stitch needs the REAL
+                // difference: a one-level-finer neighbour's stride in MY units is `sNb/2`. With the clipped 0 the
+                // stitch stride is overestimated and opens the T-junction it should close (common with per-node
+                // stride). See docs/history/2026-09-01-terrain-node-renderer-changes.md
                 const int lvDiff = (int)leaf.level - (int)nb[e].level;
                 const uint32_t sNbMine = (lvDiff >= 0) ? (sNb << (uint32_t)lvDiff)
                                                        : (sNb >> (uint32_t)(-lvDiff));
                 const uint32_t step = std::max(sOwn, std::max(sNbMine, 1u));
-                // ⚠️ DOS COSAS DISTINTAS QUE ANTES ERAN LA MISMA. La zancada del cosido y el
-                // geomorph hacia el padre se leían los dos de `edge`, porque mientras `edge` era
-                // "niveles más grueso" las dos preguntas tenían la misma respuesta. Con stride por
-                // nodo ya no: un vecino del MISMO nivel y otro stride necesita cosido pero NO
-                // morph —evalúa la misma escalera de octavas, no la del padre—, y morfear ahí
-                // levanta mi arista hacia el padre mientras la suya se queda. Eso es una costura,
-                // y la introduje yo al cambiar el significado de `edge`.
-                // (la mascara de morph por arista se borro: no cerraba nada. Ver terrain_node.vert)
-                // ⚠️ Y LA MASCARA ESPEJO: aristas donde el vecino es MAS FINO.
-                //
-                // El vecino fino morfea hacia la altura CRUDA de su padre —o sea la MIA—, pero yo
-                // estoy a mi vez morfeando hacia el mio, asi que los dos lados apuntan a superficies
-                // distintas. Medido en `terrain_node_edge_audit_all`: de los 2,75 m de escalon entre
-                // niveles, **2,25 m son esto** (quitandome el morph aqui baja a 0,495 m).
-                //
-                // No se puede arreglar por el otro lado: el fino necesitaria `mix(padre, abuelo, ...)`
-                // y su hueco solo guarda dos mapas. Asi que lo cede el GRUESO: junto a esa arista deja
-                // de morfear y vuelve a su propia altura, que es justo a la que el fino apunta.
-                // (la mascara de vecino FINO se calcula fuera del bucle: hay que mirar hacia
-                //  ABAJO, y `nodeNeighbourLevels` solo sabe subir — ver `nodeNeighbourFinerMask`.)
+                // ⚠️ STITCH STRIDE AND PARENT MORPH ARE DIFFERENT THINGS: a same-level neighbour with another stride
+                // needs stitching but NOT morph (it evaluates the same octave ladder, not the parent's).
+                // ⚠️ AND THE MIRROR MASK: edges where the neighbour is FINER. It morphs toward its parent's RAW height
+                // — mine — while I morph toward mine, so both sides target different surfaces. It cannot be fixed on
+                // the fine side (it would need `mix(parent, grandparent, ...)` and its slot keeps two maps), so the
+                // COARSE side yields: next to that edge it stops morphing. (Computed outside the loop: it looks DOWN,
+                // and `nodeNeighbourLevels` only goes up — see `nodeNeighbourFinerMask`.)
                 g.edge[e] = (step > sOwn) ? (int32_t)step : 0;
             }
             g.slot[0] = r.slot;
@@ -1247,28 +1017,16 @@ public:
             // Ver la nota larga de `terrain_node.vert`: probado, medido y revertido.
             fineMask = 0;
             (void)fineMask;            // aristas con vecino MAS FINO: ahi no morfeo (ver arriba); ya no viaja
-            // `slot.w` lleva ahora los ancestros 5 y 6 (16 bits cada uno, 0xFFFF = no esta): los pide el
-            // corte continuo en los nodos que la particion bajo agua somera baja dos niveles mas de lo
-            // que la ley de pantalla pediria. Con 4 ancestros se recortaban en el 4 y dibujaban un
-            // mapa mas fino que el vecino: una costura recta de una octava en la costa (Andoni, 20-09).
+            // `slot.w` carries ancestors 5 and 6 (16 bits each, 0xFFFF = absent): needed by the continuous cut in
+            // nodes the shallow-water partition lowers two levels beyond the screen law (with only 4 they would
+            // draw a finer map than the neighbour: a straight seam at the coast).
             g.slot[2] = (int32_t)skOwn;   // solo para la vista 4: color por STRIDE
-            // ⚠️ EL MORPH POR DISTANCIA YA NO VIAJA POR AQUI. Era `nodeParentMorph`, un escalar por
-            // NODO, y por eso mismo no podía casar en las aristas: dos vecinos a distancias distintas
-            // evaluaban el mismo punto compartido con morphs distintos (medido: hasta 10,07 m). Ahora
-            // el vértice lo calcula con SU distancia, a partir de `du.lod` — ver `terrain_node.vert`.
-            // ── EL MORPH LEE EL HUECO DEL PADRE, NO UNA COPIA DENTRO DEL MIO ────────────────────
-            //
-            // ⚠️ Cada nodo guardaba TRES mapas de altura —el suyo, el del padre y el del abuelo— solo
-            // para poder fundirse hacia arriba: 195 KB por nodo, o sea **390 MB para 2 048 huecos**
-            // (lo dice el propio log de arranque). Y el pico medido de nodos VIVOS a la vez es
-            // **2 445**, asi que no caben: de ahi salen las caidas por ancestro.
-            //
-            // Con el muestreo por sub-rectangulo ya no hace falta la copia: el padre esta en su
-            // propio hueco y su superficie sobre MI huella es el sub-rectangulo `k = 1` de su rejilla
-            // (el abuelo, `k = 2`). Se manda su indice de hueco y el shader lo lee ahi.
-            //
-            // ⚠️ Y SI EL PADRE NO ESTA RESIDENTE, NO HAY MORPH. Antes la copia estaba siempre; ahora
-            // depende de la cadena. `-1` significa "no morfees", que el shader respeta.
+            // ⚠️ The distance morph is computed PER VERTEX from `du.lod` (see `terrain_node.vert`): a per-node
+            // scalar cannot match at shared edges.
+            // ── THE MORPH READS THE PARENT'S SLOT, NOT A COPY INSIDE MINE ───────────────────────────────
+            // The parent lives in its own slot and its surface over MY footprint is sub-rectangle `k = 1` of its
+            // grid (grandparent `k = 2`): its slot index is sent and the shader reads it there.
+            // ⚠️ IF THE PARENT IS NOT RESIDENT, THERE IS NO MORPH: `-1` means "do not morph". See docs/history/2026-09-01-terrain-node-renderer-changes.md
             {
                 // Padre, abuelo, bisabuelo y tatarabuelo: el corte continuo (`nodeStrideMapF`) lee
                 // hasta 4 niveles arriba al final de cada banda de nivel. La cadena de ancestros los
@@ -1438,15 +1196,10 @@ public:
                                     const float lk = m_water.lakeLevelFn(cubeFaceToDir(n.face, lx, ly));
                                     if (lk > 0.0f) waterMax = std::max(waterMax, lk + m_water.seaMarginM);
                                 }
-                                // ⚠️ EVICCIÓN LRU, NO VACIAR. Vaciar entero al llegar a un tope
-                                // re-pagaba el 9x9 del anillo actual en un frame (13 ms — el pico al
-                                // cruzar: al caminar, el tope de 8192 se alcanzaba cada ~7 frames y el
-                                // refill del ring completo volvia a caer). Con LRU se evicta UNO por
-                                // insercion (el que mas lleva sin verse) y el coste se reparte; los
-                                // nodos calientes del anillo actual se re-ven cada frame (splice en el
-                                // hit), asi que NO se evictan — solo salen los que ya no se ven.
-                                // `waterMax` de un nodo no cambia sin época; al cambiar la época
-                                // (bake / ventana recentrada) se vacía ARRIBA, que es lo correcto.
+                                // ⚠️ LRU EVICTION, NOT CLEARING: clearing at a cap re-pays the whole current ring in one frame. One
+                                // eviction per insertion (least recently seen); hot nodes of the current ring are touched every frame
+                                // (splice on hit) and never evicted. `waterMax` does not change without an epoch; on an epoch change
+                                // (bake / recentred window) it is cleared ABOVE.
                                 if (m_waterMaxCache.size() >= 8192) {
                                     const uint64_t oldKey = m_waterMaxLru.front();
                                     m_waterMaxLru.pop_front();
@@ -1467,11 +1220,10 @@ public:
             }
             }   // v5.water.filtro
             // ── EL COSIDO DEL AGUA (T-junctions) ─────────────────────────────────────────────────
-            // Con el mar de verdad (HOS, Hs ~1 m) la sagita de la ola sobre un vano grueso ya no son milímetros: un
-            // vecino con la mitad de vértices en la arista común dejaba una grieta por la que se veía el fondo (trazos
-            // naranjas, Andoni 14-11). `edge[e]` = la zancada de la arista en MIS téxeles si el vecino de agua es más
-            // grueso (la misma regla que el terreno, con las zancadas del AGUA, `slot[2]`), 0 si no; el shader pega
-            // ahí los vértices que el grueso no tiene a su par anterior (`terrain_node_water.vert`).
+            // With the real sea the wave sagitta over a coarse span is not millimetres: a neighbour with half the
+            // vertices on the shared edge leaves a crack showing the bottom. `edge[e]` = the edge's stride in MY
+            // texels if the water neighbour is coarser (the terrain's rule with the WATER strides, `slot[2]`), 0
+            // otherwise; the shader snaps the vertices the coarse side lacks (`terrain_node_water.vert`).
             { HARUKA_PROFILE("v5.water.cosido");
             m_waterStride.clear();
             for (uint32_t k = 0; k < m_strideCount; ++k)
@@ -1523,21 +1275,18 @@ m_dev->updateBuffer(m_instWaterSSBO[k], 0, needB, m_instWater.data() + m_groupWa
 
         DrawUBO du{};
         du.mvp     = mvp;
-        // ⚠️ PARTIDO EN DOS, y la resta en double antes de partir. Un float de 6,37e6 tiene un ulp de
-        // 0,5 m, asi que meter esto entero en `vec4` hacia saltar el terreno medio metro cada vez que
-        // la camara cruzaba un escalon — 0,53 m entre frames andando a 5 m/s, medido. El trozo gordo
-        // se cuantiza a 64 m (exacto en float a esta magnitud) y el fino viaja aparte.
+        // ⚠️ SPLIT IN TWO, the subtraction in double first: a float at 6.37e6 has a 0.5 m ulp, so the terrain
+        // would jump half a metre at each camera step. The coarse part is quantised to 64 m (exact in float at
+        // this magnitude) and the fine part travels separately.
         const glm::dvec3 rel = planetCenter - camPos;
         const double kQ = 64.0;
         const glm::dvec3 hi(std::round(rel.x / kQ) * kQ, std::round(rel.y / kQ) * kQ,
                             std::round(rel.z / kQ) * kQ);
         du.center   = glm::vec4(glm::vec3(hi), 0.0f);
         du.centerLo = glm::vec4(glm::vec3(rel - hi), 0.0f);
-        // ── LO QUE EL VERTICE NECESITA PARA SU PROPIO MORPH ─────────────────────────────────────
-        // Antes esto se calculaba en CPU por nodo (`nodeParentMorph` -> `g.misc[0]`) y salia UN
-        // escalar constante en toda su superficie: dos vecinos daban valores distintos sobre la
-        // arista que comparten y eso abria hasta 10,07 m de grieta. Ahora se manda la REGLA y la
-        // aplica cada vertice con su propia distancia, que es lo unico que los dos lados comparten.
+        // ── WHAT THE VERTEX NEEDS FOR ITS OWN MORPH ───────────────────────────────────────────────
+        // The RULE is sent and each vertex applies it with its own distance — the only thing both sides of an
+        // edge share (a per-node scalar opens cracks).
         du.lod[0] = (float)m_lastRadPerPx;
         du.lod[1] = (float)errorPx();
         du.lod[2] = (float)(planetRadiusM * 1.5707963267948966);   // gemelo de `nodeSpanM` en nivel 0
@@ -1573,10 +1322,9 @@ m_dev->updateBuffer(m_instWaterSSBO[k], 0, needB, m_instWater.data() + m_groupWa
         // ⚠️ TODOS los samplers que el shader DECLARA se atan, se usen o no. En Vulkan un descriptor
         // sin escribir es INDEFINIDO —no ceros— y muestrearlo puede perder el dispositivo. Los flags
         // de `uShade.z` deciden si se LEEN; atarlos es obligatorio igual.
-        // ⚠️ SIEMPRE, aunque `uMisc.w` diga que no se lee. En Vulkan un descriptor sin escribir es
-        // INDEFINIDO; en OpenGL la unidad 15 conserva lo que dejara otro pase, y si lo que hay ahi
-        // es de OTRO TIPO (un sampler2D donde el shader declara sampler2DArray) el draw entero pasa
-        // a ser invalido. Costó dos tests del banco que no tenian nada que ver con esto.
+        // ⚠️ ALWAYS, even if `uMisc.w` says it is not read: unwritten is UNDEFINED in Vulkan, and in OpenGL
+        // unit 15 keeps another pass's texture — of ANOTHER TYPE (sampler2D vs sampler2DArray) it invalidates
+        // the whole draw.
         ctx->bindTexture(15, m_gpu.baseFieldOrDummy());
         ctx->bindTexture(16, m_gpu.heightTexOrDummy());
         // El recorte volumétrico: SIEMPRE atado (descriptor indefinido en Vulkan = pérdida del
@@ -1709,10 +1457,8 @@ m_dev->updateBuffer(m_instWaterSSBO[k], 0, needB, m_instWater.data() + m_groupWa
     /**
      * @brief Lo que el pase ENVÍA de verdad este frame, para auditarlo.
      *
-     * ⚠️ Es público a propósito. Durante la caza de grietas del 2026-08-25, SEIS modelos de CPU
-     * dijeron "limpio" mientras el shader dejaba costura, y el último dato que nadie había leído del
-     * motor era precisamente éste: la zancada de cosido que cada nodo recibe. Un test que la
-     * reconstruye vuelve a ser un gemelo; uno que la LEE, no.
+     * ⚠️ Public on purpose: tests must READ what the pass sends (the stitch stride each node receives), not
+     * rebuild it — a rebuilt value is just another twin model. See docs/history/2026-09-01-terrain-node-renderer-changes.md
      *
      * Válido después de `draw()` y hasta el siguiente. No se copia: es el buffer que se subió.
      */

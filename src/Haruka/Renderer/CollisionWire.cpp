@@ -150,20 +150,11 @@ void CollisionWire::draw(RHI::Context* ctx, const glm::mat4& viewProjRotOnly, co
             // congelado contra una posición vieja y su borde derivaba con el jugador.
             const glm::dvec3 mid = (a + b + c) / 3.0;
             if (glm::length(mid - center) > kShowM) continue;
-            // ⚠️ La resta cámara→vértice va en DOUBLE y solo el offset baja a float. Con las
-            // posiciones de mundo (~6,37e6) en float, el alambre temblaría casi un metro respecto al
-            // terreno — el mismo problema de cancelación que se arregló en el propio terreno, y aquí
-            // haría que el instrumento inventara la disparidad que viene a medir.
-            // ⚠️ RELATIVO AL CENTRO DE LA MALLA, NO A LA CÁMARA. Este buffer se construye una sola vez
-            // por reconstrucción de la física (cada 48 m de deriva) y el shader dibuja con una matriz
-            // SIN traslación, o sea que lo que se suba aquí queda rígidamente pegado a la cámara: al
-            // caminar, la lámina verde caminaba contigo y se deslizaba sobre el terreno hasta 48 m,
-            // cortando el suelo en diagonal. El instrumento inventaba justo la disparidad que venía a
-            // medir — y el autotest de abajo no podía verlo, porque audita `s_verts` en coordenadas de
-            // mundo, que están bien; lo que estaba mal era el DIBUJO.
-            //
-            // `center` es el ancla de la malla y no se mueve entre reconstrucciones, así que el offset
-            // es estable. La traslación al ojo se aplica por frame, en la matriz (ver más abajo).
+            // ⚠️ The camera→vertex subtraction is in DOUBLE; only the offset goes down to float (world positions
+            // ~6.37e6 in float would make the wire shake by almost a metre).
+            // ⚠️ RELATIVE TO THE MESH CENTRE, NOT THE CAMERA: this buffer is rebuilt only every 48 m of drift,
+            // and `center` does not move between rebuilds, so the offset is stable. The anchor→eye translation
+            // is applied per frame, in the matrix (see below). See docs/history/2026-09-21-collision-wire-slid-with-camera.md
             const glm::vec3 fa = glm::vec3(a - center), fb = glm::vec3(b - center), fc = glm::vec3(c - center);
             lines.push_back(fa); lines.push_back(fb);
             lines.push_back(fb); lines.push_back(fc);
@@ -171,7 +162,7 @@ void CollisionWire::draw(RHI::Context* ctx, const glm::mat4& viewProjRotOnly, co
         }
         // ── CAJAS DE LOS PROPS (árboles y rocas) ────────────────────────────────────────────────
         //
-        // Sin esto el alambre solo enseñaba el SUELO, así que "¿los árboles tienen collider y dónde?"
+        // Without this the wire shows only the GROUND and "do trees have colliders, and where?" cannot be seen.
         // no era una pregunta que se pudiera mirar — solo deducir. Cada OBB se dibuja con sus 12
         // aristas, en el mismo marco relativo a `center` que el resto del buffer.
         {
@@ -238,14 +229,10 @@ void CollisionWire::draw(RHI::Context* ctx, const glm::mat4& viewProjRotOnly, co
 
             // ── CONOS (troncos y ramas) ─────────────────────────────────────────────────────────
             //
-            // ⚠️ Se dibujan APARTE porque no están en `propOBBs`: al darles su forma real pasaron a
-            // `propCones`, y el alambre —que solo leía las cajas— dejó de enseñar los árboles justo
-            // cuando cambiaron de forma. Un instrumento que se queda ciego al tocar lo que mide es
-            // peor que no tenerlo.
+            // ⚠️ Drawn SEPARATELY because they are not in `propOBBs` (trunks and branches are `propCones`).
             //
-            // Se pinta el contorno de verdad: dos anillos (base y punta, con SUS radios) y unas
-            // generatrices que los unen. Así se ve el taper, que es lo que distingue el cono de la
-            // caja que había antes.
+            // The real outline: two rings (base and tip, with THEIR radii) and generatrices joining them, so the
+            // taper shows.
             for (const auto& c : f.physics->getPropCones()) {
                 if (glm::length(c.center - center) > kShowM) continue;
                 const int kSeg = 8;
@@ -393,11 +380,9 @@ void CollisionWire::draw(RHI::Context* ctx, const glm::mat4& viewProjRotOnly, co
     if (!RHI::valid(m_lineUBO))
         m_lineUBO = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(glm::mat4) + sizeof(glm::vec4),
                                          nullptr, RHI::BufferMemory::Dynamic);
-    // La traslación ancla→ojo se recalcula CADA FRAME y se dobla en la matriz. Es la mitad que faltaba:
-    // los vértices son relativos al ancla (fijo) y esto los lleva al ojo (móvil). Antes los vértices ya
-    // venían relativos a la cámara de hace hasta 48 m y esta matriz no tenía traslación, así que nada
-    // corregía el desplazamiento. La resta va en DOUBLE y solo el resultado baja a float — con las
-    // posiciones de mundo (~6,37e6) en float el alambre temblaría casi un metro.
+    // The anchor→eye translation is recomputed EVERY FRAME and folded into the matrix (vertices are
+    // relative to the fixed anchor; this takes them to the moving eye). The subtraction is in DOUBLE and
+    // only the result goes to float.
     const glm::vec3 anchorRelEye = glm::vec3(center - glm::dvec3(f.camera->position));
     const glm::mat4 vp = glm::translate(viewProjRotOnly, anchorRelEye);
     struct { glm::mat4 vp; glm::vec4 color; } u{ vp, glm::vec4(0.15f, 1.0f, 0.35f, 1.0f) };

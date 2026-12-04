@@ -1,7 +1,7 @@
 // ================================================================================================
 // Tests del MAR ABIERTO EN AGUA HONDA (`Physics/Fluid/HosOcean`, método espectral de orden alto).
-// Andoni, 2026-10-24: las columnas no valen en agua honda (kh > 3); el HOS tiene la dispersión exacta
-// a cualquier kh y la no linealidad sale de las ecuaciones. Cada propiedad contra su solución conocida
+// Columns do not work in deep water (kh > 3); HOS has exact dispersion at any kh and its nonlinearity
+// comes from the equations. Each property against its known solution and its counter-proof:
 // y su contraprueba:
 //   · una ola lineal va al periodo de Airy, en agua honda y con fondo, y conserva su energía;
 //   · una ola de Stokes empinada va MÁS RÁPIDA que la lineal, lo que dice Stokes: c = c0·(1 + ½(ka)²)
@@ -162,11 +162,9 @@ void test_hos_breaking() {
     // agua (Barthelemy, B > 0,85) disipa con la viscosidad de Tian et al. (2012) y la energía BAJA.
     // Contraprueba: sin rotura el flujo potencial sigue más allá de donde vale y revienta (o gana
     // energía, que un flujo sin viscosidad no puede); y una ola baja también se modula pero no rompe.
-    // Medido (2026-10-24): con rotura 369 roturas y −46,5 % en 60 periodos; sin ella revienta; la baja
-    // 0 roturas y 0,0 %. ⚠️ Pendiente comparar la pérdida con canales (Tulin y Waseda 1999).
-    // Portadora en el modo 4 de 64: sus armónicos (hasta el 7º) quedan lejos de la cola, donde actúa el
-    // sumidero (ver `HosOcean::tailSink`). ⚠️ Con el modo 8 el 3er armónico caía en él y el sumidero
-    // hacía de rotura: con y sin rotura se perdía lo mismo, 36 % (medido).
+    // ⚠️ Pending: compare the loss with flume data (Tulin and Waseda 1999). Carrier in mode 4 of 64: its
+    // harmonics (up to the 7th) stay far from the tail sink (`HosOcean::tailSink`); with mode 8 the 3rd
+    // harmonic fell into it and the sink acted as breaking. Notes: docs/history/2026-11-04-hos-ocean-test-notes.md
     const double L = 100.0, g = 9.81, k = 2.0 * kPi / (L / 4.0), dk = 2.0 * kPi / L;
     const double T = 2.0 * kPi / std::sqrt(g * k);
     struct Run { double ka; bool brk; const char* name; };
@@ -235,10 +233,10 @@ void test_hos_parallel_same() {
 }
 void test_hos_refine_exact() {
     beginTest("hos_refine_exact");
-    // AFINAR LA MALLA (`refine`, 2N con el mismo L) no cambia el mar: misma energía, misma cota en los
-    // puntos de antes, y después evoluciona IGUAL que el mismo mar puesto directamente en la malla fina
-    // (contraprueba: el de la malla gruesa sigue, y ese sí se separa: le faltan los modos cortos que
-    // crea la no linealidad). Es lo que deja seguir el arranque con una malla más fina sin rehacerlo.
+    // REFINING THE MESH (`refine`, 2N with the same L) does not change the sea: same energy, same height at the
+    // earlier points, and then evolves EXACTLY like the same sea placed directly on the fine mesh
+    // (counter-proof: the coarse-mesh one diverges — it lacks the short modes nonlinearity creates). It lets
+    // the spin-up continue on a finer mesh without redoing it.
     // Dos olas que caben enteras en el trozo (modos (4, 0) y (4, 3)): si no, cada malla las proyecta distinto.
     const double dk = 2.0 * kPi / 100.0, k1 = 4.0 * dk;
     auto eta = [=](double x, double y) { return 0.2 / k1 * std::cos(k1 * x) + 0.01 * std::cos(dk * (4.0 * x + 3.0 * y)); };
@@ -394,15 +392,10 @@ void test_hos_spinup() {
     // g·Hs/U² = 0,0016·x̂^½, g·Tp/U = 0,2857·x̂^⅓, fetch equivalente g·t/U = 68,8·x̂^⅔.
     // POR ETAPAS: el mar empieza en olas cortas (en la Tierra, de centímetros): se arranca en un trozo
     // de 0,25·U²/g y se DOBLA cada vez que el pico pasa de L/4 (mismo N, mismo coste por etapa).
-    // Medido (2026-10-24, `SPINUP_T=1500`, 857 s de CPU): g·t/U 865 / 1297 / 1500 → Hs 0,116 / 0,166 /
-    // 0,203 m (observado 0,109 / 0,148 / 0,165), λ pico 1,70 / 3,40 / 3,40 m (observado 1,66 / 2,50 /
-    // 2,89; va a saltos de modo). Antes de g·t/U ≈ 400 va con retraso: la semilla (en la Tierra, olas de
-    // cm con tensión superficial, que aquí no hay). En la suite va corto (g·t/U 100: que no reviente);
-    // con `SPINUP_T` ≥ 800 compara con lo observado. `SPINUP_N` puntos, `SPINUP_L` lado inicial en U²/g.
-    // ⚠️ La celda inicial no puede bajar de ~0,004·U²/g: con 0,002 (N 128 en 0,25·U²/g) la ola más corta
-    // que empuja el viento (c ≈ U/20) crece a ~0,4/s, más que lo que la rotura frena, y revienta en
-    // g·t/U ≈ 70 (medido). Con 0,004 (N 128 en 0,5·U²/g, pasos ω·h 2) aún revienta en g·t/U ≈ 216: la
-    // etapa inicial va al límite (la rotura llega justo). Con N 128, empezar en 1·U²/g (celda 0,008).
+    // In the suite it runs short (g·t/U 100: that it does not blow up); with `SPINUP_T` ≥ 800 it compares
+    // with observations. `SPINUP_N` points, `SPINUP_L` initial side in U²/g.
+    // ⚠️ The initial cell cannot go below ~0.004·U²/g (the shortest wind-driven wave grows faster than
+    // breaking can brake); with N 128 start at 1·U²/g (cell 0.008). Notes: docs/history/2026-11-04-hos-ocean-test-notes.md
     const double U = 10.0, g = 9.81, Lu = U * U / g;
     const double tEnd = std::getenv("SPINUP_T") ? std::atof(std::getenv("SPINUP_T")) : 100.0;
     HosOcean o;
@@ -420,16 +413,15 @@ void test_hos_spinup() {
     if (savePath && o.load(savePath)) {
         std::printf("    sigue desde %s: g.t/U %.0f, trozo %.2f m, %d puntos\n", savePath, o.time() * g / U, o.length(), o.n());
         // `SPINUP_REFINE=N`: afina la malla del estado cargado hasta N puntos (exacto, `refine`) para que
-        // quepa la cola corta, donde el viento mete la energía (Andoni 2026-10-24: N 128 → 256).
+        // quepa la cola corta, donde el viento mete la energía.
         const int want = std::getenv("SPINUP_REFINE") ? std::atoi(std::getenv("SPINUP_REFINE")) : 0;
         while (o.n() < want) o.refine();
         if (want) std::printf("      -> malla afinada a %d puntos (%.3f m)\n", o.n(), o.length() / o.n());
     }
     else if (const char* seedS = std::getenv("SPINUP_SEED")) {
-        // CAOS CON SEMILLA, SOLO PARA EL EXPERIMENTO (Andoni 2026-10-25: "semilla pero temporal para
-        // tests"): en vez de la calma, ruido BLANCO —un valor al azar por punto, todos los modos por
-        // igual, ninguna forma de espectro— de Hs `SPINUP_SEED_HS`·U²/g, φs = 0. Para ver si la física
-        // olvida el principio y llega a lo observado igual que desde la calma.
+        // SEEDED CHAOS, EXPERIMENT ONLY: instead of calm, WHITE noise (one random value per point, all modes
+        // equal, no spectral shape) of Hs `SPINUP_SEED_HS`·U²/g, φs = 0 — does physics forget the start and
+        // reach the observations as from calm?
         const uint64_t seed = std::strtoull(seedS, nullptr, 10);
         const double hs0 = (std::getenv("SPINUP_SEED_HS") ? std::atof(std::getenv("SPINUP_SEED_HS")) : 1e-3) * Lu;
         const double amp = hs0 / 4.0 * std::sqrt(3.0);   // uniforme en [−a, a]: σ = a/√3, Hs = 4σ
@@ -488,10 +480,9 @@ void test_hos_spinup() {
             // doblar por ella dejaba la malla sin las olas cortas que tienen que crecer (medido: 652 m a
             // g·t/U 114 y el mar sin crecer).
             const double kp = 2.0 * kPi * kk / o.length();
-            // LA VALIDEZ DE LA SERIE (2026-10-25): la ola más corta de la malla, k_máx = π·N/L, con Hs
-            // encima: si k_máx·Hs pasa de `SPINUP_KH` (2) la serie de orden 3 diverge en la escala de la
-            // malla y revienta (medido: N 256 con celdas de 8 cm a k_máx·Hs ≈ 4,3 en g·t/U 600-680; el
-            // sumidero ×10 solo lo retrasaba). La malla tiene que engrosar a la vez que crece el mar.
+            // THE SERIES' VALIDITY: the mesh's shortest wave, k_max = π·N/L, with Hs on top: if k_max·Hs exceeds
+            // `SPINUP_KH` (2) the order-3 series diverges at the mesh scale and blows up. The mesh must coarsen as
+            // the sea grows.
             const double kH = std::getenv("SPINUP_KH") ? std::atof(std::getenv("SPINUP_KH")) : 2.0;
             const bool tooFine = kPi * o.n() / o.length() * o.significantHeight() > kH;
             if (kk > 0.0 && (kk <= doubleK || tooFine) && o.significantHeight() * kp > 0.01) {
@@ -1421,16 +1412,13 @@ void test_ladder_validity_loop() {
 }
 void test_hos_storm_memory() {
     beginTest("hos_storm_memory");
-    // EL MAR TIENE MEMORIA (2026-11-04, Andoni: "clima a ritmo físico" y el mar vivo con su pasado): un mar de temporal
-    // (el arrancado que sirve el juego, `bakes/hos_sea.bin`, a su viento) y luego el viento AMAINA. Las olas que dejó no
-    // se borran: el viento ya no las empuja (Plant: solo las más lentas que él) y se apagan por su propia física
-    // (rotura, viscosidad), que con olas poco empinadas es lenta — es el MAR DE FONDO. Nada de esto se le dice al mar:
-    // es el mismo HOS con el viento que cambia. El trozo crece con la regla del arranque (`needsDoubling`); amainando
-    // no dobla. CONTRAPRUEBA: lo que daba elegir el mar por el viento de ahora (las bandas de `OpenSea` hasta 04-11):
-    // el mar maduro del viento flojo, Hs 0,243·U²/g (SPM 1984).
-    // ⚠️ Levantar el temporal desde la calma o desde caos a N 64 en la suite NO sirve (medido 04-11: g·t/U 1 000 desde la
-    // calma → Hs 0,024 m contra 0,12 observado; con caos, g·t/U 300 → 0,007 m): el viento mete la energía en escalas que
-    // a esa malla apenas caben. Por eso parte del mar ya arrancado. `HOS_STORM_STATE=archivo` para otro.
+    // THE SEA HAS MEMORY: a storm sea (the spun-up one the game serves, `bakes/hos_sea.bin`, at its wind),
+    // then the wind EASES. The waves it left are not erased: the wind no longer pushes them (Plant: only
+    // those slower than it) and they die by their own physics, slowly for gentle waves — SWELL. Same HOS,
+    // changing wind; the patch grows by `needsDoubling`, never while easing. COUNTER-PROOF: choosing the sea
+    // by today's wind gives the mature sea of the light wind, Hs 0.243·U²/g (SPM 1984).
+    // ⚠️ Raising the storm from calm or chaos at N 64 in the suite does not work (the wind feeds scales that
+    // mesh barely holds), so it starts from the spun-up sea. `HOS_STORM_STATE=file` for another. Notes: docs/history/2026-11-04-hos-ocean-test-notes.md
     std::string path = std::getenv("HOS_STORM_STATE") ? std::getenv("HOS_STORM_STATE") : "";
     if (path.empty())
         for (const char* c : { "bakes/hos_sea.bin", "../bakes/hos_sea.bin", "../../bakes/hos_sea.bin" })

@@ -3,11 +3,9 @@
  * @brief El cielo POR FISICA: la luz del Sol y de la Luna dispersada por el aire (Rayleigh + Mie +
  *        ozono, `lib/atmosphere.glsl`) y las estrellas como fuentes puntuales por magnitud.
  *
- * Andoni (17-10): "la atmosfera los colores estan harcodeados no por atmosfera". Aqui habia una paleta
- * de cuatro colores, un naranja de atardecer fijo, un halo `pow(·, 8)` y un limbo aparte para verlo
- * desde fuera. Ahora es UNA integral por pixel: el azul, el horizonte blanco, el halo del Sol (Mie),
- * el atardecer, la sombra de la Tierra y la capa azul vista desde orbita salen de ella, desde el suelo
- * o desde el espacio, sin mezcla por altitud. La luz llega ya expuesta (`lib/sky_light.glsl`).
+ * ONE integral per pixel: blue sky, white horizon, the Sun's halo (Mie), sunset, Earth's shadow and the
+ * blue layer seen from orbit all come from it, from the ground or from space, with no altitude blend.
+ * Light arrives already exposed (`lib/sky_light.glsl`).
  *
  * Pase de fondo: se dibuja tras limpiar, SIN escribir profundidad; el terreno y los objetos encima. El
  * disco del Sol y la Luna son objetos de la escena (se SUMAN a esto, ver `ScenePass`).

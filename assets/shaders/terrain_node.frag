@@ -44,9 +44,8 @@ layout(binding = 13) uniform sampler2DArray uTerrainNormal;
 layout(binding = 14) uniform sampler2D      uZoneMap;
 
 layout(std140, binding = 0) uniform NodeDraw {
-    // ⚠️ ESTE BLOQUE ES GEMELO EXACTO DE `terrain_node.vert` Y DE `DrawUBO`. Un campo de mas o de
-    // menos aqui no da error de compilacion: desplaza TODO lo que viene detras y el shader lee
-    // basura de otro campo. `uCenterLo` se anadio el 2026-08-25 y hay que llevarlo en los tres.
+    // ⚠️ THIS BLOCK IS AN EXACT TWIN OF `terrain_node.vert` AND `DrawUBO`: an extra or missing field compiles
+    // fine and shifts EVERYTHING after it. `uCenterLo` must be in all three.
     mat4  uMVP; vec4 uCenter; vec4 uCenterLo; vec4 uLod; ivec4 uGrid; ivec4 uEdgeUnused;
     vec4  uMisc;
     // x = metros por tile · y = capa de arena de orilla · z = bits de mapas presentes

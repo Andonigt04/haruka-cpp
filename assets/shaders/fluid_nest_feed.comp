@@ -67,9 +67,9 @@ float velAt(int comp, vec3 p) {    // trilineal en la retícula escalonada de la
     return r;
 }
 
-/// LA COTA DE FUERA, SOLO DE COLUMNAS CON AGUA (27-11): la "superficie" de una columna SECA del grueso es su lecho (la media de una celda
-/// grande); bilineal con ella, en la banda del fino aparecía agua donde su terreno fino queda por debajo — una fuente sin fin en cada borde
-/// tierra adentro (la lluvia "crecía" 6× más deprisa que lo que llovía). Sin ninguna con agua: −1e6 (seco: la banda lo deja en su lecho).
+/// THE OUTSIDE HEIGHT, ONLY FROM COLUMNS WITH WATER: a DRY coarse column's "surface" is its bed (a big
+/// cell's mean); blending with it would make water appear where the fine terrain is lower — an endless
+/// source at every inland border. With none wet: −1e6 (dry: the band leaves it at its bed).
 float wetEtaAt(float x, float z) {
     const float fxg = x / uDx.x - 0.5, fzg = z / uDx.x - 0.5;
     const int i0 = int(floor(fxg)), k0 = int(floor(fzg));

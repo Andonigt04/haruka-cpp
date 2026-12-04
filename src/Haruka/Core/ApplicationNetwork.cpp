@@ -89,16 +89,9 @@ uint32_t Application::networkSessionUuid() const {
     return m_dgs.sessionId();
 }
 
-// ⚠️ AQUI HABIA `sendPlayerStats` Y `sendPlayerInventory`, Y ERAN LA MISMA PUERTA QUE ESTA.
-// Las tres construian el mismo `EntityTransfer` con un campo distinto relleno, y separarlas obligaba
-// al cliente a recordar lo que las otras habian dicho — de ahi salieron dos bugs: unos `Stats` en
-// blanco que borraban la velocidad declarada, y una posicion a cero que teletransportaba al jugador
-// al origen de su chunk cada vez que declaraba su vida.
-//
-// Ademas la velocidad ya no la decide el cliente: la pone la zona (`client_claims_e2e`), asi que
-// `sendPlayerStats` no tenia ni efecto. Y la vida, el dano y el inventario son cosas del JUEGO —
-// cambian de un juego a otro y no tienen por que parecerse a `DGS::Stats`—, asi que viajan en el
-// payload opaco de `sendPlayerState`, que es para lo que existe.
+// ONE door for the player's state: the speed is set by the zone (`client_claims_e2e`), and health,
+// damage and inventory are GAME data (they differ per game and need not look like `DGS::Stats`), so
+// they travel in the opaque payload of `sendPlayerState`. See docs/history/2026-09-07-send-player-state-one-door.md
 
 bool Application::networkHasWorldTime() const {
     return m_dgs.hasWorldTime();

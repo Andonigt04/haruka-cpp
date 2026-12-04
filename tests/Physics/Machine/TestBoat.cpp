@@ -182,7 +182,7 @@ void test_boat_launch() {
     CHECK(b.speed() < 0.5 * V, "sin gas, frena hasta la velocidad de ralenti");
 }
 
-// (28-11) LAS ARTICULACIONES de un barco (`VehiclePivot`, `pivotPose`): una torre gira alrededor de su eje vertical y el cañón se eleva
+// A SHIP'S JOINTS (`VehiclePivot`, `pivotPose`): a turret turns about its vertical axis and the gun elevates
 // alrededor de sus muñones, que GIRAN CON LA TORRE (pivote con padre). Números exactos: la boca de un cañón de 11 m a +x de una torre en
 // x = 50; con la torre a +90° (de +x hacia −z) y el cañón a +30°, la boca va a (50 + ..., ...).
 void test_vessel_pivots() {

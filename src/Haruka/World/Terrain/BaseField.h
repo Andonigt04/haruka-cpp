@@ -6,13 +6,9 @@
  * ── POR QUÉ ESTO TIENE QUE EXISTIR ──────────────────────────────────────────────────────────────
  *
  * El bake del planeta (elevación, temperatura, humedad) vive en una retícula de 6 caras de cubo. Lo
- * lee la GPU en tres sitios (`clipmap.tese`, `terrain_node.comp`, `terrain_node.vert`) y hasta ahora
- * la CPU **no lo leía en ninguno**: `TerrestrialPlanet::m_baseHeights` se rellenaba con el comentario
- * "es el suelo que consultará la física" y no lo consultaba nadie.
- *
- * ⚠️ **LA FÍSICA MUESTREA OTRO BAKE.** `sampleHeight` va contra `m_heightCPU`, que es EQUIRECT, no la
- * retícula del cubo. O sea que el suelo que se pisa y el que se dibuja salen de dos mapas distintos,
- * con dos parametrizaciones distintas. Es el hueco que F4 viene a cerrar, y la razón de esta función.
+ * lee la GPU en tres sitios (`clipmap.tese`, `terrain_node.comp`, `terrain_node.vert`); this is the CPU
+ * side, so the ground that is walked on and the one that is drawn come from the SAME map and
+ * parametrisation (`sampleHeight` reads the equirect `m_heightCPU`, a different bake).
  *
  * ── LA BILINEAL VA A MANO, IGUAL QUE EN EL SHADER ───────────────────────────────────────────────
  *

@@ -73,9 +73,9 @@ vec3 harukaTerrainAlbedo(sampler2DArray albedoTex, sampler2DArray normalTex,
     vec3 wp = fragP + texAnchor;
     float tileScale = 1.0 / max(tiling, 0.01);
 
-    // ⚠️ LUMINANCIA MEDIA AUTORIZADA A 0.5: `tools/gen_terrain_textures.py` normaliza cada PNG a esa
-    // media exacta con estos MISMOS pesos, así que `tex / kTexMean` tiene media 1.0 y multiplicar por
-    // él es neutro en promedio. Antes el número era 0.45, medido a ojo sobre unos ficheros concretos.
+    // ⚠️ MEAN LUMINANCE AUTHORED AT 0.5: `tools/gen_terrain_textures.py` normalises each PNG to that exact
+    // mean with these SAME weights, so `tex / kTexMean` has mean 1.0 and multiplying by it is neutral on
+    // average.
     const float kTexMean = 0.5;
     const vec3  kLumaW   = vec3(0.2126, 0.7152, 0.0722);
     vec3 tex;

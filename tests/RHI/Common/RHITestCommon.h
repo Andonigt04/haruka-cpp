@@ -93,27 +93,12 @@ struct DriverDefect {
 };
 
 
-// ── AMD + OpenGL: CERRADO, Y POR ESO BAJA A ESTA LISTA (2026-09-09) ─────────────────────────────
-//
-// ⚠️ AQUÍ PONÍA "nada de AMD a propósito: su fp64 malo es un bug REAL y se quiere ver en rojo". Era
-// lo correcto MIENTRAS la investigación seguía abierta: un fallo en rojo es un recordatorio de que
-// falta entender algo. Ya no falta. El caso está cerrado y lo que queda no es información nueva cada
-// vez que corre el banco, es la misma frase repetida nueve veces.
-//
-// Lo que se sabe, medido (2026-08-31 / 09-01):
-//   · NO es la GPU: el MISMO hardware con Vulkan da las mismas cifras que NVIDIA (bake peor 0,0001 m
-//     contra 0,0253 m en GL). Lo rompe el front-end GLSL del driver, que Vulkan no usa.
-//   · No hay arreglo por código: están degradados hasta el PRODUCTO y la DIVISIÓN en doble, no sólo
-//     las trascendentes. `harukaSqrtD` (Newton en float, sin `sqrt` de double) bajó el bake de
-//     0,0253 a 0,0070 m y se quedó porque es mejor código, pero no cierra: la proyección cara→esfera
-//     no se puede hacer sin multiplicar.
-//   · La consecuencia sigue viva y NO se silencia donde importa: `GLDevice.cpp` suelta un bloque de
-//     WARN al arrancar con la cifra y la frase "tu mundo NO coincide con el de los demás jugadores",
-//     y el backend por defecto es Vulkan. Un XFAIL en el banco no le quita el aviso a nadie.
-//
-// La regla de abajo es la que hace que esto siga siendo honesto: si el driver mejora, estas entradas
-// dejan de usarse y la tanda FALLA por entrada muerta. O sea que el día que Mesa lo arregle nos
-// enteramos, en vez de arrastrar una excepción que ya no describe nada.
+// ── AMD + OpenGL: CLOSED, HENCE ON THIS LIST ────────────────────────────────────────────────
+// Not the GPU (the same hardware on Vulkan matches NVIDIA); the driver's GLSL front-end degrades double
+// arithmetic, product and division included, and code cannot fix it. The consequence is not silenced:
+// `GLDevice.cpp` warns at start-up that the world does not match other players', and the default
+// backend is Vulkan. If the driver improves these entries go unused and the batch FAILS on a dead
+// entry — so we find out. See docs/history/2026-09-07-fallos-declarados-driver-xfail-mismo-silenciarlos.md
 
 
 
@@ -175,10 +160,8 @@ extern Device * g_dev;
 // ================================================================================================
 // CAREO GL ↔ VULKAN: el banco compara cada backend CONSIGO MISMO, nunca uno contra otro
 //
-// ⚠️ ESE ERA EL HUECO. Cada test dibuja, lee pixeles y comprueba una propiedad; los dos backends
-// corren en el MISMO proceso, uno detras de otro, y nadie compara las dos imagenes. Aqui se guarda la
-// captura de cada uno bajo un nombre y al terminar los dos se carean. Es lo que convierte un "se ve
-// raro" en un numero.
+// Both backends run in the same process; each capture is stored under a name and the two are compared
+// at the end — turning "looks odd" into a number.
 struct Shot { int w = 0, h = 0; std::vector<uint8_t> px; };
 
 

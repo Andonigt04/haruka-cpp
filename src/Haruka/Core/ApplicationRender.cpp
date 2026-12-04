@@ -345,25 +345,11 @@ void Application::frameBegin(RenderFrame& f) {
             double a = glm::length(camD - pl.position) - pl.radius;
             if (a < nearestAlt) nearestAlt = a;
         }
-        // ⚠️ ARREGLADO: el umbral era 2 km y la pendiente 0,05, o sea que a 10 km el near valía
-        // **400 m**. Todo lo que estuviera a menos de eso se recortaba — y eso incluye las dos cosas
-        // que el jugador tiene siempre delante: el ÍTEM EN LA MANO (~0,5 m) y EL SUELO QUE PISA.
-        // Bastaba subir a 2 km para quedarse sin manos y sin terreno cercano, mirando el mundo por un
-        // agujero. El síntoma se leía como "el terreno desaparece", pero no desaparecía: se recortaba.
-        //
-        // El criterio estaba mal planteado: usaba la ALTITUD como si midiera "qué lejos está lo que
-        // dibujo", cuando lo que decide el near es la distancia a lo MÁS CERCANO que hay que ver, y
-        // eso a ras de cámara es medio metro pase lo que pase.
-        //
-        // Por qué se puede subir tanto el umbral: el depth es **D32F con reversed-Z** (clear a 0,
-        // test GREATER) en todos los targets. Esa combinación concentra la precisión donde hace falta
-        // y es justo la que hace innecesario inflar el near — que es la técnica que se usaba ANTES de
-        // tener reversed-Z. Con 30 km de umbral el z-fight agua↔lecho que esto vino a arreglar sigue
-        // cubierto (aparecía desde órbita, no desde 2 km) y el juego a pie o volando bajo conserva
-        // manos y suelo.
-        //
-        // El tope de 200 m evita además que en órbita alta el near se dispare a `alt/2`, que era lo
-        // que hacía imposible dibujar NADA cercano — una nave, una estación, tu propio vehículo.
+        // The near plane is set by the CLOSEST thing to see (the item in hand, the ground underfoot), not by
+        // altitude. Depth is **D32F with reversed-Z** (clear 0, test GREATER) in every target, which makes an
+        // inflated near unnecessary. The 30 km threshold still covers the water↔seabed z-fight from orbit;
+        // the 200 m cap stops the near jumping to `alt/2` in high orbit (nothing close could be drawn).
+        // See docs/history/2026-08-12-near-plane-400m.md
         float dynNear = 0.1f;
         if (nearestAlt > 30000.0)
             dynNear = glm::clamp((float)((nearestAlt - 30000.0) * 0.02), 0.1f, 200.0f);
@@ -408,13 +394,10 @@ void Application::frameBegin(RenderFrame& f) {
         sceneTargetPass = m_post.scenePass();
     }
 
-    // CLEAR DEL FRAME, incondicional y en UN SOLO SITIO. Antes lo hacía el pase de cielo, que vive
-    // bajo tres condiciones (`_worldSystem && _camera && _planetarySystem`, que haya planeta ACTIVO
-    // y que el PSO del cielo compilara). Una escena sin planeta —la típica del editor: unas
-    // primitivas y una luz— no cumplía la segunda, así que no se limpiaba NI color NI profundidad:
-    // con reversed-Z el test es GREATER, el z-buffer conservaba el del frame anterior y a partir
-    // del segundo frame ningún fragmento a la misma profundidad volvía a pasar → viewport negro.
-    // El cielo, cuando corre, reabre este mismo pase SIN clear y pinta encima.
+    // FRAME CLEAR, unconditional and in ONE place (not in the sky pass, which only runs with an active
+    // planet): with reversed-Z (GREATER) an uncleared depth buffer rejects everything from the second
+    // frame on. The sky, when it runs, reopens this pass WITHOUT clear and paints on top.
+    // See docs/history/2026-08-02-editor-black-viewport-no-clear.md
     if (frameCtx) {
         HARUKA_PROFILE("frame.clear(pass)"); HARUKA_GPU_SCOPE("frame.clear(pass)");
         RHI::ClearValues frameClear;
@@ -436,12 +419,9 @@ void Application::passCompute(RenderFrame& f) {
     (void)f;
     // ── TRABAJO DE COMPUTE, ANTES DE ABRIR NINGÚN RENDER PASS ───────────────────────────────────
     //
-    // ⚠️ El orden es OBLIGATORIO, no una optimización. `vkCmdDispatch` dentro de una instancia de
-    // render pass es ILEGAL en Vulkan, y el culling de parches del terreno se despachaba dentro del
-    // pase de escena porque en OpenGL eso es legal y corriente. Cerraba el programa, y el síntoma
-    // despistaba: en una captura de RenderDoc los draws salían BIEN uno a uno —el replay los ejecuta
-    // aislados— mientras en ejecución el dispositivo se perdía a mitad de frame y quedaba la
-    // pantalla negra. Si alguien mueve esta llamada dentro de un pase, vuelve el mismo fallo.
+    // ⚠️ The order is MANDATORY: `vkCmdDispatch` inside a render pass instance is ILLEGAL in Vulkan (legal
+    // in OpenGL). It loses the device mid-frame (black screen), while a RenderDoc replay of the draws looks
+    // fine because it runs them in isolation.
     if (_camera && _planetarySystem) {
         HARUKA_PROFILE("frame.compute.prepare"); HARUKA_GPU_SCOPE("frame.compute.prepare");
         uint32_t vpW = 0, vpH = 0;
@@ -615,17 +595,9 @@ void Application::passSceneSetup(RenderFrame& f) {
     // undefined behaviour in final.frag (samples from empty texture units).
     // ── EL TONEMAPPING NO PUEDE DEPENDER DEL ORDEN DE ARRANQUE ─────────────────────────────
     //
-    // ⚠️ `prop_inst.frag` decide DENTRO del shader si tonemapea:
-    //
-    //     if (enableHDR != 0) { color = color/(color+1); color = pow(color, 1/2.2); }
-    //     else                { color = clamp(color, 0.0, 1.0); }        // ← satura a BLANCO
-    //
-    // Y `enableHDR` exige que `_hdr` exista. Pero `_hdr` solo se creaba en `onResize`, así que
-    // cualquier camino que no pase por ahí —el viewport del Editor, que dibuja a su propio
-    // target— dejaba el puntero nulo y los props se RECORTABAN: todo lo que pasa de 1 en blanco
-    // puro. Ese es el "props quemados" que parecía un bug de Vulkan y no lo era: era el Editor
-    // contra el juego.
-    //
+    // ⚠️ `prop_inst.frag` decides INSIDE the shader whether to tonemap (`enableHDR`), and without it it
+    // CLAMPS to white. `enableHDR` needs `_hdr`, which `onResize` creates — and the editor viewport never
+    // goes through it. So it is created here if missing (idempotent). See docs/history/2026-09-21-props-burnt-white-editor.md
     // Se crea aquí si falta. Es idempotente y no cuesta nada cuando ya existe.
     // El AJUSTE manda: el panel lo cambia en caliente y esto lo aplica al frame siguiente.
     setRenderFeatureHDR(Settings::SettingsManager::get().graphics().hdr);
@@ -794,10 +766,9 @@ void Application::passGameWorld(RenderFrame& f) {
         const glm::mat4  view    = _camera->getViewMatrix();
         const glm::mat4  proj    = _camera->getProjectionMatrix(aspectG);
         const glm::vec3  camPos  = glm::vec3(_camera->position);
-        // ⚠️ El slot 0 se RE-ATA aquí con el UBO del frame. Los pases de antes (planeta, hierba)
-        // dejan el SUYO en el slot 0, y lo que el juego dibuja en este hook (proyectiles, partículas)
-        // lee `view`/`projection` de `binding = 0` sin atar nada: con el UBO ajeno se proyectaba
-        // fuera de pantalla, en GL y en Vulkan, sin un solo error. Los hechizos sonaban y no se veían.
+        // ⚠️ Slot 0 is RE-BOUND here with the frame UBO: earlier passes leave THEIRS in slot 0, and what the
+        // game draws in this hook reads `view`/`projection` from `binding = 0` without binding anything.
+        // See docs/history/2026-10-10-game-hook-foreign-ubo.md
         if (RHI::Device* dev = RHI::device(); dev && RHI::valid(m_uboPerFrameH))
             dev->beginFrame()->bindUniformBuffer(0, m_uboPerFrameH);
         _gameInterface->onRenderWorld(view, proj, camPos);
@@ -887,12 +858,9 @@ void Application::passClouds(RenderFrame& f) {
     if (!m_editView.weather) return;   // vista de edicion: sin clima
     // --- NUBES VOLUMÉTRICAS ------------------------------------------------
     //
-    // ⚠️ VA AQUÍ, DESPUÉS DE TODA LA GEOMETRÍA, y ese es el cambio de fondo. El cúmulo se pintaba
-    // en `sky.frag`, que es un pase de FONDO (sin depth, antes que la escena): eso lo convertía en
-    // un telón que cualquier objeto tapaba y, sobre todo, **sin interior** — no se podía atravesar
-    // una nube porque un fondo no tiene dentro. Dibujándolo aquí, con la profundidad de la escena
-    // a mano, la nube es un cuerpo que se recorre: si la cámara está dentro, el rayo arranca dentro
-    // y la pérdida de visibilidad sale de la integración, sin ningún efecto de pantalla añadido.
+    // ⚠️ HERE, AFTER ALL GEOMETRY, with the scene depth by hand: the cloud is a body you can travel
+    // through (if the camera is inside, the ray starts inside and visibility loss comes from the
+    // integration), not a backdrop drawn in the sky pass that any object covers and has no interior.
     // --- LA PIRÁMIDE DE OCLUSIÓN (Renderer/DepthPyramid.h): con TODA la geometría ya en la profundidad y fuera de pase.
     // La leerán los recortes de un frame próximo (`m_frameView.occ`).
     if (m_depthPyramidInit && _camera && f.renderW > 0 && f.renderH > 0) {
@@ -956,8 +924,8 @@ void Application::frameEnd(RenderFrame& f) {
 }
 
 
-// Los PROPS del mundo (scatter, pase instanciado, sombras, colliders) son `World::PropSystem`
-// (World/Props/PropSystem.h): antes vivian aqui, ~900 lineas.
+// World PROPS (scatter, instanced pass, shadows, colliders) are `World::PropSystem`
+// (World/Props/PropSystem.h).
 
 // (El alambre de la malla de colision es `Renderer::CollisionWire`; las cuevas y el anillo del suelo
 //  cercano, `World::VoxSystem`.)
@@ -1013,9 +981,8 @@ void Application::renderMaterialPreview(const Components::MaterialComponent& mat
     // Cámara e iluminación FIJAS: dos materiales solo se pueden comparar si se miran igual. La luz
     // de tres cuartos (arriba-izquierda-delante) es la que enseña a la vez el lado iluminado, el
     // terminador y el rim — que es donde se lee un material.
-    // La esfera primitiva es de radio 1 y el FOV es de 35°: a distancia d subtiende asin(1/d), que
-    // tiene que caber en el semiángulo de 17.5°. A 2.6 la esfera era MÁS GRANDE que el encuadre y
-    // salía recortada en un cuadrado con las esquinas redondeadas. 4.0 → 14.5°, con aire alrededor.
+    // The primitive sphere has radius 1 and the FOV is 35°: at distance d it subtends asin(1/d), which must
+    // fit in the 17.5° half-angle. 4.0 → 14.5°, with air around it.
     const float kDist = 4.0f;
     PerFrameUBOData f{};
     f.view       = glm::mat4(glm::mat3(glm::lookAt(glm::vec3(0, 0, kDist), glm::vec3(0), glm::vec3(0, 1, 0))));
@@ -1115,11 +1082,9 @@ void Application::captureScreenshotIfPending(int width, int height) {
     if (!m_screenshotPending || width <= 0 || height <= 0) return;
     m_screenshotPending = false;
 
-    // ⚠️ EL TAMAÑO SALE DEL FRAMEBUFFER REAL, NO DE LA VENTANA. Medido: con una ventana de
-    // 1920x1080 el swapchain de Vulkan era de 1280x720, así que la copia escribía filas de 1280 en
-    // un buffer que se leía como de 1920 — la captura salía REPETIDA en horizontal y comprimida en
-    // vertical. El tamaño lógico de SDL y el del framebuffer no tienen por qué coincidir (escalado
-    // del compositor, HiDPI, o un swapchain creado a otro tamaño).
+    // ⚠️ THE SIZE COMES FROM THE REAL FRAMEBUFFER, NOT THE WINDOW: SDL's logical size and the
+    // framebuffer's need not match (compositor scaling, HiDPI, a swapchain created at another size).
+    // See docs/history/2026-08-29-capture-before-present-vulkan.md
     if (RHI::Device* dev = RHI::device()) {
         uint32_t fbw = 0, fbh = 0;
         dev->framebufferSize(fbw, fbh);
@@ -1132,10 +1097,7 @@ void Application::captureScreenshotIfPending(int width, int height) {
         dev->readPixels(0, 0, width, height, RHI::Format::RGBA8, buf.data());
     }
 
-    // ⚠️ EL VOLTEO ES SOLO DE OPENGL. GL tiene el origen ABAJO-izquierda, así que hay que dar la
-    // vuelta a las filas; las imágenes de Vulkan son top-down y ya vienen en el orden bueno.
-    // Volteando siempre, la captura de Vulkan salía DEL REVÉS — y como hasta ahora el mundo se veía
-    // negro, el fallo estaba escondido: solo se notó cuando por fin hubo algo que mirar.
+    // ⚠️ THE FLIP IS OPENGL ONLY: GL's origin is BOTTOM-left; Vulkan images are top-down already.
     const bool flipRows = !RHI::device() || RHI::device()->backend() == RHI::Backend::OpenGL;
     std::vector<unsigned char> flipped((size_t)width * height * 4);
     const size_t stride = (size_t)width * 4;

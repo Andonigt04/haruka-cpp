@@ -20,9 +20,8 @@ struct RenderCommand {
     const SceneObject* object = nullptr;
     RenderKind kind = RenderKind::None;
     Tools::PrimitiveType primitive = Tools::PrimitiveType::NONE;
-    // ¿Va por el pase INSTANCIADO? Se decide UNA vez, al construir la cola. Antes se preguntaba a
-    // `properties` (un mapa JSON con clave de CADENA) por CADA objeto y CADA frame: con una ciudad
-    // son decenas de miles de búsquedas por cadena por frame, y eso se veía en el perfil.
+    // Instanced pass? Decided ONCE, when building the queue (not a per-object, per-frame string lookup in
+    // `properties`).
     bool instanced = false;
     // Identidad del objeto COPIADA aquí: permite depurar la cola sin desreferenciar `object`, que
     // puede haber sido destruido entre que se encoló y se revisa.

@@ -3,8 +3,7 @@
  * @brief EL ESTADO DEL MAR, resuelto en la CPU y subido: la cota de la lámina (con la MAREA) y el reloj del mar.
  *        Gemelo de `TerrestrialPlanet::setOceanState` (`World/Water/SeaState.h`).
  *
- * Los trenes de olas, su fase, su ancla y su mar de fondo se fueron con el Gerstner (14-11): las olas son de la
- * física (el líquido `LiquidSea` y el mar abierto, `lib/open_sea.glsl`).
+ * Waves come from physics (the liquid `LiquidSea` and the open sea, `lib/open_sea.glsl`).
  */
 #ifndef HARUKA_OCEAN_PARAMS_GLSL
 #define HARUKA_OCEAN_PARAMS_GLSL

@@ -154,16 +154,11 @@ float harukaTerrainDetail(dvec3 dir, double radius, float minFeatureM) {
 
 // ── EL MISMO DETALLE A VARIOS CORTES, PAGANDO LOS RUIDOS UNA VEZ ─────────────────────────────────
 //
-// `terrain_node_water.vert` evaluaba `harukaTerrainDetail` TRES veces por vertice (la cota para la
-// ley de distancia a 4 texeles, y el fondo a dos cortes que se mezclan por la rampa): hasta 21 ruidos
-// fp64, a 1/64 de velocidad en GeForce. El banco lo midio (20-09): el agua en la costa es 98 %
-// VERTICE (5,28 de 5,39 ms a 256²), y en el juego `v5.agua` 10-16 ms, el mayor pase del frame.
-//
-// Los ruidos NO dependen del corte: solo los pesos. Asi que se evaluan una vez (con la guarda del
-// corte MAS FINO que se vaya a pedir) y cada corte suma sus terminos. ⚠️ Cada linea de la suma va
-// escrita EXACTAMENTE como en `harukaTerrainDetail` —`(ruido − 0,5) · amp · peso`, en ese orden,
-// con el mismo `if`— para que el resultado sea bit a bit el mismo que la evaluacion directa y la
-// paridad con la CPU (§5) siga en pie. Solo cambia que el ruido viene de una variable.
+// Noises do NOT depend on the cut, only the weights: evaluate them once (guard of the FINEST cut asked)
+// and each cut sums its terms (water evaluates the detail at several cuts per vertex, fp64 noise is slow).
+// ⚠️ Each line of the sum is written EXACTLY as in `harukaTerrainDetail` — `(noise − 0.5) · amp ·
+// weight`, same order, same `if` — so the result is bit-identical to direct evaluation and CPU parity
+// (§5) holds.
 void harukaTerrainDetailNoises(dvec3 dir, double radius, float finestM, out float n[7]) {
     precise dvec3 p = dir * radius;
     n[0] = (finestM < 6000.0) ? harukaDetailNoise(p * 0.0000833LF) : 0.5;

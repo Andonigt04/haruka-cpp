@@ -80,6 +80,6 @@ void main() {
 
     vec3 color = harukaToonShade(baseColor, N, smoothN, L, V, mra.x, mra.y, mra.z, tp)
                + materialEmission.rgb;
-    // (29-11) el alfa del objeto (`w` del color): 1 en lo opaco (y el pipeline opaco no mezcla); un cristal lo baja.
+    // el alfa del objeto (`w` del color): 1 en lo opaco (y el pipeline opaco no mezcla); un cristal lo baja.
     FragColor = vec4(harukaOutputTonemap(color), clamp(baseColorAndPlanetRadius.w, 0.0, 1.0));
 }

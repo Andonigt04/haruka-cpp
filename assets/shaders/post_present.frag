@@ -21,10 +21,9 @@ layout(binding = 0) uniform sampler2D u_scene;   // HDR scene color
 layout(binding = 1) uniform sampler2D u_bloomTex; // blurred bright-pass
 layout(binding = 2) uniform sampler2D u_depth;    // EL MEDIO: copia de la profundidad de la escena (solo se lee con u_medium.x > 0,5)
 
-// UBO (binding 3) — antes eran uniforms sueltos (glUniform1i/2f/1f). Los glUniform* NO existen en
-// Vulkan → los parámetros van por UBO (ruta PSO/RHI). Los flags son FLOAT (no int/bool): el
-// empaquetado de int/bool en std140 es una fuente clásica de bugs entre GL y Vulkan.
-// std140 redondea el bloque a múltiplo de 16 → 5 floats = 32 B (ver PresentParams en C++).
+// UBO (binding 3): glUniform* do not exist in Vulkan. Flags are FLOAT (not int/bool): std140 int/bool
+// packing is a classic GL/Vulkan bug source. std140 rounds the block to a multiple of 16 → 5 floats =
+// 32 B (see PresentParams in C++).
 layout(std140, binding = 3) uniform PresentParams {
     vec2  u_texel;          // 1.0 / sceneResolution
     float u_bloomStrength;

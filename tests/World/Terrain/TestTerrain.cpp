@@ -89,12 +89,9 @@ void test_terrain_lod_invariants() {
     CHECK(std::fabs(World::Terrain::TERRAIN_MAX_TESS_GEN_LEVEL - 64.0) < 1e-9,
           "el máximo del hardware sigue siendo 64 (silicio, igual en GL/Vulkan/D3D)");
 
-    // (2) EL INVARIANTE, ACTUALIZADO AL BORRARSE EL CLIPMAP (2026-08-24).
-    //
-    // Sigue siendo el mismo: **el piso de `triM` tiene que ser el lado real de la celda que lo
-    // consume**, o se evalúa relieve que esa celda no puede representar — sub-Nyquist, el hervido.
-    // Lo que cambió es QUIÉN lo consume: antes el quad del clipmap (4 m), ahora la celda del anillo
-    // de colisión más fino (0,5 m), porque el clipmap ya no existe y el render dibuja a 0,596 m.
+    // (2) THE INVARIANT: **the `triM` floor must be the real side of the cell that consumes it** (the
+    // finest collision ring's cell, 0.5 m), or relief is evaluated that the cell cannot represent
+    // (sub-Nyquist boiling).
     CHECK(std::fabs(World::Terrain::TERRAIN_TRIM_FLOOR - World::Terrain::TERRAIN_RING_FINE_CELL) < 1e-12,
           "el piso de triM ES la celda del anillo mas fino (Nyquist, misma regla, otra rejilla)");
     // Y que esa celda siga siendo <= el texel del render: si el render afinara mas, volveria la
@@ -267,18 +264,9 @@ void test_terrain_ring_grid() {
         // Coste acotado: es la razón de ser de los anillos. Una rejilla uniforme de 200 km a 4 m
         // serían 2,5·10^9 vértices; por anillos tienen que caber en cientos de miles.
         //
-        // ⚠️ La cota SUBIÓ de 120 k a 300 k, y es un presupuesto GASTADO A PROPÓSITO, no un test
-        // relajado para que pasara. Antes la celda crecía ×1,12 hasta 25 m —valores como 10, 16, 25 m
-        // que no son múltiplos del quad de 4 m del render—, así que a partir de ~256 m las dos
-        // retículas no compartían NINGÚN vértice y las superficies se cruzaban. Ahora la celda es
-        // siempre `quad·2^k` (`terrainCollideCellAt`), o sea un subconjunto de la del render, y eso
-        // obliga a saltar de 16 a 32 en vez de deslizarse. Medido, rejilla completa de 200 km:
-        //
-        //     antes:  187×187 =  35 k vért · 69 k tris · sagita peor en la caja 1,05 m
-        //     ahora:  505×505 = 255 k vért · 508 k tris · sagita peor en la caja 0,68 m
-        //
-        // El número que justifica el gasto es el último: la separación entre lo que se pisa y lo que
-        // se dibuja bajó a la mitad, y dentro del bloque uniforme es 0 EXACTO en vez de pequeña.
+        // ⚠️ The bound is a budget SPENT ON PURPOSE: the cell is always `quad·2^k` (`terrainCollideCellAt`), a
+        // subset of the render lattice, which forces jumps 16 → 32; it halves the walk/draw separation in the
+        // box and makes it exactly 0 inside the uniform block. Notes: docs/history/2026-09-19-terrain-test-notes.md
         CHECK(xs.size() * xs.size() < 300000, "coste acotado (~cientos de miles de vértices)");
         std::printf("    ±%7.0f m → %3zu×%3zu = %6zu vértices · paso %.1f m → %.0f m\n",
                     halfR, xs.size(), xs.size(), xs.size()*xs.size(),
@@ -393,9 +381,7 @@ void test_terrain_chord_error() {
     CHECK(std::fabs(wRender - wPhys) < 1e-9,
           "render y colision se separan de la funcion EXACTAMENTE igual (misma teselacion)");
 
-    // ── (2) POR ANILLO: cómo crece la sagita al alejarse. Es el precio de `TERRAIN_RING_GROWTH`, y
-    // hasta ahora no estaba medido en ninguna parte: dentro de la caja del clipmap el render dibuja
-    // geometría fina mientras la colisión ya va por celdas de cientos de metros.
+    // ── (2) PER RING: how the sagitta grows with distance — the price of `TERRAIN_RING_GROWTH`.
     const glm::dvec3 up(0,0,1), t1(1,0,0), t2(0,1,0);
     const std::vector<double> xs = World::Terrain::terrainRingGrid(200000.0);
     const size_t c = xs.size() / 2;
@@ -560,10 +546,8 @@ void test_terrain_detail_gradient() {
     CHECK(worstAbs < 0.02 * peakSlope, "el peor desvío absoluto se queda por debajo del 2% del pico");
 
     // (3) Donde no hay octavas activas, el gradiente es cero (no basura).
-    // ⚠️ EL CORTE SE MOVIO DE 1428,5 A 6000 m (F5, 2026-08-24). Este test usaba 5000 m esperando
-    // cero: con las dos octavas continentales (λ 6 km y 12 km) ahi YA hay relieve, asi que 5000 ya no
-    // es "sin octavas activas". El numero sigue atado a la escalera, no elegido: es la guarda de la
-    // octava mas gruesa (λ/2 = 6000) mas un margen.
+    // The cut is tied to the ladder: the coarsest octave's guard (λ/2 = 6000 m) plus a margin (the two
+    // continental octaves, λ 6 km and 12 km, already have relief below it).
     glm::vec3 g0(1.0f);
     const float hFar = World::Terrain::terrainDetailGrad(glm::vec3(0,0,1), R, 7000.0f, g0);
     CHECK(hFar == 0.0f && g0 == glm::vec3(0.0f), "sin octavas activas (>6000 m): altura 0 y gradiente 0");
@@ -866,10 +850,8 @@ void test_terrain_ring_tiling() {
     using namespace World::Planet;
     using namespace World::Terrain;
 
-    // ⚠️ LA PILA EMPIEZA MAS FINA (2026-08-24): ±32 m con celda 0,5 m en vez de ±256 m con 4 m. El
-    // numero de anillos crece con ello — tres mas para llegar al mismo alcance, porque cada uno dobla.
-    // El contrato que importa NO es "cuantos hay" sino que TAPICEN sin hueco ni solape, que es lo que
-    // comprueba el resto de este test. Aqui solo se fija el arranque y el alcance.
+    // The stack starts at ±32 m with 0.5 m cells. What matters is not "how many rings" but that they TILE
+    // without gap or overlap (the rest of this test); here only the start and the reach are fixed.
     const std::vector<World::Terrain::TerrainRingSpec> L = World::Terrain::terrainRingLayout(200000.0);
     std::printf("    %zu anillos · el mas fino: celda %.2f m alcance +-%.0f m · el mas grueso: "
                 "celda %.0f m alcance +-%.0f m\n",
@@ -877,8 +859,8 @@ void test_terrain_ring_tiling() {
     CHECK(L.back().extent >= 200000.0, "la pila alcanza los 200 km pedidos");
     CHECK(std::fabs(L[0].cell - World::Terrain::TERRAIN_RING_FINE_CELL) < 1e-9,
           "el anillo 0 tiene la celda MAS FINA: la que iguala al texel del render");
-    // CONTRAPRUEBA: el bloque de ±256 m de siempre sigue existiendo, ahora como un anillo interior
-    // mas. Si desapareciera, el salto de resolucion seria brusco donde antes era continuo.
+    // COUNTER-PROOF: the ±256 m block still exists, as an inner ring (without it the resolution jump would
+    // be abrupt).
     bool has256 = false;
     for (const auto& r : L) if (std::fabs(r.extent - World::Terrain::TERRAIN_COLLIDE_UNIFORM_M) < 1e-9) has256 = true;
     CHECK(has256, "CONTRAPRUEBA: el bloque de +-256 m sigue en la pila (la escalera no se rompio)");
@@ -887,10 +869,9 @@ void test_terrain_ring_tiling() {
                                        "hueco +-%8.0f m  %ux%u muestras\n",
                                        r.cell, r.half, r.extent, r.hole, r.samples, r.samples);
 
-    // ── EL TOPE DENTRO DE LA CAJA DEL CLIPMAP ──────────────────────────────────────────────────
-    // Sin el, la celda dobla libre y a 2 km vale 32 m contra los 16 m a los que la malla la topa: el
-    // escalon en la costura de 2 km, MEDIDO en el juego, era 2,9 m contra la sagita de 0,68 m de la
-    // malla. O sea que los anillos empeoraban justo donde importa.
+    // ── THE CAP INSIDE THE BOX ─────────────────────────────────────────────────────────────────
+    // Without it the cell doubles freely (32 m at 2 km vs the mesh's 16 m cap) and seams inside the box get
+    // worse than the mesh's own sagitta.
     bool capped = true;
     for (const auto& r : L)
         if (r.hole < World::Terrain::TERRAIN_CLIP_COVER_MIN_M && r.cell > World::Terrain::TERRAIN_COLLIDE_CELL_CAP + 1e-9) capped = false;

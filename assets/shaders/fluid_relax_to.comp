@@ -31,11 +31,11 @@ struct Particle { vec4 x; vec4 v; vec4 cu; vec4 cv; vec4 cw; };
 layout(std430, binding = 1) buffer Particles { Particle uP[]; };
 layout(std430, binding = 2) readonly buffer SrcFaces { float sVel[]; };   // u | v | w de la fuente
 layout(std430, binding = 3) readonly buffer SrcSurf  { float sSurf[]; };  // su superficie por columna
-// EL LÍQUIDO EN DOS FORMAS (21-11): las columnas de AQUÍ (`ApicFluid` `uSurf`: cota [0,N), forma [12N], caudal −x [13N], −z [14N]) y su
-// lecho. Una columna integrada no tiene partículas: el retorno (fino → grueso) va a su cota y su caudal.
+// THE LIQUID IN TWO FORMS: the columns HERE (`ApicFluid` `uSurf`: height [0,N), form [12N], flow −x [13N], −z [14N]) and their
+// bed. An integrated column has no particles: the return (fine → coarse) goes to its height and its flow.
 layout(std430, binding = 4) buffer TgtSurf { float tSurf[]; };
 layout(std430, binding = 5) readonly buffer TgtBed { float tBed[]; };
-layout(std430, binding = 6) readonly buffer SrcBed { float sBed[]; };   // (27-11) el lecho de la fuente: su profundidad
+layout(std430, binding = 6) readonly buffer SrcBed { float sBed[]; };   // el lecho de la fuente: su profundidad
 #define SEA_WAVES_TIME (uSwA.y + uTg.w)   // uTg.w = el tiempo simulado del dueño de esas olas (ver `lib/sea_waves.glsl`)
 #include "lib/sea_waves.glsl"
 
@@ -51,10 +51,10 @@ vec3 seaVelHere(vec3 x, vec3 ps, float etaSrcY) {
     if (s == 0.0 || !seaWavesOn()) return vec3(0.0);
     const float bedH = tBedAt(x.xz);
     if (s > 0.0) return seaWaveVel(x, etaSrcY - uSg.y, bedH);
-    // EL RETORNO, CON LA SUPERFICIE MEDIA (22-11): la cota de la fuente LLEVA esas olas; tomarla como media (calado y techo del perfil
-    // lineal) quitaba de más bajo la cresta y de menos bajo el seno — un error de segundo orden en fase con la ola (el orden del transporte
-    // de Stokes) que el padre recibía como corriente media y devolvía al hijo por su banda: el nivel del hijo 3D hacía una cúpula de +4 cm
-    // (`LiquidLevelsSeaWaves`, sin retorno no). La media = la cota menos la de las olas (como `inflowSurfaceBase` en `apic_fluid.comp`).
+    // THE RETURN, WITH THE MEAN SURFACE: the source's height CARRIES its waves; using it as the mean removes
+    // too much under the crest and too little under the trough (a second-order error in phase with the
+    // wave, like Stokes transport) that comes back as a mean current. The mean = height minus the waves'
+    // (like `inflowSurfaceBase` in `apic_fluid.comp`). Notes: docs/history/2026-11-27-shader-notes.md
     const float etaMean = etaSrcY - seaWaveEta(ps.xz, etaSrcY, bedH + uSg.y);
     return -seaWaveVel(ps, etaMean, bedH + uSg.y);
 }
@@ -144,12 +144,10 @@ void relaxColumn(int id) {
         const float etaSY = srcSurfAt(ps);
         const float etaS = etaSY - uSg.y + seaEtaHere(xz, ps, etaSY);   // en la y de aquí (± las olas del mar, `uTg.z`)
         if (part == 0) {
-            // EN TIERRA, LA PROFUNDIDAD MEDIA DE LA FUENTE EN TODA LA CELDA (27-11): tomada en UN punto (el centro), con la lluvia recogida
-            // en las hondonadas del fino, una celda gruesa de cientos de metros tomaba la cota de una hondonada — decenas de metros de agua
-            // sobre toda la celda (miles de millones de m³ en un minuto de lluvia). El agua se conserva: la media de la lámina.
-            // TIERRA si lo es AQUÍ o en la FUENTE (27-11): con solo el lecho de aquí, al sembrar un nivel fino cuyo terreno queda bajo el
-            // mar dentro de una celda gruesa de tierra, tomaba la COTA del padre — su lecho grueso más la lámina — sobre un lecho más bajo.
-            // La cota solo pasa de mar a mar; si no, la profundidad (que conserva).
+            // ON LAND, THE SOURCE'S MEAN DEPTH OVER THE WHOLE CELL (one point could be a hollow full of rain
+            // water). Water is conserved: the mean of the sheet.
+            // LAND if it is land HERE or in the SOURCE: height passes only sea to sea; otherwise the depth (which
+            // conserves).
             const bool land0 = uOff.w > 0.5 && (bed >= uOff.z || srcBedAt(ps) - uSg.y >= uOff.z);
             // EL RETORNO NO TOCA LA TIERRA (27-11, `uOff.w` = 2): el padre lleva su propia agua gruesa de lluvia. Con la profundidad media del
             // hijo en su lecho grueso, el agua que el hijo junta en sus hondonadas eran MONTÍCULOS en el padre, que corrían a sus vecinas de
@@ -167,9 +165,8 @@ void relaxColumn(int id) {
                 if (n > 0) tSurf[id] = mix(tSurf[id], bed + sumH / float(n), w);
                 continue;
             }
-            // EN EL MAR, solo donde la fuente TIENE AGUA (28-11): una columna seca de la fuente no dice nada del nivel del mar. En alta mar
-            // los hijos 3D salían secos (su cota = su lecho, −2 000 m) y el retorno se los copiaba al padre: la raíz se vaciaba a −370 m y el
-            // acorazado se hundía (con `LVL_NORETURN` la raíz se quedaba en +0,06 m).
+            // AT SEA, only where the source HAS WATER: a dry source column says nothing about the sea level (dry 3D
+            // children would drain the root). Notes: docs/history/2026-11-27-shader-notes.md
             if (srcSurfAt(ps) - srcBedAt(ps) <= 1e-3) continue;
             tSurf[id] = mix(tSurf[id], max(etaS, bed), w);
             continue;
@@ -204,11 +201,10 @@ void main() {
     const float etaSY = srcSurfAt(ps.xz);
     if (ps.y > etaSY) return;   // la fuente no tiene agua ahí (la rociada de aquí es de aquí)
     vec3 vs = vec3(srcComp(0, ps), srcComp(1, ps), srcComp(2, ps)) + seaVelHere(x, ps, etaSY);
-    // EL RETORNO LLEVA TAMBIÉN EL NIVEL (22-11): con solo la velocidad, el padre recibía el flujo medio del hijo pero no su cota, se vaciaba
-    // donde el hijo estaba alto (−14 cm), su presión empujaba agua hacia ahí — hacia DENTRO en la banda del hijo, que lee al padre — y el
-    // hijo ganaba masa: una cúpula que se realimentaba (`LiquidLevelsSeaWaves` 3D +5 cm; sin retorno, plano). La vertical lleva la
-    // superficie de aquí hacia la cota MEDIA de la fuente (sin las olas que aquí no van) a `kLevelTie` por segundo, como la
-    // zona atada de `apic_fluid.comp` (lo que falte de cota, repartido en la altura). Conserva el agua de aquí: la mueve la presión.
+    // THE RETURN ALSO CARRIES THE LEVEL (velocity alone makes the parent drain where the child is high and
+    // pushes water into the child's band: a self-feeding dome). The vertical takes the surface here toward
+    // the source's MEAN height (without waves that do not go here) at `kLevelTie` per second, like the tied
+    // zone of `apic_fluid.comp`. It conserves water here: pressure moves it.
     if (seaSign() < 0.0) {
         const float kLevelTie = 0.5;   // 1/s
         const ivec2 tc = clamp(ivec2(floor(x.xz / uTg.x)), ivec2(0), ivec2(uT.x - 1, uT.z - 1));

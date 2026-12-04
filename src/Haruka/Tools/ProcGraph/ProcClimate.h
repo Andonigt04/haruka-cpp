@@ -216,10 +216,8 @@ struct BiomeConfig {
     float jungleEdge0 = 0.72f, jungleEdge1 = 0.92f;
 
     // --- FILA FRÍA y FILA CÁLIDA: el segundo eje ------------------------------------------
-    // Sin temperatura, la clasificación era una LÍNEA: a igual humedad salía el mismo bioma a
-    // −30 °C que a +35 °C, así que tundra, taiga y sabana no podían existir por construcción y el
-    // planeta se leía como bandas de humedad. La temperatura estaba disponible (la calcula
-    // `ClimateOutput::temperature`) pero solo se usaba como TINTE de la luz en el shader.
+    // Without temperature the classification is a LINE: the same humidity gives the same biome at −30 °C
+    // and +35 °C, so tundra, taiga and savanna cannot exist.
     glm::vec3 ice     = glm::vec3(0.86f, 0.89f, 0.93f);  // frío extremo: hielo/nieve permanente
     glm::vec3 tundra  = glm::vec3(0.52f, 0.51f, 0.44f);  // frío + seco: musgo y roca desnuda
     glm::vec3 taiga   = glm::vec3(0.20f, 0.28f, 0.22f);  // frío + húmedo: conífera, verde apagado
@@ -251,7 +249,7 @@ struct BiomeConfig {
      * saldría recortada con la forma de la retícula del campo.
      */
     glm::vec3 evaluate(float H, float tempC) const {
-        // Fila templada (comportamiento histórico; a ~15 °C esto es EXACTAMENTE lo de antes).
+        // Temperate row (at ~15 °C this is exactly the one-axis classification).
         glm::vec3 temperate = desert;
         temperate = glm::mix(temperate, steppe, smoothstep(steppeEdge0, steppeEdge1, H));
         temperate = glm::mix(temperate, grass,  smoothstep(grassEdge0,  grassEdge1,  H));

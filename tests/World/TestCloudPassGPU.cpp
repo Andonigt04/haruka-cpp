@@ -225,13 +225,10 @@ void CloudPassBench::sceneDepth() {
 
 void CloudPassBench::belowHorizon() {
     BEGIN("nubes: por debajo del horizonte no hay nube aunque la profundidad este vacia (mar abierto)");
-    // EL MAR NO ESCRIBE PROFUNDIDAD (es translucido) y en mar abierto el fondo queda a kilometros o
-    // sin dibujar: bajo el horizonte la copia de depth dice "vacio" y `sceneT` no recorta nada. Con
-    // el ojo bajo la base de la capa, la entrada a la cascara era la SALIDA de la esfera interior, que
-    // para un rayo que baja esta AL OTRO LADO DEL PLANETA: la marcha recogia las nubes de las antipodas
-    // y las pintaba encima del agua (Andoni, 2026-10-17: "las nubes se sobreponen al agua").
-    // Montaje: ojo a 2 m sobre el nivel del mar, mirando 35 grados hacia abajo (todo el cuadro bajo el
-    // horizonte con 60 grados de campo), profundidad vacia, cobertura entera.
+    // THE SEA DOES NOT WRITE DEPTH (translucent), so below the horizon the depth copy says "empty". With the
+    // eye below the layer's base, the shell entry must not be the inner sphere's EXIT on the far side of the
+    // planet (that would paint antipodal clouds over the water). Setup: eye 2 m above sea level, looking 35°
+    // down (the whole frame below the horizon), empty depth, full coverage. Notes: docs/history/2026-11-17-world-test-notes.md
     const float altAnt = ojoA; const glm::dvec3 miraAnt = mira;
     ojoA = 2.0f;
     const double a = glm::radians(35.0);
@@ -419,14 +416,11 @@ void CloudPassBench::cost() {
             pintar(false, pxFull);
             pintar(true,  pxLow);
 
-            // ── ⚠️ EL RECORTE CONTRA LA ESCENA, SUBIDO DE 1/4 A COMPLETA (19-09) ───────────────
-            //
-            // El pase recorta la marcha contra la profundidad (`min(tExit, sceneT)`) y a 1/4 de lado
-            // cada texel decide por 4x4 pixeles con UNA muestra: en la silueta del terreno el recorte
-            // salia en escalera de bloques. Aqui se pone una escalera DE VERDAD como escena (una
-            // silueta escalonada a 60 km, como el horizonte) y se compara el compuesto contra la
-            // referencia a resolucion completa. CONTRAPRUEBA: con la profundidad DESATADA (el 1x1)
-            // el filtro guiado se apaga y el error tiene que subir.
+            // ── THE SCENE CLIP AT FULL RESOLUTION ──────────────────────────────────────────────────────
+            // The pass clips the march against depth (`min(tExit, sceneT)`); at 1/4 each texel decides 4x4 pixels
+            // with ONE sample (block staircase on the terrain silhouette). A REAL staircase silhouette at 60 km is
+            // the scene, and the composite is compared with the full-resolution reference. COUNTER-PROOF: with depth
+            // UNBOUND (1x1) the guided filter turns off and the error must rise.
             {
                 const float dTerr = 1.0f / 60000.0f;             // reversed-Z, near 1 m
                 std::vector<float> dep((size_t)w * h, 0.0f);
@@ -545,14 +539,8 @@ void CloudPassBench::cost() {
                         w, h, mF, fF, rw, rh, mL, fL, oL);
             CHECK(nF > 0 && nL > 0, "los dos caminos de nube dan lectura");
             CHECK(fL > fF * 0.5, "el camino reducido no pierde la nube que dibuja el completo");
-            // ⚠️ El margen era 12 y la diferencia base (antes del LOD por huella) era 9. Con el LOD
-            // y el paso adaptativo por huella, el target de 64x64 —cuatro veces mas grueso que el
-            // de 256— resuelve MENOS y sale 16 mas oscuro. No es el compositado (probado con la
-            // bilineal vieja: mismo numero) y en el juego el reducido es 480x270, no 64x64. Se deja
-            // 20 como guardia contra una regresion mayor, y el numero queda impreso.
-            // Con la luz fisica (18-09) la diferencia sube a 20: el reducido tiene la huella 4x mas
-            // gruesa y el LOD (fraccion local, τ hacia el Sol) lo deja algo mas oscuro. El juego va a
-            // 480x270, no a 64x64, asi que alli es menor; la guardia sube a 25 y el numero queda impreso.
+            // Guard 25 against a larger regression; the number is printed. The reduced 64x64 target has a 4×
+            // coarser footprint and the LOD leaves it darker (the game's reduced target is 480x270).
             CHECK(std::fabs(mL - mF) < 25.0,
                   "reducido + composicion casa con el directo en luz media (< 25 de 255; base 9, luego 16, hoy 20)");
             // ⚠️ Con la luz fisica una nube TIENE partes oscuras (la panza en sombra: cielo·0,35 de

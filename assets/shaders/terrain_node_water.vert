@@ -5,22 +5,11 @@
  * @file terrain_node_water.vert
  * @brief EL AGUA SOBRE EL QUADTREE DEL TERRENO. Mata el ultimo resto del clipmap.
  *
- * ── QUE SUSTITUYE, Y POR QUE ────────────────────────────────────────────────────────────────────
+ * ── WHY ON THE TERRAIN'S NODES ───────────────────────────────────────────────────────────────
  *
- * El mar cercano no tenia geometria propia: reusaba `m_ringGridVB`, la rejilla CUADRADA que dejo el
- * clipmap del terreno al borrarse, con sus `ClipParams` por anillo y anclada bajo la camara. De ahi
- * colgaban todos sus defectos de sitio:
- *
- *   · CUADRADA con desvanecido RADIAL: la ola vivia en un disco inscrito y las esquinas (x1,41 mas
- *     lejos) se dibujaban planas. Geometria pagada y tirada.
- *   · ANCLADA A LA CAMARA: no movia la ola —el campo es funcion de la posicion del mundo— pero si el
- *     muestreo, y obligaba a mantener el marco, los anillos y sus UBOs solo para el agua.
- *   · UNA LEY DE LOD PROPIA (`4 m por segmento`, desvanecida a ojo entre 1200 y 9000 m) que no se
- *     hablaba con la del terreno y que, medida, dibujaba ola a plena amplitud sobre quads de 1 024 m.
- *
- * Aqui el agua usa EL MISMO nodo que el terreno: mismas instancias, mismo grid de vertices, mismo
- * direccionamiento entero por (cara, nivel, i, j) y el mismo LOD por error en pantalla. El agua deja
- * de tener sitio propio: esta donde esta el terreno, que es lo unico que tiene sentido.
+ * Water uses THE SAME node as the terrain: same instances, same vertex grid, same integer addressing
+ * by (face, level, i, j) and the same screen-error LOD. It has no geometry, anchor or LOD law of its own
+ * (a separate square ring grid with radial fade drew flat corners and waves over 1 024 m quads).
  *
  * ── LO QUE ESTE SHADER **NO** HACE, A PROPOSITO ─────────────────────────────────────────────────
  *
@@ -30,9 +19,8 @@
  * Por eso es un shader aparte y no un modo del otro: compartir el fichero habria significado meter
  * un `if` en el shader mas delicado del motor para no usar el 80 % de lo que hace.
  *
- * ⚠️ T-JUNCTIONS: SÍ se cose (14-11). Se daba por hecho que la grieta era la sagita de la ola sobre un vano,
- * milímetros; con el mar abierto de verdad (Hs ~1 m) se veía el fondo por ella. La cota sigue siendo función
- * solo del punto, así que basta con pegar los vértices que el vecino grueso no tiene (ver `I.edge` en main).
+ * ⚠️ T-JUNCTIONS ARE STITCHED: with a real sea (Hs ~1 m) the crack shows the bottom. Height is still a
+ * function of the point only, so gluing the vertices the coarse neighbour lacks is enough (`I.edge`).
  */
 #include "lib/backend.glsl"          // INSTANCE_INDEX: gl_InstanceID en GL, gl_InstanceIndex en Vulkan
 #include "lib/cube_face.glsl"        // harukaCubeFaceToDir
@@ -249,12 +237,9 @@ void main() {
     }
 
     // ── LOS CRÁTERES, TAMBIÉN BAJO EL AGUA ──────────────────────────────────────────────────────
-    // ⚠️ AQUÍ FALTABAN. El terreno hunde el cuenco (`terrain_node.vert`) y la física también
-    // (`TerrainSampler::heightAt` suma `surfaceDeltaM`), pero el agua medía su profundidad contra el
-    // suelo SIN el hoyo: un cráter en el fondo del mar se dibujaba con el agua de antes, y uno en la
-    // playa que bajaba de la cota del mar se quedaba seco a la vista mientras el cuerpo nadaba en él.
-    // Mismo punto que el terreno (el suelo, en double y con `uCenter` partido): en float, a radio
-    // terrestre, el error es de medio metro, del tamaño del propio hoyo.
+    // ⚠️ Water must measure depth against the ground WITH the bowl (like `terrain_node.vert` and
+    // `TerrainSampler::heightAt` with `surfaceDeltaM`), at the same point as the terrain (in double with the
+    // split `uCenter`: in float the error is half a metre, the size of the hole).
     {
         precise dvec3 pG = dirD * (double(R) + double(groundH)) + dvec3(uCenter.xyz);
         vec3  bowlG;
@@ -284,29 +269,15 @@ void main() {
 
     // ── Y LA COTA A LA QUE SE DIBUJA EL VERTICE, QUE NO ES LA MISMA ─────────────────────────────
     //
-    // ⚠️ AQUI ESTABAN LOS CUBOS. `harukaWaterLevelAt` devuelve `max(nivelDelMar, agua interior)`, asi
-    // que un vertice SIN agua interior no devuelve "no hay agua": devuelve **la cota 0**. El
-    // fragmento lo descarta (`vDepth <= 0`) y por eso parecia inofensivo — pero el VERTICE ya se
-    // habia colocado ahi. Un charco a 1 025 m rodeado de vertices secos generaba triangulos que
-    // caian de 1 025 m a 0 m: una CORTINA vertical de agua colgando del charco hasta el nivel del
-    // mar. Lo que se ve de esa cortina es la parte con `vDepth > 0` mas lo que el terreno no tapa:
-    // una caja con la cara de arriba rizada por Gerstner y paredes verticales. Reportado como
-    // "aparecen cubos con relieve en la cara superior" y como "estela hacia abajo" — la estela es la
-    // cortina cayendo por la ladera.
-    //
-    // El arreglo no toca el criterio: `vDepth` sigue siendo `nivel - suelo` y sigue descartando. Lo
-    // que se corrige es la GEOMETRIA — en seco el vertice se apoya en el suelo en vez de desplomarse
-    // al nivel del mar, asi que el borde del agua es una cuña que muere en la orilla y no una pared.
-    //
-    // ⚠️ EL MAR NO CAMBIA: alli `level` es 0 y `groundH` es negativo, o sea `max` = 0, el mismo
-    // vertice de siempre. Por eso el oceano nunca enseño cubos y el agua interior si.
-    // ⚠️ AND ON THE SHORE OF A LAKE, THE SHEET STAYS AT THE LAKE'S LEVEL (11-10). The lake window
-    // carries the level a little past the shore (`lakeWindowGpuRG`); a dry vertex there is drawn AT
-    // that level — under the ground — and the fragment does not discard it, so the DEPTH TEST against
-    // the terrain cuts the shoreline per pixel. Before, the shore was where the interpolated depth
-    // crossed zero, against a neighbour with the sea's level (0 m): straight-edged lakes drawn by the
-    // 62 m texels and the water mesh (Andoni's capture). Only lakes from the window: the sea and the
-    // global bake keep their rule, and far from any lake this is the same `max(level, groundH)`.
+    // ⚠️ `harukaWaterLevelAt` returns `max(seaLevel, inland water)`, so a vertex WITHOUT inland water gets
+    // height 0, not "no water". The fragment discards it (`vDepth <= 0`), but the VERTEX would already be
+    // there: a puddle at 1 025 m among dry vertices would hang a vertical CURTAIN of water down to sea level
+    // (seen as "boxes"). So when dry the vertex rests on the ground: the water's edge is a wedge dying at the
+    // shore. The sea is unchanged (`level` 0, `groundH` negative → max = 0).
+    // ⚠️ AND ON A LAKE'S SHORE THE SHEET STAYS AT THE LAKE'S LEVEL: the lake window carries the level a little
+    // past the shore (`lakeWindowGpuRG`); a dry vertex there is drawn AT that level, under the ground, and
+    // the DEPTH TEST against the terrain cuts the shoreline per pixel. Only lakes from the window; far from
+    // any lake this is `max(level, groundH)`. Notes: docs/history/2026-11-27-shader-notes.md
     const float lakeLv = harukaWindowLakeAt(dir);
     const bool  sheet  = lakeLv > HARUKA_NO_INLAND && lakeLv >= level - 1e-3;
     vSheet = sheet ? 1.0 : 0.0;

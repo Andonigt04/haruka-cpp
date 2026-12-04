@@ -3,9 +3,8 @@
  * @file Atmosphere.h
  * @brief EL AIRE QUE DISPERSA LA LUZ: Rayleigh + Mie + ozono, dispersion SIMPLE integrada por el rayo.
  *
- * Andoni (17-10): "la atmosfera los colores estan harcodeados no por atmosfera" y "que la luz la haga
- * real con radiacion de luz etc no post añadido". El cielo eran cuatro colores (`sky_palette.glsl`) y
- * un naranja de atardecer fijo. Aqui el color sale de la fisica: el aire dispersa el azul ~6 veces mas
+ * The colour comes from physics: air scatters blue ~6× more than red (Rayleigh, λ^-4), aerosols
+ * scatter forward (Mie, the Sun's white halo) and ozone eats orange (blue twilight sky). See docs/history/2026-10-19-physical-sky-and-light.md
  * que el rojo (Rayleigh, λ^-4), los aerosoles dispersan hacia delante (Mie, el halo blanco del Sol) y
  * el ozono se come el naranja (el azul del cielo en el crepusculo). El cielo azul, el horizonte
  * blanquecino, el Sol rojo al ponerse y la sombra de la Tierra salen solos de la misma integral.

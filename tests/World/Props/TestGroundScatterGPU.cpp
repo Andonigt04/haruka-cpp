@@ -183,12 +183,10 @@ void testGroundScatterGpu()
     std::printf("    fijo al mundo: %zu de %zu elementos cercanos en el mismo sitio con la cámara 0,3 m más allá\n", matched, nearA);
     CHECK(nearA > 50 && matched == nearA, "los elementos cercanos no se mueven al mover la cámara");
 
-    // ── EN LOS TRIANGULOS DE LA MALLA, NO EN EL TEXEL FINO (17-10) ─────────────────────────────
-    // "La hierba sobresale del terreno": se apoyaba en la bilineal del mapa en cada téxel, y el nodo
-    // se dibuja con ZANCADA. Aquí la rampa lleva baches de 0,40 m en los téxeles IMPARES: con zancada
-    // 2 los vértices de la malla caen solo en téxeles pares, así que lo que se DIBUJA es la rampa lisa
-    // y la hierba tiene que estar en ella. CONTRAPRUEBA: el mismo nodo con zancada 1 dibuja los
-    // baches, y la hierba los sigue.
+    // ── ON THE MESH'S TRIANGLES, NOT THE FINE TEXEL ───────────────────────────────────────────────
+    // Grass must sit on what is DRAWN: the node is drawn with STRIDE. Here the ramp has 0.40 m bumps on ODD
+    // texels; with stride 2 mesh vertices fall only on even texels, so the drawn surface is the smooth ramp
+    // and grass must be on it. COUNTER-PROOF: the same node with stride 1 draws the bumps, and grass follows.
     std::vector<float> bumpy((size_t)N1 * N1);
     for (int v = 0; v < N1; ++v) for (int u = 0; u < N1; ++u)
         bumpy[(size_t)v * N1 + u] = (float)rampAt(u, v) + (((u | v) & 1) ? 0.40f : 0.0f);

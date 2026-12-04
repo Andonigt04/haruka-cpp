@@ -116,11 +116,9 @@ RHI::BufferHandle ScenePass::perObjectUBO() {
     return m_perObjectUBO;
 }
 
-// ⚠️ UN UBO POR OBJETO, NO UNO PARA TODOS (17-10). Se reescribia `m_perObjectUBO` antes de cada draw:
-// en GL `glBufferSubData` queda ordenado entre draws, pero en Vulkan el buffer es memoria MAPEADA y la
-// escritura es un `memcpy` inmediato — los draws ya grabados en el command buffer leen al ejecutarse,
-// asi que TODOS veian los datos del ULTIMO objeto. El Sol y la Luna se dibujaban con la matriz de otro
-// y no salian (medido: la Luna aparecia en GL y no en Vulkan con el mismo frame).
+// ⚠️ ONE UBO PER OBJECT, NOT ONE FOR ALL: in Vulkan the buffer is MAPPED memory and a rewrite is an
+// immediate memcpy, while recorded draws read at execution — all would see the LAST object's data.
+// See docs/history/2026-10-19-vulkan-one-ubo-rewritten-per-draw.md
 RHI::BufferHandle ScenePass::objectUBO(size_t i) {
     while (m_objectUBOs.size() <= i) {
         RHI::Device* dev = RHI::device();
@@ -224,8 +222,7 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
         // ven sus cráteres y fases, en vez de salir a pleno brillo.
         const bool isStar = obj->flags.castLight;
 
-        // EL RECORTE ÚNICO (`World/ViewCull.h`): fuera de la vista, tras el planeta o subpíxel. Antes
-        // era por DISTANCIA (500 m + 300·escala): un anillo fijo, ni por píxeles ni por lo que se ve.
+        // THE SINGLE CULL (`World/ViewCull.h`): out of view, behind the planet or sub-pixel.
         // La esfera del objeto: la esquina de su caja más lejana a su origen, por su escala (una
         // primitiva, de lado 1: media diagonal). Las estrellas no se recortan (se ven desde la órbita).
         if (!isStar) {
@@ -363,10 +360,8 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
                 Model* model = Haruka::Core::AppInternal::getOrLoadModelCached(obj->modelPath);
                 if (!model) break;
                 if (!RHI::valid(m_scenePSO)) break;
-                // La carga PEREZOSA de arriba crea mallas, y Mesh::setupMesh() deja el VAO a 0
-                // → desbindearía el VAO del pipeline JUSTO antes de dibujar (glDrawElements con
-                // VAO 0 = GL_INVALID_OPERATION). Rebindeamos el pipeline después de cargar.
-                // Desaparece cuando la creación de recursos deje de tocar el estado global.
+                // The LAZY load above creates meshes, and Mesh::setupMesh() leaves VAO 0 bound → it would unbind
+                // the pipeline's VAO right before drawing (GL_INVALID_OPERATION). Rebind the pipeline after loading.
                 ctx->bindPipeline(m_scenePSO);
                 model->drawRHI(*ctx);
                 ++st.renderedDrawCalls;

@@ -29,8 +29,8 @@ const int uLevelFormPart = 12;   // 1 = columna integrada (`ApicFluid::kPartForm
 const int uLevelDepthPart = 26;  // la profundidad bajo la cota del dibujo (`ApicFluid::kPartDepth`): el color del agua
 
 /// El gradiente de la cota en el centro de la columna `c` (diferencias centradas; de un lado en el borde de la rejilla).
-/// Solo vecinas MOJADAS (27-11): la cota del dibujo de una seca sin agua al lado es `lecho − 2·celda` ("no pone nada", `P_FORM`), y con
-/// ella la pendiente en la costa salía de cientos de metros (líneas oscuras). Una seca cuenta como la propia columna (pendiente de un lado).
+/// WET neighbours only: a dry column's draw height is `bed − 2·cell` ("draws nothing", `P_FORM`), which
+/// would give slopes of hundreds of metres at the coast. A dry one counts as this column (one-sided).
 vec2 colGrad(ivec2 c, ivec2 n, int Hh, int M) {
     const int xl = max(c.x - 1, 0), xr = min(c.x + 1, n.x - 1), zl = max(c.y - 1, 0), zr = min(c.y + 1, n.y - 1);
     const int ic = c.y * n.x + c.x;
@@ -44,10 +44,9 @@ vec2 colGrad(ivec2 c, ivec2 n, int Hh, int M) {
     return vec2((hxr - hxl) / (max(dxr + dxl, 1.0) * uLevel.z), (hzr - hzl) / (max(dzr + dzl, 1.0) * uLevel.z));
 }
 
-/// BILINEAL SOLO ENTRE COLUMNAS MOJADAS (27-11): pesos × máscara, normalizados. Con la bilineal de siempre, junto a una columna seca (la
-/// costa de un nivel grueso, el borde de un hijo junto a tierra) la cota tiraba hacia `lecho − 2·celda` — la superficie se hundía bajo el
-/// terreno (en una llanura de marea con celdas de 245 m no se veía agua) y el borde de cada nivel quedaba con un escalón. `w` = suma de pesos
-/// mojados (0 = las cuatro secas: el valor no vale).
+/// BILINEAR ONLY BETWEEN WET COLUMNS: weights × mask, normalised (next to a dry column the height would
+/// be pulled toward `bed − 2·cell`, sinking the surface under the terrain). `w` = sum of wet weights
+/// (0 = all four dry: the value is invalid).
 float wetBilinear(float h00, float h10, float h01, float h11, float m00, float m10, float m01, float m11, vec2 f, out float w) {
     // (máscara > 0,05: mojada o seca con agua dibujada que viene de una mojada, `P_FORM`)
     const float w00 = (1.0 - f.x) * (1.0 - f.y) * step(0.05, m00), w10 = f.x * (1.0 - f.y) * step(0.05, m10);
@@ -68,9 +67,9 @@ float levelAt(vec2 xz, out float mask, out vec2 grad) {
     const int M = uLevelMaskPart * N;
     const float m00 = uLevelH[M + a.y * n.x + a.x], m10 = uLevelH[M + a.y * n.x + b.x], m01 = uLevelH[M + b.y * n.x + a.x], m11 = uLevelH[M + b.y * n.x + b.x];
     mask = mix(mix(step(0.05, m00), step(0.05, m10), f.x), mix(step(0.05, m01), step(0.05, m11), f.x), f.y);
-    // LA NORMAL CONTINUA (27-11): el gradiente de la bilineal es constante a lo largo de cada eje dentro de una columna y SALTA en cada
-    // borde de columna — la luz se rompía en baldosas del tamaño de la columna (los "picos facetados" de la rompiente con niveles
-    // integrados de 1-4 m). Gradiente por diferencias centradas en los centros de columna, bilineal entre ellos (C0, como la cota).
+    // THE CONTINUOUS NORMAL: the bilinear's gradient is constant along each axis inside a column and JUMPS
+    // at each column border (light breaking into column-sized tiles). Central differences at column centres,
+    // bilinear between them (C0, like the height).
     const vec2 g00 = colGrad(a, n, Hh, M), g10 = colGrad(ivec2(b.x, a.y), n, Hh, M), g01 = colGrad(ivec2(a.x, b.y), n, Hh, M), g11 = colGrad(b, n, Hh, M);
     grad = mix(mix(g00, g10, f.x), mix(g01, g11, f.x), f.y);
     float w;
@@ -120,25 +119,24 @@ float levelDepthAt(vec2 xz) {
 /// EL CIERRE DE UN VÉRTICE DE SUPERFICIE (de quien lo genere: la malla del extractor o la de alturas): el borde suave, las olas sub-celda,
 /// la curvatura del planeta y al ojo. Escribe `vFragPos`/`vNormal` y la posición.
 void levelSurfaceFinish(vec3 p, vec3 n, out vec3 fragPos, out vec3 normalW, out vec4 clipPos) {
-    // EL BORDE SUAVE: en los últimos `uEdge.x` metros del rectángulo, la superficie se funde a la cota `uEdge.y` y su normal
-    // a la vertical (quien dibuja algo que acaba junto a otra cosa no deja un escalón recto: la franja de líquido 3D). Con la
-    // rejilla del borde (`uEdgeField`), a la altura de lo de FUERA en cada punto: con una cota fija quedaba un escalón del tamaño
-    // de la ola de fuera, y una tira por la que se veía el fondo (19-11).
+    // THE SOFT BORDER: in the last `uEdge.x` metres of the rectangle the surface blends to height `uEdge.y`
+    // and its normal to the vertical (no straight step where it meets something else: the 3D liquid band).
+    // With the border grid (`uEdgeField`), to the OUTSIDE height at each point (a fixed height leaves a step
+    // the size of the outside wave).
     float b = 1.0;   // 1 = lo de este nivel; 0 = lo de fuera (su padre)
     if (uEdge.x > 0.0) {
         const float d = min(min(p.x - uEdgeRect.x, uEdgeRect.y - p.x), min(p.z - uEdgeRect.z, uEdgeRect.w - p.z));
-        // Un hijo (`uEdge.w` > 0): igual a su padre hasta UNA celda suya del borde — donde empieza el agujero del padre
-        // (`LiquidLevels::view`) —; si no, en esa costura el hijo aún llevaba parte de lo suyo y quedaba un escalón (27-11).
+        // A child (`uEdge.w` > 0): equal to its parent up to ONE of its cells from the border — where the
+        // parent's hole starts (`LiquidLevels::view`) — so the seam has no step.
         b = smoothstep(uEdge.w > 0.0 ? min(uLevel.z, 0.5 * uEdge.x) : 0.0, uEdge.x, d);
         p.y = mix(edgeTarget(p.xz), p.y, b);
         n = normalize(mix(vec3(0.0, 1.0, 0.0), n, b));
     }
-    // + LAS OLAS SUB-CELDA COMO DESPLAZAMIENTO (21-11), en TODOS los niveles (3D también) y después del borde suave: las que la malla de
-    // este nivel puede dibujar (λ ≥ 2-4 celdas: el "footprint" del apagado = su celda); las más cortas siguen solo en la normal (el
-    // material, una sola vez). La cota que se nada (`LiquidSea::publishOwner`) suma lo MISMO con la misma celda: antes los niveles 3D de
-    // junto al ojo no las dibujaban y el nadador, meciéndose con ellas, quedaba bajo la malla plana (la vemos desde abajo).
-    // Un HIJO (`uEdge.w` = celda del padre) tiene la lista de su padre: en su banda, las del padre con la celda del padre (lo que el padre
-    // dibuja ahí: sin escalón en la costura) → dentro, solo las suyas (λ < `uEdge.z`) con su celda. (27-11)
+    // + SUB-CELL WAVES AS DISPLACEMENT, at ALL levels (3D too), after the soft border: those this level's mesh
+    // can draw (λ ≥ 2-4 cells: the fade footprint = its cell); shorter ones only in the normal (the material,
+    // once). The height that is swum (`LiquidSea::publishOwner`) adds the SAME with the same cell. A CHILD
+    // (`uEdge.w` = parent's cell) has its parent's list: in its band, the parent's waves with the parent's
+    // cell (what the parent draws there: no step at the seam) → inside, only its own (λ < `uEdge.z`).
     if (uSubcell.x > 0.5) {
         const vec2 sxz = p.xz + uSubcell.zw;
         const int cnt = int(uSubcell.x);

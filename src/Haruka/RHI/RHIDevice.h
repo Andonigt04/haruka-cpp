@@ -96,12 +96,9 @@ namespace Haruka::RHI
             /**
              * @brief Formato de profundidad del BACKBUFFER (el render target por defecto).
              *
-             * ⚠️ Existe porque un blit de PROFUNDIDAD exige que los dos formatos sean IDÉNTICOS —no
-             * compatibles, idénticos— y el backbuffer no lo elige el motor: lo elige SDL/el driver.
-             * Copiar la profundidad de pantalla a un RT `D32F` daba
-             * `GL_INVALID_OPERATION: Depth formats do not match`, el blit no se hacía, y la textura de
-             * profundidad que consumen las nubes y el fluido se quedaba con basura: ocluían mal contra
-             * la escena. El síntoma era "las nubes se ven a través del terreno".
+             * ⚠️ A DEPTH blit requires IDENTICAL formats (not compatible: identical), and the backbuffer's is
+             * chosen by SDL/the driver, not the engine. A mismatch fails the blit and leaves the depth texture
+             * used by clouds and fluid with garbage. See docs/history/2026-08-17-depth-blit-format-mismatch.md
              *
              * Se CONSULTA en vez de suponerse: SDL no fija el tamaño del buffer de profundidad en este
              * motor, así que 24 bits es lo habitual pero no una garantía.

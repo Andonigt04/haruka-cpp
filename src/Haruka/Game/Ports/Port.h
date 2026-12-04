@@ -4,11 +4,9 @@
  *
  * Ver `docs/archivo/PLAN_PUERTOS.md`. Resumen de por qué existe esto:
  *
- * Hasta ahora los puntos de acople se DERIVABAN de la caja envolvente (los centros de cara del
- * AABB — ver `PLAN_CONSTRUCCION.md`, "Sockets/SNAP derivados del AABB"). Eso vale para muros y
- * bloques y no puede valer para nada con orientación propia: una toma de aire va en UNA cara, una
- * bancada de torreta tiene un anillo mirando arriba, un asiento mira hacia algún sitio. El puerto
- * se AUTORIZA en el asset; no se adivina.
+ * Mounting points cannot be derived from the bounding box for anything with its own orientation: an
+ * air intake goes on ONE face, a turret ring faces up, a seat faces somewhere. The port is AUTHORED
+ * in the asset, not guessed.
  *
  * DOS USOS, UN DATO: un puerto `Mount` es dónde se atornilla algo; uno `Interact` es dónde vive un
  * panel del mundo. Misma estructura, misma edición, mismo raycast.
@@ -120,17 +118,10 @@ struct Port {
     /// CON QUÉ SE EMPAREJA este raíl: `kind` que la OTRA pieza tiene que declarar en alguno de sus
     /// puertos para que la unión se monte. Vacío (lo normal) = como siempre, vale cualquier vecina.
     ///
-    /// ⚠️ EXISTE PORQUE UN RAÍL SE RESUELVE CONTRA UNA PIEZA, NO CONTRA UN PUERTO. `railPortFor`
-    /// (vehicle_spawn.cpp) coge el puerto de raíl más cercano al CENTRO de la vecina, y eso basta
-    /// mientras una pieza sólo tenga un mecanismo. Deja de bastar en una cadena de oruga: el eslabón
-    /// declara bisagras hacia sus dos vecinos, y la unión eslabón-RODILLO encontraba una de ellas y
-    /// ataba el rodillo a un eslabón cualquiera. La regla obvia —"el puerto tiene que caer dentro de
-    /// la otra pieza"— se midió sobre el barco y NO SE SOSTIENE: la bisagra del portón cae entre
-    /// 0,025 y 0,187 m FUERA de todas las piezas a las que se une, y la del portalón entre 0,015 y
-    /// 0,293 m. O sea que los datos que ya funcionan no la cumplen.
-    ///
-    /// Así que el emparejamiento se DECLARA, y sólo donde hace falta: un puerto sin este campo se
-    /// comporta exactamente como antes, y por construcción nada de lo que ya andaba cambia.
+    /// ⚠️ A RAIL RESOLVES AGAINST A PIECE, NOT A PORT: `railPortFor` (vehicle_spawn.cpp) takes the rail
+    /// port nearest the neighbour's CENTRE, which breaks when a piece has several mechanisms (a track link
+    /// with hinges to both neighbours). So pairing is DECLARED, only where needed; a port without this
+    /// field behaves as before. See docs/history/2026-09-07-rail-port-resolves-against-piece.md
     std::string pairsWith;
 };
 

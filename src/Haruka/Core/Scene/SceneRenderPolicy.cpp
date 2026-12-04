@@ -7,9 +7,8 @@
 
 namespace {
 
-// Comparaciones SIN reservar memoria. Antes cada una creaba una copia en minúsculas: la cola se
-// reconstruye cada vez que cambia el nº de objetos (y con escombros apareciendo y caducando eso es
-// constante), así que eran decenas de miles de cadenas nuevas por reconstrucción, para nada.
+// Comparisons WITHOUT allocating: the queue is rebuilt whenever the object count changes (constant with
+// debris appearing and expiring).
 inline char lowerC(char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); }
 
 bool iEquals(const std::string& a, const char* b) {
@@ -137,9 +136,8 @@ RenderCommand classifySceneObject(const SceneObject& obj) {
                 command.kind = RenderKind::Primitive;
                 command.primitive = Tools::PrimitiveType::SPHERE;
             } else if (obj.meshRenderer && obj.meshRenderer->isResident()) {
-                // Un cuerpo SIN terreno pero con malla PROPIA (la Luna: `proceduralMesh: cratered_moon`):
-                // se dibuja con ella, sombreado por el Sol (fases). Antes caia aqui sin tipo de dibujo
-                // y la Luna, colocada en su orbita cada frame, no salia en el cielo (17-10).
+                // A body WITHOUT terrain but with its OWN mesh (the Moon: `proceduralMesh: cratered_moon`) is drawn
+                // with it, lit by the Sun (phases).
                 command.kind = RenderKind::MeshComponent;
             }
             return command;
@@ -208,12 +206,9 @@ std::vector<RenderCommand> buildSceneRenderQueue(const SceneManager& scene) {
 
 void syncSceneRenderQueue(const std::vector<std::shared_ptr<SceneObject>>& objects,
                           std::vector<RenderCommand>& queue, RenderQueueState& st) {
-    // INCREMENTAL: solo se clasifican los objetos NUEVOS. Clasificar es la parte cara (comparar
-    // cadenas de tipo, mirar el mapa de propiedades) y antes se rehacía la escena ENTERA cada vez
-    // que cambiaba el nº de objetos — con escombros apareciendo y caducando, eso es a todas horas.
-    // Se identifica por UID, no por puntero: una dirección liberada se reutiliza para el objeto
-    // siguiente, y entonces se daría por "ya clasificado" algo nuevo. Además así la fase de borrado
-    // NO desreferencia punteros que pueden estar colgando.
+    // INCREMENTAL: only NEW objects are classified (classifying is the expensive part). Identified by UID,
+    // not pointer: a freed address is reused for the next object, and the removal phase must not
+    // dereference possibly dangling pointers. See docs/history/2026-10-19-render-queue-rebuild-cost.md
     st.present.clear();
     st.present.reserve(objects.size());
     for (const auto& o : objects) if (o) st.present.insert(o->uid);

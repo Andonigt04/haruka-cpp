@@ -1,7 +1,7 @@
 // ================================================================================================
 // PROBE ON THE REAL WORLD'S BAKE: where does the water stand at two levels side by side?
 //
-// Andoni (12-10): "desniveles notorios y el agua no se nivela". The drawn lake level is
+// Visible level steps where water should be level. The drawn lake level is
 // `max(global fill, fine window)`, carried two texels past a rising shore (`lakeWindowGpu`). This
 // loads the game's own height field (`<bakes>/<key>_height.hfield`, the exact `m_heightCPU`), runs the
 // same two fills the planet runs, at the same place, and counts the steps between neighbouring water

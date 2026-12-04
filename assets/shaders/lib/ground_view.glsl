@@ -52,13 +52,11 @@ float harukaGroundNodeTexel(const NearNode nd, const float tu, const float tv, o
 /// Cota DIBUJADA del nodo `nd` en (fx, fy) ∈ [0,1]² de la cara. false si el nodo no cubre el punto.
 /// `dhdt` = pendiente en metros por téxel del dato leído.
 ///
-/// ⚠️ EN LOS TRIANGULOS DE LA MALLA, NO EN EL TEXEL FINO (17-10). Aquí se devolvía la bilineal del mapa
-/// en cada téxel, pero el nodo se dibuja con ZANCADA: un vértice cada 2^z téxeles y triángulos planos
-/// entre ellos. Donde el relieve se curva, la hierba quedaba sobre baches que no se dibujan —medido en
-/// `v5 F3` por zancada: 0,075 m con 1, 0,126 con 2, 0,386 con 4— y SOBRESALÍA del terreno. Ahora se
-/// leen las cuatro esquinas de la celda de zancada y se interpola en el MISMO triángulo que el index
-/// buffer (`(a,b,c)` / `(c,b,d)`, diagonal de (u+s, v) a (u, v+s)). Lo que no se replica (la rampa
-/// de mapas y el morph del vértice) son centímetros: ver la nota de `terrain_node.vert`.
+/// ⚠️ ON THE MESH'S TRIANGLES, NOT THE FINE TEXEL: the node is drawn with STRIDE (a vertex every 2^z texels,
+/// flat triangles between), so the four corners of the stride cell are read and interpolated in the SAME
+/// triangle as the index buffer (`(a,b,c)` / `(c,b,d)`, diagonal from (u+s, v) to (u, v+s)); otherwise grass
+/// sits on bumps that are not drawn. Not replicated (the map ramp and the vertex morph) are centimetres:
+/// see `terrain_node.vert`.
 bool harukaGroundNodeAt(const NearNode nd, const double fx, const double fy, out float h, out vec2 dhdt) {
     const float  cells  = float(uNodeGrid.y);
     const double cellsL = double(1 << nd.node.y);

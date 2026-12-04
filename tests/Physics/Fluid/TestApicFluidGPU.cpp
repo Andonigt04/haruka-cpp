@@ -1,17 +1,16 @@
 // ================================================================================================
-// UN LIQUIDO 3D QUE NO SABE QUE ES UNA OLA (Physics/Fluid/ApicFluid + assets/shaders/apic_fluid.comp)
+// A 3D LIQUID THAT DOES NOT KNOW IT IS A WAVE (Physics/Fluid/ApicFluid + assets/shaders/apic_fluid.comp)
 //
-// Andoni, 2026-10-19: "los rollos deberian de ser generados por fisicas normal no porque sean olas".
-// Se monta un TANQUE DE OLAS de laboratorio: agua quieta, una pala que empuja una vez y una playa en
-// pendiente. En el solver no hay rompiente, ni rollo, ni espuma: si el tubo sale, sale de la física.
+// Rollers must come from ordinary physics, not from a wave model. A lab WAVE TANK: still water, a
+// paddle that pushes once and a sloping beach. The solver has no breaker, roller or foam.
 //
-//   1. Quieto: sin pala, el agua se queda quieta (sin corrientes inventadas por la presión) y no
-//      pierde ni gana volumen.
-//   2. Rompiente: una ola solitaria grande (H/h ≈ 0,4) en una playa 1:15 rompe en VOLUTA (es lo que
-//      se mide en tanques: parámetro de pendiente S0 = 1,521·s/√(H/h) ≈ 0,16, voluta entre 0,025 y
-//      0,3). Se busca un BOLSILLO DE AIRE bajo un labio de agua: columnas con agua encima de aire.
-//   3. Contraprueba: la misma playa con una ola pequeña (H/h ≈ 0,1, S0 ≈ 0,32) sube sin volcar:
-//      cero bolsillos. Si el medidor viera tubos en ruido numérico, aquí lo diría.
+//   1. Still: without the paddle the water stays still (no currents invented by pressure) and keeps
+//      its volume.
+//   2. Breaker: a large solitary wave (H/h ≈ 0.4) on a 1:15 beach PLUNGES (tank slope parameter
+//      S0 = 1.521·s/√(H/h) ≈ 0.16, plunging between 0.025 and 0.3): an AIR POCKET under a water lip.
+//   3. Counter-proof: the same beach with a small wave (H/h ≈ 0.1, S0 ≈ 0.32) runs up without
+//      overturning: zero pockets.
+// Notes: docs/history/2026-11-28-apic-fluid-test-notes.md
 // ================================================================================================
 #include "RHI/Common/RHITestCommon.h"
 
@@ -530,19 +529,15 @@ void testApicFluidColumnInflow() {
     CHECK(xFull > 8.5 && xFull < 10.0, "y rompe en el mismo tramo que con la pala (9,2 m)");
 }
 
-// ── EL ROLLO A LA CARTA: una ola ANALÍTICA que entra por el borde, y a ver si rompe ──────────────────
-// Andoni (14-11): "un test artificial que hardcodea rollo de ola para ver la rompiente con analítico y con RHI". Lo
-// artificial se queda AQUÍ: lo que se escribe a mano es la ola que LLEGA (una solitaria de Boussinesq, cota y velocidad,
-// por la franja del borde con el mismo camino que usa el juego: `setInflowColumns` / `updateInflowColumns`). Lo que haga
-// en la playa —si vuelca, dónde, cuánto tubo— es del líquido 3D, que no sabe qué es una ola.
-//   · ANALÍTICO (CPU): la solitaria en PENDIENTE rompe con el índice medido de Grilli, Svendsen y Subramanya (1997),
-//     Hb/hb = 0,841·e^(6,421·S0), S0 = 1,521·s/√(H/h) (voluta entre 0,025 y 0,3), con Green (H ∝ h^−¼) hasta ahí. ⚠️ No
-//     McCowan (H/h 0,78): ese es el de FONDO PLANO, y con él este banco acusaba al líquido de romper "4,5 m tarde"
-//     cuando la película mostraba una voluta de libro (14-11). El PRIMER vuelco del líquido tiene que salir en ese punto;
-//     el tubo cae después, antes de la orilla.
-//   · RHI: el líquido en la GPU, el medidor de tubo de siempre y LAS IMÁGENES de la rompiente (perfil de lado: agua,
-//     aire y fondo; y la superficie dibujada con el material del agua) en `HARUKA_SHOT_DIR` (o build/crashlogs).
-//   · Contraprueba: la misma entrada con una ola pequeña (H/h = 0,1) no hace tubo.
+// ── A ROLLER ON DEMAND: an ANALYTIC wave entering through the border, and does it break? ─────────
+// What is hand-written is the ARRIVING wave (a Boussinesq solitary wave, height and velocity, through the
+// border band via `setInflowColumns` / `updateInflowColumns`, the game's path). What it does on the beach
+// is the 3D liquid's.
+//   · ANALYTIC (CPU): a solitary wave on a SLOPE breaks at Grilli, Svendsen and Subramanya (1997),
+//     Hb/hb = 0.841·e^(6.421·S0), with Green (H ∝ h^−¼) until then — not McCowan (flat bottom). The
+//     liquid's FIRST overturn must come out there; the tube falls later, before the shore.
+//   · RHI: the liquid on the GPU, the tube meter and IMAGES of the breaker in `HARUKA_SHOT_DIR`.
+//   · Counter-proof: the same inflow with a small wave (H/h = 0.1) makes no tube. Notes: docs/history/2026-11-28-apic-fluid-test-notes.md
 int countVisibleFoam(const std::vector<float>& field, glm::ivec3 d, float thr, float* aerMax);
 void looseSpeeds(ApicFluid& f, const ApicFluid::Config& c, std::vector<float>& out);
 namespace {
@@ -625,10 +620,9 @@ RolloRun runRollo(double Hrel, double seconds, const char* shotTag, double lam =
         if (p.lengthM > r.best.lengthM) { r.best = p; r.bestT = f.simTime(); r.atBest = ps; }
         if (r.firstX < 0.0 && p.lengthM > 0.0) { r.firstX = p.xM; r.firstT = f.simTime(); }
         if (aerated && f.readField(foamField, true)) {
-            // EL VUELCO VISTO EN EL CAMPO DIBUJADO (27-11): aire con agua ENCIMA y por encima del REPOSO solo puede ser el labio de una cresta
-            // que vuelca (el tubo) — es el vuelco, el mismo "agua sobre aire" que `findPocket`, que con sus 8 partículas por celda lo ve una
-            // lectura más tarde (22-11: el tubo en x 41,0 m t 10,20 s contaba como "burbujas antes del vuelco", que el detector daba a 10,3).
-            // El aire atrapado POR DEBAJO del reposo sí es la burbuja espuria que se prohíbe antes de romper.
+            // THE OVERTURN SEEN IN THE DRAWN FIELD: air with water ABOVE it and above REST can only be the lip of
+            // an overturning crest (the tube). Air trapped BELOW rest is the spurious bubble forbidden before
+            // breaking.
             if (r.firstX < 0.0) {
                 const glm::ivec3 d = f.fieldDims();
                 const int jRest = (int)std::ceil(h / c.dx);
@@ -926,9 +920,7 @@ void testApicFluidCalmFoam() {
         { "ola de 3 cm, T 3 s",             0.03, 3.0, S,    G,    true,  true  },
         { "ola de 10 cm, T 4 s (H/h 0,13)", 0.10, 4.0, S,    G,    true,  true  },
         { "mar de fondo 20 cm, T 6,8 s",    0.20, 6.8, S,    G,    true,  true  },
-        // (27-11) Era 20 cm: desde las celdas cortadas (22-11) el agua ve la playa 1:56 sin escalones y esa ola ROMPE en x 31-35 m (H 0,65 a
-        // 0,72 m de fondo, H/h 0,9 = Weggel 0,91 con T 6,8 s) en 5 de 5 — física, no espuma de más. "Una ola que NO rompe" en esta franja:
-        // 12 cm (H 0,24; con el asomeramiento + reflexión medidos, ×1,6, ~0,39 m en el fondo de 0,61 m, ~70 % de Weggel, Hb 0,55 m).
+        // A wave that does NOT break in this band: 12 cm (~70% of Weggel's limit at this depth).
         { "37x1 m, mar de fondo 12 cm",     0.12, 6.8, S,    G,    true,  true,  true, false, 5 },
         { "37x1 m, ola de 10 cm, T 4 s",    0.10, 4.0, S,    G,    true,  true,  true },
         { "37x1 m, 20 cm, entrada del juego", 0.20, 6.8, S,  G,    true,  true,  true, true, 5 },
@@ -975,7 +967,7 @@ void testApicFluidCalmFoam() {
                     cs.name, r.foamMax, r.foamMean, cs.narrow ? 308 * 8 : 101 * 28, r.aerMax, r.bubblesMax, r.dryMax, r.reads, r.failedReads, secs);
         printSpeeds(cs.name, r.loose);
         if (cs.checked) CHECK(r.reads > 0 && r.foamMax == 0, (std::string("sin espuma en agua que no rompe: ") + cs.name).c_str());
-        // CON MARGEN (17-11): no rozando el umbral en que se pinta (0,3) — con 0,25-0,35 salía o no según la ejecución.
+        // WITH MARGIN: not grazing the 0.3 paint threshold (0.25-0.35 was flaky).
         CHECK(r.failedReads == 0, (std::string("ninguna lectura del campo vacia: ") + cs.name).c_str());
         if (cs.checked) CHECK(r.reads > 0 && r.bubblesMax == 0, (std::string("sin burbujas dibujadas: ") + cs.name).c_str());
         if (cs.checked) CHECK(r.reads > 0 && r.dryMax == 0, (std::string("sin columnas secas: ") + cs.name).c_str());
@@ -1000,8 +992,8 @@ void testApicFluidCalmFoam() {
 
 void testApicFluidRollo() {
     BEGIN("liquido APIC: olas ANALITICAS de 0,5 m, 5 m y 20 m que entran por el borde rompen en TUBO donde dice la teoria; la pequena no");
-    // Andoni (14-11): "pon 3, uno de 0,5 m, otro de 5 y otro de 20 m". La misma playa 1:15 con la ola a 0,4 del fondo,
-    // escalada por Froude: fondo 1,25 / 12,5 / 50 m. La teoría escala igual; el líquido tiene que hacerlo también.
+    // Three scales: the same 1:15 beach with the wave at 0.4 of the depth, Froude-scaled: depth 1.25 /
+    // 12.5 / 50 m. Theory scales the same; the liquid must too.
     const double Hrel = 0.4, s = 1.0 / 15.0;
     struct Caso { double H; const char* tag; };
     for (const Caso& k : { Caso{ 0.5, "0p5m" }, Caso{ 5.0, "5m" }, Caso{ 20.0, "20m" } }) {
@@ -1551,14 +1543,11 @@ void testApicFluidEdgeDraw() {
     g_dev->destroy(pipe); g_dev->destroy(hbuf);
 }
 
-// ── EL AGUA DIBUJADA CUBRE DONDE HAY AGUA, A SU COTA (27-11) ─────────────────────────────────────────────────────────────────────
-// En el juego, sobre una llanura de marea (fondo a −1,6 m) con niveles integrados de celdas gruesas, NO se veía agua: `iso_mesh.vert`
-// interpolaba la cota del dibujo entre las 4 columnas del nivel sin mirar cuáles tienen agua, y una seca vale `lecho − 2·celda` ("no pone
-// nada", `P_FORM`) — junto a la orilla la superficie se hundía bajo el terreno. Los tests miraban el DATO (la cota leída), no lo DIBUJADO.
-// Aquí lo dibujado: un nivel integrado de celdas de 64 m sobre mar hondo, llanura de marea (−1,6 m) y tierra que sube (la orilla dentro
-// de celdas gruesas), visto desde arriba con el material en modo COTA (`water_surface.frag`, `uMisc.y` = 2: rojo = la altura de cada
-// fragmento). Lo que debe salir, en calma: (1) agua dibujada en TODO píxel cuyo fondo queda bajo el reposo; (2) cada píxel de agua a la
-// cota del reposo (±0,3 m): ninguno hundido.
+// ── THE DRAWN WATER COVERS WHERE THERE IS WATER, AT ITS HEIGHT ─────────────────────────────────
+// Tests what is DRAWN, not the read data: an integrated level of 64 m cells over deep sea, a tidal flat
+// (−1.6 m) and rising land, seen from above with the material in HEIGHT mode (`water_surface.frag`,
+// `uMisc.y` = 2). In calm: (1) water drawn on EVERY pixel whose bottom is below rest; (2) every water
+// pixel at rest height (±0.3 m). Notes: docs/history/2026-11-28-apic-fluid-test-notes.md
 void testLiquidDrawnCoverage() {
     BEGIN("liquido: lo DIBUJADO cubre donde hay agua y a su cota (nivel integrado grueso sobre costa con llanura de marea)");
     ApicFluid::Config c;
@@ -1879,7 +1868,7 @@ TallRun runTallTank(int band, double seconds, int layerCells = 0, int nzOver = 0
 }
 void testApicFluidTallCell() {
     BEGIN("liquido APIC: la rejilla de celdas altas se ve IGUAL que la uniforme en mar hondo, y cuesta mucho menos");
-    // Banda de 24 (20-11): con 16 la energía variaba 0,87-1,06 entre corridas; con 24, 1,03-1,05 (más partículas bajo los senos).
+    // Band of 24 cells (16 makes the energy vary run to run).
     static const int s_band = std::getenv("APIC_TALL_BAND") ? std::atoi(std::getenv("APIC_TALL_BAND")) : 24;
     static const double s_t = std::getenv("APIC_TALL_T") ? std::atof(std::getenv("APIC_TALL_T")) : 60.0;
     // Dos uniformes: entre ellas, lo que ya cambia de una corrida a otra (no son deterministas: atómicos del remuestreo). Las
@@ -2411,10 +2400,7 @@ void testApicFluidSeaTile() {
     // FROUDE, exacto, en `ApicFluidFroudeDebug`. Aquí, tras 2000 pasos de un mar que ROMPE, las dos escalas
     // son realizaciones distintas de un sistema caótico (medido: idénticas a 1e-4 celdas hasta el paso 100,
     // 0,77 celdas en el 300) y la Hs de una realización varía mucho: solo se imprime.
-    // ⚠️ 16-11: antes se pedía "la ola dura (conserva más del 20 % de su altura)", y pasaba por un ARTEFACTO: medido con la
-    // energía, la ola moría hacia el paso 500 (0,3 J/m², de 47,6) y luego, sin nada que la empujara, la ALTURA volvía a crecer
-    // hasta 20 J/m² casi sin movimiento (movimiento/altura 0,06): un relieve de partículas apiñadas, energía de la nada. Con el
-    // remuestreo (`ApicFluid::Config::resample`) ese relieve no se forma y la Hs final era el 3 %. Lo que hay que exigir es esto:
+    // ⚠️ Measure ENERGY, not height: with crowded particles height can regrow from nothing. What is required:
     for (const TileStats* t : { &a, &c }) {
         const char* name = t == &a ? "mar de partida" : "espacio x4";
         double eMin = 1e300, worst = 0.0, sKe = 0.0, sPe = 0.0; int worstStep = 0;
@@ -2477,9 +2463,8 @@ void testApicFluidInflow() {
             for (int q = 0; q < 10; ++q)
                 if (Context* c = g_dev->beginFrame()) { tile.step(c, 1); patch.step(c, 1); g_dev->endFrame(); }
             pumpWindowEvents();
-            // 20 s de transitorio: el parche empezó en calma y la fuente con su ola, y esa diferencia es
-            // una ola de ERROR dentro del parche que solo se apaga al cruzar las franjas (medido: a los
-            // 3 s la correlación era 0,34 con la amplitud ya bien).
+            // 20 s of transient: the patch started calm and the source with its wave; that difference is an ERROR
+            // wave inside the patch that only dies crossing the bands.
             if (s < 100 && !std::getenv("APIC_TRACE")) continue;
             tile.readSurface(et); patch.readSurface(ep);
             // Respecto al nivel MEDIO de cada uno en este instante. ⚠️ El solver aún pierde volumen
@@ -2794,15 +2779,13 @@ void testApicFluidGameSolitary() {
 }
 
 
-// ── EL NIVEL DE LA FRANJA DEL JUEGO EN EL TIEMPO (19-11) ────────────────────────────────────────────────────────────────────
-// En el juego (`AUTOTEST_OLAS=0 tools/autotest_burbujas.py con`, 4/4 corridas) la franja casa con el mar ±0,005 m ~2 min y
-// luego se HUNDE a −0,05/−0,06 m en ~20 s, con el lazo del nivel (`ApicFluid::LevelLoop`) clavado en `gainMax`; el agua de
-// fuera, quieta. Aquí la MISMA franja (la ensanchada del juego: 308×21×17 celdas de 0,12 m, lecho 0,23→0,89 m, reposo 1,52,
-// presión MGPCG 3 + GS 4, aireación del agua, zona atada, remuestreo), alimentada en TODA su zona cada paso como hace
-// `LiquidPatch::prepare`, con su lazo del nivel medido igual (interior mojado frente a la banda de entrada del mar).
-// Casos: agua QUIETA · mar de AIRY (4 olas de 4-14 m, ±30°, rms 2,5 cm, con su velocidad) · COMO EL JUEGO (la misma cota SIN
-// velocidad horizontal: la escalera del mar abierto suma relieve sin velocidad; la vertical, de cómo cambia la cota).
-// Lo esperado: el nivel medio dentro de ±2 cm del de fuera todo el rato y el lazo sin saturarse. `APIC_LEVEL_T` (s, 240).
+// ── THE GAME BAND'S LEVEL OVER TIME ───────────────────────────────────────────────────────────
+// The game's band (308×21×17 cells of 0.12 m, bed 0.23→0.89 m, rest 1.52; MGPCG 3 + GS 4 pressure,
+// aeration, tied zone, resampling), fed over its WHOLE zone every step as `LiquidPatch::prepare` does,
+// with its level loop measured the same way. Cases: STILL water · AIRY sea (4 waves of 4-14 m, ±30°,
+// rms 2.5 cm, with velocity) · LIKE THE GAME (same height WITHOUT horizontal velocity). Expected: mean
+// level within ±2 cm of outside the whole time and the loop not saturated. `APIC_LEVEL_T` (s, 240).
+// Notes: docs/history/2026-11-28-apic-fluid-test-notes.md
 void testApicFluidGameLevel() {
     BEGIN("liquido APIC: la franja del juego no se hunde con el tiempo (nivel medio +-2 cm, lazo sin saturar)");
     using Haruka::World::Water::WaterMaterial;
@@ -3096,7 +3079,7 @@ void testApicFluidPressureResidual() {
     CHECK(allOk, "residuo leido en todos los pasos");
 }
 
-// ── EL ORDEN POR CELDA NO CREA NI PIERDE PARTÍCULAS (18-11) ──────────────────────────────────────────────────────────────────
+// ── PER-CELL SORTING NEITHER CREATES NOR LOSES PARTICLES ───────────────────────────────────────
 // `Config::sortEvery` reordena las partículas y rehace la pila de huecos libres. Con borde abierto (el emisor mete y la salida
 // quita) y remuestreo, lo mismo con orden en CADA paso que sin él: cuántas vivas, ninguna DUPLICADA (misma posición exacta).
 void testApicFluidSortIntegrity() {
@@ -3154,13 +3137,13 @@ void testApicFluidSortIntegrity() {
     CHECK(std::abs((double)a1 / std::max<size_t>(a0, 1) - 1.0) < 0.02, "ordenando: las mismas vivas (±2 %)");
 }
 
-// ── EL P2G EN MEMORIA COMPARTIDA ES EXACTO (18-11) ───────────────────────────────────────────────────────────────────────────
+// ── SHARED-MEMORY P2G IS EXACT ─────────────────────────────────────────────────────────────────
 // Por grupo, en memoria compartida, o con atomicAdd global (`APIC_P2G_GLOBAL=1`): enteros en punto fijo, así que tras 120 pasos
 // las partículas tienen que ser LAS MISMAS bit a bit. Tanque cerrado y sin remuestreo (lo único no determinista es qué hueco
 // toma una partícula nueva); el orden dentro de una celda tras ordenar sí varía, así que se compara el conjunto ordenado.
 void testApicFluidP2GExact() {
     BEGIN("liquido APIC: el P2G en memoria compartida da lo mismo, bit a bit, que el global");
-    // (19-11) Y los dos repartos de cada paso (`P_SPLAT`, `P_SDF_SPLAT`, `APIC_SPLAT_GLOBAL`): se cambian a la vez.
+    // And both per-step splats (`P_SPLAT`, `P_SDF_SPLAT`, `APIC_SPLAT_GLOBAL`) switch together.
     auto run = [](bool global, std::vector<std::array<float, 6>>& out) {
         if (global) { setenv("APIC_P2G_GLOBAL", "1", 1); setenv("APIC_SPLAT_GLOBAL", "1", 1); } else { unsetenv("APIC_P2G_GLOBAL"); unsetenv("APIC_SPLAT_GLOBAL"); }
         ApicFluid::Config c;
@@ -3781,8 +3764,8 @@ void testApicFluidWaveMaker() {
     BEGIN("liquido APIC: el borde GENERA la ola que le dan (fondo plano, ola progresiva analitica) con celdas de 0,48 / 0,24 / 0,12 m");
     const double h = 4.56, a = 0.3, T = 6.93, g = 9.81, kPi = 3.141592653589793, om = 2.0 * kPi / T;
     double k = om * om / g; for (int it = 0; it < 60; ++it) k = om * om / (g * std::tanh(k * h));
-    // LA BANDA DE 2λ (20-11): una de 4 celdas RADIA lo que no casa con la analítica (estacionaria R ≈ 0,3 a todas las celdas); 2λ lo
-    // absorbe. Tanque: las dos bandas y 60 m entre ellas. `WM_L` (m) y `WM_BAND` (m) para medir otros.
+    // THE 2λ BAND: a 4-cell one RADIATES what does not match the analytic solution (standing R ≈ 0.3); 2λ
+    // absorbs it. Tank: both bands and 60 m between them. `WM_L` (m) and `WM_BAND` (m) to measure others.
     const double lambdaW = 2.0 * kPi / k;
     static const double s_L = std::getenv("WM_L") ? std::atof(std::getenv("WM_L")) : -1.0;
     static const double s_band = std::getenv("WM_BAND") ? std::atof(std::getenv("WM_BAND")) : -1.0;
@@ -3921,13 +3904,12 @@ void testLiquidLevelsCost() {
     CHECK(msMax <= 7.5, "y sin picos: el peor frame <= 1,5 x el presupuesto");
 }
 
-// ── EL PRESUPUESTO DECIDE LA DISPOSICIÓN (21-11, Andoni: "hay que reducir el 150 ms a 5 ms max") ─────────────────────────────────
-// La playa ×3 con lo que pide la física (12 cm en la rompiente: x 70-95 m; 24 cm en la subida: x 40-95 m) y el lazo del presupuesto:
-// cada segundo, `LiquidLevels::plan` con `cellBudget` (los ms del agua entre lo que cuesta una celda·paso, corregido con lo medido).
-// 16 s; se miden los últimos 6 (frame del juego, 1/60 s). Lo que fija: la media ≤ 5 ms, el peor frame ≤ 7,5 ms, y que haya nivel fino.
-// LOS HANDLES DE CADA NIVEL TRAS CAMBIAR LA DISPOSICIÓN (21-11): `applyLayout` movía el nivel reutilizado y destruía después los `rb` del
-// viejo (copiados por el move = los suyos) → otro buffer reciclaba el id → la copia de la superficie escribía fuera → page fault del CP y
-// la sesión entera al suelo (`LiquidLevelsBudget`). Aquí: uno sigue, otro se va, otro nace MÁS PEQUEÑO (recicla ids), varias vueltas.
+// ── THE BUDGET DECIDES THE LAYOUT (5 ms max) ───────────────────────────────────────────────────
+// The ×3 beach with what physics asks (12 cm at the surf: x 70-95 m; 24 cm on the run-up: x 40-95 m)
+// and the budget loop: each second `LiquidLevels::plan` with `cellBudget`. 16 s, last 6 measured: mean
+// ≤ 5 ms, worst frame ≤ 7.5 ms, and a fine level exists.
+// EACH LEVEL'S HANDLES AFTER A LAYOUT CHANGE: one stays, one goes, one is born SMALLER (recycles ids),
+// several rounds — a reused level must not have its buffers destroyed with the old one. Notes: docs/history/2026-11-28-apic-fluid-test-notes.md
 void testLiquidLevelsRelayout() {
     BEGIN("liquido APIC: cambiar la disposicion de los niveles no comparte ni pierde los buffers de lectura de ninguno");
     const LvSetup S(1.0);
@@ -4138,9 +4120,9 @@ void testApicFluidFormsShallowCoarse() {
     CHECK(std::abs(v1.vol / v0.vol - 1.0) <= 1e-4, "el agua se conserva (1e-4)");
 }
 
-// LA FORMA INTEGRADA ES ESTABLE con el fondo hondo para la celda (21-11): azulejo periódico de 12 × 12 m, 2 m de fondo en celdas de 0,25 m
-// (h = 8 celdas: la no hidrostática muy acoplada), nivel integrado, con ruido de ±3 cm por columna y una corriente: la desviación máxima
-// no crece en 20 s y el agua se conserva. (Antes del 21-11 crecía: la advección del caudal sin limitar con Euler explícito.)
+// THE INTEGRATED FORM IS STABLE with deep water for the cell: periodic 12 × 12 m tile, 2 m depth in 0.25 m
+// cells (h = 8 cells), integrated level with ±3 cm noise per column and a current: the maximum deviation
+// does not grow in 20 s and water is conserved.
 void testApicFluidFormsIntegratedStable() {
     BEGIN("liquido integrado: estable (h = 8 celdas, ruido de 3 cm, corriente, 20 s) y conserva el agua");
     ApicFluid::Config c;
@@ -4171,11 +4153,10 @@ void testApicFluidFormsIntegratedStable() {
     CHECK(std::abs(mean - mean0) < 1e-3, "el agua se conserva (media +-1 mm)");
 }
 
-// LA ONDA DE LA FORMA INTEGRADA, SOLA (22-11): en `LiquidLevelsSlope` todo integrado la ola libre se apagaba ~30 %/λ con la no hidrostática (y no
-// sin ella). Aquí sin bandas ni niveles: un tanque periódico de UNA longitud de onda (λ 16 m, celdas de 0,5 m = 32 por λ), fondo plano, onda
-// ESTACIONARIA lineal (a = 1 % de h; cota h + a·cos(kx), caudal 0) a kh 0,5, 1 y 2. Lo que debe salir: el periodo de Airy (ω² = g·k·tanh kh;
-// la no hidrostática de una capa — Stelling y Zijlema 2003 — lo da a ±3 % hasta kh ~1 y a ±8 % en kh 2) y la amplitud tras 8 periodos ≥ 90 %
-// (un esquema conservativo apenas pierde; FLIP/APIC 3D pierden 1-3 % por periodo). A/B `APIC_INT_NH=0`: hidrostática.
+// THE INTEGRATED FORM'S WAVE, ALONE: a periodic tank of ONE wavelength (λ 16 m, 0.5 m cells = 32 per λ),
+// flat bottom, linear STANDING wave (a = 1% of h) at kh 0.5, 1 and 2. Expected: Airy's period
+// (ω² = g·k·tanh kh; one-layer non-hydrostatic — Stelling and Zijlema 2003 — gives it to ±3% up to kh ~1
+// and ±8% at kh 2) and amplitude after 8 periods ≥ 90%. A/B `APIC_INT_NH=0`: hydrostatic.
 void testApicFluidIntegratedStanding() {
     BEGIN("liquido integrado: onda estacionaria en tanque periodico (kh 0,5 / 1 / 2) — periodo de Airy y sin perder amplitud");
     // Diagnóstico (22-11, lo que tiene la raíz de `LiquidLevelsSlope` y no este tanque): `LVIS_LAM` λ (m), `LVIS_DX` celda, `LVIS_DT` paso,
@@ -4358,10 +4339,9 @@ static void seaWavesEnterOnce(bool child3D) {
         if (i < 0 || i >= nxU) return 0.0;
         return (double)fv[((size_t)k * cc.ny + j) * nxU + i];
     };
-    // LA VENTANA DE MEDIDA, CUANDO EL FRENTE YA CRUZÓ EL HIJO (22-11): la ola nace en el borde con su rampa (2T) y el frente va a la
-    // velocidad de grupo; con 40 s y la segunda mitad, la punta de x+70 solo tenía ola la mitad de la ventana y salía "amortiguada"
-    // (perfil 115 → 71 % que se tomó por pérdida del 3D; con 80 s, 112 → 92-100 %). Se mide 20 s (≥ 4 T) desde que el frente pasa
-    // la punta lejana + 2T. `LVSW_T` (diagnóstico): fin de la corrida (s), midiendo su segunda mitad.
+    // THE MEASUREMENT WINDOW STARTS ONCE THE FRONT HAS CROSSED THE CHILD: the wave is born at the border with
+    // its ramp (2T) and the front travels at group velocity. Measured over 20 s (≥ 4 T) from when the front
+    // passes the far tip + 2T. `LVSW_T` (diagnostics): run end (s), measuring its second half.
     const double tFront = 2.0 * T + cl / cg + 2.0 * T;
     static const double s_tEnv = std::getenv("LVSW_T") ? std::atof(std::getenv("LVSW_T")) : -1.0;
     const double s_tEnd = s_tEnv > 0.0 ? s_tEnv : tFront + std::max(20.0, 4.0 * T);
@@ -4412,8 +4392,8 @@ static void seaWavesEnterOnce(bool child3D) {
             std::vector<float> sC;
             if (!lv.readSurfaceNow(1, sC)) continue;
             const LiquidLevels::View vc = lv.view(1); const auto& cc = vc.sim->config();
-            // LA HORA DE LO LEÍDO (22-11): la del estado del hijo (su tiempo simulado: todos nacen en t = 0), no la del reloj del test — el
-            // hijo va hasta un paso de raíz por detrás (0,13 s ≈ 10° con esta ola) y la fase medida lo llevaba dentro.
+            // THE TIME OF WHAT IS READ: the child's state time (its simulated time), not the test clock (the child
+            // lags up to one root step).
             const double ts = vc.sim->simTime();
             for (int q = 0; q < 3; ++q) {
                 const double e = columnMean(sC, cc.nx, cc.nz, (int)((st[q] - vc.originSea.x) / vc.dx)) + vc.y0;
@@ -4517,9 +4497,9 @@ void testLiquidLevelsSlope() {
     cfg.base.pressureIters = 4; cfg.base.pressureMgCycles = 3;
     cfg.bedY = [=](double x, double) { return std::min(-h0 + std::max(x - xs0, 0.0) * slope, 2.0); };
     cfg.integratedRoot = false; cfg.integratedShallow = false;
-    if (std::getenv("LVSL_VMAX")) cfg.vmax = std::atof(std::getenv("LVSL_VMAX"));   // (diagnóstico 26-11: el paso de los niveles finos)
-    // `LVSL_INT=1` (22-11): la MISMA playa con todos los niveles INTEGRADOS — la rompiente del juego cuando no hay 3D: ¿asomera y rompe (disipa)
-    // donde Weggel, o se afila en picos? (la rotura de la forma integrada, `intBreakNu` en el shader)
+    if (std::getenv("LVSL_VMAX")) cfg.vmax = std::atof(std::getenv("LVSL_VMAX"));   // (diagnostics: the fine levels' step)
+    // `LVSL_INT=1`: the SAME beach with all levels INTEGRATED — does it shoal and break (dissipate near
+    // Weggel, `intBreakNu` in the shader) or sharpen into spikes?
     static const bool s_int = std::getenv("LVSL_INT") != nullptr;
     // (La banda de la raíz, ~2λ como en `IntegratedRoot` y en el juego: con la de 4 celdas — 8 m, λ/4 — la entrada reflejaba la mayor parte.)
     static const double s_rootBand = std::getenv("LVSL_ROOTBAND") ? std::atof(std::getenv("LVSL_ROOTBAND")) : 2.0 * lam;
@@ -4741,28 +4721,18 @@ void testLiquidLevelsSlope() {
     CHECK(std::abs(mean) <= 0.03, "el nivel medio sobre lo plano, a +-3 cm");
 }
 
-// LA COSTA NO SE CORTA (22-11, Andoni con una captura: "¿el agua en la costa con el agua nueva está cortada?"): en el juego, con
-// `HARUKA_WATER_LEVELS=1`, la arena bajo el nivel del mar junto a la orilla se veía SECA, con un borde recto. Raíz integrada de 16 m (como
-// en el juego, gruesa) y niveles de 8, 4 y 2 m sobre la orilla; lecho 1:10 con la orilla 2 m antes del centro de una celda de la raíz (esa
-// celda, seca por su centro, tiene parte bajo el mar). Lo que fija a los 20 s: toda columna del nivel más fino con el lecho > 15 cm bajo el
-// reposo tiene al menos la MITAD de su calado de agua (nada de columnas secas bajo el mar).
-// ── LA LLUVIA EN TIERRA CONSERVA EL AGUA (27-11) ──────────────────────────────────────────────────────────────────────────────────
-// El líquido sustituye a las aguas someras: la lluvia (`LiquidLevels::setSources`) cae en las columnas sobre el reposo. En el juego, tierra
-// adentro, el agua crecía MUCHO más deprisa de lo que llovía (×7-13): hijos que nacían con la COTA del padre (su lecho grueso), bordes que
-// tomaban la cota de una columna seca, el retorno con la cota de un punto. Aquí: una CUENCA CERRADA en tierra (un cuenco, todo sobre el
-// reposo: el agua no se escapa), 60 s de lluvia de 1 mm/s; el agua total frente a lluvia · área · tiempo. Dos montajes: la raíz sola, y la
-// raíz con un hijo integrado en el centro (el nacimiento, la banda y el retorno en tierra).
+// THE COAST IS NOT CUT: integrated 16 m root (coarse, as in the game) and 8, 4 and 2 m levels over the
+// shore; 1:10 bed with the shore 2 m before a root cell centre. At 20 s every finest-level column with
+// its bed > 15 cm below rest has at least HALF its depth of water.
+// ── RAIN ON LAND CONSERVES WATER ──────────────────────────────────────────────────────────────
+// Rain (`LiquidLevels::setSources`) falls on columns above rest. A CLOSED BASIN on land, 60 s of 1 mm/s
+// rain: total water vs rain · area · time. Notes: docs/history/2026-11-28-apic-fluid-test-notes.md
 void testLiquidRainConserved() {
     BEGIN("liquido: la lluvia en tierra conserva el agua (cuenca cerrada, raiz sola y con un hijo; lisa y con relieve)");
     const double rain = 1.0e-3, T = 60.0;
-    // 0 raíz sola · 1 raíz + hijo · 2 raíz sola sobre RELIEVE (27-11: en el juego, terreno de verdad con desniveles de decenas de metros
-    // entre columnas, cada nivel creaba agua — 25× la lluvia — y el cuenco liso no lo veía).
-    // 3 raíz + hijo con relieve · 4 lo mismo con el hijo REHECHO cada 5 s (en el juego el plan cambia y los niveles nacen heredando).
-    // 5 lo mismo con el paso de raíz REPARTIDO en muchos frames (presupuesto mínimo): la disposición nueva espera y se aplica DENTRO de
-    // `step`, como en el juego — el nivel nuevo sembraba antes de saber su reposo y copiaba la cota del padre (27-11).
-    // 6/7 una LADERA con hoyas (pendiente 1:20 hacia x = 0 + relieve corto): raíz sola y raíz + hijo. El hijo junta agua en sus hoyas
-    // y la ladera la lleva FUERA de él (en el cuenco iba hacia dentro): con el retorno en tierra el padre la recibía como montículos que
-    // corrían ladera abajo sin quitársela al hijo — agua creada en cada retorno (27-11, en el juego 2-3× la lluvia). Raíz + hijo ≤ raíz sola.
+    // 0 root alone · 1 root + child · 2 root alone over RELIEF · 3 root + child with relief · 4 the same with
+    // the child REBUILT every 5 s · 5 the same with the root step SPREAD over many frames (the new layout
+    // applied inside `step`) · 6/7 a SLOPE with hollows: root alone and root + child (≤ root alone).
     double slopeAlone = 0.0;
     for (int nested = 0; nested < 8; ++nested) {
         const bool slope = nested >= 6;
@@ -4859,10 +4829,11 @@ void testLiquidRainConserved() {
     }
 }
 
-// (27-11) EL CLIMA POR SITIO: llueve BAJO LA NUBE (un mapa por celdas, no un valor en la cámara) y el SUELO TRAGA. Tierra llana (lecho a
-// 5 m sobre el reposo), solo la raíz integrada de 8 m, 60 s. (1) La mitad oeste bajo la nube y la este sin ella: lámina = lluvia·T en el oeste
-// y nada en el este. (2) Lluvia en todo y un suelo que traga la mitad: la lámina = lo que da la ecuación del suelo (capacidad `kSoilMax` 0,15 m,
-// drenaje 0,1 de la conductividad lleno) integrada aquí, y menos que sin suelo; helado (conductividad 0), toda la lluvia.
+// CLIMATE PER PLACE: rain falls UNDER THE CLOUD (a map by cells) and the GROUND ABSORBS. Flat land (bed
+// 5 m above rest), only the integrated 8 m root, 60 s. (1) West half under cloud, east without: sheet
+// = rain·T in the west, nothing east. (2) Rain everywhere and soil absorbing: the sheet matches the soil
+// equation (capacity `kSoilMax` 0.15 m, drainage 0.1 of conductivity when full); frozen (conductivity 0),
+// all the rain.
 void testLiquidRainWeatherMap() {
     BEGIN("liquido: la lluvia cae bajo la nube (mapa del clima), el suelo traga (infiltracion) y la nieve cuaja y funde");
     const double rain = 1.0e-3, T = 60.0, dxR = 8.0, side = 256.0;
@@ -4955,11 +4926,10 @@ void testLiquidRainWeatherMap() {
     }
 }
 
-// (27-11) EL TORNADO, EN EL AIRE Y EN EL AGUA. (A) El aire: `WeatherSystem::vortexWindAt` es un Rankine — tangencial máximo = el del vórtice en
-// el radio del núcleo, la mitad a dos núcleos, nada en el eje; entra hacia el eje, sube en el núcleo y no existe sobre su techo. (B) El agua: el
-// líquido (raíz integrada de 8 m sobre un mar de 10 m, 512 m de lado) con un vórtice de 50 m/s y núcleo de 40 m en el centro, 90 s: el agua SUBE
-// en el núcleo lo que da el barómetro inverso (ρ_aire·v²/(ρ_agua·g) = 0,31 m, ±35 %: también gira y eso la baja algo), GIRA en el sentido del
-// vórtice, y lejos se queda en su nivel.
+// THE TORNADO, IN THE AIR AND ON THE WATER. (A) Air: `WeatherSystem::vortexWindAt` is a Rankine vortex.
+// (B) Water: integrated 8 m root over a 10 m sea, 50 m/s vortex with a 40 m core, 90 s: water RISES in
+// the core by the inverse barometer (ρ_air·v²/(ρ_water·g) = 0.31 m, ±35%), SPINS with the vortex, and
+// far away stays at its level.
 #include "Haruka/World/WeatherSystem.h"
 void testLiquidTornado() {
     BEGIN("tornado: el viento del aire es un Rankine y el agua sube y gira bajo el (tromba)");
@@ -5040,9 +5010,8 @@ void testLiquidTornado() {
     }
 }
 
-// (28-11) MAR PROFUNDO: la raíz como la pone `LiquidSea` en alta mar (54 × 54 columnas integradas de 245,76 m sobre 5 059 m de fondo,
-// celdas altas, el mar en reposo por el borde): 60 s y su nivel medio se queda en el reposo. En el juego, a 45,10, se iba a −370 m y el
-// acorazado se hundía (con el líquido apagado flotaba).
+// DEEP SEA: the root as `LiquidSea` places it offshore (54 × 54 integrated columns of 245.76 m over
+// 5 059 m depth, tall cells, sea at rest at the border): 60 s and its mean level stays at rest.
 void testLiquidDeepRoot() {
     BEGIN("liquido: raiz integrada en mar profundo (5 km) se queda en su nivel");
     LiquidLevels::Config cfg;
@@ -5085,8 +5054,7 @@ void testLiquidDeepRoot() {
             std::printf("    t %2d s: nivel medio %+.3f m (min %+.3f, max %+.3f) · y0 %.1f · dt %.3f · simulado %.1f s\n", sec, m, lo, hi, lv.view(0).y0, lv.view(0).sim->config().dt, lv.view(0).sim->simTime());
         }
     }
-    // (28-11) Y UN HIJO 3D sobre ese fondo (el plan los pone 3D en alta mar: el fondo da de sobra): tiene que tener AGUA. En el juego
-    // nacían secos (su cota = su lecho recortado, −2 000 m) y su retorno vaciaba la raíz.
+    // AND A 3D CHILD over that depth (the plan makes them 3D offshore): it must have WATER.
     {
         std::vector<std::vector<LiquidLevels::Rect>> layout(2);
         layout[0] = { lv.view(0).rect };

@@ -79,13 +79,9 @@ constexpr float kMinBaseAglM = 600.0f;
  * @brief La nube de BUEN TIEMPO (sin frente) por unidad de humedad: `kFairWeatherCover · H`. Es
  * cúmulo entero; el vapor de nivel medio y el alto salen SOLO de los frentes.
  *
- * ⚠️ ERA 0,73 Y SE CALIBRÓ CONTRA EL 0,67 DE LA TIERRA, que es la cobertura de TODO tipo de nube
- * (estratos, velos, altocúmulos, cirros). La mitad iba a cúmulo y la otra mitad a vapor medio, así
- * que el cielo estaba cubierto casi siempre y en casi todas partes (Andoni, 18-10: "¿siempre hay
- * nubes o casi siempre?"; con la capa media dibujada, el cielo salía CERRADO). Los cúmulos de buen
- * tiempo cubren de 0,1 a 0,3 del cielo: esto deja 0,10 con la humedad media del mundo (0,286) y 0,32
- * en la selva, y lo que sube de ahí son los frentes, que van y vienen. Para más o menos nube, se
- * cambia aquí (el clima), no en el render.
+ * Fair-weather cumulus covers 0.1-0.3 of the sky (Earth's 0.67 is ALL cloud types): this gives 0.10
+ * at the world's mean humidity (0.286) and 0.32 in jungle; fronts add the rest. For more or less
+ * cloud, change it here (the climate), not in the render. See docs/history/2026-10-19-physical-sky-and-light.md
  */
 constexpr float kFairWeatherCover = 0.365f;
 

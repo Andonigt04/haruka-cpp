@@ -29,9 +29,8 @@ public:
     ///@{
     /** @brief Human-readable material name. */
     std::string name = "DefaultMaterial";
-    /** @brief Shader propio del material. VACÍO = el del pase (`final.frag`/`preview.frag`), que es
-     *  lo único que dibuja hoy: ningún pase lee este campo. Se conserva por compatibilidad del JSON
-     *  (antes valía "shaders/pbr.frag", un shader que nadie cargaba y que se ha borrado). */
+    /** @brief Material's own shader. EMPTY = the pass's (`final.frag`/`preview.frag`), which is the
+     *  only thing that draws: no pass reads this field. Kept for JSON compatibility. */
     std::string shaderPath;
     ///@}
     

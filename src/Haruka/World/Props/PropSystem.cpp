@@ -143,9 +143,8 @@ PropSystem::ScatterJob PropSystem::makeJob(const ScatterContext& ctx) {
            (std::vector<ScatteredProp>&& placed) -> std::shared_ptr<ScatterOutput> {
         auto out = std::make_shared<PropOutput>();
         out->origin = camPos;
-        // Fase de transformación (antes estaba en `applyScatterResult`, en el hilo de render, y
-        // eran los ~50 ms del tiron): prototipo por nombre, yaw determinista y estado inicial,
-        // y las MATRICES GPU — todo contra copias capturadas, nunca el registro ni la GPU.
+        // Transform phase, OFF the render thread: prototype by name, deterministic yaw and initial state, and
+        // the GPU MATRICES — all against captured copies, never the registry or the GPU.
         // ⚠️ El filtro de BOCA no va aquí: `surfaceCut` lee el VOX VIVIENTE, que el hilo de
         // render está streameando/rehorneando; leerlo en paralelo es una raza. Se filtra al
         // aplicar, contra el vox actual.

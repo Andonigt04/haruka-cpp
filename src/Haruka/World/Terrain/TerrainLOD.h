@@ -75,41 +75,20 @@ inline constexpr double TERRAIN_RING_FINE_CELL = 0.5;
 
 /// Piso de `triM` en el campo cercano — y, con él, la definición de LA SUPERFICIE que se pisa.
 ///
-/// ⚠️ No es una constante de antialiasing: la altura DEPENDE de `triM` (el freno de Nyquist de §3.1
-/// apaga las octavas más finas que el triángulo), así que este número define qué superficie existe.
-/// Por eso se DERIVA del quad real en vez de escribirse: con el piso en 2.0 y quads de 4 m, la
-/// octava de 4,5 m entraba al 12,5 % (±8,7 cm) en vértices separados 4 m — sub-Nyquist, o sea el
-/// hervido que §3.1 describe. Derivado, el piso sigue al quad y eso no puede volver a desalinearse.
-/// ⚠️ SIGUE A LA CELDA DEL ANILLO DE COLISIÓN MÁS FINO, NO AL QUAD DEL CLIPMAP (que ya no existe).
-///
-/// El razonamiento de arriba NO cambia —el piso tiene que seguir a la rejilla que lo consume, o se
-/// entra en sub-Nyquist— pero la rejilla sí cambió: el clipmap se borró y lo que consume este piso
-/// son los anillos de colisión, que ahora empiezan en 0,5 m. Dejarlo en 4 m hacía inútil afinarlos:
-/// se pagan las muestras y se sigue cortando el mismo relieve.
+/// ⚠️ Not an antialiasing constant: the height DEPENDS on `triM` (§3.1's Nyquist brake turns off octaves
+/// finer than the triangle), so this number defines which surface exists. It is DERIVED from the
+/// consuming grid — the finest COLLISION ring's cell (0.5 m) — or it goes sub-Nyquist. See docs/history/2026-09-21-terrain-node-lod-decisions.md
 inline constexpr double TERRAIN_COLLISION_TRIM_FLOOR = 0.5960464477539063;   // 6371 km · π/2 / 2^17 / 128
-/// ⚠️ EL PISO ES LA CELDA DEL CONSUMIDOR, Y ESO NO ES NEGOCIABLE. `triM` no puede cortar mas fino
-/// que la rejilla que va a representar el resultado, o se evalua relieve que esa celda no puede
-/// llevar — sub-Nyquist, y eso hierve al moverse.
-///
-/// Hoy el consumidor es el anillo de COLISION (0,5 m). Antes era el quad del clipmap (4 m) y se
-/// actualizo al borrarse aquel. Se intento atarlo al texel del nodo (0,596 m) por "quitar residuo
-/// del clipmap" y es un ERROR: el 0,5 no es residuo, es la celda real de quien lo consume, y
-/// `terrain_lod_invariants` esta ahi justo para impedir ese cambio.
+/// ⚠️ THE FLOOR IS THE CONSUMER'S CELL, NOT NEGOTIABLE: `triM` cannot cut finer than the grid that
+/// represents the result (sub-Nyquist boils when moving). The consumer is the COLLISION ring (0.5 m).
+/// It is NOT clipmap residue and must not be tied to the node texel; `terrain_lod_invariants` guards it.
 inline constexpr double TERRAIN_TRIM_FLOOR = TERRAIN_RING_FINE_CELL;
 
 /**
  * @brief Piso de `triM` para el SOMBREADO per-píxel. **A propósito distinto del de la geometría.**
  *
- * ⚠️ EXISTE PORQUE LA OCTAVA MÁS FINA DEL TERRENO ESTABA MUERTA. La escalera de `TerrainDetail.h`
- * acaba en λ = 4,5 m (±0,7 m) y su guarda es `minFeatureM < 2.25`. Con el piso de la GEOMETRÍA
- * (`TERRAIN_CLIP_QUAD_M` = 128/32 = **4 m**) esa condición no se cumple nunca, en ningún punto del
- * planeta y a ninguna distancia: el rasgo más fino que el terreno podía tener era λ = 22 m. De pie,
- * el bulto más pequeño del suelo medía 22 m de ancho — el "se ve basto desde todas partes".
- *
- * Cómo se murió: el tope de tesela bajó de 64 a 32 (4× menos teselación, decisión de coste
- * documentada en `clipmap.tesc`). Eso llevó el quad de 2 m a 4 m y el piso con él. La octava estaba
- * dimensionada para el quad de 2 m —`2.0 < 2.25` la activa, `4.0` no— y el cambio la apagó en
- * silencio. El comentario del tope comprobó que λ = 22 m sobrevivía; nadie miró la siguiente.
+ * ⚠️ WITHOUT IT THE TERRAIN'S FINEST OCTAVE IS DEAD: the ladder in `TerrainDetail.h` ends at λ = 4.5 m
+ * (±0.7 m), guarded by `minFeatureM < 2.25`, and the GEOMETRY floor never satisfies that. See docs/history/2026-09-21-terrain-node-lod-decisions.md
  *
  * POR QUÉ PUEDEN SER DISTINTOS, que es la pregunta obvia: geometría y sombreado se muestrean a
  * frecuencias distintas. La geometría vive en los VÉRTICES (4 m de separación) y detalle más fino que
@@ -142,11 +121,7 @@ inline constexpr double TERRAIN_TRIM_FLOOR_PIXEL = 1.125;   // = lambda_fina/4 (
  *
  * LA fuente de este numero para el motor entero: colision, props, malla base y tests.
  *
- * ⚠️ EL COMENTARIO DECIA "clipmap" Y EL CLIPMAP YA NO EXISTE (lo sustituyo el pase v5 de nodos el
- * 2026-08-24). El numero no cambio —su piso se reato a la celda del anillo de colision cuando
- * aquello se borro— pero la documentacion se quedo describiendo un sistema muerto, y eso hizo
- * perder una sesion entera persiguiendo un "residuo del clipmap" que no existia: `terrainTriM`
- * parecia colgar del clipmap por su comentario, cuando de hecho ya colgaba del consumidor real.
+ * Its floor follows the finest collision ring's cell (the consumer), not any render grid.
  */
 inline float terrainTriM(double radM) {
     const double t = radM * TERRAIN_TRIM_SLOPE;
@@ -160,18 +135,12 @@ inline float terrainTriM(double radM) {
 /**
  * @brief ¿Toca RE-ANCLAR el anillo cercano? Con banda muerta, que es lo que le faltaba.
  *
- * El problema que resuelve (medido en el juego, 2026-08-14)
- * --------------------------------------------------------
- * El anclaje se cuantiza con un `round` duro (ver `terrainClipFrame`) y el disparador comparaba las
- * anclas por IGUALDAD EXACTA. Con el jugador parado justo sobre un borde de celda, un micrón de
- * temblor bastaba para que el ancla saltara de una celda a la otra **en cada frame**: 69
- * reconstrucciones en 8 segundos alternando entre exactamente dos mallas (9 409 vértices y 18 432
- * triángulos cada una, 5-6 ms), con el personaje quieto.
- *
- * Y se REALIMENTA, que es lo que lo volvía permanente: las dos anclas dan superficies ligeramente
- * distintas (el twist del quad medía 0,040 m en una y 0,044 m en la otra), así que el suelo empujaba
- * al personaje de vuelta al otro lado del borde. Un ciclo límite, y la causa más probable del
- * "no me quedo quieto en el sitio".
+ * Why
+ * ---
+ * The anchor is quantised with a hard `round` (see `terrainClipFrame`); comparing anchors by exact
+ * equality makes a player standing on a cell edge flip between two anchors EVERY FRAME (two slightly
+ * different surfaces, the ground pushing the character back across the edge: a limit cycle — "I can't
+ * stand still"). See docs/history/2026-08-12-ground-collision-changes.md
  *
  * Por qué la banda muerta va AQUÍ y no en `terrainClipFrame`
  * ---------------------------------------------------------
@@ -207,12 +176,9 @@ inline bool terrainAnchorShouldJump(const glm::dvec3& curAnchor, const glm::dvec
 /// Nivel de teselación de una arista de longitud `arcM` a distancia `dM`. GEMELO EXACTO de
 /// `edgeFactor` en `clipmap.tesc`, redondeo a potencia de dos incluido.
 ///
-/// ⚠️ El redondeo NO es cosmético y ahora carga con una segunda propiedad. Ya era lo que mantenía
-/// los vértices en múltiplos del quad (paridad con la colisión); con los anillos anidados es además
-/// lo que impide las GRIETAS entre ellos: en la frontera, el anillo de fuera tiene aristas 2× más
-/// largas y pide un nivel 2× mayor, y solo porque el nivel se redondea a potencia de dos sale el
-/// MISMO quad por los dos lados. Con un redondeo cualquiera, los dos lados se subdividen distinto y
-/// aparecen T-junctions — rendijas por las que se ve el espacio.
+/// ⚠️ The rounding is NOT cosmetic: it keeps vertices on multiples of the quad (collision parity) and,
+/// with nested rings, prevents CRACKS: the outer ring's edges are 2× longer and ask for a 2× level, and
+/// only power-of-two rounding gives the SAME quad on both sides (otherwise T-junctions).
 inline double terrainClipEdgeLevel(double arcM, double dM) {
     const double d = dM > 1.0 ? dM : 1.0;
     double lvl = arcM / (d * TERRAIN_TRIM_SLOPE * 2.0);   // 0.004 = TERRAIN_TRIM_SLOPE·2
@@ -257,38 +223,13 @@ inline constexpr double TERRAIN_RING_INNER_STEP = TERRAIN_CLIP_QUAD_M;
 ///
 /// El porqué
 /// ---------
-/// El render y la colisión teselan la MISMA función, y dentro de cada celda las dos son planos. Si las
-/// retículas no coinciden, las dos superficies se separan por la sagita de la celda más gruesa y no
-/// hay forma de bajar de ahí sin afinar sin fin: con celdas de 3 m contra quads de 4 m la separación
-/// era de 6,2 cm a pie y de 1,20 m en el borde de la caja del clipmap.
-///
-/// Con las retículas COINCIDIENDO el resultado no es "1 cm": es **exactamente 0**. Mismos vértices,
-/// misma bilineal, mismo marco anclado (`terrainClipFrame(..., snapRadius)`), misma función de altura.
-/// No es una aproximación mejor, es la misma superficie.
-///
-/// Por qué 256 m y no toda la caja
-/// -------------------------------
-/// Una retícula uniforme de 4 m sobre los ±1984 m de la caja son 993² = 986 049 vértices y 1,97 M de
-/// triángulos por reconstrucción de la `MeshShape` de Jolt: inviable. El radio no tiene que cubrir la
-/// caja, tiene que cubrir **hasta dónde puede llegar el jugador entre reconstrucciones**, y la malla
-/// se reconstruye en cuanto deriva 48 m del centro. Medido:
-///
-///     ±128 m ->   4 225 vért ·   8 192 tris     (margen 2,7× sobre los 48 m)
-///     ±256 m ->  16 641 vért ·  32 768 tris     (margen 5,3×)   <- elegido
-///     ±512 m ->  66 049 vért · 131 072 tris
-///
-/// ⚠️ EL COSTE REAL de la rejilla COMPLETA, medido (no el del bloque suelto):
-///
-///     antes (paso 3 m, sin bloque):  187² =  34 969 vért ·  69 192 tris
-///     ahora (bloque de ±256 m):      297² =  88 209 vért · 175 232 tris   →  **×2,52**
-///
-/// O sea 2,5× vértices, no "apenas el doble" como daba a entender contar solo el bloque. Es asumible
-/// porque la `MeshShape` se construye FUERA del hilo de física (ver `PhysicsEngine.cpp`: hacerlo
-/// dentro daba un tirón al avanzar 48 m), pero es un coste real y hay que saberlo antes de subir el
-/// radio: ±512 m lo pondría en ×5.
-///
-/// Fuera del bloque siguen los anillos geométricos, que es lo correcto para lo que colisiona a
-/// kilómetros (objetos lanzados, vehículos) y donde el render también es grueso.
+/// Render and collision tessellate the SAME function; within a cell both are planes. If the lattices
+/// do not coincide the surfaces separate by the coarser cell's sagitta; when they COINCIDE the result is
+/// *exactly 0** (same vertices, same bilinear, same anchored frame `terrainClipFrame(..., snapRadius)`).
+/// The radius need not cover the whole box, only **how far the player can go between rebuilds** (the
+/// mesh is rebuilt after 48 m of drift); ±256 m gives a 5.3× margin. The full grid is ~2.5× the
+/// vertices of a block-less one — affordable because the `MeshShape` is built OFF the physics thread,
+/// but ±512 m would make it ~5×. Outside the block the geometric rings continue. See docs/history/2026-08-12-ground-collision-changes.md
 inline constexpr double TERRAIN_COLLIDE_UNIFORM_M = 256.0;
 
 /// Cuánto crece el paso por anillo de distancia. ⚠️ Este número decide la disparidad entre lo que
@@ -316,14 +257,8 @@ inline constexpr double TERRAIN_RING_MAX_STEP_IN_BOX = 25.0;
 /// Elegido para que la celda valga el quad exacto (4 m) justo hasta el borde del bloque uniforme y
 /// duplique a partir de ahí: 4 m hasta 256 m, 8 hasta 512, 16 hasta 1024, 32 hasta el borde de la caja.
 ///
-/// ⚠️ Es UN MANDO DE COSTE, y el coste es superlineal. Medido sobre la rejilla completa:
-///
-///     0.016 (este)  ->  449 nodos/eje ·  201 k vert ·  401 k tris     (×2,3 sobre los 175 k de antes)
-///     0.008         ->  637 nodos/eje ·  406 k vert ·  810 k tris     (×4,6)
-///     copiar el render literalmente (4 m hasta 1 km) -> 1,12 M tris    (×6,4)
-///
-/// Esa malla se reconstruye entera cada vez que el jugador deriva 48 m del centro, así que el número
-/// de triángulos no es una cifra de memoria: es el tiempo de construir el árbol AABB de Jolt.
+/// ⚠️ A COST KNOB, superlinear: this mesh is rebuilt whole every 48 m of drift, so its triangle count is
+/// the time to build Jolt's AABB tree. See docs/history/2026-08-12-ground-collision-changes.md
 inline constexpr double TERRAIN_COLLIDE_SLOPE = 0.016;
 
 /// Tope de la celda de colisión dentro de la caja del clipmap, en metros.
@@ -410,8 +345,7 @@ inline constexpr uint32_t TERRAIN_HF_SAMPLES = 128;
 /// `-TERRAIN_COLLIDE_UNIFORM_M` y terminar una celda antes por el lado positivo, en vez de centrarlo,
 /// porque así **todos los nodos siguen siendo múltiplos exactos del quad** — sin lo cual el
 /// heightfield dejaría de compartir vértices con el render.
-/// ⚠️ Esta propiedad la exigía `clipmap_vertex_lattice`, borrado junto con el clipmap: hoy NADA la
-/// vigila. Si se toca este reparto, hay que volver a comprobarla a mano.
+/// ⚠️ NOTHING tests this property now: if this layout changes, check it by hand.
 inline constexpr double TERRAIN_HF_LO = -TERRAIN_COLLIDE_UNIFORM_M;                     // -256 m
 
 /// Coordenada tangente del ÚLTIMO nodo. Derivada, no escrita: sigue a las muestras y al quad.
@@ -429,41 +363,11 @@ inline bool terrainHeightFieldCovers(double a, double b) {
 // ANILLOS CONCÉNTRICOS DE HEIGHTFIELD — la malla lejana sin árbol de triángulos
 // =================================================================================================
 //
-// POR QUÉ, con los números que lo justifican (medidos en el juego, no estimados)
-// ------------------------------------------------------------------------------
-// La malla lejana (`terrainMesh`) entrega a Jolt 257 049 vértices y 479 814 triángulos cada vez que
-// el jugador deriva 48 m. Desglose real de una reconstrucción, medido con la sonda de
-// `PhysicsEngine.cpp` sobre el planeta bakeado:
-//
-//     muestreo del terreno (257 049 × sampleTerrainHeight) ....  454-640 ms
-//     MeshShape::Create (árbol AABB sobre 479 814 tris) ....... 802-1274 ms   ← el 65 %
-//     heightfield del bloque cercano (128×128) ................    29-52 ms
-//     TOTAL .................................................. 1300-1900 ms
-//
-// El grueso NO es evaluar el terreno: es construir el árbol de triángulos. Y un `HeightFieldShape`
-// no construye ninguno. Medido en aislado con el mismo Jolt del build:
-//
-//     MeshShape de la rejilla completa .......  700-740 ms
-//     11 HeightFieldShape (±256 m … ±262 km) ..     18,3 ms   → 38× más barato
-//
-// Con MENOS muestras (180 224 contra 257 049 vértices) y MÁS alcance.
-//
-// LO QUE NO SE PUEDE HACER, y por qué no es esto
-// ----------------------------------------------
-// La otra idea era trocear la malla en parches y rehacer solo el perímetro. No funciona: el marco de
-// `terrainClipFrame` se RE-ANCLA con el jugador y los nodos son offsets tangentes relativos a ese
-// ancla, así que al derivar se mueven todos. Medido sobre la rejilla real, coincidencias a 1 mm tras
-// derivar 48 m: **8 de 257 049** hacia el este, 9 126 hacia el norte. El este es peor porque el
-// anclaje se cuantiza en (lat, lon) y el paso longitudinal vale `quad·cos(lat)` — 3,30 m a latitud
-// 0,6 rad, no 4 m —, o sea inconmensurable con la retícula tangente. No hay parche que sobreviva.
-//
-// EL PRECIO, dicho claro
-// ----------------------
-// La rejilla por anillos de `terrainRingGrid` es un producto tensorial: el paso crece pero filas y
-// columnas se comparten, así que NO tiene ni una costura. Los anillos SÍ: en la frontera entre el
-// nivel k y el k−1 el lado fino tiene un nodo en el punto medio de la arista gruesa, y ahí las dos
-// superficies discrepan por la sagita de la celda gruesa. No es un agujero (se tocan en los nodos
-// compartidos) pero sí un ESCALÓN. Lo mide `terrain_ring_seam`; no es un ajuste libre.
+// WHY: building the far `MeshShape`'s AABB tree dominates a rebuild; a `HeightFieldShape` builds none
+// (~38× cheaper, with fewer samples and more reach). Re-meshing only the perimeter cannot work: the
+// frame re-anchors with the player and nodes are tangent offsets, so after drift none coincide.
+// THE PRICE: rings DO have seams — at the k/k−1 border the fine side has a node at the coarse edge's
+// midpoint, a STEP of the coarse cell's sagitta (`terrain_ring_seam`), not a hole. See docs/history/2026-08-12-ground-collision-changes.md
 
 /// Semi-lado del HUECO que el clipmap deja para que lo rellene el anillo cercano, en metros.
 ///
@@ -527,19 +431,9 @@ inline bool terrainRingHole(const TerrainRingSpec& r, double x, double z) {
  * Cada anillo cubre el DOBLE que el de dentro, así que llegar a 200 km cuesta 11 niveles. La celda
  * sale de dividir el alcance entre `TERRAIN_RING_BASE_HALF`… salvo DENTRO DE LA CAJA DEL CLIPMAP.
  *
- * ⚠️ EL TOPE DENTRO DE LA CAJA NO ES OPCIONAL, y cuesta un número medido. Sin él la celda dobla
- * libremente y a 2 km ya vale 32 m, contra los 16 m a los que la malla la topa (`TERRAIN_COLLIDE_CELL_CAP`).
- * El escalón en las costuras, medido en el juego sobre el terreno bakeado, era:
- *
- *     costura a  256 m -> 0,15 m      costura a 2 km -> 2,4-2,9 m
- *     costura a  512 m -> 0,55 m      costura a 8 km -> 10 m
- *     costura a    1 km -> 1,3-1,7 m  costura a 131 km -> 107-111 m
- *
- * Los de decenas de km dan igual (ahí la malla que esto sustituye tenía celdas de 20 km, peores),
- * pero 1,7 m a 1 km y 2,9 m a 2 km caen DENTRO de la caja, donde la sagita de la malla es 0,68 m. O
- * sea que sin tope los anillos EMPEORAN justo la zona que importa. Con el tope la celda no pasa de
- * 16 m mientras el anillo empiece dentro de la caja; el precio es que ese anillo necesita el doble de
- * nodos por lado (258 en vez de 130) para seguir cubriendo el doble que el de dentro.
+ * ⚠️ THE CAP INSIDE THE BOX IS NOT OPTIONAL: without it the cell doubles freely (32 m at 2 km vs the
+ * mesh's 16 m `TERRAIN_COLLIDE_CELL_CAP`) and seams inside the box get worse than the mesh's own
+ * sagitta. With the cap the ring needs twice the nodes per side (258 instead of 130). See docs/history/2026-08-12-ground-collision-changes.md
  *
  * La integridad de la costura exige que `extent` del anillo de dentro sea múltiplo EXACTO de la celda
  * del de fuera (si no, el borde del hueco no cae en un nodo y queda media celda de nada). Se cumple
@@ -552,11 +446,9 @@ inline std::vector<TerrainRingSpec> terrainRingLayout(
     std::vector<TerrainRingSpec> out;
     double inner = 0.0;                                   // alcance del anillo de dentro
     for (int k = 0; k < 32; ++k) {
-        // ⚠️ LA PILA EMPIEZA EN ±32 m CON CELDA 0,5 m, no en ±256 m con 4 m. Afinar la rejilla es la
-        // ÚNICA forma de cerrar la disparidad ver↔pisar: bajar solo el corte de octavas con celdas de
-        // 4 m es sub-Nyquist y triplica el twist (probado y revertido). Y no hace falta 0,5 m sobre
-        // ±256 m —serían 45× más muestras—: basta sobre el radio donde se camina, porque la pila
-        // dobla hacia fuera y en tres anillos ya está en los 4 m de antes.
+        // ⚠️ THE STACK STARTS AT ±32 m WITH 0.5 m CELLS: a finer grid is the ONLY way to close see-vs-walk
+        // disparity (a finer octave cut on 4 m cells is sub-Nyquist), and it is only needed where you walk —
+        // the stack doubles outward and reaches 4 m within three rings.
         const double extent = (k == 0)
             ? (double)TERRAIN_RING_BASE_HALF * TERRAIN_RING_FINE_CELL   // ±32 m, celda 0,5 m
             : 2.0 * inner;
@@ -623,28 +515,17 @@ inline std::vector<double> terrainRingGrid(double halfExtent,
         if (r + 1e-9 < uniformR) {
             step = innerStep;                       // el paso NO crece dentro del bloque
         } else if (r <= boxRadius) {
-            // ⚠️ DENTRO DE LA CAJA DEL CLIPMAP LA CELDA ES LA DEL RENDER, no una progresión propia.
-            //
-            // Antes crecía ×1,12 con un tope de 25 m: 10, 16, 25 m contra quads de 4 m del render. Esos
-            // números no son múltiplos del quad, así que las dos retículas NO COMPARTÍAN NINGÚN VÉRTICE
-            // a partir de ~256 m y las superficies se cruzaban. Ahora la celda es `quad·2^k` siempre
-            // (ver `terrainCollideCellAt`), o sea un subconjunto de la retícula del render.
-            //
-            // ⚠️ `s` se REASIGNA, no se acumula. Acumulando (`s = max(s,step)*growth`) seguía
-            // multiplicándose durante los ~250 anillos del interior, y al salir de la caja el primer
-            // paso valía 1,12^250 metros: la rejilla se comía los 200 km de alcance en UN salto y el
-            // terreno lejano quedaba con una sola celda. La rejilla terminaba en ±1988 m.
+            // ⚠️ INSIDE THE BOX THE CELL IS THE RENDER'S, `quad·2^k` (see `terrainCollideCellAt`): a subset of the
+            // render lattice, so they share vertices.
+            // ⚠️ `s` is REASSIGNED, not accumulated (accumulating over ~250 inner rings explodes the first outer
+            // step). See docs/history/2026-08-12-ground-collision-changes.md
             step = terrainCollideCellAt(r);
             // ⚠️ ALINEACIÓN DE FASE, no solo de tamaño. Que la celda sea `quad·2^k` NO basta: el nodo
             // tiene que caer además en un MÚLTIPLO de esa celda, o la retícula gruesa queda desfasada
             // media celda respecto a la fina y no comparte ni un vértice.
             //
-            // Es el fallo que destapó `clipmap_vertex_lattice` (test ya borrado): el bloque uniforme
-            // acaba en 256, los
-            // pasos de 8 m llegan a 504, y 504 no es múltiplo de 16 — así que al doblar a 16 todos los
-            // nodos siguientes quedaban en 504, 520, 536… o sea ≡8 (mod 16). 19 256 de 140 625 nodos
-            // fuera de la retícula del render, con 8 m de desvío. El tamaño era correcto y la
-            // superficie se cruzaba igual.
+            // Example: the uniform block ends at 256 and 8 m steps reach 504, not a multiple of 16 — doubling there
+            // would put every following node at ≡8 (mod 16), off the render lattice.
             //
             // Se resuelve retrasando el salto: mientras `r` no sea múltiplo del paso nuevo, se sigue
             // con el anterior (la mitad). Termina siempre, porque `r` es múltiplo del quad por
@@ -703,22 +584,11 @@ inline void terrainClipFrame(const glm::dvec3& cameraPos, const glm::dvec3& plan
     // longitudinal se encoge con el coseno de la latitud, así que el anclaje NO es uniforme en
     // metros — da igual: lo que hace falta es que no se MUEVA entre saltos, no que sea equiespaciado.
     if (snapRadius > 0.0) {
-        // ⚠️ EL PASO TIENE QUE SER UNIFORME EN METROS, Y AQUI NO LO ERA.
-        //
-        // Antes se cuantizaba lat y lon con el MISMO paso en radianes, con esta justificacion:
-        // *"el paso longitudinal se encoge con el coseno de la latitud, asi que el anclaje NO es
-        // uniforme en metros — da igual: lo que hace falta es que no se MUEVA entre saltos"*.
-        //
-        // **No da igual.** Los nodos de los anillos de colision son offsets FIJOS desde el ancla, asi
-        // que lo que importa no es que el ancla este quieta entre saltos: es que cuando SALTE, lo
-        // haga un multiplo exacto de la celda del anillo. Solo entonces cada muestra nueva aterriza
-        // donde ya habia una y la superficie que Jolt colisiona es IDENTICA antes y despues.
-        //
-        // Con el paso en radianes el salto salia `QUAD_M · cos(lat)` — medido a lat 18,9°:
-        // **3,785 m contra los 4,000 m del quad**, o sea un desfase de **0,430 de celda**, casi el
-        // peor posible. Cada pocos metros de caminata el suelo se re-muestreaba en posiciones
-        // sub-celda distintas y cambiaba de forma sin que el terreno cambiara: reportado como
-        // "me atasco, me deslizo y va pesado" (`terrain_ring_anchor_drift`).
+        // ⚠️ THE STEP MUST BE UNIFORM IN METRES: ring nodes are FIXED offsets from the anchor, so when it jumps
+        // it must move an exact multiple of the ring cell — only then does every new sample land where one
+        // already was and the surface Jolt collides with stay IDENTICAL. A step in radians makes the
+        // longitudinal jump `QUAD_M · cos(lat)` (a sub-cell offset: the ground changes shape while walking).
+        // See docs/history/2026-08-12-ground-collision-changes.md
         //
         // El paso de LATITUD ya era uniforme (`QUAD_M/R` radianes = QUAD_M metros). El de LONGITUD
         // necesita dividirse ademas por `cos(lat)`. Se usa la latitud YA CUANTIZADA para que la

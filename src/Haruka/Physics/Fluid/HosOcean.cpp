@@ -398,7 +398,7 @@ double HosOcean::dzMult(double k, int nz) const {
     // ∂ⁿ/∂zⁿ en z = 0 de cosh(k(z+h))/cosh(kh)·e^{ik·x} (o e^{kz} en agua honda): kⁿ, por tanh(kh) si
     // n es impar.
     if (nz == 0) return 1.0;
-    const double kn = nz == 1 ? k : std::pow(k, nz);   // pow(k, 1) = k exacto (y era la mitad del coste de `linearOp`)
+    const double kn = nz == 1 ? k : std::pow(k, nz);   // pow(k, 1) = k exactly
     if (m_p.depth > 0.0 && (nz & 1)) return kn * std::tanh(k * m_p.depth);
     return kn;
 }
@@ -509,7 +509,7 @@ void HosOcean::refreshGusts(double t) {
     const double wsum = 2.0;
     std::fill(m_gust.begin(), m_gust.end(), 0.0);
     m_gustT = t;
-    if (amp == 0.0) return;   // sin ráfagas (Phillips 0): nada que hacer (antes se hacía el ruido y se multiplicaba por 0)
+    if (amp == 0.0) return;   // no gusts (Phillips 0): nothing to do
     // MISMOS NÚMEROS QUE `periodicNoise` PUNTO A PUNTO, más barato: x solo depende de i e y solo de j (la celda, la
     // fracción suavizada, por columna y por fila), los hashes de los P×P nodos en una tabla, y una octava con P = 1
     // (más larga que el trozo: el ruido es su único nodo, constante) sin recorrer los puntos.
@@ -582,7 +582,7 @@ void HosOcean::shelter(const std::vector<cplx>& eh, const std::vector<cplx>& ph,
     // en fase con la pendiente, modo a modo: p̂ = X·(i·k)·A da a la ola A una tasa γ_A = (ω·k/g)·X, así que
     // X = β·u*²·cos θ·g·k/ω² (en agua honda g·k/ω² = 1: una presión de β·u*²·cos θ por la pendiente, sin depender de c).
     // Cada modo de Fourier lleva DOS olas, la que va hacia +k y la que va hacia −k: A = ½(η̂ + i·(ω/g)·φ̂) y
-    // B = ½(η̂ − i·(ω/g)·φ̂). `m_shelter` escala la ley (kShelter = ×1). (Antes: Jeffreys, ver `AirOnWater`.)
+    // B = ½(η̂ − i·(ω/g)·φ̂). `m_shelter` scales the law (kShelter = ×1). See docs/history/2026-11-14-hos-ocean-changes.md
     const double g = m_p.gravity, Us = glm::length(m_U), kMaxW = windKMax();
     if (!(Us > 0.0)) return;
     const double beta = AirOnWater::kPlant * (m_shelter / AirOnWater::kShelter);
@@ -612,9 +612,9 @@ void HosOcean::rhs(const std::vector<cplx>& eh, const std::vector<cplx>& ph, dou
     pad(eh, EP);
     pad(ph, m_phiM[1]);
     const cplx I(0.0, 1.0);
-    if (m_dz.size() != (size_t)M + 2) {   // ∂ⁿ/∂zⁿ por modo, n = 0..M+1, de una vez (antes `pow` en cada evaluación)
-        // Se rehace cada vez que el trozo se estira (`rebuildWavenumbers`: cada subpaso con marco): kⁿ por productos
-        // (con `pow` era la mitad del subpaso de un nivel pequeño), por tanh(kh) si n es impar, como `dzMult`.
+    if (m_dz.size() != (size_t)M + 2) {   // ∂ⁿ/∂zⁿ per mode, n = 0..M+1, at once
+        // Rebuilt whenever the patch stretches (`rebuildWavenumbers`: every sub-step with a frame): kⁿ by
+        // products, by tanh(kh) if n is odd, like `dzMult`.
         m_dz.assign((size_t)M + 2, std::vector<double>(NP, 0.0));
         const bool finite = m_p.depth > 0.0;
         for (size_t c = 0; c < NP; ++c) {
@@ -1113,11 +1113,10 @@ void HosOcean::detectBreaking(double t) {
         m_breakers.push_back(b);
         ++m_breakTotal;
     };
-    // EL RESPALDO DE TIAN (Andoni, 2026-10-24): su propio criterio, pendiente S = −∂η/∂ξ ≥ 0,95, el que
-    // diseñaron para que la cara que se pone vertical rompa antes del "desastre numérico". En un mar
-    // ancho de olas cortas la señal analítica da crestas y c poco fiables y B llegaba tarde (medido:
-    // reventaba en g·t/U ≈ 860 con 550 roturas). k y ω, los de la señal analítica en ese punto si
-    // valen; si no, los de la ola más corta que empuja el viento.
+    // TIAN'S BACKSTOP: their own criterion, slope S = −∂η/∂ξ ≥ 0.95, designed so a face going vertical
+    // breaks before the "numerical disaster" (in a wide short-wave sea the analytic signal gives unreliable
+    // crests and c). k and ω: the analytic signal's at that point if valid; otherwise those of the
+    // shortest wind-driven wave. See docs/history/2026-11-14-hos-ocean-changes.md
     for (int j = 0; j < n; ++j) for (int i = 0; i < n; ++i) {
         const size_t c = (size_t)j * n + i;
         const double ex = Ex[c].real(), ey = Ey[c].real(), sl = std::hypot(ex, ey);
@@ -1142,7 +1141,7 @@ void HosOcean::detectBreaking(double t) {
         if (!m_useB || !(z2 > 0.0) || m_eta[c] <= 0.0) continue;
         // Solo la cresta (±π/8 de fase): cos(arg Z) ≥ 0,92. Sin atan2 ni cos: Re Z < 0 queda fuera, y si no, cos² =
         // (Re Z)²/|Z|² frente a 0,92² con margen (las dos cuentas yerran ~1e-16); dentro del margen, la de siempre. El
-        // mismo resultado (era el último atan2 por punto del paso).
+        // mismo resultado.
         {
             const double re = Z[c].real();
             if (re < 0.0) continue;
@@ -1177,8 +1176,7 @@ void HosOcean::detectBreaking(double t) {
     }
     if (m_breakers.size() == before && m_breakers.size() == m_nuCount) return;
     // ν en la malla rellenada (la máxima de las roturas que tocan cada punto). Cada rotura solo
-    // recorre su caja (periódica): recorrer la malla entera por rotura era un cuarto del paso con
-    // ~1 000 roturas (medido con perf).
+    // recorre su caja (periódica), no la malla entera.
     std::fill(m_nu.begin(), m_nu.end(), 0.0);
     const double dxP = L / m_np;
     for (const Breaker& b : m_breakers) {

@@ -154,10 +154,9 @@ void test_xpbd_attachment() {
 }
 
 // ---------------------------------------------- TEST: la tela ve EL MISMO mundo que los rígidos
-// Andoni, 2026-10-23: una sola física; rígidos, telas y líquidos sólo difieren en cómo resuelven. La
-// tela toma gravedad, suelo y viento de `PhysicsEngine` (`IEnvironment`), y lo evalúa UNA vez por paso.
-// Mide además el coste: el camino viejo (lambdas por partícula y subpaso) costaba 1,72 ms/paso con esta
-// misma tela (900 partículas, 16 subpasos, -O2), y no puede costar más.
+// One physics: rigid bodies, cloth and liquids differ only in how they solve. Cloth takes gravity, ground
+// and wind from `PhysicsEngine` (`IEnvironment`), evaluated ONCE per step. Also measures cost against
+// the per-particle-lambda path (1.72 ms/step for this cloth: 900 particles, 16 sub-steps, -O2).
 namespace {
 struct EnvWorld : Haruka::Physics::IWorldProvider {
     glm::dvec3 center{0.0, -6371000.0, 0.0};
@@ -228,7 +227,7 @@ void test_xpbd_environment() {
         CHECK(xn > xf + 0.1, "la zona que la toca, si");
         eng.windZones().clear();
     }
-    // (4) COSTE: no más que el camino viejo (1,72 ms/paso medido antes del cambio).
+    // (4) COST: no more than the per-particle path (1.72 ms/step).
     {
         XPBD::XPBDSolver S; cloth(S);
         for (int i = 0; i < 30; ++i) S.step(dt);

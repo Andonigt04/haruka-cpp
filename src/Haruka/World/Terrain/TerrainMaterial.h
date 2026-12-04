@@ -133,13 +133,9 @@ struct TerrainMaterial {
      * `Bedrock` = la roca de debajo, la que asoma donde el sedimento no se agarra.
      * `Cover`   = el manto suelto de encima (arena, tierra, regolito), con espesor.
      *
-     * ⚠️ NO es una etiqueta decorativa: decide en QUÉ concurso entra el material. Antes todos
-     * competían contra todos y el resultado era su MEDIA — de ahí el velo gris que teñía el planeta.
-     * Con el papel, se elige un lecho y una cobertura por separado y se mezclan por espesor: dos
-     * listas cortas en vez de una larga donde todo pelea con todo.
-     *
-     * Por defecto `Cover`, que es lo que era todo hasta ahora: sin declararlo, la escena se comporta
-     * como antes salvo que el lecho lo pone quien sí lo declare.
+     * ⚠️ NOT a decorative label: it decides which CONTEST the material enters. A bed and a cover are
+     * chosen separately and blended by thickness (one long list where everything competes averages them
+     * into a grey veil). Default `Cover`: undeclared, a scene behaves as cover-only.
      */
     enum class Role : int { Cover = 0, Bedrock = 1 };
     Role role = Role::Cover;

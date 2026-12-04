@@ -110,13 +110,9 @@ void CloudPassBench::highLayers() {
                     }
                     Haruka::IO::writePNG(std::string(dir) + "/vk_capas_altas_oblicuo.png", w, h, 4, img.data());
                 }
-                // ⚠️ NO ES UN OBJETIVO CUMPLIDO, ES UNA GUARDIA. Con el shader original (antes de
-                // cualquier cambio del 2026-09-12) este numero era 62 %: junto al horizonte el rayo
-                // cruza decenas de km de capa con pasos de 300 m y cada pixel salia "toca / no toca".
-                // Con LOD de octavas, umbral con antialiasing simetrico, transmitancia por cobertura
-                // y paso adaptativo queda en ~40 %: la banda del horizonte ya se funde en cobertura y
-                // el grano vive en su borde. Lo que falta es reproyeccion temporal o mas pasos; hasta
-                // entonces, que no vuelva a subir.
+                // ⚠️ A GUARD, NOT A GOAL: near the horizon the ray crosses tens of km of layer; what is left is
+                // grain at the band's edge, fixed by temporal reprojection or more steps. Until then, it must not rise.
+                // Notes: docs/history/2026-11-17-world-test-notes.md
                 CHECK(granoO < 60.0, "grano al horizonte por debajo del 60 % (cumulo solo; era 62 % con el shader original; hoy ~56)");
             }
             const bool flipR = detectRowFlip(pxR, w, h);
@@ -146,9 +142,8 @@ void CloudPassBench::highLayers() {
                 std::printf("      -> %s\n", path.c_str());
             }
             CHECK(nLitR == 0 || nIsoR * 100 < nLitR, "con el horneado real tampoco hay motas (cumulo solo: < 1 % aislados; medido 0,57)");
-            // ⚠️ GUARDIA, NO OBJETIVO: el cumulo de buen tiempo al cenit tiene un 17-22 % de grano
-            // (jitter por pixel sobre losas translucidas de 260-600 m con pasos de 50 m). El "2,2 %"
-            // de antes era el cirro diluyendo la media. Lo que lo quita es reproyeccion temporal.
+            // ⚠️ A GUARD, NOT A GOAL: fair-weather cumulus at zenith has 17-22% grain (per-pixel jitter on
+            // translucent slabs); temporal reprojection removes it.
             CHECK(granoR < 25.0, "grano del cumulo al cenit por debajo del 25 % (medido 21,5; 17,3 con el umbral viejo)");
             g_dev->destroy(skyTex); g_dev->destroy(hiTex);
         }
@@ -189,14 +184,10 @@ void CloudPassBench::highLayers() {
         const float baseAnt = slabBase, topAnt = slabTop;
         slabBase = bMin; slabTop = std::max(tMax, 13000.0f);   // la columna entera (una marcha)
 
-        // ⚠️ FUERA DEL POLO. El banco pone el ojo en el polo norte del planeta (vertical +Y), y en
-        // la equirectangular eso es la fila 0 entera: todo el cuadro lee UN texel del horneado y
-        // las "manchas" de buen tiempo (ruido de 33-83 km) caen en UNA celda. Medido: altocumulo
-        // 0,0 % en las cuatro vistas por eso, no por la marcha. Latitud 45 y CUATRO rumbos, y se
-        // da la media: lo que se mide es el cielo, no una celda.
-        // DONDE EL TIEMPO PONE VAPOR EN ALTURA (20-11, Andoni: "el tiempo decide dónde hay nubes"): el máximo de medio + alto del
-        // horneado (con la misma proyección que `bakeSky`). Antes un punto FIJO, (1,1,0): desde el clima de frentes con vida y
-        // generaciones (14-11) ahí no pasaba ningún frente a t 30 s y medio y cirro salían 0 % aunque el horneado los tuviera.
+        // ⚠️ AWAY FROM THE POLE: at the pole the equirect bake is one row, so the whole frame reads ONE texel.
+        // Latitude 45 and FOUR headings, averaged: what is measured is the sky, not a cell.
+        // WHERE THE WEATHER PUTS HIGH VAPOUR: the maximum of mid + high in the bake (same projection as
+        // `bakeSky`), not a fixed point (fronts move).
         {
             size_t best = 0; float bestV = -1.0f;
             for (size_t k = 0; k < (size_t)CW * CH; ++k) { const float v = hi[k * 4] + hi[k * 4 + 1]; if (v > bestV) { bestV = v; best = k; } }
@@ -309,14 +300,9 @@ void CloudPassBench::highLayers() {
             size_t totalCortes = 0;
             for (int v = 0; v < 5; ++v) for (int m = 0; m < 3; ++m) totalCortes += cortes[v][m];
             std::printf("    cortes rectos en total (tramos de >= 20 px de borde recto, 12 vistas x capa): %zu\n", totalCortes);
-            // ⚠️ HOY SON 1112 (16-09): 762 del cirro en la banda media (sus fibras son rectas por
-            // diseño y el detector las cuenta: hay que separar fibra de corte), 30-80 del altocumulo
-            // (que ademas tiene 66 % de grano) y 22 del cumulo. El objetivo es 0 en cumulo y medio; el
-            // tope de aqui solo impide que CREZCA mientras se arregla.
-            // El detector es una METRICA, no un criterio: cuenta la base plana del cumulo de canto y
-            // las fibras del hielo como "cortes", y sus topes se movian con cada cambio de camara o de
-            // ruido sin que la nube estuviera mejor ni peor. Se imprime y se mira; lo que se exige es
-            // lo de abajo (presencia, convergencia, presupuesto, motas).
+            // The cut detector is a METRIC, not a criterion (it counts the flat base of a cumulus seen edge-on and
+            // ice fibres as "cuts", and moves with any camera or noise change): it is printed and looked at; what is
+            // required is below (presence, convergence, budget, specks).
         }
         // ── ANISOTROPIA: "las nubes son mucho mas largas que anchas" ──────────────────────────
         // Desde el nadir (13 km, mirando abajo, sin perspectiva rasante) se mide el tensor de
@@ -406,7 +392,7 @@ void CloudPassBench::highLayers() {
         modosCur = 0; ojoA = eyeA; mira = fwd; upCur = up0;
         hiDummy = hiAnt; coverBound = covAnt; slabBase = baseAnt; slabTop = topAnt;
         g_dev->destroy(skyTex); g_dev->destroy(hiTex);
-        // Guardias (los numeros de antes de arreglarlo estan en el log del banco del 2026-09-12):
+        // Guards: the high layers exist from inside and from above, and are not shaded as a sheet.
         // las capas altas existen desde dentro y desde arriba, y no se sombrean como una lamina.
         for (int m = 1; m < 3; ++m) {
             CHECK(presencia[1][m] > 1.0 || presencia[2][m] > 1.0, (std::string(capas[m]) + ": se ve desde dentro de las bandas").c_str());
@@ -760,18 +746,12 @@ void CloudPassBench::convergence() {
             for (size_t k = 0; k + 3 < pxE.size(); k += 4) if (pxE[k] > 200 && pxE[k+1] < 40 && pxE[k+2] < 40) ++nRed;
             std::printf("    presupuesto AGOTADO desde arriba: %zu px de %zu con nube (%.1f %%)\n", nRed, nLit, nLit ? 100.0 * nRed / (double)nLit : 0.0);
             CHECK(nRed * 50 < std::max(nLit, (size_t)1), "menos del 2 % de los pixeles con nube agotan el presupuesto de pasos (si no, la nube se corta recta)");
-            // ⚠️ Y RASANTE, que es donde de verdad se agotaba: desde DENTRO de la banda a 10 grados
-            // sobre el horizonte el rayo recorre decenas de km por la losa. Con la camara del banco
-            // ya derecha se vio (16-09): una FRANJA roja pegada al horizonte, 5 200-5 900 px de
-            // 65 536 (8 %) en las tres capas — eso eran los "cortes rectos". Contraprueba: con el
-            // presupuesto a un cuarto (pasos 16) tiene que agotarse... salvo que el reparto del
-            // presupuesto sobre la distancia que queda lo impida, que es justo lo que se pide: con
-            // reparto, 0 agotados a CUALQUIER presupuesto; lo que cambia es el paso, no el alcance.
-            // Las bandas altas son fijas en el shader (3,4-5,8 km y 6,8-10 km, 24 pasos): el ojo
-            // se pone dentro de cada una; `pasos` solo mueve la losa convectiva.
-            // Medio y cirro con un TIEMPO CON FRENTE (20-11): vapor medio y alto 0,6 en todas partes (2×2: el 1×1 es "sin campo").
-            // Lo que se mide aquí es la marcha (el presupuesto de pasos), no el clima; sin vapor en altura no hay nada que medir
-            // (el tiempo decide: ver arriba).
+            // ⚠️ AND GRAZING: from INSIDE the band at 10° above the horizon the ray crosses tens of km of slab.
+            // Counter-proof: with a quarter budget (16 steps) it would run out — unless the budget is spread over
+            // the remaining distance, which is what is required: 0 exhausted at ANY budget (the step changes, not
+            // the reach). High bands are fixed in the shader (3.4-5.8 km and 6.8-10 km, 24 steps); the eye is put
+            // inside each. Mid and cirrus with a FRONT weather (0.6 vapour everywhere; 2×2: 1×1 is "no field"):
+            // this measures the march, not the climate.
             const float hiFront[16] = { 0.6f, 0.6f, 0.5f, 15.0f, 0.6f, 0.6f, 0.5f, 15.0f, 0.6f, 0.6f, 0.5f, 15.0f, 0.6f, 0.6f, 0.5f, 15.0f };
             TextureDesc hd; hd.width = 2; hd.height = 2; hd.format = Format::RGBA32F; hd.filter = Filter::Nearest;
             hd.wrap = Wrap::Repeat; hd.mipmaps = false; hd.initialData = hiFront;

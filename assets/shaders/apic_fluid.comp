@@ -54,13 +54,13 @@ layout(std140, binding = 0) uniform FluidParams {
                      // referencia de la ROCIADA (m/s, `Config::aerationSprayV`; 0 = a cualquier velocidad)
     vec4  uShift;    // x = filas que SUBE la rejilla (< 0 = baja) en `P_SHIFT` (`ApicFluid::shiftGrid`); 0 el resto del tiempo
                      // · yzw = ACELERACIÓN DE CUERPO (m/s², ejes del parche): la fuerza de MAREA (`ApicFluid::setBodyAccel`)
-    vec4  uSource;   // (27-11) EL AGUA QUE ENTRA O SALE POR ARRIBA (`ApicFluid::setSources`): x = lluvia (m/s de lámina, en todas las columnas) ·
+    vec4  uSource;   // EL AGUA QUE ENTRA O SALE POR ARRIBA (`ApicFluid::setSources`): x = lluvia (m/s de lámina, en todas las columnas) ·
                      // y = evaporación (m/s, solo donde hay agua) · z = fuentes puntuales en `uSrc` · w = la cota de REPOSO (local): la lluvia
                      // y la evaporación solo donde el lecho queda por encima (en tierra: el mar no sube con un aguacero)
     vec4  uSrc[4];   // las fuentes (un manantial): x, z locales (m) · radio (m) · ritmo (m/s de lámina dentro del radio; < 0 = sumidero)
-    vec4  uWxGrid;   // (27-11) EL CLIMA POR SITIO (`ApicFluid::setWeatherMap`): x0, z0 locales (m), celda (m), lado (0 = sin mapa)
+    vec4  uWxGrid;   // EL CLIMA POR SITIO (`ApicFluid::setWeatherMap`): x0, z0 locales (m), celda (m), lado (0 = sin mapa)
     vec4  uWx[256];  // sus celdas (fila z, columna x): lluvia (m/s) · nieve que cae (m/s de agua) · lo que traga el suelo (m/s) · °C
-    vec4  uVort[4];  // (27-11) LOS VÓRTICES del clima (tornado, tromba; `ApicFluid::setVortices`): x, z locales del eje · radio del núcleo (m) ·
+    vec4  uVort[4];  // LOS VÓRTICES del clima (tornado, tromba; `ApicFluid::setVortices`): x, z locales del eje · radio del núcleo (m) ·
                      // viento máximo (m/s) con el SIGNO del giro en el marco de aquí (+ = de +x hacia −z)
     vec4  uVortInfo; // x = cuántos · y = alcance en núcleos (`WeatherSystem::kVortexReachCores`)
 };
@@ -251,10 +251,10 @@ const int S_QXN = 22;     // los caudales nuevos del paso (doble buffer: las vec
 const int S_QZN = 23;
 const int S_DRAWETA = 24; // LA COTA PARA EL DIBUJO: la de la columna si está mojada; si está seca, la del agua mojada de al lado (plana: el terreno
                           // la tapa) — con la de verdad (= el lecho, en tierra), la superficie trepaba en rampa a la orilla y se plegaba.
-const int S_DEPTH = 26;    // (27-11) la profundidad bajo la cota del dibujo (m, 0 seca): el COLOR del agua (lo somero claro), como el mar
-                          // abierto con la del punto — antes el líquido se pintaba con 10 m fijos y se veía distinto en su borde
-const int S_SNOW = 28;    // (27-11) la NIEVE sobre la columna (m de agua equivalente): la nevada del mapa la cuaja, el calor la funde
-const int S_SOIL = 27;    // (27-11) el agua que guarda el SUELO bajo la columna (m de lámina): se llena infiltrando y drena hacia abajo
+const int S_DEPTH = 26;    // la profundidad bajo la cota del dibujo (m, 0 seca): el COLOR del agua (lo somero claro), como el mar
+                          // abierto con la del punto (not a fixed depth, or the liquid's edge would look different)
+const int S_SNOW = 28;    // la NIEVE sobre la columna (m de agua equivalente): la nevada del mapa la cuaja, el calor la funde
+const int S_SOIL = 27;    // el agua que guarda el SUELO bajo la columna (m de lámina): se llena infiltrando y drena hacia abajo
 const int S_DRAWMASK = 25;   // > 0,05 = hay agua que dibujar (`iso_mesh.vert` va a la cota): 1 mojada, 0,9 − 0,02·saltos seca con agua de una
                              // vecina (la orilla dentro de la celda, 27-11), 0 nada
 const float kFormMeanTau = 8.0;     // s
@@ -277,7 +277,7 @@ bool intCol(int i, int k) {
 }
 float intDepth(int col) { return max(uSurf[col] - uBed[col], 0.0); }
 
-// (27-11) EL CLIMA EN (x, z) locales, bilineal entre los centros del mapa (`uWxGrid`): lluvia, nieve, lo que traga el suelo, °C. Sin
+// EL CLIMA EN (x, z) locales, bilineal entre los centros del mapa (`uWxGrid`): lluvia, nieve, lo que traga el suelo, °C. Sin
 // mapa, la lluvia uniforme (`uSource.x`) y un suelo que no traga.
 vec4 weatherHere(vec2 xz) {
     const int n = int(uWxGrid.w + 0.5);
@@ -287,7 +287,7 @@ vec4 weatherHere(vec2 xz) {
     const vec2 f = g - vec2(a);
     return mix(mix(uWx[a.y * n + a.x], uWx[a.y * n + b.x], f.x), mix(uWx[b.y * n + a.x], uWx[b.y * n + b.x], f.x), f.y);
 }
-// (27-11) LOS VÓRTICES SOBRE EL AGUA — el mismo perfil que el aire (`WeatherSystem::vortexWindAt`, Rankine: sólido rígido dentro del núcleo,
+// LOS VÓRTICES SOBRE EL AGUA — el mismo perfil que el aire (`WeatherSystem::vortexWindAt`, Rankine: sólido rígido dentro del núcleo,
 // 1/r fuera, apagado suave antes del alcance; con su entrada radial a ras de suelo, la mitad del tangencial) a nivel del mar:
 //   · el VIENTO empuja la superficie: esfuerzo τ/ρ_agua = (ρ_aire/ρ_agua)·Cd·|U|·U (Cd de Large y Pond, con techo de viento fuerte);
 //   · la PRESIÓN baja del núcleo (ciclostrófica de Rankine: Δp = −ρ_aire·v²·(1 − r²/2rc²) dentro, −ρ_aire·v²·rc²/2r² fuera) LEVANTA el agua
@@ -541,7 +541,7 @@ void g2pComponent(int comp, vec3 xp, out float vel, out vec3 c) {
     c *= 4.0 / (dx() * dx());   // D⁻¹ de la cuadrática: D = dx²/4
 }
 
-// ── EL P2G EN MEMORIA COMPARTIDA (18-11) ──
+// ── EL P2G EN MEMORIA COMPARTIDA ──
 // Con las partículas ORDENADAS por celda (`Config::sortEvery`), un grupo de 128 cae en una caja pequeña de nodos (~16 celdas
 // seguidas de una fila: 19×3×3 por componente). Cada componente: la caja del grupo; si cabe en `P2G_TILE`, los 27 atomicAdd de
 // cada partícula van a memoria compartida y el grupo vuelca cada nodo UNA vez a la global; si no (el grupo cruza el final de
@@ -599,7 +599,7 @@ void p2gComponentGroup(int comp, bool alive, vec3 xp, float vel, vec3 c, float m
     barrier();   // el volcado acabó antes de que la siguiente componente reutilice la memoria
 }
 
-// ── LOS DOS REPARTOS DE CADA PASO EN MEMORIA COMPARTIDA (19-11), como el P2G de arriba ──
+// ── LOS DOS REPARTOS DE CADA PASO EN MEMORIA COMPARTIDA, como el P2G de arriba ──
 // `P_SPLAT` (el campo suave: presencia | aireación, 27 nodos por partícula) y `P_SDF_SPLAT` (la superficie de distancia: 4 enteros
 // en 27 celdas). Con las partículas ordenadas, el grupo cae en una caja pequeña: los atomicAdd van a memoria compartida y cada
 // nodo/celda se vuelca UNA vez. Enteros en punto fijo: lo mismo, bit a bit, que el global (`APIC_SPLAT_GLOBAL=1`, A/B y si la
@@ -802,13 +802,14 @@ float inflowSurfaceBase(vec2 xzHere) {
     const ivec2 b = ivec2(floor(g));
     const vec2 f = g - vec2(b);
     const int fx = uInDims.x, fz = uInDims.z, Ns = fx * fz;
-    // SOLO EL AGUA DE MAR DE LA FUENTE (27-11): de una columna INTEGRADA de la fuente (su forma, parte 12) solo cuenta si tiene agua (su
-    // profundidad, parte 26 = `S_DEPTH`) y su lecho (cota − profundidad) queda bajo el reposo de aquí (`uSource.w`). Su "cota" en seco o
-    // con una lámina de lluvia es su lecho GRUESO: bilineal con ella, la banda de este (`max(cota de fuera, lecho fino)`) ponía agua en cada
-    // hondonada del borde, sin fin — tierra adentro el agua crecía muchas veces más que la lluvia (`LiquidRainConserved`: hijo 5,5×). Las
-    // columnas 3D (solo en el mar) cuentan siempre. Sin ninguna: −1e6 (seco). Sin reposo conocido (`uSource.w` ≥ 1e8), lo de siempre.
-    // EN TIERRA, LA PROFUNDIDAD (27-11, como al nacer): una columna de TIERRA de la fuente (lecho sobre el reposo) da su lámina sobre el
-    // lecho FINO de aquí (seca: el lecho, sin agua) — así entra por el borde el agua que baja de fuera (un río) y el borde no es un sumidero.
+    // ONLY THE SOURCE'S SEA WATER: an INTEGRATED source column (shape, part 12) counts only if it has water
+    // (its depth, part 26 = `S_DEPTH`) and its bed (height − depth) is below rest here (`uSource.w`); dry or
+    // with a rain film its "height" is its COARSE bed, and blending with it would put water in every hollow
+    // of the border, endlessly. 3D columns (sea only) always count. None: −1e6 (dry). Unknown rest
+    // (`uSource.w` ≥ 1e8): as before.
+    // ON LAND, THE DEPTH: a LAND source column (bed above rest) gives its sheet over the FINE bed here (dry:
+    // the bed, no water) — so water coming down from outside (a river) enters and the border is not a sink.
+    // Notes: docs/history/2026-11-27-apic-fluid-shader-notes.md
     const bool onlySea = uSource.w < 1e8;
     const ivec2 hc = clamp(ivec2(floor(xzHere / dx())), ivec2(0), ivec2(nx() - 1, nz() - 1));
     const float bedHere = uBed[column(hc.x, hc.y)];
@@ -970,19 +971,17 @@ float intFillDraw(int i, int j, int k) {
         ci = periodicX() ? wrapX(ci) : clamp(ci, 0, nx() - 1);
         ck = periodic() ? wrapZ(ck) : clamp(ck, 0, nz() - 1);
         if (!intCol(ci, ck)) continue;
-        // (27-11) Una columna SIN agua que dibujar (máscara 0, `P_FORM`) no aporta: su cota de dibujo es `lecho − 2·celda` y con el agua
-        // "desde −∞" hacía una superficie bajo la tierra que se extraía y se dibujaba (la tapaba el terreno).
+        // A column with NO water to draw (mask 0, `P_FORM`) contributes nothing: its draw height is
+        // `bed − 2·cell`, which would make a surface under the ground.
         if (uSurf[S_DRAWMASK * surfN() + column(ci, ck)] < 0.05) continue;
         r += 0.25 * diNodeFill(uSurf[S_DRAWETA * surfN() + column(ci, ck)], -1e30, float(j) * dx(), dx());
     }
     return r;
 }
-/// EL AGUA DE FUERA DEL BORDE ABIERTO en el nodo (22-11): la parte de su B-spline que cae FUERA de la rejilla (x, z sin periodo), entre el
-/// lecho y la cota del mar de fuera (`inflowSurfaceAt`, la misma hasta la que rellena `P_EMIT`: un dueño). Sin esto el nodo de la cara del
-/// borde recibía la mitad de su peso con el agua llena y la columna del borde leía densidad 0,74 al 100 %: `P_DIV` (ahí solo corrige lo
-/// comprimido) no veía nada hasta un ~140 % y el agua se apiñaba allí — `LiquidLevelsSeaWaves` hijo 3D: columna del borde 156 %, la
-/// siguiente 118 %, el interior 0,1 celda bajo (−97 mm en calma) con la válvula metiendo agua que se quedaba en el borde. (El dibujo lo
-/// tapaba aparte copiando en el borde el nodo de dentro: quitado.)
+/// WATER OUTSIDE THE OPEN BORDER at the node: the part of its B-spline that falls OUTSIDE the grid (x, z
+/// non-periodic), between the bed and the outside sea height (`inflowSurfaceAt`, the same `P_EMIT`
+/// fills to: one owner). Without it the border face node gets half its weight with full water and
+/// `P_DIV` sees no compression until ~140%: water crowds at the border. See docs/history/2026-11-27-apic-fluid-shader-notes.md
 float openEdgeFill(int i, int j, int k) {
     if (!openEdges()) return 0.0;
     const bool nearX = !periodicX() && (i < 2 || i > nx() - 2), nearZ = !periodic() && (k < 2 || k > nz() - 2);
@@ -996,7 +995,7 @@ float openEdgeFill(int i, int j, int k) {
     const float seaY = inflowSurfaceAt(vec2(i, k) * dx()), bed = uBed[column(ci, ck)];
     return outside * max(bsplineCdf((seaY - yN) / dx()) - bsplineCdf((bed - yN) / dx()), 0.0);
 }
-/// LA FRACCIÓN DE DOMINIO del nodo (22-11): la parte de su B-spline donde PUEDE haber agua — por encima del lecho de su columna y dentro de
+/// LA FRACCIÓN DE DOMINIO del nodo: la parte de su B-spline donde PUEDE haber agua — por encima del lecho de su columna y dentro de
 /// las paredes cerradas (x, z sin periodo ni borde abierto). Lo del borde abierto y lo de debajo de la banda (celdas altas) sí es dominio: allí
 /// hay agua sin partículas (`openEdgeFill`, `deepFill`). Ver `nodeRho`.
 float domainFrac(int i, int j, int k) {
@@ -1057,11 +1056,9 @@ float densityStepInv(float rho) {
 }
 /// ¿La densidad de la celda NO ve ningún borde? (su media de 8 nodos llega a ±2 celdas): en las 9 columnas de alrededor, la superficie
 /// al menos 2 celdas por encima de la celda, y el lecho y el suelo de la banda (celdas altas) al menos 2 por debajo. O(1) con la cota por
-/// columna (`uSurf`, la del paso anterior); ignora salientes y burbujas. (21-11: antes, 125 lecturas de tipo por celda en `P_DIV` y en
-/// la medida de `P_EMIT`: `ApicFluidCost` de 40 a 58 ns por celda.)
-// (22-11: el lecho, las paredes y el borde abierto ya NO cuentan: `nodeRho` divide por la fracción de dominio y suma el agua de fuera,
-// así que junto a ellos la densidad es la de verdad. Antes, "lecho 2 por debajo", j ≥ 2 y fuera de la rejilla → no limpia: un nivel con
-// pocas celdas de calado no tenía ninguna y su compresión media no se medía — `LiquidLevelsIntegratedGameLike`.)
+/// columna (`uSurf`, la del paso anterior); ignora salientes y burbujas (cheap: not per-cell type reads).
+/// (Bed, walls and open border do NOT count: `nodeRho` divides by the domain fraction and adds outside
+/// water, so next to them density is real.)
 bool kernelClear(int i, int j, int k) {
     for (int dk = -1; dk <= 1; ++dk) for (int di = -1; di <= 1; ++di) {
         int ci = i + di, ck = k + dk;
@@ -1227,11 +1224,10 @@ void main() {
             // La medida del lazo (`P_TICK`): las celdas de agua que no tocan aire ni sólido, y sus partículas (el NÚMERO: el muestreo).
             if (deep) {
                 atomicAdd(uStats.x, 1); atomicAdd(uStats.y, cellCount(uCellU[id]));
-                // LA MEDIDA DE LA COMPRESIÓN, solo donde la densidad no ve ningún borde (20-11): la densidad de una celda se promedia en
-                // sus 8 nodos, y el kernel de éstos llega a ±2 celdas. Con "6 vecinas de agua" bastaba, pero en agua poco honda para la
-                // celda (3 celdas de 0,48 m en 1,5 m; las de 2 m sobre la celda alta) casi todas tocaban lecho, aire o el suelo de la
-                // banda: la densidad salía baja, el agua "parecía estirada" y el lazo la COMPRIMÍA (`ApicFluidCoarseSwell` −2,4 m con una
-                // ola de 1 m y +0,6 % de masa; `LiquidLevels3` la raíz −15 cm). Sin ninguna celda así, no se corrige la media.
+                // THE COMPRESSION MEASURE, only where density sees no border: a cell's density is averaged over its 8
+                // nodes, whose kernel reaches ±2 cells; in shallow water for the cell almost all touch bed, air or the
+                // band floor, density reads low and the loop would COMPRESS it. With no such cell, the mean is not
+                // corrected. See docs/history/2026-11-27-apic-fluid-shader-notes.md
                 const bool clear = !besideGridOnly && kernelClear(i, j, k);
                 if (clear) { atomicAdd(uDeep.x, 1); atomicAdd(uDeep.y, int(cellDensity(i, j, k) * 256.0 + 0.5)); }
             }
@@ -1287,8 +1283,8 @@ void main() {
         // columna, toda partículas.
         if (tallBand() > 0 && !tallFrozen() && gridOnly(i, j, k) && j == bandFloor(i, k) - 1 && floorTarget(i, k) < bandFloor(i, k)) {
             const int want = int(uGrid.w), sub = want >= 27 ? 3 : want >= 8 ? 2 : 1;
-            // La celda ENTERA o nada (20-11): con la pila de libres agotada a medias quedaba una fila de la banda sin agua y la
-            // superficie caía metros (la banda se vaciaba hacia abajo). Sin sitio, el suelo no baja este paso.
+            // The WHOLE cell or nothing: with the free stack half exhausted a band row would be left without water
+            // and the surface would drop metres. Without room, the floor does not go down this step.
             const int top0 = atomicAdd(uFreeTop, -want);
             if (top0 < want) { atomicAdd(uFreeTop, want); return; }
             atomicAdd(uLive.w, want * MQ);   // diagnóstico: lo sembrado al bajar el suelo (`MassCounters::tallSeeded`)
@@ -1326,9 +1322,8 @@ void main() {
         const float frac = twoWay ? clamp((yHi - yLo) / dx(), 0.0, 1.0) : (c0.y + 0.5 * dx() > seaY ? 0.0 : cellOpenVol(i, j, k));
         if (frac <= 0.0) return;
         const int want = int(float(uGrid.w) * frac + 0.5), have = cellMassP(uCellU[id]);
-        // HASTA LA COTA DEL MAR, SIN BANDA MUERTA (22-11): G2P quita EXACTAMENTE lo que sobresale de ella (modo 8) y esto solo rellenaba con
-        // menos de 2/3: el borde quedaba de media ~1/6 de celda por debajo del mar (con celdas de 3,84 m, −0,5 m en las columnas del borde
-        // del hijo de `LiquidLevelsIntegratedGameLike`; la emisión de más del primer paso lo tapaba). Simétrico: falta → se rellena.
+        // UP TO THE SEA HEIGHT, WITHOUT A DEAD BAND: G2P removes EXACTLY what sticks out above it (mode 8) and
+        // this refills symmetrically (missing → filled); a dead band leaves the border ~1/6 cell below the sea.
         if (want <= 0 || have >= want) return;
         for (int n = have; n < want; ++n) {
             const int top = atomicAdd(uFreeTop, -1);
@@ -1366,9 +1361,9 @@ void main() {
         if (uCellU[numCells() + cid] != LIQUID) return;
         const int want = cellWant(c.x, c.y, c.z), n = cellCount(uCellU[cid]);   // (celda cortada: la parte con agua)
         const ivec3 nb[6] = ivec3[6](ivec3(-1, 0, 0), ivec3(1, 0, 0), ivec3(0, -1, 0), ivec3(0, 1, 0), ivec3(0, 0, -1), ivec3(0, 0, 1));
-        // MUDAR (lo que partir no puede: una celda con poca MASA, el agua se estiró de verdad): de una celda llena de masa, una
-        // partícula pasa a una vecina de dentro con menos de 5/8, con su velocidad y su C (el modo `m` de antes, ahora como
-        // complemento). Sin esto, partiendo y juntando quedaban 2-6 nodos de burbuja en el dibujo (`ApicFluidMassConserved`).
+        // MOVE (what splitting cannot: a cell with little MASS, water really stretched): from a cell full of mass,
+        // a particle moves to an inner neighbour with less than 5/8, with its velocity and C. Without it, split
+        // and merge leave bubble nodes in the drawing (`ApicFluidMassConserved`).
         const int have = cellMassP(uCellU[cid]);
         // (Probado 19-11: mudar desde vecinas a 6/8: PEOR, `CalmFoam` 40/48 y 11 celdas de burbuja en `MatchesSea`: abre huecos
         // en la que da.)
@@ -1379,8 +1374,8 @@ void main() {
                 if (nn.y < 0 || nn.y >= ny()) continue;
                 if (periodicX()) nn.x = wrapX(nn.x); else if (nn.x < 0 || nn.x >= nx()) continue;
                 if (periodic()) nn.z = wrapZ(nn.z); else if (nn.z < 0 || nn.z >= nz()) continue;
-                // Nunca a una celda SOLO REJILLA (bajo el suelo de la banda, celdas altas): es líquida y sin partículas, así que siempre
-                // "pedía" y `P_G2P` quitaba allí la mudada sin crédito — `ApicFluidCoarseSwell` perdía el 4,5 % de la masa (22-11).
+                // Never to a GRID-ONLY cell (below the band floor, tall cells): it is liquid without particles, so it
+                // always "asks", and `P_G2P` would remove the moved particle there without credit (a mass leak).
                 if (gridOnly(nn.x, nn.y, nn.z)) continue;
                 const int nid = cellIndex(nn.x, nn.y, nn.z), nHave = cellMassP(uCellU[nid]);
                 if (uCellU[numCells() + nid] != LIQUID || nHave * 8 >= cellWant(nn.x, nn.y, nn.z) * 5) continue;
@@ -1399,9 +1394,9 @@ void main() {
             }
             return;
         }
-        // LA SUPERFICIE, LIGERA (19-11): donde la celda toca el aire, una de masa > 1 se parte siempre (con su tope de celda). Las
-        // pesadas nacen al JUNTAR en lo hondo y las olas las suben; arriba dejaban el agua en grumos (el doble de densidad en un
-        // punto, huecos alrededor) y salían nodos de burbuja en el dibujo bajo la cresta (`CalmFoam` 37×1 m, campo 0,11-0,17).
+        // THE SURFACE, LIGHT: where the cell touches air, a particle of mass > 1 always splits (up to its cell
+        // cap); heavy ones born by MERGING deep and lifted by waves would leave clumps and bubble nodes under the
+        // crest.
         bool surface = false;
         for (int q = 0; q < 6; ++q) if (typeAt(c.x + nb[q].x, c.y + nb[q].y, c.z + nb[q].z) == AIR) surface = true;
         // Y fuera de lo hondo tranquilo (cerca de la superficie, rompiente), la pesada que SUBE se parte antes de llegar arriba (una
@@ -1435,12 +1430,11 @@ void main() {
     if (pass == P_THIN) {
         const int mode = int(uInRate.y + 0.5);
         if (id >= uDims.w || uP[id].x.w <= 0.0 || mode == 0 || mode == 2) return;
-        // EL BORDE, LA OTRA MITAD DE `P_EMIT` (22-11): en la columna del borde abierto, una celda ENTERA bajo el mar de fuera con más de lo
-        // suyo (`cellWant`) suelta lo que sobra; `P_EMIT` rellena lo que falta. Solo rellenar era un trinquete (las partículas van y vienen al
-        // azar entre celdas: el borde solo ganaba) y la VÁLVULA no podía vaciar — lo que sacaba por el borde se reponía:
-        // `LiquidLevelsIntegratedRoot` hijo +2..+5 cm con el integral saturado. La columna del borde es del mar de fuera en densidad y cota.
-        // (Probado antes de arreglar la densidad del borde, `openEdgeFill`: peor — leía 0,74 llena y la presión apiñaba lo que esto quitaba.)
-        // El contador, en [4c+3]; esa celda no entra en el resto de THIN (ahí [4c+3] es un índice).
+        // THE BORDER, THE OTHER HALF OF `P_EMIT`: in the open-border column, a WHOLE cell under the outside sea
+        // with more than its share (`cellWant`) releases the excess; `P_EMIT` fills what is missing. Only filling
+        // is a ratchet (particles wander between cells at random: the border only gains) and the VALVE could not
+        // drain. The border column belongs to the outside sea in density and height. The counter in [4c+3]; that
+        // cell does not enter the rest of THIN (there [4c+3] is an index). See docs/history/2026-11-27-apic-fluid-shader-notes.md
         if (mode == 8 && openEdges()) {
             const ivec3 c = clamp(ivec3(floor(uP[id].x.xyz / dx())), ivec3(0), ivec3(nx() - 1, ny() - 1, nz() - 1));
             const bool edgeCol = (!periodicX() && (c.x == 0 || c.x == nx() - 1)) || (!periodic() && (c.z == 0 || c.z == nz() - 1));
@@ -1472,13 +1466,11 @@ void main() {
             // Ni junto al aire (la superficie) ni junto a un SÓLIDO (paredes, lecho): ahí las partículas se amontonan contra el
             // sólido por geometría, y quitarlas abría un hueco que movía el agua quieta (`ApicFluidBody`: 0,06 → 0,34 m/s).
             for (int q = 0; q < 6; ++q) if (typeAt(c.x + nb[q].x, c.y + nb[q].y, c.z + nb[q].z) != LIQUID) return;
-            // DE UNA EN UNA por celda y paso: quitar de golpe todo lo que sobra abre un hueco que da un tirón de presión (medido en
-            // `ApicFluidBody`: el agua quieta junto a las paredes, donde se amontonan, llegaba a 1,19 m/s; sin quitar, 0,06).
-            // CUÁL, sin depender del orden en memoria (18-11): dos pases, el color 0 elige (máximo de una clave) y el 1 quita la
-            // elegida. ⚠️ Antes quitaba "la primera que llegaba" al contador, en la práctica la de índice más bajo de la celda;
-            // con las partículas ORDENADAS por celda (`Config::sortEvery`) los índices cambian y `ApicFluidMatchesSea` acababa
-            // con +10 % de partículas (sin orden +3,4 %). La clave (`uWall.w`, ver `uploadParams`): de serie la que MÁS se aparta
-            // del flujo de su celda; desempate (y modo 0) por un hash de la partícula y del paso.
+            // ONE AT A TIME per cell and step: removing all the excess at once opens a hole that jerks the pressure.
+            // WHICH ONE, independent of memory order: two passes, colour 0 chooses (max of a key) and 1 removes the
+            // chosen one (with particles SORTED by cell, "the first to reach the counter" changes with indices). The
+            // key (`uWall.w`, see `uploadParams`): by default the one that departs MOST from its cell's flow; ties
+            // (and mode 0) by a hash of the particle and the step.
             uint h = posKey(uP[id].x.xyz);   // de su posición, no de su índice (determinista, ver `posKey`)
             // El flujo de la celda: la media de sus 6 caras. Clave = (lejanía, o cercanía en el modo 1) en los bits altos · hash.
             int key = int((h >> 1) | 1u);
@@ -1527,8 +1519,7 @@ void main() {
                 if (isVictim || key2 != uSdfAcc[4 * cid + 2] || uSdfAcc[4 * cid + 3] == 0) return;
                 const int vid = uSdfAcc[4 * cid + 3] - 1;
                 const float mv = uP[vid].cu.w;
-                // EL MOMENTO TAMBIÉN (20-11): velocidad, C y aireación, la media por masa. Antes la receptora se quedaba con las
-                // suyas y el momento de la víctima se perdía (la víctima es la que MÁS se aparta del flujo de su celda).
+                // MOMENTUM TOO: velocity, C and aeration, the mass-weighted mean (otherwise the victim's momentum is lost).
                 const float wr = m / (m + mv), wv = mv / (m + mv);
                 splatParticle(uP[id].x.xyz, uP[vid].v.w, mv);   // la masa de la víctima, ahora aquí (con SU aireación: el campo = Σ m·a)
                 uP[id].v = wr * uP[id].v + wv * uP[vid].v;
@@ -1610,14 +1601,11 @@ void main() {
         // celda, θ, cota) sigue igual.
         if (uInRate.w > 0.5) {
             const int i = id % nx(), j = (id / nx()) % ny(), k = id / (nx() * ny());
-            // (Probado: φ como distancia vertical a la cota de la columna da la MISMA superficie —la cota
-            // sale de interpolar ρ entre centros, que es lo que ya hace θ— y el banco salía idéntico.)
-            // LA DISTANCIA DE VERDAD cerca de la superficie (20-11): para agua plana, la densidad de una celda es una función CONOCIDA
-            // de la distancia de su centro a la superficie (la acumulada de la B-spline cuadrática, media de sus dos filas de nodos:
-            // `densityStepInv`). Invertida, φ = distancia vertical, exacta esté donde esté la superficie en la celda. Con el umbral
-            // lineal de antes, (0,5 − ρ)·dx interpolado entre centros, la superficie que veía la PRESIÓN se movía menos que la de
-            // verdad (no lineal dentro de la celda): fuerza recuperadora floja y el periodo largo — `ApicFluidCoarseSwell` +4,3 % con
-            // 40 celdas por λ y a/dx 0,5. Lejos de la superficie, el de siempre (solo cuenta el signo).
+            // THE TRUE DISTANCE near the surface: for flat water a cell's density is a KNOWN function of its centre's
+            // distance to the surface (the cumulative quadratic B-spline, mean of its two node rows:
+            // `densityStepInv`). Inverted, φ = vertical distance, exact wherever the surface is in the cell (a linear
+            // threshold makes the surface pressure sees move less than the real one: weak restoring force, long
+            // period). Away from the surface, the usual one (only the sign counts). See docs/history/2026-11-27-apic-fluid-shader-notes.md
             const float rho = cellDensity(i, j, k);
             // Solo donde la inversa está BIEN CONDICIONADA (0,1-0,9): en las colas su pendiente es enorme y el ruido de densidad (el que
             // mueve la corrección de compresión, `P_DIV`) saltaba a φ y a θ — con 0,02-0,98, celdas altas y el lazo, la ola era caótica.
@@ -1780,8 +1768,8 @@ void main() {
         const int kp = periodic() ? wrapZ(k + 1) : min(k + 1, nz() - 1), km = periodic() ? wrapZ(k - 1) : max(k - 1, 0);
         const vec2 grad = vec2((uSurf[column(ip, k)] - uSurf[column(im, k)]) / (float(max(ip - im, 1)) * dx()),
                                (uSurf[column(i, kp)] - uSurf[column(i, km)]) / (float(max(kp - km, 1)) * dx()));
-        // LA PENDIENTE DE LA OLA (27-11): la de la cota MENOS su media lenta — lo empinada que está la ola, no el terreno. Con la de la
-        // superficie, la lluvia que baja por una ladera (la lámina sigue al suelo) "rompía" en toda la ladera y pedía 3D por todas partes.
+        // THE WAVE SLOPE: the height MINUS its slow mean — how steep the wave is, not the terrain (rain running
+        // down a slope must not "break" everywhere).
         const float dwx = (uSurf[column(ip, k)] - uSurf[S_ETAAVG * N + column(ip, k)]) - (uSurf[column(im, k)] - uSurf[S_ETAAVG * N + column(im, k)]);
         const float dwz = (uSurf[column(i, kp)] - uSurf[S_ETAAVG * N + column(i, kp)]) - (uSurf[column(i, km)] - uSurf[S_ETAAVG * N + column(i, km)]);
         const vec2 gradW = vec2(dwx / (float(max(ip - im, 1)) * dx()), dwz / (float(max(kp - km, 1)) * dx()));
@@ -1804,15 +1792,12 @@ void main() {
         const bool wetC = h > 4.0 * kIntDry;
         float de = eta, drawMask = wetC ? 1.0 : 0.0;
         if (!wetC) {
-            // LA ORILLA DENTRO DE LA CELDA (22-11): de la vecina MOJADA, o de la seca que ya lleva agua dibujada (se propaga columna a columna),
-            // mientras el lecho MÁS BAJO de esta columna (`Config::bedMin`, `uBed[N + id]`) quede por debajo de esa cota. Antes solo un paso
-            // desde la mojada: en celdas gruesas la siguiente seca no ponía nada — una pared en el borde de la celda y la arena bajo el mar seca
-            // detrás (en el juego, con celdas de 120-250 m en la orilla). El terreno tapa lo que quede por debajo de él.
-            // ⚠️ 27-11: SOLO LO QUE VIENE DE AGUA. Antes una seca tomaba la cota de dibujo de cualquier vecina seca por encima de SU lecho
-            // mínimo — en tierra en pendiente la de arranque (= su lecho) siempre lo está: el "agua" se propagaba desde tierra seca (en una
-            // costa de celdas de 64 m, todo el interior dibujado a la cota del punto más alto). Ahora la máscara lleva la DISTANCIA al agua
-            // (BFS): mojada 1; seca con agua dibujada 0,9 − 0,02·saltos, de la vecina más cerca del agua; nada 0. Un ciclo sin agua de verdad
-            // sube de saltos en cada pase hasta pasar el tope (40) y se apaga.
+            // THE SHORE INSIDE THE CELL: from the WET neighbour, or from a dry one already carrying drawn water
+            // (propagated column to column) while this column's LOWEST bed (`Config::bedMin`, `uBed[N + id]`) is below
+            // that height; the terrain covers whatever is below it.
+            // ⚠️ ONLY WHAT COMES FROM WATER: the mask carries the DISTANCE to water (BFS): wet 1; dry with drawn water
+            // 0.9 − 0.02·hops, from the neighbour closest to water; nothing 0. A cycle without real water climbs in
+            // hops each pass past the cap (40) and dies. See docs/history/2026-11-27-apic-fluid-shader-notes.md
             de = -1e30;
             float best = 0.0;
             const int nbi[4] = int[4](ip, im, i, i), nbk[4] = int[4](k, k, kp, km);
@@ -2026,10 +2011,9 @@ void main() {
             return;
         }
         if (uPass.y == 12) {   // el laplaciano de la OLA (para el filtro de `P_INT` 9), en `S_FAC` (libre tras el color 8)
-            // De la OLA, no de la cota (27-11): la cota menos su media lenta (`S_ETAAVG`, la del criterio de rotura). El filtro quita el ruido
-            // de 2 celdas de las olas; con la cota entera, una lámina fina sobre RELIEVE (cota ≈ lecho) filtraba la forma del terreno —
-            // decímetros por paso entre columnas con decenas de metros de desnivel —, dejaba columnas en negativo y el `max(h, 0)` creaba el
-            // agua: tierra adentro, con lluvia, 25× la lluvia en el juego (`LiquidRainConserved`, con relieve: 147 % → ver allí).
+            // Of the WAVE, not the height: height minus its slow mean (`S_ETAAVG`, the breaking criterion's). The
+            // filter removes 2-cell wave noise; filtering the whole height would erode the terrain's shape under a
+            // thin film and create water through `max(h, 0)`.
             if (!me) { uSurf[S_FAC * N + id] = 0.0; return; }
             float lap = 0.0;
             const float wc = uSurf[id] - uSurf[S_ETAAVG * N + id];
@@ -2099,14 +2083,14 @@ void main() {
                         src += uSrc[q].w * 3.14159265 * r * r / (dx() * dx());
                 }
                 h = max(h + dt() * src, 0.0);
-                // LA NIEVE (27-11): la nevada cuaja sobre la columna (no corre); con más de 0 °C se funde y el agua de deshielo va a la lámina.
+                // LA NIEVE: la nevada cuaja sobre la columna (no corre); con más de 0 °C se funde y el agua de deshielo va a la lámina.
                 if (land && (wx.y > 0.0 || uSurf[S_SNOW * N + id] > 0.0)) {
                     float S = uSurf[S_SNOW * N + id] + dt() * wx.y;
                     const float melt = min(S, dt() * kSnowMeltPerC * max(wx.w, 0.0));
                     S -= melt; h += melt;
                     uSurf[S_SNOW * N + id] = S;
                 }
-                // LA INFILTRACIÓN (27-11): el suelo traga hasta su conductividad (`wx.z`, 0 helado), menos cuanto más lleno está (capacidad
+                // LA INFILTRACIÓN: el suelo traga hasta su conductividad (`wx.z`, 0 helado), menos cuanto más lleno está (capacidad
                 // `kSoilMax`), y nada en la roca (pendiente del lecho ≥ ~40°). Lo que guarda drena despacio hacia abajo (sale del juego).
                 if (land && wx.z > 0.0) {
                     const int ie = column(min(i + 1, nx() - 1), k), iw = column(max(i - 1, 0), k);
@@ -2331,10 +2315,8 @@ void main() {
             const int m = uAcc[N + fi];
             if (m >= 1 && m <= layer + 1) { sum += uVel[fi]; sumOld += intBitsToFloat(uAcc[fi]); ++n; }
         }
-        // (22-11, probado y quitado: la vieja solo en la primera capa — `SeaTile` igual, `CalmFoam` peor y `CoarseSwell` vuelve a fallar
-        // el nivel: lo que rompe la calma y la espuma está en la primera capa, la misma del arreglo.)
-        // Solo donde el P2G está VACÍO (22-11): ahí la vieja era 0 y el FLIP sumaba la extrapolada entera (el tirón); donde hubo partículas, su
-        // P2G es la velocidad de verdad y no se pisa (pisarla rompía `SeaTile` — calma que rebrota — y `CalmFoam` — espuma —).
+        // Only where P2G is EMPTY: there the old velocity was 0 and FLIP would add the whole extrapolated one (a
+        // jerk); where there were particles, their P2G is the real velocity and is not overwritten.
         if (n > 0) { uVel[id] = sum / float(n); if (uAcc[id] == 0) uAcc[id] = floatBitsToInt(sumOld / float(n)); uAcc[N + id] = layer + 2; }
         return;
     }
@@ -2381,11 +2363,8 @@ void main() {
             }
             if (solidEdge || sdfAt(c) >= 0.0) edge = true;
         }
-        // Y SI SU DENSIDAD VE ALGÚN BORDE (20-11): la de una celda se promedia en sus 8 nodos, cuyo kernel llega a ±2 celdas. Con solo
-        // las 6 vecinas de cara, en agua poco honda para la celda (raíz de 0,48 m en 1,5 m; 2 m sobre la celda alta) casi todas veían
-        // lecho, aire o el suelo de la banda en diagonal: densidad baja por geometría, "agua estirada", y el lazo del nivel (modo que
-        // conserva, ganancia fija) la COMPRIMÍA: `ApicFluidCoarseSwell` −2,8 m de nivel con +0,6 % de masa, `LiquidLevels3` −15 cm.
-        // Ahí, como junto al aire: solo se expande lo comprimido.
+        // AND IF ITS DENSITY SEES ANY BORDER (the 8-node average reaches ±2 cells): in shallow water for the cell
+        // density is low by geometry, not stretched water. There, as next to air: only compression is expanded.
         if (!edge && !kernelClear(i, j, k)) edge = true;
         // (22-11, probado y quitado: medir contra la densidad ESPERADA en su geometría — la B-spline integrada entre lecho y superficie — en
         // las celdas no limpias. `GameLike` no se movió (−0,21 m) y `CoarseSwell` quedó alto (+0,10/+0,53 m): expandía de más.)
@@ -2543,11 +2522,9 @@ void main() {
         // La cota = el lecho + CUÁNTA AGUA hay en la columna, con el campo SUAVE de densidad (la
         // B-spline de cada partícula repartida en los nodos, `P_SPLAT`, que el paso lanza antes): la
         // media de las cuatro columnas de nodos que rodean la celda, sumada en vertical.
-        // ⚠️ Medido: con la celda de arriba y su llenado salía ±1,5 cm de ruido en calma, y contando
-        // partículas por columna ±3,5 cm (una partícula son dx/8 de altura y cruzan los bordes).
-        // AHORA SALE DE LA SUPERFICIE DE DISTANCIA: de arriba abajo, donde φ cruza cero (interpolado
-        // entre centros de celda). ⚠️ Con la MASA de la columna, el agua comprimida de forma desigual
-        // dibujaba un relieve que no existía: 6 cm de "Hs" en un mar en calma con la superficie plana.
+        // THE HEIGHT COMES FROM THE DISTANCE SURFACE: top to bottom, where φ crosses zero (interpolated between
+        // cell centres). ⚠️ Not from the column's MASS or particle counts: unevenly compressed water would draw
+        // relief that does not exist.
         const int i = id % nx(), k = id / nx();
         float eta = uBed[k * nx() + i];
         for (int j = ny() - 1; j >= 1; --j) {
@@ -2558,18 +2535,17 @@ void main() {
                 break;
             }
         }
-        // LA COLUMNA DEL BORDE ABIERTO ES DE LA FUENTE (22-11): el borde ya está sujeto a la cota de fuera (`P_EMIT` rellena hasta ella, `P_G2P`
-        // quita lo que sobresale), pero la distancia φ ahí solo ve partículas por un lado y cruzaba cero muy abajo: en el hijo de
-        // `LiquidLevelsIntegratedGameLike` (celdas de 3,84 m) las columnas del borde salían a −1,4 m — la media del hijo −0,3 m, y la cota que
-        // se nada (`S_DRAWETA`) hundía al jugador en el borde de cada hijo. Un dueño por sitio: ahí manda la de fuera.
+        // THE OPEN-BORDER COLUMN BELONGS TO THE SOURCE: the border is held to the outside height (`P_EMIT` fills
+        // to it, `P_G2P` removes what sticks out), but φ there sees particles on one side only. One owner per
+        // place: the outside height rules there.
         const bool edgeCol = openEdges() && ((!periodicX() && (i == 0 || i == nx() - 1)) || (!periodic() && (k == 0 || k == nz() - 1)));
         if (edgeCol) eta = max(inflowSurfaceAt((vec2(i, k) + 0.5) * dx()), uBed[k * nx() + i]);
         uSurf[id] = eta;
-        // LA COTA DEL DIBUJO (21-11, `S_DRAWETA`): donde el campo que SE PINTA (los nodos, `nodeRho`) cruza 0,5 en el centro de la columna. La
-        // de arriba (la de la física, de la distancia) se aparta de ella un trozo de celda: el nadador flotaba con sus ojos (12 cm) bajo la
-        // superficie dibujada y la veía por detrás. Con esta flota y se funden los bordes de los niveles. La física no la lee.
-        // ⚠️ SOLO si quien usa el líquido la pide (`Config::drawEta`, bit 32768) y SOLO cerca de la cota física (±3 filas): recorriendo la
-        // columna entera en cada paso, la regresión del agua pasó de 33 min a más de 2 h (21-11).
+        // THE DRAW HEIGHT (`S_DRAWETA`): where the PAINTED field (the nodes, `nodeRho`) crosses 0.5 at the column
+        // centre. The physics height (from distance) departs from it by part of a cell, so a swimmer would see
+        // the surface from behind; this one is what is swum and blends level edges. Physics does not read it.
+        // ⚠️ ONLY if the user asks (`Config::drawEta`, bit 32768) and ONLY near the physics height (±3 rows):
+        // scanning the whole column each step is very expensive.
         if ((int(uInRate.z + 0.5) & 32768) != 0) {
             const int i1 = periodicX() ? wrapX(i + 1) : i + 1, k1 = periodic() ? wrapZ(k + 1) : k + 1;
             const int jTop = min(ny(), int(floor(eta / dx())) + 3), jBot = max(0, int(floor(eta / dx())) - 3);

@@ -3,7 +3,7 @@
  * @file MarineDrive.h
  * @brief UNA LÍNEA DE EJE: motor → reductora/inversora → eje → hélice, y los timones en su estela.
  *
- * Es el acople que antes vivía en el test del barco, como componente del motor para que lo use el
+ *  An engine component the game uses. It does not move the boat by itself: it returns FORCE and TORQUE on the
  * juego. No mueve el barco por su cuenta: devuelve FUERZA y PAR sobre el centro de masas del casco
  * (el que da `PhysicsEngine::centerOfMassWorld`), y quien lo use los suma a `externalForce/Torque`
  * junto con lo demás que empuje ese cuerpo. Un acorazado con cuatro ejes son cuatro `MarineDrive`.

@@ -752,10 +752,8 @@ void test_dgs_robust() {
 // ================================================================================================
 // EL SERVIDOR SIMULA, Y SIMULA LO MISMO QUE EL CLIENTE.
 //
-// ⚠️ HASTA HOY `GameModule::step` IBA A NULO: la zona no avanzaba nada y el mundo era lo que el
-// cliente dijera; el servidor solo respondia si o no, y ademas juzgaba contra el sampler ANALITICO
-// mientras el cliente camina sobre la MALLA. Su propia nota mide el precio de esa asimetria: la malla
-// llega a quedar 5,12 m por debajo, el margen fijo era 5,0 m, y **se expulsaba a jugadores legitimos**.
+// The zone simulates with Jolt in `step`, standing on the same surface as the client. See
+// docs/history/2026-09-07-server-ground-flat-sphere.md
 //
 // Con Jolt en `step` el servidor pisa la misma superficie. Esto lo comprueba en los dos sentidos que
 // importan para un validador:

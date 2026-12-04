@@ -132,16 +132,11 @@ private:
     bool                m_cutDirty = false;   ///< un chunk DENTRO de la ventana se remalló → rehacer
     bool                m_failed = false;
     size_t              m_drawn = 0, m_tris = 0, m_culled = 0;
-    /// ⚠️ ANTES ERAN DOS MAPAS (`m_gpu` y `m_cpu`) que tenían que tener las mismas claves a mano. Ahora
-    /// un chunk es UN recurso del almacén central: CPU, GPU y revisión juntos. Aquí solo queda qué
-    /// recurso es cada chunk; que exista la clave = "mallado alguna vez".
+    /// A chunk is ONE resource of the central store (CPU, GPU and revision together); here only which
+    /// resource each chunk is. Key present = "meshed at some point".
     std::unordered_map<World::Vox::VoxKey, Renderer::ResourceId, World::Vox::VoxKeyHash> m_ids;
-    /// ⚠️ AQUÍ HUBO UNA CACHÉ "POR CHUNK" DEL RECORTE, y era un valor POR CHUNK (128 m) que se
-    /// copiaba a todos sus téxeles: el primero que se miraba decidía el chunk entero. En campo
-    /// abierto ese téxel casi nunca cae en el hoyo, así que un cráter no recortaba el suelo NUNCA
-    /// (medido: 0 téxeles abiertos tras picar r=7; desde fuera no se veía, desde dentro sí porque
-    /// el suelo se ve por detrás). Ahora sólo se evalúan los téxeles sobre columnas con hueco (el
-    /// resto es 0 exacto, ver `loadedCutColumns`), cada uno el suyo.
+    /// Only texels over columns with a hole are evaluated (the rest are exactly 0, see `loadedCutColumns`),
+    /// each its own — never one value per chunk. See docs/history/2026-10-10-vox-cut-per-chunk-cache.md
     std::vector<unsigned char> m_cutPixels;
 
     // ── Fine bricks: the world builds them (`VoxFineBricks`), here only their GPU side ──

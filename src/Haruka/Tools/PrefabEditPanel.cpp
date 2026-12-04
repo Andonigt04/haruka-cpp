@@ -144,15 +144,9 @@ void PrefabEditPanel::onImGuiRender() {
 
     // ── LAS PIEZAS ──────────────────────────────────────────────────────────────────────────────
     //
-    // ⚠️ CON CLIPPER Y CON FILTRO, Y LAS DOS COSAS SON POR LO MISMO: **un montaje de verdad tiene
-    // cientos de piezas**. El tanque tiene 162 y el casco del barco 870, y la versión de antes
-    // dibujaba TODAS cada frame — cada una con su `ImGui::Image`, que en ImGui es un cambio de
-    // textura y por tanto un lote de dibujo propio. 162 lotes por frame para enseñar seis filas.
-    // Andoni lo reportó como "no puedo editar cómodamente" con el perfilador delante.
-    //
-    // El `ImGuiListClipper` dibuja SOLO lo visible (~6 filas), y con ello desaparecen también las
-    // ~160 llamadas a `previewTexture` por frame: la caché las resolvía rápido, pero cada una pide
-    // igualmente el id de textura al backend.
+    // ⚠️ WITH A CLIPPER AND A FILTER, for the same reason: **a real assembly has hundreds of pieces** (the
+    // tank 162, the boat hull 870). Each `ImGui::Image` is a texture change and thus its own draw batch;
+    // `ImGuiListClipper` draws ONLY the visible rows (~6), and only those ask for their preview texture.
     const float kThumb = 32.0f;
     ImGui::SetNextItemWidth(220.0f);
     ImGui::InputTextWithHint("##filtro", "filtrar por item…", m_filter, sizeof(m_filter));

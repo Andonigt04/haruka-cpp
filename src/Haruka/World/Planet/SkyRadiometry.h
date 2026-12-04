@@ -4,9 +4,7 @@
  * @brief CUANTA LUZ Y DE QUE COLOR: el Sol por su radiacion, la Luna por lo que refleja, las estrellas
  *        por su magnitud, y la EXPOSICION de la camara que lo convierte en pantalla.
  *
- * Andoni (17-10): "que la luz la haga real con radiacion de luz etc no post añadido". La luz del Sol
- * era el `color` de un objeto de escena (1, 0,95, 0,85) puesto a mano, la Luna un 0,22 "estilizado" y
- * la noche un suelo de ambiente subido a ojo para que no fuera negra. Aqui:
+ * Light is physical, not hand-picked:
  *
  *  · el COLOR del Sol es el de un cuerpo negro a 5772 K (su temperatura efectiva), integrado con las
  *    funciones de igualacion CIE 1931 y llevado a sRGB lineal;

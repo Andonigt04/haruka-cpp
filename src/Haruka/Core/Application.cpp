@@ -156,11 +156,9 @@ void Application::applyGraphicsSettings() {
 
     if (_window) {
         SDL_GL_SetSwapInterval(g.vsync ? 1 : 0);   // solo ata a GL; Vulkan tiene su propio camino (abajo)
-        // Vulkan NO obedece a SDL_GL_SetSwapInterval: sin esta llamada el swapchain quedaba SIEMPRE
-        // FIFO (vsync) y el ajuste era una no-op — medido: 10 fps / 100 ms clavados en juegos con la
-        // opción en OFF. El device (re)crea la swapchain si el modo deseado cambia. En Vulkan,
-        // `vsync=true` = MAILBOX (vsync adaptativo, sin el acoplamiento FIFO a vblanks que clava
-        // 50-100 ms con GPU a ~33 ms y pantalla a 60 Hz) y `false` = IMMEDIATE.
+        // Vulkan does NOT obey SDL_GL_SetSwapInterval: the device (re)creates the swapchain when the
+        // desired mode changes. `vsync=true` = MAILBOX (adaptive, no FIFO coupling to vblanks),
+        // `false` = IMMEDIATE. See docs/history/2026-09-23-vulkan-vsync-ignored.md
         if (RHI::Device* dev = RHI::device())
             dev->setVsync(g.vsync);
         // Monitor objetivo: se resuelve por NOMBRE aqui y ahora (un indice de SDL no es estable al
@@ -303,16 +301,14 @@ void Application::cleanup() {
     _currentScene = nullptr;
     _ownedScene.reset();
 
-    // ⚠️ LOS PROPS ANTES QUE EL PLANETA. Su hilo de re-siembra lee el planeta (mapas de densidad,
-    // cota) y `shutdown` es quien lo espera; iba después de `_planetarySystem.reset()` y al salir
-    // con una siembra en vuelo el hilo leía un mapa ya liberado (SIGSEGV en `densityMapAt`, 26-09).
-    // El device sigue vivo aquí, así que soltar su GPU también vale.
+    // ⚠️ PROPS BEFORE THE PLANET: their reseed thread reads the planet (density maps, height) and
+    // `shutdown` waits for it. The device is still alive here, so releasing their GPU is fine too.
+    // See docs/history/2026-07-17-shutdown-order.md
     m_props.shutdown();
     m_grass.shutdown();   // idem: su re-siembra también lee el planeta
 
-    // ⚠️ EL LÍQUIDO SUELTA EL AGUA DEL PLANETA ANTES DE QUE SE DESTRUYA (21-11, SIGSEGV al salir con HARUKA_WATER_LEVELS=1):
-    // `LiquidSea` guarda el planeta para devolverle la propiedad del agua (`setWaterOwner({})`) y su `shutdown` iba
-    // DESPUÉS de `_planetarySystem.reset()` → llamada sobre un planeta muerto. `disable` es idempotente; sus buffers siguen abajo.
+    // ⚠️ THE LIQUID HANDS THE WATER BACK BEFORE THE PLANET IS DESTROYED (`setWaterOwner({})`).
+    // `disable` is idempotent; its buffers go further down.
     m_liquidSea.disable();
 #ifdef HARUKA_MOD_PHYSICS
     _physicsEngine.reset();
@@ -363,16 +359,11 @@ void Application::cleanup() {
     // Free GL-owning caches (model cache + primitive meshes created on demand)
     AppInternal::cleanupGLStatics();
 
-    // CIERRE DEL RHI — el orden importa y estaba mal:
-    //  1) setDevice(nullptr): el global g_device dejaba de actualizarse y quedaba COLGANDO al morir
-    //     _device. Cualquier destructor de recurso posterior (Mesh/Texture llaman a
-    //     device()->destroy()) invocaba un virtual sobre memoria liberada → "pure virtual method
-    //     called". Ahora device() devuelve null y esos destructores son no-op (sus objetos GL ya
-    //     los libera el barrido de pools del device, justo debajo).
-    //  2) _device.reset() AQUÍ, no en ~Application(): el device se destruía DESPUÉS de que
-    //     _window->shutdown() matara el contexto GL → sus glDelete* corrían sobre un contexto
-    //     muerto. Destruyéndolo antes, el contexto sigue vivo y libera todo limpiamente.
-    // El almacén CPU<->GPU se vacía con el device AÚN VIVO: después, sus `destroy` irían a la nada.
+    // RHI SHUTDOWN — order matters:
+    //  1) setDevice(nullptr): later resource destructors (Mesh/Texture call device()->destroy()) become
+    //     no-ops instead of calling a virtual on a dead device (the pool sweep below frees their objects).
+    //  2) _device.reset() HERE, not in ~Application(): the GL context must still be alive for glDelete*.
+    // The CPU<->GPU store is emptied with the device STILL ALIVE. See docs/history/2026-07-17-shutdown-order.md
     Haruka::Renderer::resources().clear();
     Haruka::RHI::setDevice(nullptr);
     _device.reset();
@@ -410,11 +401,10 @@ void Application::run(const std::string& startScenePath, bool headless) {
     uint32_t _width = 1280;
     uint32_t _height = 720;
 
-    // Raíz de assets para JUEGOS STANDALONE. El IDE la fija explícitamente (Shader::setBaseDir
-    // en editor_app.cpp) porque NO usa Application::run; un juego que SÍ pasa por aquí la derivaba
-    // del cwd y, si nadie la fijaba, `shaderIncludeDir()` quedaba VACÍA → los #include de los
-    // shaders del planeta ("lib/terrain_material.glsl") no se resolvían y el pipeline fallaba.
-    // Guard: solo si nadie la fijó ya (el juego puede querer su propia raíz ANTES de run()).
+    // Asset root for STANDALONE games (the IDE sets it explicitly with Shader::setBaseDir, it does not
+    // use Application::run). Without it `shaderIncludeDir()` is EMPTY and the planet shaders' #includes
+    // ("lib/terrain_material.glsl") do not resolve. Only if nobody set it already (a game may set its
+    // own root BEFORE run()).
     if (Haruka::Renderer::Shader::baseDir().empty()) {
         std::error_code ec;
         std::filesystem::path exeDir = std::filesystem::read_symlink("/proc/self/exe", ec).parent_path();
@@ -448,11 +438,8 @@ void Application::run(const std::string& startScenePath, bool headless) {
         // ajustes. Existe para poder COMPARAR los dos backends sin editar `imgui.ini` y acordarse
         // de deshacerlo.
         //
-        // ⚠️ SE APLICA AQUÍ, ANTES DE CREAR LA VENTANA, y esa posición es obligatoria: el tipo de
-        // ventana (`SDL_WINDOW_VULKAN` vs `SDL_WINDOW_OPENGL`) sale de `useVulkan`. Aplicándolo más
-        // abajo —solo al device— la ventana salía de un backend y el device de otro, el contexto no
-        // se podía crear, `RHI::device()` devolvía null y el primer `createBuffer` del frame
-        // segfallaba. Medido: con el ajuste en Vulkan y `HARUKA_BACKEND=opengl`, SIGSEGV al arrancar.
+        // ⚠️ APPLIED HERE, BEFORE CREATING THE WINDOW, and that position is mandatory: the window type
+        // (`SDL_WINDOW_VULKAN` vs `SDL_WINDOW_OPENGL`) comes from `useVulkan`. See docs/history/2026-08-17-backend-override-after-window.md
         if (const char* be = std::getenv("HARUKA_BACKEND")) {
             if (!std::strcmp(be, "vulkan") || !std::strcmp(be, "vk")) {
                 useVulkan = true;
@@ -480,15 +467,9 @@ void Application::run(const std::string& startScenePath, bool headless) {
         // `__NV_PRIME_RENDER_OFFLOAD=1` a mano está diciendo algo más específico que el ajuste.
         // ── LA GPU "AUTOMATICA" SE RESUELVE A UN NOMBRE, NO ES UNA ENTRADA DEL COMBO ────────────
         //
-        // ⚠️ MISMO CRITERIO QUE LA RESOLUCION: el ajuste siempre vale una tarjeta concreta, y el
-        // desplegable lista solo tarjetas reales. Un "Automática" en la lista parece comodo y es
-        // peor — el que lo tiene puesto no sabe en que GPU esta jugando, que es exactamente el lio
-        // del que salimos hoy (disparidad en la integrada, correcto en la dedicada, y el ajuste
-        // decia "Automática" en los dos casos).
-        //
-        // Se resuelve ANTES de crear el device para que el valor escrito sea EL QUE SE USA, y con la
-        // misma regla que usaba la automatica: la dedicada si la hay. Asi el comportamiento por
-        // defecto no cambia; lo unico que cambia es que ahora se ve cual es.
+        // ⚠️ SAME RULE AS THE RESOLUTION: the setting is always a concrete card and the combo lists only
+        // real cards, so the player can see which GPU they play on. Resolved BEFORE creating the device so
+        // the value written is THE ONE USED, with the automatic rule: the dedicated card if any.
         {
             auto& gw = Settings::SettingsManager::get().graphics();
             const auto ads = Haruka::RHI::Device::enumerateAdapters(
@@ -700,10 +681,9 @@ void Application::run(const std::string& startScenePath, bool headless) {
 
         auto now = std::chrono::high_resolution_clock::now();
         deltaTime        = std::chrono::duration<float>(now - _frameStart).count();
-        // ⚠️ DOS dt: `_lastFrameTimeMs` se guarda SIN el recorte (es la MEDIDA, para el overlay del
-        // F5, `HARUKA_FRAMELOG` y la sonda) y `deltaTime` se recorta (es la SIMULACION: un stall de
-        // red no puede explotar la fisica). Antes se recortaba primero y el medidor veia los tirones
-        // reales >100 ms como 100 clavados — el p99.5 del F5 saturaba ciego por encima de 100.
+        // ⚠️ TWO dt: `_lastFrameTimeMs` is stored UNCLAMPED (it is the MEASUREMENT, for the F5 overlay,
+        // `HARUKA_FRAMELOG` and the probe) and `deltaTime` is clamped (it is the SIMULATION: a network stall
+        // must not explode the physics). Clamping first would hide real hitches >100 ms from the meter.
         _lastFrameTimeMs = deltaTime * 1000.0f;
         deltaTime        = std::min(deltaTime, 0.1f); // cap: network stalls can't explode physics
         _frameStart      = now;
@@ -1017,10 +997,8 @@ void Application::run(const std::string& startScenePath, bool headless) {
 
         // 3D render pass (calls onRenderWorld inside renderFrameContent)
         buildRenderQueue();
-        // ⚠️ ANTES DE DIBUJAR, Y AQUI, PORQUE EL JUEGO NO LLAMA A `renderFrame()`. Esa es la ruta
-        // del editor; el bucle del juego es este. El bloque que convierte las entidades que manda
-        // el cluster en objetos de la escena vivia alli dentro, asi que en el juego no corria
-        // nunca: el cliente recibia a los demas y en pantalla no habia nadie, sin un solo error.
+        // ⚠️ BEFORE DRAWING, AND HERE, BECAUSE THE GAME DOES NOT CALL `renderFrame()` (that is the editor's
+        // path; the game loop is this one). See docs/history/2026-09-21-entity-sync-dead-in-game.md
 #ifdef HARUKA_NETWORK
         m_entitySync.sync(m_dgs, _currentScene);
 #endif
@@ -1057,8 +1035,7 @@ void Application::run(const std::string& startScenePath, bool headless) {
         }
         // Tiempos de GPU del frame recién presentado, con la misma cadencia que HARUKA_PROF_LOG.
         // Es la otra mitad del perfil: lo que la CPU encola en 0,3 ms puede costar 30 en la GPU.
-        // ⚠️ Sale por fprintf(stderr): con HARUKA_LOGD (nivel debug) el árbol de GPU era invisible
-        // en consola INFO+ y atribuir coste GPU/CPU era imposible.
+        // ⚠️ Goes to fprintf(stderr), so the GPU tree is visible whatever the log level.
         if (RHI::device()) {
             static const int gpuPeriod = [] { const char* pl = getenv("HARUKA_PROF_LOG"); return pl ? std::max(1, atoi(pl)) : 0; }();
             static int gpuFrame = 0;
@@ -1103,17 +1080,8 @@ void Application::run(const std::string& startScenePath, bool headless) {
 
         // ── LA CAPTURA VA DESPUES DEL PRESENT ────────────────────────────────────────────────
         //
-        // ⚠️ ESTABA ANTES, Y EN VULKAN DEVOLVIA UNA IMAGEN QUE NO ERA LA ESCENA. `readPixels` copia
-        // la ultima imagen PRESENTADA del swapchain; llamarlo a mitad de frame lee algo que no
-        // corresponde. Medido con la hora del dia congelada (`HARUKA_DAY_ANGLE`), que es lo que
-        // permite comparar dos ejecuciones del mismo binario:
-        //
-        //     opengl   a=1.1   7,6 15,1 13,3  ·  a=4.2  113,6 181,5 96,7   -> cambia 355,8
-        //     vulkan   a=1.1  49,5 54,3 62,9  ·  a=4.2   49,5  54,3 62,9   -> cambia 0,0
-        //
-        // Vulkan devolvia lo MISMO pase lo que pase en la escena — hasta con el terreno apagado. Es
-        // la regla que el banco de RHI ya documentaba y que aqui no se seguia: GL lee ANTES del swap
-        // (su back buffer queda indefinido despues) y Vulkan DESPUES.
+        // ⚠️ `readPixels` copies the last PRESENTED swapchain image: GL reads BEFORE the swap (its back buffer
+        // is undefined after) and Vulkan AFTER — the rule the RHI bench documents. See docs/history/2026-08-29-capture-before-present-vulkan.md
         if (const char* shot = getenv("HARUKA_SHOT")) {
             static bool taken = false;
             const int secs = getenv("HARUKA_SHOT_SEC") ? atoi(getenv("HARUKA_SHOT_SEC")) : 70;
@@ -1183,9 +1151,8 @@ void Application::run(const std::string& startScenePath, bool headless) {
     } else if (m_imguiVK) {
         // El renderer de ImGui_ImplVulkan lo apaga el propio device en su destructor (necesita la
         // cola/device; corre tras este run() al destruirse _device). Aquí solo la plataforma SDL3.
-        // ⚠️ Pero la plataforma SDL3 destruye las ventanas de ImGui y con ellas SUS buffers de
-        // vértices, y con frames en vuelo el último frame aún los usa (VUID-vkDestroyBuffer-00922,
-        // cazado con la validación de sincronización): antes, esperar a la GPU.
+        // ⚠️ But the SDL3 platform destroys ImGui's windows and with them THEIR vertex buffers, and with
+        // frames in flight the last frame still uses them (VUID-vkDestroyBuffer-00922): wait for the GPU first.
         if (RHI::Device* dev = RHI::device()) dev->waitIdle();
         ImGui_ImplSDL3_Shutdown();
     }

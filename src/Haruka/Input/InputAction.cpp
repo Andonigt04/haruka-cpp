@@ -36,8 +36,8 @@ static float deadzone1(float v, float dz) {
     const float s = (a - dz) / (1.f - dz);
     return (v < 0.f ? -s : s);
 }
-// Zona muerta RADIAL para un stick: la misma en todas las direcciones (por eje, el diagonal
-// entraba antes que el recto, y el circulo de reposo era un cuadrado).
+// RADIAL dead zone for a stick: the same in every direction (per axis, the rest area would be a
+// square and diagonals would engage first).
 static glm::vec2 deadzone2(glm::vec2 v, float dz) {
     const float l = glm::length(v);
     if (l <= dz) return glm::vec2(0.f);

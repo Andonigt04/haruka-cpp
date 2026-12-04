@@ -2,22 +2,8 @@
 // ================================================================================================
 // EL SUELO DEL SERVIDOR — el MISMO campo de altura horneado que pisa el cliente, sin GL.
 //
-// ⚠️ POR QUE EXISTE ESTE FICHERO. El validador del DGS juzgaba el noclip contra `sampleTerrainV2`,
-// que en esta rama es un stub (`terrain sampler removed`, devuelve 0). Medido el 2026-09-01 sobre un
-// planeta de radio terrestre, 512 direcciones:
-//
-//     RELIEVE del analitico:            +0,00 m .. +0,00 m
-//     lo que acota el minimo local:     min 0,0000 · medio 0,0000 · MAX 0,0000 m
-//
-// O sea que el servidor decidia "estas atravesando el suelo" comparando contra una ESFERA LISA a
-// nivel del mar, mientras el cliente camina sobre la rejilla horneada del `TerrestrialPlanet`. Con
-// relieve de verdad eso expulsa a quien este legitimamente en un valle o en el fondo del mar, y deja
-// atravesar una montaña entera hasta la cota 0. El propio CMake lo tenia escrito: *"el arreglo real
-// es que el servidor reproduzca el bake de altura, no una clase que devuelve constantes"*.
-//
-// ⚠️ Y NO SE ARREGLA CON UNA CONSTANTE. Ya se intento dos veces (un margen de 5,0 m, luego de 2,0 m):
-// el primero expulsaba a jugadores honestos, el segundo tapaba el agujero lo justo para que el test
-// pasara sin medir nada.
+// The DGS validator must judge noclip against the SAME ground the client walks on, not against an
+// analytic stand-in (a stub in this branch) or a constant margin. See docs/history/2026-09-07-server-ground-flat-sphere.md
 //
 // ── QUE ES EXACTAMENTE ESTE CAMPO ──────────────────────────────────────────────────────────────
 //
@@ -34,16 +20,12 @@
 //
 // ── COMO LLEGA AL MODULO ───────────────────────────────────────────────────────────────────────
 //
-// ⚠️ EL ABI DEL DGS NO TIENE CANAL PARA ESTO, Y EL DGS ES OTRO PROYECTO. `DGS::WorldQuery` lleva
-// seed, centro, radio, `reliefStrength` y `profile`, y nada mas — no hay puntero ni ruta. Y el campo
-// **no se puede rederivar del seed**: `heightBakeKey` incluye el mapa de elevacion de la escena
-// (`surface.elevationMap`), el de zonas y la tabla de materiales, o sea assets. Un planeta sin
-// ninguno de los tres si sale del seed; uno con ellos, no.
-//
-// La salida NO es tocar `external/dgs/`: es que este modulo —que es NUESTRO— exporte simbolos
-// ADICIONALES que el host de Haruka llama por `dlsym` antes de crear zonas. Un host del DGS que no
-// los conozca sigue funcionando exactamente igual que hoy (cae al analitico, con su aviso). Ver
-// `haruka_rules_set_height_field` / `haruka_rules_load_height_field` en `DefaultRules.cpp`.
+// ⚠️ THE DGS ABI HAS NO CHANNEL FOR THIS, and the DGS is another project: `DGS::WorldQuery` carries
+// seed, centre, radius, `reliefStrength` and `profile` only. The field **cannot be re-derived from the
+// seed**: `heightBakeKey` includes the scene's elevation map (`surface.elevationMap`), the zone map
+// and the material table. So this module —ours— exports ADDITIONAL symbols the Haruka host calls via
+// `dlsym` before creating zones; a DGS host that does not know them falls back to the analytic one
+// with its warning. See `haruka_rules_set_height_field` / `haruka_rules_load_height_field`.
 // ================================================================================================
 
 #include "Haruka/World/Terrain/TerrainDetail.h"   // equirectUV · sampleHeightField · terrainDetail (gemelos)

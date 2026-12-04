@@ -71,7 +71,7 @@ void PrecipitationRenderer::render(const Params& p) {
     const glm::vec3 up = glm::normalize(p.up);
 
     // Velocidad = caída por gravedad + arrastre del viento. La misma `p.wind` que mueve las nubes y
-    // ondea el follaje → las tres cosas van hacia el mismo lado (antes cada una tenía su dirección).
+    // ondea el follaje → the three go the same way.
     const float fall = p.snow ? kSnowFallMS : kRainFallMS;
     // La nieve se deja llevar mucho más que la lluvia (masa/superficie): con 5 m/s de viento la
     // lluvia se inclina un poco y la nieve casi vuela en horizontal.

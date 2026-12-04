@@ -85,12 +85,9 @@ glm::dvec3 CinematicSequencer::anchorBase(const std::string& name) const {
 void CinematicSequencer::buildResolved() {
     m_resolved.clear();
     m_resolved.reserve(m_keys.size());
-    // "Arriba" = la vertical de la camara de juego al arrancar, NO el +Y global: sobre un planeta
-    // el +Y global esta inclinado la latitud entera (unos 60 grados a 31 N) y la toma salia RODADA
-    // — el horizonte cruzaba el cuadro en diagonal en toda captura hecha con un `.cine` relativo.
-    // ...y si el juego puso el ancla "planet", la vertical es la del PLANETA en el punto de partida,
-    // no la de la camara de juego: a los pocos segundos de partida esa camara aun puede no estar
-    // enderezada (medido: de tres capturas con el mismo `.cine`, dos derechas y una rodada 50 grados).
+    // "Up" = the game camera's vertical at start, NOT global +Y (on a planet global +Y is tilted by
+    // the whole latitude, and the shot comes out rolled). With the "planet" anchor, it is the PLANET's
+    // vertical at the start point: the game camera may not be levelled yet. See docs/history/2026-09-19-cinematic-rolled-horizon.md
     glm::dvec3 up = glm::normalize(m_startOrient * glm::dvec3(0.0, 1.0, 0.0));
     if (auto it = m_anchors.find("planet"); it != m_anchors.end()) {
         const glm::dvec3 r = m_startPos - it->second;

@@ -43,12 +43,12 @@ void main() {
     // A lake's sheet is not discarded on its shore: the terrain's depth cuts it per pixel (see the
     // vert). Where the interpolated depth says "dry" but the sheet is visible, the ground there is
     // below the lake: shallow water.
-    // Only a triangle that is ALL sheet skips the depth rule. One with a dry vertex (the band's end)
-    // keeps it: that vertex lies on its own ground, maybe metres below the lake, and with `vSheet <
-    // 0.5` half of such a triangle was drawn as a sloping wall from the lake down to it (12-10).
+    // Only a triangle that is ALL sheet skips the depth rule. One with a dry vertex (the band's end) keeps
+    // it: that vertex lies on its own ground, maybe metres below the lake (otherwise half the triangle would
+    // be a sloping wall from the lake down to it).
     if (vDepth <= 0.0 && vSheet < 0.999) discard;
-    // (27-11) Solo el MAR: los lagos (agua quieta horneada) son de este pase también dentro de la zona del líquido — el líquido lleva el
-    // mar y el agua que deja la lluvia, no los lagos.
+    // Only the SEA: lakes (baked still water) belong to this pass even inside the liquid's zone (the liquid
+    // carries the sea and rain water, not lakes).
     if (uOwnerOrigin.w > 0.5 && vLake < 0.5) {
         const vec3 fromOwner = vFragPos - uOwnerOrigin.xyz;
         const float ox = dot(fromOwner, uOwnerX.xyz), oz = dot(fromOwner, uOwnerZ.xyz);
@@ -94,8 +94,8 @@ void main() {
     // La espuma, de la FÍSICA: la aireación de las columnas donde su frente rompe. Sin facetas (Andoni 18-10, "anime, liso").
     vec4 c = harukaOceanShade(wp, vFragPos, nSmooth, nSmooth, normalize(uLightDir.xyz),
                               uSkySunGround.rgb, ambE, harukaSkyRadiance(Rv, up), depthShade, clamp(vFoam, 0.0, 1.0), 0.0,
-                              // ¿El ojo bajo el agua? `uWaterDraw.y`: 1 sí, 0 no (lo sabe la CPU), −1 no se sabe:
-                              // la regla de antes, por fragmento.
+                              // Eye under water? `uWaterDraw.y`: 1 yes, 0 no (the CPU knows), −1 unknown:
+                              // decided per fragment.
                               uWaterDraw.y < -0.5 ? dot(normalize(-vFragPos), up) < 0.0 : uWaterDraw.y > 0.5);
     // El aire de en medio y a pantalla.
     c.rgb = harukaAerialSkyLinear(c.rgb, vFragPos);

@@ -3,21 +3,11 @@
  * @file WaterFill.h
  * @brief DÓNDE HAY AGUA QUIETA EN EL PLANETA — priority-flood GLOBAL sobre el bake de altura.
  *
- * ── POR QUÉ EXISTE, Y QUÉ SUSTITUYE ─────────────────────────────────────────────────────────────
+ * ── WHY ──────────────────────────────────────────────────────────────────────────────────────
  *
- * Los lagos y ríos los sembraba `ShallowWaterSim::seedLakes` sobre un PARCHE de 420 m anclado al
- * jugador, y de ahí colgaban tres limitaciones que su propia cabecera documenta:
- *
- *   · **Fuera de 420 m no hay agua interior.** Ninguna.
- *   · **El resultado depende del BORDE del parche**, porque el borde es por donde el agua escapa:
- *     una cuenca que asome por él se considera abierta y no se llena, y al re-anclar 160 m más allá
- *     puede quedar dentro y sí llenarse. Un lago puede APARECER al caminar.
- *   · **No es función de la posición**, así que dos clientes no pueden coincidir — y el requisito
- *     que Andoni fijó el 2026-08-31 es que lo visible sea colisionable e igual entre clientes.
- *
- * Las tres son la misma causa: el agua estaba anclada al observador. Aquí se corre el MISMO
- * algoritmo una sola vez sobre el planeta entero, al crear el mundo. El borde desaparece porque una
- * esfera no tiene borde, y el resultado pasa a ser función pura de la posición.
+ * Still water must be a pure FUNCTION OF POSITION (visible = collidable, the same for all clients):
+ * run once over the whole planet when the world is created. A sphere has no border, so a basin's
+ * result cannot depend on a patch edge. See docs/history/2026-08-24-physics-water-stub.md
  *
  * ── EL ALGORITMO ────────────────────────────────────────────────────────────────────────────────
  *
@@ -75,24 +65,19 @@ inline constexpr float WATER_FILL_MIN_DEPTH_M = 0.25f;
 
 /**
  * @brief THE GPU COPY of a lake window (R32F: the level), with the lake level carried `dilateTexels` texels
- *        beyond the shore (the SHORE texels). (The fetch that rode in G went with the written waves, 14-11.)
+ *        beyond the shore (the SHORE texels).
  *
- * Why: the shoreline used to be where the interpolated DEPTH crossed zero inside each water
- * triangle, and a dry texel next to the lake had the SEA's level (0 m) — so the depth fell by
- * hundreds of metres in one vertex and the shore was a polygon drawn by 62 m texels and the water
- * mesh's triangles (Andoni's capture: straight-edged lakes that ignore the contour lines). With the
- * level known a little beyond the shore, `terrain_node_water.vert` draws those vertices as a sheet AT
+ * Why: with the level known a little beyond the shore, `terrain_node_water.vert` draws those vertices as a sheet AT
  * the lake level (under the ground) and the depth test against the terrain cuts the shore per
  * pixel. The water node filter and the physics read the same levels (`lakeDrawnLevelAt`).
  *
  * ⚠️ ONLY INTO A SHORE THAT RISES (`heightM`, the ground the fill sampled): a dry texel takes a lake's
  * level only if its ground is AT OR ABOVE that level (less the fill's minimum depth: a texel left
  * dry for being too shallow is still the rim) — then the true shore lies inside it and the
- * terrain cuts the sheet there. A dry texel LOWER than the lake is its outlet, downhill: the first
- * version carried the level there too and drew a slab hanging over falling ground, ended by a wall
- * (Andoni's capture, 12-10: terraced blue slabs with vertical sides on a slope), and between two
- * terraced lakes the upper level spilled over the lower one's shore. Among the lakes it may take, a
- * texel takes the highest. `heightM == nullptr`: every neighbour (only for tests that compare).
+ * terrain cuts the sheet there. A dry texel LOWER than the lake is its outlet, downhill: carrying the
+ * level there would draw a slab hanging over falling ground, and spill one terraced lake over the
+ * next. Among the lakes it may take, a texel takes the highest. `heightM == nullptr`: every neighbour
+ * (only for tests that compare).
  */
 inline void lakeWindowGpu(const std::vector<float>& levelM, int w, int h,
                           int dilateTexels, std::vector<float>& out, const std::vector<float>* heightM = nullptr) {
@@ -116,8 +101,8 @@ inline void lakeWindowGpu(const std::vector<float>& levelM, int w, int h,
             if (best > WATER_FILL_DRY) out[i] = best;
         }
 }
-/// The smallest lake the fine window keeps (texels, 62.5 m each: 4 = ~1.6 ha). Andoni's choice
-/// (12-10) among 4 / 8 / 16, measured on the real bake (see `waterFillWindow`).
+/// The smallest lake the fine window keeps (texels, 62.5 m each: 4 = ~1.6 ha), chosen among 4 / 8 / 16
+/// on the real bake (see `waterFillWindow`).
 inline constexpr int WATER_WINDOW_MIN_LAKE_TEXELS = 4;
 /// Texels the lake level is carried beyond the shore on the GPU (62 m each in the 256² window).
 inline constexpr int LAKE_WINDOW_SHORE_TEXELS = 2;
@@ -450,10 +435,9 @@ inline WaterWindowResult waterFillWindow(int w, int h,
 
 // ── EL MUESTREO DE LA VENTANA, EN UN SOLO SITIO ─────────────────────────────────────────────────
 //
-// ⚠️ VIVE AQUI Y NO EN `TerrestrialPlanet` A PROPOSITO. Lo consultan la fisica (`lakeLevelAt`), el
-// render (`harukaLakeWinUV` del .glsl, su gemelo literal) y el banco. Con tres copias de la misma
-// cuenta, la primera que se toque separa el agua que se nada de la que se ve — que es el error que
-// este motor ya ha pagado tres veces. Aqui hay UNA, y el test la compara con la de la GPU.
+// ⚠️ IT LIVES HERE, NOT IN `TerrestrialPlanet`, ON PURPOSE: physics (`lakeLevelAt`), the render
+// (`harukaLakeWinUV` in the .glsl, its literal twin) and the bench query it. ONE copy, and the test
+// compares it with the GPU's.
 //
 // El recuadro se describe con su centro y el inverso de su lado: `uv = delta·inv + 0,5`. La longitud
 // se desenvuelve antes, o un recuadro a caballo de ±π rechazaria la mitad de si mismo.

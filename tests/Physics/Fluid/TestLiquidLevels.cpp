@@ -100,10 +100,9 @@ void test_liquid_levels_plan() {
     CHECK(keptHigh && droppedLow, "sin presupuesto para las dos, se queda la de mas prioridad");
 }
 
-// EL COSTE DE PLANIFICAR (27-11): con las peticiones del juego (raíz de 10,2 km, 11 profundidades; ~200 del estado del mar de prioridad 1
-// sobre la costa, ~40 de la propia agua y la del cuerpo), `plan` probaba los pasos de "pedir el doble" uno a uno: ~3 800 disposiciones,
-// 130-150 ms de CPU cada segundo en el juego (el tirón p98 de ~170 ms, `liquidsea.plan.replan`). Lo que debe salir: lo MISMO que probarlos
-// uno a uno (la referencia de abajo, con `plan` sin tope como constructor de la disposición) y en menos de 5 ms.
+// THE COST OF PLANNING: with the game's requests (10.2 km root, 11 depths; ~200 sea-state requests over
+// the coast, ~40 of the water's own and the body's), trying "ask for double" steps one by one is far too
+// slow. Expected: the SAME result as one by one (the reference below) in under 5 ms. Notes: docs/history/2026-11-28-engine-test-notes.md
 void test_liquid_levels_plan_cost() {
     beginTest("liquid_levels_plan_cost");
     const double dxRoot = 122.88, half = 5099.52; const int levels = 11, band = 4, ny = 32;
@@ -169,7 +168,7 @@ void test_liquid_levels_time() {
     for (double dx : { 0.12, 0.24, 0.48, 1.0, 2.0, 8.0 }) { const double d = LiquidLevels::allowedDt(dx, g, 3.0); if (d <= prev) mono = false; prev = d; }
     CHECK(mono, "una celda mayor admite un paso mayor");
     CHECK(LiquidLevels::allowedDt(0.12, g, 3.0) <= 0.02 + 1e-12, "a 0,12 m, como mucho 0,02 s (CFL de 3 m/s)");
-    // EL INTEGRADO (26-11): la onda larga de su calado más hondo con Courant 2D (adelante-atrás en rejilla C: c·dt/dx ≤ 1/√2), y nunca más
+    // THE INTEGRATED LEVEL: the long wave of its deepest depth with 2D Courant (forward-backward on a C grid: c·dt/dx ≤ 1/√2), and never
     // que el 3D. El caso del fallo: nieto de 0,5 m sobre 4,1 m de fondo — con el paso del 3D (0,0637 s) iba a 0,97 y la cota llegaba a ±10 m.
     {
         bool okI = true;

@@ -189,9 +189,8 @@ public:
     /// celda·paso (`kNsPerCellStep`, medido 21-11 en `LiquidLevelsCost`), por los frames que dura un paso de la raíz, y corregido por el
     /// lazo cerrado con lo medido (`budgetScale`).
     static constexpr double kNsPerCellStep = 27.0;
-    /// PROFUNDIDADES de niveles como mucho (22-11: eran 8 fijas — tramos de GPU, pesos y costes por profundidad —, y con la raíz de
-    /// 122,88 m del juego el más fino era 0,96 m: la rompiente, de 3-4 m de fondo, quedaba con < 5 celdas de calado → integrada, sin rollos).
-    /// 12 llega a 0,06 m desde 122,88 m.
+    /// Maximum level DEPTHS (GPU ranges, weights and costs per depth). 12 reaches 0.06 m from a 122.88 m
+    /// root, so the 3-4 m deep surf gets enough cells for 3D. See docs/history/2026-11-27-liquid-levels-changes.md
     static constexpr int kMaxDepths = 12;
     /// Lo que cuesta una columna de un nivel SOLO integrado, en celdas 3D equivalentes (paso por columna; estimado, lo corrige la medida).
     static constexpr double kIntColumnCells = 4.0;
@@ -238,20 +237,20 @@ private:
         std::vector<float> surf, vel, flags;   ///< cota · velocidad en la superficie (x, z) · banderas del criterio integrado
         std::vector<float> drawSurf;           ///< la cota del DIBUJO (`ApicFluid::kPartDrawEta`): la que se nada y la que se ve
         int    surfStale = 0;                    ///< lecturas en vuelo de antes de un desplazamiento (se tiran)
-        /// Pasos dados desde que nació. ⚠️ Sin ninguno, la cota de un nivel 3D es la de partida del buffer (0 local, decenas de metros bajo el
-        /// agua): no se lee (21-11, en el juego el jugador se hundía y los bordes de los finos bajaban al fondo: aletas).
+        /// Steps taken since birth. ⚠️ With none, a 3D level's height is the buffer's start (0 local, tens of
+        /// metres underwater): it is not read.
         int    stepsDone = 0;
         /// La hora del mar cuando su tiempo simulado era 0 (NaN hasta la primera vez que lleva olas): la de la raíz más lo que ésta llevaba
-        /// simulado al nacer él. Una vez y fija — calculada cada frame, a media cola de pasos (raíz adelantada) daba el desfase de antes.
+        /// simulado al nacer él. Once and fixed (computed per frame, mid-queue, it would drift).
         double seaT0 = std::numeric_limits<double>::quiet_NaN();
         std::vector<int> children;
     };
     double y0(const Level& L) const { return L.y0Init + (L.sim ? L.sim->baseY() : 0.0); }
     bool   makeLevel(Level& L, int parent, const Rect& r, int depth);
     void   wireInflow(int i);
-    /// EL TRABAJO REPARTIDO ENTRE FRAMES (21-11): un paso de la raíz y todos los de sus hijos en orden (`Op`), ejecutados a lo largo de los
-    /// frames que dura ese paso (cada uno su parte, por celdas). Antes iban todos en el frame en que tocaba la raíz: ~100 ms ese frame y
-    /// 0 los otros tres (`LiquidLevelsCost`). La simulación va como mucho un paso de raíz por detrás del reloj.
+    /// WORK SPREAD OVER FRAMES: a root step and all its children's in order (`Op`), executed across the
+    /// frames that step lasts (each frame its share, by cells), not all in the root's frame
+    /// (`LiquidLevelsCost`). The simulation lags the clock by at most one root step.
     struct Op { int kind = 0; int level = 0; };   ///< 0 = paso del nivel (con su siembra si es nuevo) · 1 = retorno del hijo a su padre
     std::vector<Op> m_queue;
     size_t m_qPos = 0;
@@ -262,7 +261,7 @@ private:
     double m_nsDrawPerCol[kMaxDepths]{};                   ///< lo que cuesta DIBUJAR una columna de esa profundidad, por frame (ns)
     double m_nsSortPerCell[kMaxDepths]{};                  ///< lo que AÑADE al paso entero el reordenado de partículas (`pase.orden`)
     double opMs(const Level& L) const;
-    /// Ponerse al día: como mucho este múltiplo de la cuota, y nunca más de este múltiplo del presupuesto (antes, sin tope: el paso de raíz entero en un frame, 14,6 ms).
+    /// Catching up: at most this multiple of the quota, and never more than this multiple of the budget.
     /// Si ni así llega, la simulación va más lenta que el reloj (`m_acc` acotado a 4 pasos).
     static constexpr double kCatchUp = 1.5;
     int m_overWindows = 0;                        ///< ventanas de medida seguidas por encima de `kOverFrac` del presupuesto

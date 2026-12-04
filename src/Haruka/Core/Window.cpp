@@ -69,11 +69,9 @@ namespace Haruka::Core {
             m_window = SDL_CreateWindow(m_data.title.c_str(), m_data.width, m_data.height,
                                         SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
             if (!m_window) {
-                // ⚠️ SIN ESTO EL FALLO ERA MUDO. `SDL_WINDOW_VULKAN` hace que SDL cargue el loader
-                // de Vulkan, y eso puede fallar por motivos que NADA tienen que ver con el juego:
-                // capas inyectadas (RenderDoc), loader ausente, o el driver sin soporte de
-                // presentación. El único mensaje que se veía era "Failed to initialize Window
-                // system", que no distingue ninguno de esos casos.
+                // ⚠️ Report WHY: `SDL_WINDOW_VULKAN` makes SDL load the Vulkan loader, which can fail for reasons
+                // unrelated to the game (injected layers like RenderDoc, missing loader, driver without presentation
+                // support), and "Failed to initialize Window system" does not distinguish them.
                 const std::string err = SDL_GetError();
                 std::cerr << "[SDL] ventana VULKAN no creada: " << err << std::endl;
 

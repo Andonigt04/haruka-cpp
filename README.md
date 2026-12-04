@@ -5,8 +5,7 @@ size, fly down and walk on it without loading screens. It ships as a shared libr
 (`libHarukaEngine.so`) and renders through **OpenGL 4.6** or **Vulkan**.
 
 > **Status: active development.** The engine runs end to end, but parts of it are still being
-> rebuilt. The [test status](#test-status) section lists what passes, what fails and why. Nothing
-> in this README is a promise beyond what those tests show.
+> rebuilt. [What is missing](#what-is-missing) lists what is left to complete.
 
 <img src="image.png" alt="Haruka Engine screenshot" />
 
@@ -248,14 +247,20 @@ implementation from one that does nothing.
 CI (`.github/workflows/ci.yml`) builds the engine with several module masks and runs the RHI
 bench without a GPU: OpenGL on Mesa llvmpipe and Vulkan on lavapipe.
 
-### Test status
+---
 
-Measured on 2026-10-10 (GCC 16.2, RelWithDebInfo, RTX 3050 Laptop):
+## What is missing
 
-| Suite | Result |
-|---|---|
-| CPU (`haruka_tests`) | 332 913 checks in 219 tests and 20 folders, **0 failures** |
-| RHI Vulkan (`haruka_tests_rhi vk`) | 421 OK, **14 known failures**: grass generation (6), instancing arena (3), terrain stride and relief (3), ocean shading (2). They predate the C++26 move. The cloud blend counter-test also fails intermittently. |
+The full list, one or two lines per item, is in [TODO.md](TODO.md); why the code is the way it is, in
+[docs/history/](docs/history/README.md).
+
+- **Water**: fine (APIC) water everywhere within the GPU budget (5 ms on High); breakers and 3D crests in game.
+- **Clouds, sky and light**: night darkness, `sky.draw` cost.
+- **Render and RHI**: GPU parity of grass generation, the instancing arena, terrain stride/relief and
+  ocean shading (`haruka_tests_rhi vk`); per-pass GPU times in the panel.
+- **Terrain and collision**: far-node stride cap; ground cover density and colour.
+- **Vehicles**: air drag on land vehicles; aircraft parts in the machine network.
+- **Sound**: building doors and wall materials in sound propagation.
 
 ---
 
@@ -265,7 +270,7 @@ Measured on 2026-10-10 (GCC 16.2, RelWithDebInfo, RTX 3050 Laptop):
 |---|---|
 | [docs/guides/](docs/guides/) | One guide per system: intent, how it works, main files, options, how to use it (Spanish). [DOCUMENTACION.md](docs/guides/DOCUMENTACION.md) has the template |
 | [docs/guides/MODULOS.md](docs/guides/MODULOS.md) | The module bitmask and how to add a module |
-| [docs/HISTORIAL.md](docs/HISTORIAL.md) | Development log (Spanish) |
+| [docs/history/](docs/history/README.md) | Why the code is the way it is: one file per problem or session, by date (older ones in Spanish) |
 | [docs/archivo/](docs/archivo/) | Old plans and design notes, kept for history; not maintained |
 | Doxygen | `./tools/build_docs.sh` → `docs/html/index.html` |
 

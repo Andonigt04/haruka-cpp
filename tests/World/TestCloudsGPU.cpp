@@ -3,26 +3,14 @@
 // ================================================================================================
 // F3 — ¿HAY TERRENO EN PANTALLA? El test que faltaba, y por eso se escaparon tres bugs.
 //
-// ⚠️ TODOS los demás tests del v5 miran DATOS: el direccionamiento, el contenido del nodo, la
-// política del pool, el cosido. Ninguno mira la IMAGEN. Y eso dejó pasar tres fallos que no rompen
-// ningún dato y sí vacían la pantalla:
-//
-//   · las raíces sin fijar -> los nodos lejanos no tenían ancestro y no se dibujaban
-//   · el SSBO instanciado  -> las 1 010 instancias leían la misma y se pintaba UN nodo mil veces
-//   · la matriz equivocada -> posiciones relativas al ojo con una vista que YA resta la cámara
-//
-// Los tres pasaron las 100 comprobaciones del banco. El síntoma solo existía en pantalla, así que
-// aquí se DIBUJA y se cuentan los píxeles cubiertos, a varias altitudes — porque el fallo reportado
-// era "al alejarte no se ve el terreno", o sea que una sola altura no lo habría cazado.
+// ⚠️ This one looks at the IMAGE: unpinned roots, the instanced SSBO and a wrong matrix each empty the
+// screen without breaking any datum. Pixels covered are counted at several altitudes ("far away the
+// terrain is not visible"). Notes: docs/history/2026-11-17-world-test-notes.md
 // ================================================================================================
 // ================================================================================================
 // EL AGUA DEL PASE DE NODOS **DIBUJA**. El test que separa "compila" de "se ve".
 //
-// ⚠️ EL AGUA SE MIGRO ENTERA DE LA REJILLA DEL CLIPMAP AL QUADTREE Y NADIE LA HABIA VISTO PINTAR. El
-// motor tenia sondas del CAMPO (donde hay agua), de la OLA (que altura) y de la PARIDAD GPU/CPU —
-// todas de DATOS. Ninguna miraba la IMAGEN, que es exactamente lo que dejo pasar los tres bugs del
-// pase de terreno (raices sin fijar, SSBO instanciado, matriz equivocada): los tres pasaban el banco
-// entero y vaciaban la pantalla.
+// ⚠️ Field, wave and parity probes are all DATA; this one draws.
 //
 // ⚠️ Y HACE FALTA UN FONDO DE MAR FALSO. El agua se recorta por PROFUNDIDAD (`nivel - baseH`), y sin
 // planeta horneado `baseH` vale 0: la profundidad sale 0 y el fragmento se descarta ENTERO. Con una
@@ -32,26 +20,16 @@
 // ================================================================================================
 // NUBES: EL PASE VOLUMETRICO, MEDIDO SOBRE LO QUE DIBUJA
 //
-// ⚠️ ESTE TEST NO EXISTIA, Y ES EXACTAMENTE EL QUE FALTO LA VEZ ANTERIOR. `cloud_shape` mide el CAMPO
-// (relacion ancho/alto de la losa, opacidad, pasos) y paso en VERDE mientras el muestreo estaba roto:
-// con 24 pasos repartidos por igual, mirando al horizonte el paso superaba el tamaño de la nube
-// —0,38 muestras por nube a 88 grados— y las nubes sencillamente no se dibujaban ahi. La leccion
-// quedo escrita: *"el test va contra lo que se DIBUJA, no contra la geometria ideal"*. Y aun asi
-// `cloud_vol.frag` solo aparecia en la lista de pipelines que COMPILAN. Nadie lo habia dibujado.
-//
+// ⚠️ The field test (`cloud_shape`) can pass while the march is broken (with 24 evenly spread steps the
+// step at the horizon exceeded a cloud's size). This draws, and measures where that hides:
 // Aqui se dibuja de verdad y se mide en el eje donde ese bug se escondia: **el angulo de elevacion**.
 // La capa es una cascara esferica, asi que mirando hacia el horizonte el rayo recorre MAS nube, no
 // menos — la opacidad tiene que SUBIR hacia el horizonte. Si baja, es que la marcha se queda corta.
 // ================================================================================================
 // CIELO: LAS CAPAS ALTAS, ¿LOSAS O CALCOMANIAS?
 //
-// ⚠️ EL BUG QUE ENCONTRO ESTE TEST, Y POR QUE NADIE LO VIO. `sky.frag` tenia un bloque titulado
-// *"ESPESOR REAL: LOSA EN VEZ DE LAMINA"* con esta nota: *"ESTE ERA EL MOTIVO DE QUE SE VIERAN
-// PLANAS... Se veia plano porque era plano"*. Estaba bajo `if (layer == 2)` — solo el CUMULO. Y desde
-// que el cumulo lo dibuja el pase volumetrico, `nLayers` vale 2 y **la capa 2 no se recorre nunca**:
-// el arreglo entero estaba aplicado a la unica capa que ya no se pinta. Las dos que si se ven —cirro
-// (8 km) y altocumulo (4 km)— seguian siendo campos 2D sobre un cascaron. Igual que `cloud_vol.frag`,
-// `sky.frag` solo aparecia en la lista de pipelines que COMPILAN: nadie lo habia dibujado nunca.
+// ⚠️ The high layers (cirrus 8 km, altocumulus 4 km) must be SLABS, not decals — a shader that only
+// compiles proves nothing.
 //
 // La firma que separa una losa de una calcomania es el CAMINO OPTICO: al mirar hacia el horizonte se
 // atraviesa mas capa, asi que tapa mas. Una calcomania se ve igual de opaca en el cenit que en el
@@ -125,7 +103,7 @@ void testCloudFieldDistribution()
 // ================================================================================================
 // FORMA DEL CUMULO EN 3D: ¿es un cuerpo con base y techo, o una bola que corta de golpe?
 //
-// Andoni (16-09): "son redondas y cortan de repente". Se mide sobre la densidad volumetrica real
+// Cumulus must not be round balls with abrupt edges. Measured on the real volumetric density
 // (`cloud_density_probe.comp`, la misma cadena que el pase) en una rejilla de 8 x 8 km y todo el
 // espesor de la losa:
 //   1. RELACION ANCHO/ALTO de cada nube (componentes conexas de densidad > 0,05). Un cumulo real es
@@ -485,9 +463,7 @@ static void cloudShapeAt(float cover, bool deck)
     }
     CHECK(nBig >= 3, "hay nubes que medir");
     CHECK(plateauMax < 0.25, "ninguna nube grande es una MESETA: menos del 25 % de sus columnas en la capa mas alta (con la fuerza saturada eran bandejas)");
-    // "Hay nubes grandes que salen planas": la nube mas ancha no puede ser una torta. Un cumulo
-    // mediocris real anda en 2-4:1; a 6:1 se lee como una lamina. Con el techo al 60 % de la losa
-    // para TODAS las nubes, la mas ancha del banco salia a 6-8:1 (medido antes de la torre).
+    // The widest cloud must not be a pancake: real cumulus mediocris is 2-4:1; 6:1 reads as a sheet.
     CHECK(flattestRatio < 6.0, "la nube mas ancha no es una torta: ancho/alto < 6 (la nube grande sube con su nucleo; medido 5,2 con torre, 5,5 sin ella)");
     CHECK(hAll.size() < 2 || hBiggest >= hMedian, "la nube mas grande no es mas baja que la mediana (la grande es la del ascenso fuerte)");
     CHECK(ratioMean >= 1.8, "un cumulo es mas ancho que alto (media >= 1,8:1)");

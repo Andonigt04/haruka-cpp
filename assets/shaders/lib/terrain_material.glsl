@@ -100,14 +100,10 @@ bool harukaIsBedrock(int i) { return mod(floor(uMat[i].d.w / 4.0), 2.0) >= 1.0; 
 /**
  * @brief Material del suelo como COLUMNA: un LECHO, una COBERTURA y el espesor que decide cuál asoma.
  *
- * ⚠️ ANTES ESTO ERA UN CONCURSO ENTRE TODOS y su resultado una MEDIA. Con siete materiales sueltos
- * el color salía (0.30, 0.38, 0.41) — un velo gris-verde sobre el planeta entero, con los azules del
- * mar promediados hasta en el desierto — y la textura se la llevaba el primero declarado en caso de
- * empate, así que reordenar la escena cambiaba el planeta.
- *
- * Ahora hay dos concursos cortos y separados por `role` (ver `TerrainStrata.h`): uno entre lechos y
- * otro entre coberturas. Nada se promedia entre grupos; se MEZCLAN por el espesor del manto, que
- * sale de la física del sitio (pendiente, humedad, cuenca) y no de una regla de arte.
+ * ⚠️ NOT ONE CONTEST AMONG ALL MATERIALS (its result is an AVERAGE: a grey veil, and ties decided by
+ * declaration order). Two short contests separated by `role` (see `TerrainStrata.h`): beds and covers.
+ * Nothing is averaged between groups; they are BLENDED by the mantle thickness, which comes from the
+ * site's physics (slope, humidity, basin), not an art rule. Notes: docs/history/2026-11-27-shader-notes.md
  *
  * Se devuelven las DOS capas de textura y el peso, no una sola: mezclar los dos triplanares en el
  * fragmento es lo que hace que el borde de un cortado sea un degradado y no un recorte.
@@ -221,22 +217,9 @@ void harukaSelectMaterial(float humid, float tempC, float slope, float elevKm, f
 
         // ── UN MATERIAL CON ZONA SOLO PINTA SU ZONA ─────────────────────────────────────────────
         //
-        // ⚠️ ESTO ERA EL "PROMEDIO DE TODO" QUE SE VEÍA COMO UNA LÁMINA GRIS-VERDE SOBRE EL PLANETA.
-        //
-        // Las bandas por defecto son el RANGO COMPLETO (`humedad 0..1`, `temp ±1000`, `pendiente
-        // 0..1`, `altura ±1000 km`), así que un material que no declara ninguna pesa 1 en CADA PÍXEL
-        // del planeta. En la escena real había SIETE así — water, sand, land, forest, ice,
-        // deep_ocean, shelf —, pensados para pintarse a mano con el mapa de zonas pero compitiendo
-        // en todas partes. El color resultante era su media: (0.30, 0.38, 0.41), gris-verde-azulado,
-        // con los tres azules y el blanco del hielo metidos en cada píxel. Y la TEXTURA se la
-        // llevaba `sand` por ser la primera con textura en el desempate, así que salía arena hasta
-        // en el desierto y en la montaña.
-        //
-        // La zona ya sumaba un bonus DENTRO de lo pintado, pero no restaba fuera: media regla. Con
-        // ésta, declarar una zona significa lo que uno espera al pintar un mapa — "este material va
-        // AQUÍ" — y deja de significar además "y de fondo en todo el planeta".
-        //
-        // Un material sin zona sigue decidiéndose por sus bandas, que es el otro camino y no se toca.
+        // ⚠️ Default bands are the FULL RANGE, so a material that declares none weighs 1 on EVERY pixel. A zone
+        // material must therefore SUBTRACT outside its zone, not only add inside: declaring a zone means "this
+        // material goes HERE", not "and as background everywhere". A material without a zone keeps its bands.
         if (hasZoneMap && harukaHasZone(i) && i != zoneMat) continue;
 
         // ⚠️ El bonus de zona entra en el PESO (la mezcla de aspecto) pero NO en el SCORE (quién

@@ -297,17 +297,11 @@ void SettingsPanel::tabGraphics() {
                 nullptr);
         }
 
-        // ⚠️ AQUI HABIA UNA ENTRADA "Automática (dedicada si la hay)" Y SE QUITO A PROPOSITO.
+        // No "Automatic" entry: `Application` resolves automatic to a CONCRETE card at start-up (the dedicated
+        // one if any) and writes it to the setting, so the list only has real cards and the active one shows.
         //
-        // La automatica ya no es una opcion del desplegable: `Application` la resuelve al arrancar a
-        // una tarjeta CONCRETA (la dedicada si la hay) y la escribe en el ajuste, asi que la lista
-        // solo tiene tarjetas reales y una de ellas sale marcada. El comportamiento por defecto es el
-        // mismo; lo que cambia es que ahora se VE cual es — que es justo lo que faltaba el dia que la
-        // disparidad del terreno dependia de la GPU y el ajuste decia "Automática" en los dos casos.
-        //
-        // ⚠️ SE CONSULTA EN CADA USO, no se cachea antes del combo: el cuerpo del combo MUTA la lista,
-        // y un puntero calculado arriba se queda colgando en cuanto el usuario elige. Esto ya reventó
-        // una vez (`operator[]` sobre un vector vaciado dentro del propio combo).
+        // ⚠️ QUERIED ON EVERY USE, not cached before the combo: the combo body MUTATES the list, and a
+        // pointer computed above would dangle as soon as the user picks.
         auto chosen = [&]() -> const std::string* {
             return (!g.preferredGpus.empty() && !g.preferredGpus[0].empty()) ? &g.preferredGpus[0]
                                                                              : nullptr;
@@ -649,9 +643,8 @@ void SettingsPanel::tabControls() {
         ImGui::Separator();
     }
 
-    // Tabla: grupo → accion · teclado · mando. Las dos mitades de cada accion van en columnas
-    // separadas (Andoni, 21-09: "que se dividan los controles"); antes solo habia teclas, y una
-    // accion sin tecla (Mirar, solo mando) salia como cuatro botones vacios.
+    // Table: group → action · keyboard · gamepad (each action's two halves in separate columns, so an
+    // action with no key, e.g. Look on gamepad only, is not shown as empty buttons).
     for (const auto& group : sm.groups()) {
         ImGui::SeparatorText(group.c_str());
 

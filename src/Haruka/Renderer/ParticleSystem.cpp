@@ -12,7 +12,7 @@ namespace Haruka::Renderer {
 ParticleSystem& ParticleSystem::get() { static ParticleSystem s; return s; }
 
 ParticleSystem::~ParticleSystem() {
-    // Ruta PSO: el pipeline y el VBO los posee el device. Ya no hay VAO propio.
+    // PSO path: the device owns the pipeline and the VBO.
     if (RHI::Device* dev = RHI::device()) {
         if (RHI::valid(m_vboH)) dev->destroy(m_vboH);
         if (RHI::valid(m_pso))  dev->destroy(m_pso);
@@ -62,10 +62,8 @@ void ParticleSystem::update(double dt, const glm::dvec3& up) {
     }
 }
 
-// === MIGRADO A PSO/Context ===
-// Antes: Shader externo + VAO propio + glEnable(BLEND/PROGRAM_POINT_SIZE) + glDrawArrays.
-// Ahora todo eso vive en el pipeline: blend ADITIVO (partículas radiantes), depth test on pero
-// SIN escribir z, y topología Points (el backend GL activa GL_PROGRAM_POINT_SIZE solo).
+// The pipeline holds it all: ADDITIVE blend (radiant particles), depth test on but WITHOUT writing z,
+// and Points topology (the GL backend enables GL_PROGRAM_POINT_SIZE itself).
 void ParticleSystem::render(const glm::dvec3& camPos) {
     if (m_parts.empty()) return;
     RHI::Device* dev = RHI::device();

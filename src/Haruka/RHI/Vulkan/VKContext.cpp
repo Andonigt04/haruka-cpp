@@ -96,12 +96,9 @@ namespace Haruka::RHI::Vulkan
 
         // ── VARIANTE DE loadOp: LIMPIAR o CONSERVAR ─────────────────────────────────────────────
         //
-        // ⚠️ AQUÍ ESTABA EL MUNDO NEGRO. En OpenGL, `beginRenderPass` con `clearColor=false` quiere
-        // decir "solo ata el FBO, no borres". En Vulkan el loadOp va HORNEADO en la render pass, así
-        // que con una sola variante (CLEAR) cada `begin` borraba la pantalla — y el motor abre el
-        // pase varias veces por frame (cielo → escena → props → …) esperando la semántica de GL. El
-        // cielo se dibujaba y el `begin` siguiente se lo comía. Por eso en RenderDoc cada draw salía
-        // BIEN por separado y el resultado compuesto era negro.
+        // ⚠️ In OpenGL `beginRenderPass` with `clearColor=false` means "bind, do not clear". In Vulkan the
+        // loadOp is BAKED into the render pass, and the engine opens the pass several times per frame
+        // expecting GL semantics — so there is a CLEAR and a LOAD variant. See docs/history/2026-08-17-vulkan-black-world.md
         //
         // Color y profundidad son INDEPENDIENTES: la máscara de cielo limpia profundidad y conserva
         // color, así que hacen falta las cuatro combinaciones.
@@ -164,9 +161,9 @@ namespace Haruka::RHI::Vulkan
             }
         }
 
-        // Lo mismo con la PROFUNDIDAD que se conserva. Al cerrar un pase offscreen queda en
-        // SHADER_READ (para muestrearla), y un target recien creado esta en UNDEFINED: abrir con LOAD
-        // declarando DEPTH_STENCIL_ATTACHMENT era indefinido (VUID-vkCmdDraw-None-09600).
+        // The same for DEPTH that is kept: an offscreen pass leaves it in SHADER_READ (to sample it) and a new
+        // target is UNDEFINED; opening with LOAD as DEPTH_STENCIL_ATTACHMENT would be undefined
+        // (VUID-vkCmdDraw-None-09600).
         if (!screen && hasDepth && (loadVariant & 2) == 0)
         {
             if (VkImageLayout* dl = depthLayoutOf(target))
@@ -966,11 +963,9 @@ namespace Haruka::RHI::Vulkan
         return rt ? depthAspectOf(texFmt(rt->desc.depthFormat)) : VK_IMAGE_ASPECT_DEPTH_BIT;
     }
 
-    // ⚠️ COPIAR UN ATTACHMENT A OTRO, FUERA DE UN PASE. Antes `blitDepth`/`blitColor` daban por hecho
-    // que las dos imagenes estaban en su layout de attachment y las dejaban en TRANSFER_*: pero un
-    // target offscreen sale de `endRenderPass` en SHADER_READ (y uno nuevo en UNDEFINED), y el pase o
-    // muestreo siguiente lo encontraba en un layout que nadie declaraba. La validacion lo cantaba en
-    // cada frame de nubes y fluido (VUID-VkImageMemoryBarrier-oldLayout-01197).
+    // ⚠️ COPYING ONE ATTACHMENT TO ANOTHER, OUTSIDE A PASS: an offscreen target leaves `endRenderPass` in
+    // SHADER_READ (a new one in UNDEFINED), so the copy must start from the tracked layout, not assume
+    // the attachment layout (VUID-VkImageMemoryBarrier-oldLayout-01197).
     //
     // El origen sale del layout que se le sigue (`*layout`); el destino de UNDEFINED, porque se pisa
     // entero. Los dos quedan en SHADER_READ, como queda un target offscreen tras su pase (el siguiente

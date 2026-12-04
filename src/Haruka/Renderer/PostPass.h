@@ -3,8 +3,7 @@
  * @file Renderer/PostPass.h
  * @brief EL POST-PROCESO como modulo: el target de escena a escala de render, el bloom (bright-pass
  *        + gaussiana separable a media resolucion) y el composite a pantalla (FXAA + bloom +
- *        upscale). Vivia en `Application` (renderBloom, setupQuad, el bloque del composite y
- *        `_postScene`/`m_bloom*`/`m_present*`); Andoni (21-09): "los modulos estan en application_*".
+ * upscale).
  *
  * Dos ganchos por frame:
  *   · `begin(width, height, editorTarget)` ANTES del frame: decide si el post esta activo (escala

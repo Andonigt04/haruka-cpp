@@ -59,9 +59,8 @@ private:
         Physics::XPBD::XPBDSolver*    solver = nullptr;
         glm::vec3            color{0.8f};
         Haruka::RHI::BufferHandle hVbo, hEbo;
-        /// ⚠️ UN UBO DE COLOR POR ENTRADA. Era uno para todas, reescrito entre dibujos: en GL cada
-        /// draw lee lo último escrito ANTES de él, pero en Vulkan el búfer se lee al EJECUTAR el
-        /// frame, así que todas salían del color de la última entrada.
+        /// ⚠️ ONE COLOUR UBO PER ENTRY: in Vulkan the buffer is read when the frame EXECUTES, so a single
+        /// rewritten UBO gives every entry the last colour. See docs/history/2026-10-19-vulkan-one-ubo-rewritten-per-draw.md
         Haruka::RHI::BufferHandle hParams;
         int id = 0;
         std::vector<float> cpuVerts;

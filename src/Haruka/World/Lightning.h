@@ -1,7 +1,7 @@
 #pragma once
 /**
  * @file World/Lightning.h
- * @brief LOS RAYOS QUE SE VEN Y SE OYEN (27-11). El clima dice dónde y cuándo cae cada rayo (`WeatherSystem::lightningStrikes`, puro);
+ * @brief LOS RAYOS QUE SE VEN Y SE OYEN. El clima dice dónde y cuándo cae cada rayo (`WeatherSystem::lightningStrikes`, puro);
  *        esto le da cuerpo a cada uno junto al jugador:
  *          · su CANAL: un camino aleatorio guiado (tramos de 40 m, la tortuosidad medida en los rayos, ~16°) de la base de la nube al
  *            suelo con ramas que no llegan, o uno horizontal dentro de la nube; determinista (la semilla es el id del rayo): dos clientes

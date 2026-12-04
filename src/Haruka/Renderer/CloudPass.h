@@ -4,8 +4,7 @@
  * @brief EL PASE VOLUMETRICO DE NUBES como modulo: el horneado del cielo del planeta (cobertura,
  *        base y techo por direccion, en un hilo), el fundido entre horneados, la deriva integrada
  *        del campo, la marcha a 1/N de resolucion contra una copia del depth de la escena y la
- *        composicion a resolucion completa. Vivia en `Application` (ApplicationRender.cpp, ~640
- *        lineas y 24 miembros `m_cloud*`); Andoni (21-09): "los modulos estan en application_*".
+ * composicion a resolucion completa.
  *
  * Un gancho por frame: `draw()` despues de toda la geometria (la nube es un medio que se recorre,
  * no una superficie) y antes del post. `enabled()` es lo que consulta `sky.frag` para saber si

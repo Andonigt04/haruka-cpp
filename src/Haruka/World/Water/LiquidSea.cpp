@@ -129,8 +129,9 @@ bool LiquidSea::rebuild(const Frame& f) {
     c.restY = rest; c.headroomM = 3.0;
     c.depthM = std::clamp(lambda > 0.0 ? 0.5 * lambda : 50.0, 8.0, 200.0);   // ~λ/2: lo que la ola mueve; debajo, celda alta
     c.bandCells = 4; c.tallBand = 24; c.maxNy = 64;
-    // LA OPCIÓN C (21-11): la raíz hasta el horizonte, entera INTEGRADA (barata, se ve y se nada aunque el agua sea más fina que la celda);
-    // y cualquier nivel con el fondo de menos de 3 celdas, también. Los finos 3D, donde la física los pide (rotura, cuerpos, la ola).
+    // THE ROOT up to the horizon, fully INTEGRATED (cheap, seen and swum even where water is thinner than a
+    // cell); and any level with less than 3 cells of depth too. Fine 3D levels where physics asks (breaking,
+    // bodies, the wave).
     c.integratedRoot = true; c.integratedShallow = true;
     // La banda de la RAÍZ, ~2λ del oleaje (absorbe lo que no casa con el estado del mar), sin pasar de 1/4 del lado.
     c.rootBandM = std::min(2.0 * (lambda > 0.0 ? lambda : 50.0), 0.25 * nRoot * dxRoot);
@@ -153,8 +154,8 @@ bool LiquidSea::rebuild(const Frame& f) {
         const glm::dvec3 q = center + glm::normalize(p - center) * (Rr + rr);
         return sampler.heightAt(q, 1.0f);
     };
-    // (Los LAGOS no son del líquido: son agua quieta horneada que dibuja y nada el planeta, también aquí — 27-11: llenando la raíz con ellos,
-    // con celdas de cientos de metros sus bordes desaparecían y la banda del borde los rellenaba sin fin. `Config::waterY` queda sin usar.)
+    // (LAKES are not the liquid's: they are baked still water the planet draws and swims. `Config::waterY`
+    // is unused.)
     // El dueño del agua de antes se retira ANTES de rehacer los niveles (el planeta vuelve a mandar ahí hasta que la raíz nueva tenga
     // superficie, `publishOwner`).
     if (m_ownerPlanets) { m_ownerPlanets->setWaterOwner({}); m_ownerPlanets = nullptr; }
@@ -183,9 +184,8 @@ void LiquidSea::feedRoot(const Frame& f) {
         const glm::dvec3 p = worldAt(xs, zs, m_rest);
         const double level = f.planets->sampleWaterLevelOutsideOwner(p);
         if (level == Planet::PlanetarySystem::kNoWater || !std::isfinite(level)) continue;
-        // Solo el MAR (27-11): un LAGO es del planeta (agua quieta horneada, la dibuja el pase del terreno); tomado por la banda, el líquido
-        // llenaba su cuenca desde el borde (500 millones de m³ tierra adentro, sin llover). Lago = agua sobre un LECHO por encima del mar (no
-        // por la cota: la del mar lleva sus olas, y con "cota > reposo" cada cresta pasaba por lago — la banda sin crestas, +1,2 m de nivel).
+        // Only the SEA: a LAKE is the planet's (baked still water). Lake = water over a BED above sea level
+        // (not by height: the sea's height carries its waves). See docs/history/2026-11-27-liquid-sea-changes.md
         {
             const size_t q0 = (size_t)k * c.nx + i;
             const double bedCommon = q0 < c.bed.size() ? (double)c.bed[q0] + v.y0 : -1e30;
@@ -215,7 +215,7 @@ void LiquidSea::feedRoot(const Frame& f) {
     m_prevEta = m_prevLevel;
     static const bool s_trace = std::getenv("HARUKA_LIQUID_TRACE") != nullptr;
     static double s_next = 0.0;
-    if (s_trace && m_clock > s_next) {   // (28-11) lo que entra por el borde de la raíz: las cotas de fuera respecto al reposo
+    if (s_trace && m_clock > s_next) {   // lo que entra por el borde de la raíz: las cotas de fuera respecto al reposo
         s_next = m_clock + 5.0;
         double lo = 1e30, hi = -1e30;
         for (const double l : m_prevLevel) if (std::isfinite(l)) { lo = std::min(lo, l - m_rest); hi = std::max(hi, l - m_rest); }
@@ -269,8 +269,8 @@ void LiquidSea::planLevels(RHI::Context* ctx, const Frame& f) {
         }
     }
     HARUKA_PROFILE("liquidsea.plan.replan");
-    // EL FRAME DE VERDAD (27-11): el líquido va en tiempo real, así que lo que cuesta por frame crece con lo que dura el frame. Con 1/60 fijo,
-    // a 31 fps el plan creía caber y medía 9,4-10,8 ms en 7,5 (y el recorte nunca llegaba: el plan con el mismo presupuesto era el mismo).
+    // THE REAL FRAME: the liquid runs in real time, so its per-frame cost grows with the frame's duration
+    // (a fixed 1/60 makes the plan believe it fits).
     m_levels.replan(ctx, needs, m_frameDtAvg);   // con histéresis: ni va y viene ni recorta por una medida suelta
 }
 
@@ -340,7 +340,7 @@ void LiquidSea::waterCycle(const Frame& f) {
     }
     m_levels.setSources(rain, evap, src);
     weatherMap(f, rain);
-    // LOS VÓRTICES del clima sobre el agua (27-11): tornados y trombas (los de hechizo solo se dibujan, ver `WeatherSystem::Vortex::game`).
+    // THE climate's VORTICES over water: tornadoes and waterspouts (spell ones are only drawn, see `WeatherSystem::Vortex::game`).
     // El giro, en el marco de los niveles: el del aire es `cross(arriba, radial)·spin`; el shader gira de +x hacia −z con signo +.
     if (f.planets) {
         std::vector<glm::vec4> vs;
@@ -449,9 +449,9 @@ void LiquidSea::forces(const Frame& f) {
     if (f.physics) {
         for (const auto& b : f.physics->getBodies()) {
             if (!b || b->anchored || b->radius <= 0.0) continue;
-            // (28-11) UN CUERPO CON CASCO (un barco: flota por la presión sobre su forro, `RigidBody::hullPanels`) NO es una esfera: con su
-            // radio envolvente — 100 m en el acorazado — la esfera le cavaba un cráter al propio barco, el agua bajo él subía y bajaba
-            // cientos de metros y se hundía a plomo (con el líquido apagado flotaba). Pendiente: que el líquido lo sienta por su casco.
+            // A BODY WITH A HULL (a ship, floating by pressure on its plating, `RigidBody::hullPanels`) is NOT a
+            // sphere: its bounding radius would dig a crater for the ship itself. Pending: the liquid feeling it by
+            // its hull. See docs/history/2026-11-27-liquid-sea-changes.md
             if (!b->hullPanels.empty()) continue;
             const glm::dvec3 rel = b->position - m_tangent;
             const glm::vec3 c((float)glm::dot(rel, m_axisX), (float)(glm::length(b->position - m_center) - m_radius), (float)glm::dot(rel, m_axisZ));
@@ -537,14 +537,14 @@ void LiquidSea::uploadSubcell() {
 
 void LiquidSea::publishOwner(const Frame& f) {
     // UN SOLO AGUA EN CADA SITIO: la zona de la raíz es suya; la cota que se nada es la del nivel más fino que tenga el punto.
-    // ⚠️ EL AGUA SE VE EN TODO EL PLANETA (Andoni 21-11): el pase de agua del planeta la dibuja en todas partes MENOS en la zona con dueño.
-    // Así que la zona no se toma hasta que la raíz tiene superficie leída (antes, un hueco sin agua: el fondo seco desde arriba).
+    // ⚠️ WATER IS VISIBLE ON THE WHOLE PLANET: the planet's water pass draws it everywhere EXCEPT the owned
+    // zone, so the zone is not taken until the root has a read surface.
     if (!m_levels.view(0).surface || m_levels.view(0).surface->empty()) return;
     // LA FOTO es AUTÓNOMA (21-11, SIGSEGV en el juego): copia de lo que hace falta de cada nivel, sin punteros a sus `ApicFluid`. Con
     // punteros, al recolocar el mar los niveles se destruían y el dueño viejo seguía publicado hasta que la raíz nueva tuviera superficie:
     // el sonido del juego preguntaba la cota a un nivel ya borrado.
     struct LevelSnap { Physics::Fluid::LiquidLevels::Rect rect; glm::dvec2 origin; double dx = 0.0, y0 = 0.0; int nx = 0, nz = 0; bool integrated = false;
-                       std::vector<float> bed;   // (27-11) el lecho por columna: sin agua encima, la cota no vale (manda lo de fuera)
+                       std::vector<float> bed;   // el lecho por columna: sin agua encima, la cota no vale (manda lo de fuera)
                        std::vector<float> surf, vel; };
     struct Snap { glm::dvec3 tangent, ax, az; std::vector<LevelSnap> levels; };
     auto s = std::make_shared<Snap>();
@@ -661,11 +661,9 @@ void LiquidSea::prepare(RHI::Context* ctx, const Frame& f) {
     // LA SUPERFICIE DE CADA NIVEL, y la rejilla del borde de cada hijo (se funde con la cota de su padre).
     RHI::Device* dev = RHI::device();
     const int n = m_levels.levelCount();
-    // La malla de cada ÍNDICE, con capacidad para el nivel que hay HOY en él (21-11: al replanificar, los niveles cambian de índice y uno
-    // grande — 66×32 columnas — caía en la malla creada para uno de 24×24: lo que no cabía se descartaba y faltaba el mar cerca).
-    // (27-11) El tope era 1,5 M vértices: un nivel integrado de 289 k columnas lo pasaba y lo que no cabía se descartaba — el agua de cerca
-    // sin dibujar. Ahora crece con el nivel (su tamaño ya lo limita el presupuesto, que cuenta el dibujo) hasta un tope de MEMORIA (6 M,
-    // ~190 MB); si aun así se llena, se avisa en el log (`pollCount` ≥ capacidad).
+    // Each INDEX's mesh, with capacity for the level it holds TODAY (on replanning levels change index). It
+    // grows with the level (whose size the budget already limits) up to a MEMORY cap (6 M, ~190 MB); if
+    // still full, the log warns (`pollCount` ≥ capacity). See docs/history/2026-11-27-liquid-sea-changes.md
     auto isoCap = [](const LiquidLevels::View& v) {
         return (uint32_t)std::clamp((long)v.sim->config().nx * v.sim->config().nz * 12L, 30000L, 6000000L) / 3u * 3u;
     };
@@ -683,7 +681,7 @@ void LiquidSea::prepare(RHI::Context* ctx, const Frame& f) {
         Physics::Fluid::ApicFluid* sim = m_levels.level(i);
         if (!RHI::valid(m_drawUbo[(size_t)i]))
             m_drawUbo[(size_t)i] = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(Renderer::IsoSurface::DrawUBO), nullptr, RHI::BufferMemory::Dynamic);
-        if (v.integrated) continue;   // (27-11) una rejilla de alturas: sin campo ni extracción (`heightfield_mesh.vert`)
+        if (v.integrated) continue;   // una rejilla de alturas: sin campo ni extracción (`heightfield_mesh.vert`)
         HARUKA_GPU_SCOPE(LiquidLevels::drawScopeName(v.depth));   // el dibujo también es del presupuesto
         sim->buildField(ctx);
         Renderer::IsoSurface::Grid g;
@@ -764,8 +762,8 @@ void LiquidSea::draw(RHI::Context* ctx, const Frame& f) {
                         v.integrated ? "INTEGRADO" : "3D", c.nx, c.ny, c.nz, v.parent, v.rect.x0, v.rect.x1, v.rect.z0, v.rect.z1, v.y0);
         }
     }
-    // LOS HIJOS PRIMERO (27-11): escriben profundidad, y en la franja donde se solapan con su padre (una celda del hijo, ver
-    // `LiquidLevels::view`) el padre queda detrás y no se pinta encima — una lámina, no dos translúcidas (la línea oscura de cada costura).
+    // CHILDREN FIRST: they write depth, and in the strip where they overlap their parent (one child cell,
+    // see `LiquidLevels::view`) the parent stays behind — one sheet, not two translucent ones.
     std::vector<int> order;
     for (int i = 0; i < n; ++i) order.push_back(i);
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return m_levels.view(a).depth > m_levels.view(b).depth; });
@@ -773,9 +771,8 @@ void LiquidSea::draw(RHI::Context* ctx, const Frame& f) {
         const LiquidLevels::View v = m_levels.view(i);
         if (!v.sim || i >= (int)m_drawUbo.size() || !RHI::valid(m_drawUbo[(size_t)i])) continue;
         if (s_only >= 0 && i != s_only) continue;
-        // NO SE DIBUJA UN NIVEL QUE AÚN NO HA DADO UN PASO (21-11): su campo antes del primer paso no es agua (un nivel 3D recién creado al
-        // replanificar daba una superficie en lo alto de su rejilla — un techo a 40 m que tapaba el cielo — y el mar de cerca no estaba). Su
-        // padre sigue tapando su sitio hasta entonces (`LiquidLevels::view`, agujeros solo de hijos listos).
+        // A LEVEL THAT HAS NOT STEPPED YET IS NOT DRAWN: its field before the first step is not water. Its
+        // parent keeps covering its place until then (`LiquidLevels::view`, holes only for ready children).
         if (!v.ready) continue;
         Renderer::IsoSurface::DrawUBO u;
         u.viewProj = f.camera->getProjectionMatrix(f.aspect) * glm::mat4(glm::mat3(view));
@@ -784,10 +781,9 @@ void LiquidSea::draw(RHI::Context* ctx, const Frame& f) {
         u.axisX = glm::vec4(glm::vec3(m_axisX), 0.0f); u.axisY = glm::vec4(glm::vec3(m_axisY), 0.0f); u.axisZ = glm::vec4(glm::vec3(m_axisZ), 0.0f);
         u.misc = glm::vec4(10.0f, s_debug ? 1.0f : 0.0f, (float)(0.5 / m_radius), eyeState);
         const auto& c = v.sim->config();
-        // LA COSTURA CON EL PADRE (21-11): el borde del hijo se funde con la superficie del padre leída TAL CUAL en la GPU (su buffer de
-        // superficie: la cota del dibujo si es integrado, la cota si es 3D), bilineal entre sus centros de columna — lo mismo que el padre
-        // pinta. Antes, una rejilla de la CPU con la lectura de hace unos frames y la columna más cercana cada 2 celdas del hijo: escalones y
-        // crestas en cada borde (las "aletas" hacia la costa). Solo cuando el padre ya ha dado algún paso (su superficie leída no vacía).
+        // THE SEAM WITH THE PARENT: the child's border blends with the parent's surface read AS IS on the GPU
+        // (its surface buffer: the drawn height if integrated, the height if 3D), bilinear between column
+        // centres — what the parent paints. Only once the parent has stepped (non-empty surface).
         const LiquidLevels::View P = v.parent >= 0 ? m_levels.view(v.parent) : LiquidLevels::View{};
         const bool edgeGrid = P.sim && P.surface && !P.surface->empty();
         const auto* pc = edgeGrid ? &P.sim->config() : nullptr;

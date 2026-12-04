@@ -2,9 +2,9 @@
 
 **Qué hay aquí**: solo lo **abierto**, es decir lo que está roto, lo que nadie ha visto en pantalla y lo
 que falta decidir, una o dos líneas por punto. Las medidas, las hipótesis descartadas y los comandos
-están en [docs/HISTORIAL.md](docs/HISTORIAL.md), en la parte **"Archivo del TODO hasta el
-2026-11-04"**. Busca allí el nombre de sección que va entre corchetes, por ejemplo [→ HOS EN EL JUEGO].
-Lo que se cierre se mueve a HISTORIAL y desaparece de aquí.
+están en [docs/history/](docs/history/README.md) (un archivo por tema, con fecha). Busca allí el nombre
+de sección que va entre corchetes, por ejemplo [→ HOS EN EL JUEGO] (`grep -rl "HOS EN EL JUEGO" docs/history`).
+Lo que se cierre se mueve a docs/history/ y desaparece de aquí.
 
 **Antes de medir o citar un número**
 - `haruka-cpp/build` es **Debug**: la suite allí no termina en 260 s. `Survival/build` es **RelWithDebInfo**
@@ -22,7 +22,7 @@ Lo que se cierre se mueve a HISTORIAL y desaparece de aquí.
 
 ## 1. Agua: un solo fluido (en curso)
 
-**Cómo es desde el 27-11** (lo anterior, columnas y franja incluidas, en HISTORIAL "Archivo del TODO, agua hasta el 27-11"):
+**Cómo es desde el 27-11** (lo anterior, columnas y franja incluidas, en docs/history/2026-11-27-todo-1-agua-solo-fluido-hasta.md):
 - **Bajo la cámara, el líquido** `World/Water/LiquidSea` (de serie; `HARUKA_WATER_LEVELS=0` o el ajuste `Liquid=0` lo apagan):
   `Physics/Fluid/LiquidLevels`, niveles anidados de 122 m a 0,12 m hasta el horizonte (~10 km); cada columna 3D (APIC) o integrada
   en la vertical según la física; los niveles finos los pide la física (rotura, cuerpos, la ola local) dentro del presupuesto
@@ -141,6 +141,8 @@ Lo que se cierre se mueve a HISTORIAL y desaparece de aquí.
 
 ## 3. Render, rendimiento y RHI
 
+- [ ] **`haruka_tests_rhi vk` en rojo (14)**: generación de hierba (6), arena de instancing (3), zancada y relieve
+  del terreno (3), sombreado del océano (2); la contraprueba de mezcla de nubes falla a ratos. Vienen de antes de C++26.
 - [ ] **Medir `ViewCull`**: rendimiento antes y después de la migración del 25-10, en máquina libre y contra el
   binario viejo. Cambió el coste en dos sitios:
   - La altura de los props ahora sale del FRAMEBUFFER, no de la ventana.

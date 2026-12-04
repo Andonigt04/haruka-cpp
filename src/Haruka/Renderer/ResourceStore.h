@@ -3,11 +3,8 @@
  * @file ResourceStore.h
  * @brief DATOS QUE VIVEN EN CPU Y EN GPU, LLEVADOS EN UN SOLO SITIO.
  *
- * Varios subsistemas tenían una copia en CPU y su versión en GPU, y cada uno se inventaba cómo saber
- * que había que volver a subirla: `revision` por chunk en `VoxRenderer` (con DOS mapas que tenían
- * que tener las mismas claves a mano), `m_lakeEpoch` en `Planet`, `m_flatRev` en `PropSystem`,
- * `m_lineRev` en `CollisionWire`, `m_dirty` en `GPUInstancing`. Cuatro soluciones al mismo problema,
- * cada una con su propio presupuesto de subida por frame y su propio `destroy` directo.
+ * Several subsystems have a CPU copy and a GPU version; this is the ONE way to know when to re-upload
+ * it (instead of a per-subsystem revision counter, upload budget and direct `destroy`).
  *
  * Un recurso es un `ResourceId` con:
  *   · los DATOS DE CPU (de cualquier tipo, inmutables una vez publicados: se publica una versión
@@ -19,8 +16,7 @@
  * Reglas:
  *   · `publish` y `cpu` valen desde cualquier hilo. `processUploads`, `gpu`, `beginFrame` y
  *     `release` solo en el hilo de render.
- *   · Las subidas pendientes se hacen en `processUploads` con un PRESUPUESTO de ms por frame, el
- *     mismo para todos los recursos (antes cada subsistema tenía el suyo).
+ *   · Pending uploads run in `processUploads` with a ms BUDGET per frame, the same for all resources.
  *   · Lo que deja de usarse en GPU (al resubir o al soltar el recurso) NO se destruye en el acto: el
  *     frame que aún está en vuelo puede estar leyéndolo. Se destruye `framesInFlight` frames después.
  *   · `keepCpu = false` suelta la copia de CPU tras subirla (una textura de horneado). Con `true` se

@@ -96,8 +96,8 @@ struct AttachmentConstraint {
     /// no respecto al mundo — si no, una piel que vuela a 50 m/s va siempre frenada y rezagada.
     glm::vec3 targetVel{0.0f};
     /// Objetivo de ESTE subpaso: `target` es donde está el hueso al FINAL del frame, y dentro del frame
-    /// el hueso se mueve. Con el objetivo quieto en su punto final durante los 8 subpasos, una piel que
-    /// va a 50 m/s llegaba antes de tiempo y se rezagaba después (medido: 0,36 m). `XPBDSolver::step`
+    /// el hueso se mueve: a target held at its final point for all 8 sub-steps makes a fast skin arrive
+    /// early and lag later. `XPBDSolver::step`
     /// lo avanza con `targetVel`.
     glm::vec3 subTarget{0.0f};
     float     compliance = 0.0f;

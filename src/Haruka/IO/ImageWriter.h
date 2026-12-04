@@ -7,18 +7,8 @@
  * `stbi_write_png` no es la dependencia: es que **no sabe escribir 16 bits**, y el horneado de altura
  * del planeta los necesita (a 8 bits la elevación se cuantizaría a 78 m).
  *
- * ⚠️ Esta cabecera decía «uncompressed zlib "stored" blocks … not size-optimised», y era cierto: el
- * escritor nació para CAPTURAS DE PANTALLA, donde el tamaño da igual. Luego se reutilizó para la
- * caché de horneado del planeta y la misma frase pasó a costar gigabytes — un mapa de bioma de
- * 18750×9375 ocupaba 703 MB con ratio 1,00×, y la caché acumuló 3,7 GB. Medido tras añadir la
- * compresión, sobre los bakes reales del proyecto:
- *
- *     bioma  18750×9375 RGBA :  703,2 MB -> 5,71 MB   (123x)
- *     altura 18750×9375 16bit:  351,6 MB -> 60,13 MB  (5,8x)
- *     macro   2048×1024 RGBA :    8,4 MB -> 0,30 MB   (28x)
- *
- * Los datos INCOMPRESIBLES (ruido) no crecen: si el Huffman fijo empeorara el tamaño, se guarda un
- * bloque "stored" — o sea el comportamiento anterior, que así queda como el peor caso y no como el
+ * Incompressible data does not grow: if fixed Huffman would make it larger, a "stored" block is
+ * written instead. See docs/history/2026-08-12-png-writer-uncompressed.md
  * único. `tests/IO/TestImageWriter.cpp` verifica la ida y vuelta contra el inflate de stb_image, que
  * es un decodificador ajeno: es la única forma de detectar un error de empaquetado de bits.
  */

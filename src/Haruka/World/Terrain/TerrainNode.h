@@ -95,17 +95,10 @@ inline constexpr double TERRAIN_NODE_FINEST_LAMBDA_M = 4.5;
  * @brief Nivel máximo al que se subdivide un planeta de radio `R`. **Lo fija la escalera de ruido,
  *        NO la pantalla, y depende del radio**: a más planeta, más niveles para el mismo téxel.
  *
- * ⚠️ ERA LA CONSTANTE 17, CALCULADA PARA LA TIERRA. Estaba bien para R = 6 371 km (0,60 m/téxel) y
- * mal para cualquier otro: un planeta de 4 R⊕ se quedaba en 2,4 m/téxel y perdía la octava de 4,5 m
- * entera; uno de R⊕/4 gastaba dos niveles en interpolarse a sí mismo. Andoni: "cuanto más grande el
- * planeta más definición, pero automático".
- *
- * La regla es la misma que justificaba el 17: la octava más fina entra a peso completo cuando el
- * corte baja de λ/4 (`octaveWeight` = clamp(λ/(2m) − 1)), o sea 1,125 m. El primer nivel cuyo téxel
- * (`nodeTexelM`: R·π/2 / 2^L / 128) baja de ahí es el tope. Para la Tierra sale 17, como antes.
- * Por debajo de λ/4 el nodo guarda una interpolación de sí mismo: información que no existe, y que
- * se paga — medido a 2 m de altura, los niveles 18-20 eran **2 732 de 5 439 nodos** cuando el tope
- * era 20. El detalle más fino que eso es cosa de las TEXTURAS del material, no de la geometría.
+ * The finest octave enters at full weight when the cut drops below λ/4 (`octaveWeight` =
+ * clamp(λ/(2m) − 1)), i.e. 1.125 m. The cap is the first level whose texel (`nodeTexelM`: R·π/2 / 2^L /
+ * 128) drops below that (17 for Earth). Below λ/4 a node stores an interpolation of itself —
+ * information that does not exist, and costs. Finer detail belongs to material TEXTURES. See docs/history/2026-09-21-terrain-node-lod-decisions.md
  */
 inline uint32_t nodeMaxLevelFor(double planetRadiusM) {
     const double rootTexelM = planetRadiusM * 1.5707963267948966 / (double)TERRAIN_NODE_CELLS;
@@ -286,30 +279,17 @@ inline StitchRef nodeStitchStep(uint32_t u, uint32_t v, const uint32_t step[4]) 
     if (edge <= 1) { r.v0 = b; r.v1 = nxt; }          // aristas verticales: varía v
     else           { r.u0 = b; r.u1 = nxt; }          // horizontales: varía u
 
-    // ── ⚠️ EL VÉRTICE SOBRANTE SE COLAPSA (t = 0), NO SE INTERPOLA ──────────────────────────────
-    //
-    // Aquí ponía `r.t = (idx - b) / (nxt - b)`: el vértice se colocaba INTERPOLADO sobre la recta del
-    // vecino grueso. Era correcto en el mundo —los tests lo miden en 0,000000 m y el careo GPU↔GPU da
-    // 0 bits— **y roto en pantalla**: topológicamente seguía siendo un vértice que el otro lado no
-    // tiene, o sea una T-JUNCTION. El rasterizador cuantiza a una rejilla sub-píxel, así que dos
-    // aristas matemáticamente coincidentes se separan una fracción de píxel y dejan pinholes.
-    //
-    // Es lo único que ningún modelo de world-space podía ver, y costó SIETE candidatos eliminados con
-    // medida antes de llegar aquí (el dato del generador, la fórmula, la precisión float, el morph,
-    // la histéresis, el punto de evaluación del morph y la zancada enviada — todos limpios).
-    //
-    // Colapsando sobre el vértice del grueso, los triángulos que lo usaban quedan DEGENERADOS (área
-    // cero, ni un fragmento) y la arista pasa a tener exactamente los mismos vértices que el vecino.
-    // Medido con el shader (`v5 F3: grietas entre nodos vecinos`, barrido de 7 casos): de 21 agujeros
-    // en el peor caso a **0 en los siete**.
-    //
-    // `u1`/`v1` se conservan: el shader los usa para la NORMAL, y quitarlos cambiaría el sombreado.
+    // ── ⚠️ THE EXTRA VERTEX IS COLLAPSED (t = 0), NOT INTERPOLATED ──────────────────────────────
+    // Interpolated on the coarse neighbour's line it is exact in the world but still a vertex the other
+    // side does not have — a T-JUNCTION — and the rasteriser's sub-pixel grid opens pinholes. Collapsed
+    // onto the coarse vertex, the triangles using it are DEGENERATE (zero area) and the edge has exactly
+    // the neighbour's vertices. `u1`/`v1` are kept: the shader uses them for the NORMAL. See docs/history/2026-09-21-terrain-node-lod-decisions.md
     r.t = 0.0;
     return r;
 }
 
 /**
- * @brief Envoltura histórica: `coarser[e]` = **cuántos niveles más grueso** es el vecino.
+ * @brief Wrapper: `coarser[e]` = **how many levels coarser** the neighbour is.
  *
  * Equivale a una zancada de `2^coarser` téxeles. Sigue valiendo mientras los dos lados dibujen con
  * el MISMO stride; en cuanto los strides difieren hay que dar la zancada explícita
@@ -418,13 +398,11 @@ inline void nodeFillHeights(const NodeId& n, double planetRadiusM, float* out,
     for (uint32_t v = 0; v < TERRAIN_NODE_TEXELS; ++v)
         for (uint32_t u = 0; u < TERRAIN_NODE_TEXELS; ++u) {
             const glm::dvec3 d = nodeTexelDir(n, u, v);
-            // ⚠️ GEMELO de `terrain_node.comp`, y el RADIO importa: el detalle se evalúa con
-            // `baseR = R + baseH`, igual que `clipmap.tese` y que `TerrestrialPlanet::sampleHeight`.
-            // `terrainDetail` muestrea el ruido en `dir·radius`; 4 km de diferencia desplazan la
-            // octava fina 880 unidades de ruido, o sea un relieve distinto. Sin `baseFn` esto es SOLO
-            // detalle sobre R — un planeta sin continentes ni costa.
-            // ⚠️ SIN `baseFn` NO SE ATENUA: `seaLevelAttenuation(0)` vale **0** y dejaría el nodo
-            // PLANO. Lo cazó el hash golden. Con bake, la composición es la del clipmap.
+            // ⚠️ TWIN of `terrain_node.comp`, and the RADIUS matters: detail is evaluated with `baseR = R + baseH`,
+            // like `clipmap.tese` and `TerrestrialPlanet::sampleHeight` (a different radius gives different relief).
+            // Without `baseFn` this is detail over R only — no continents or coast.
+            // ⚠️ WITHOUT `baseFn` THERE IS NO ATTENUATION: `seaLevelAttenuation(0)` is **0** and would leave the node
+            // FLAT. With a bake, the composition is the clipmap's.
             float h;
             if (baseFn) {
                 const float baseH = baseFn(d, baseCtx);
@@ -481,49 +459,20 @@ inline uint32_t nodeContentHash(const float* heights, size_t count) {
 
 /// Presupuesto de error, en píxeles: cuántos TÉXELES DE HEIGHTMAP hay por píxel de pantalla.
 ///
-/// ⚠️ **NO ES LA DENSIDAD DE TRIÁNGULOS.** Esa la fija `vertexPx` (4) junto con el stride. Con este
-/// valor en 1 el heightmap tenía un téxel por píxel mientras se dibujaba un vértice cada cuatro:
-/// **16 téxeles por vértice**, o sea VRAM y nodos gastados en detalle que ninguna geometría podía
-/// mostrar.
-///
-/// ⚠️ **ESTABA EN 1,0 Y ERA INSOSTENIBLE** desde que el pool publica rangos de verdad (antes salían
-/// vacíos y el criterio medía al nivel del mar, subdividiendo de menos). Con el rango bueno la
-/// demanda mide **6 811 nodos contra un presupuesto de 3 072** — hambre ×2,2 permanente. Y un
-/// selector hambriento produce las dos cosas que se reportaron a la vez: vecinos con más de un nivel
-/// de diferencia (**pinchos**, el geomorph solo cierra uno) y un reparto que cambia con el menor
-/// movimiento de cámara (**parpadeo**).
-///
-/// Medido en `terrain_node_demand_with_range`:
-///
-///     errorPx   demanda   hambre   triángulos
-///        1        6 811    2,2x      13,9 M
-///        2        2 187    0,7x      17,9 M   <- cabe
-///        3        1 160    0,4x      38,0 M
-///
-/// Cerca NO se pierde nada: a 2 m del suelo el nodo de nivel 17 comete 634 px de error, así que se
-/// alcanza el nivel máximo con cualquier umbral razonable y la paridad con la colisión se mantiene.
-/// Lo que se recorta es el campo medio. `HARUKA_TERRAIN_V5_ERRPX` lo cambia sin recompilar.
+/// ⚠️ **NOT TRIANGLE DENSITY** (that is `vertexPx` with the stride): heightmap texels per screen pixel.
+/// A starved selector produces spikes (neighbours >1 level apart) and flicker, so this keeps demand
+/// within the pool budget. Near nothing is lost: at 2 m from the ground the level-17 node has 634 px of
+/// error, so the max level is reached with any reasonable threshold and collision parity holds; the
+/// middle field is what gets trimmed. `HARUKA_TERRAIN_V5_ERRPX` changes it. See docs/history/2026-09-21-terrain-node-lod-decisions.md
 inline constexpr double TERRAIN_NODE_ERROR_PX = 2.0;
 
 /**
  * @brief Radio (m) dentro del cual el render NO puede engrosar por encima del corte de la colision.
  *
- * Dentro de este radio el stride se fuerza a 1, y hasta el doble a 2 como maximo. Es lo que cierra la
- * disparidad ver-vs-pisar donde se ve; ver la nota larga en `nodeStrideWant`. 300 m sale de dividir
- * la disparidad por la distancia: a 300 m son 1,6 px de media, y mas alla ya no se distingue.
- *
- * ⚠️ 150 Y NO 300, Y LA DIFERENCIA LA DECIDIO EL BANCO (`terrain_stride_match_cost`, a altura de
- * ojo y con HARUKA_NO_VSYNC=1; sin eso Vulkan se clava en 16,6 ms y parece gratis):
- *
- *     radio     triangulos   OpenGL           Vulkan
- *       0 m       1,22 M     4,06 ms          7,66 ms      <- linea base
- *     150 m       1,65 M     5,35 (+1,3)      7,76 (+0,1)
- *     300 m       2,38 M     7,60 (+3,5)     10,77 (+3,1)
- *     600 m       2,93 M     9,23 (+5,2)     13,04 (+5,4)
- *
- * 150 m se lleva la banda donde la disparidad vale de 5,6 a 21 px por +0,1 ms en Vulkan. Subir a 300
- * cuesta 3 ms mas para bajar de 2,8 a 1,6 px de media: mal negocio. Y con el tramo graduado, 150
- * tambien deja 150-300 m en stride 2 como maximo, que ya era el peor punto (antes saltaba a 4).
+ * Inside this radius the stride is forced to 1, and up to twice it to at most 2: it closes the
+ * see-vs-walk disparity where it is visible (see `nodeStrideWant`). 150 m chosen by the bench
+ * (`terrain_stride_match_cost`): it covers the band where disparity is largest for almost no cost on
+ * Vulkan; 300 m costs ~3 ms for little gain. See docs/history/2026-09-21-terrain-node-lod-decisions.md
  */
 inline constexpr double TERRAIN_NODE_STRIDE_MATCH_M = 150.0;
 
@@ -532,36 +481,19 @@ inline constexpr double TERRAIN_NODE_STRIDE_MATCH_M = 150.0;
  *        siguiente de forma CONTINUA en la distancia, en vez de saltar en el radio de la zancada.
  *        Fracción del radio que ocupa la rampa antes de cada umbral (ver `nodeStrideMapF`).
  *
- * ── LOS CÍRCULOS EN EL TERRENO (Andoni, 19-09: "sigue ocurriendo y no es de agua sino de terreno") ─
+ * With stride `s` a vertex reads the map `log2(s)` levels up (`skMap` in `terrain_node.vert`), i.e.
+ * relief cut at `texel × s`. A hard switch at the stride radii would drop an OCTAVE on a circle around
+ * the camera (a roughness ring; debug view 4 paints it). In the band `[D·(1−ramp), D]` before each
+ * radius `D = STRIDE_MATCH · 2^k` the vertex blends map `k` with `k+1` by its own distance (a function
+ * of (level, position, camera), so both faces of a shared edge agree). The drawn surface stays between
+ * the two already drawn on either side: no NEW disparity with what is walked on.
  *
- * Con zancada `s` el vértice lee el mapa `log2(s)` niveles arriba (`skMap` en `terrain_node.vert`),
- * o sea el relieve cortado a `téxel × s`. La zancada es 1 hasta `TERRAIN_NODE_STRIDE_MATCH_M`, 2
- * hasta el doble y 4 después (con `vertexPx/errorPx = 4`), así que a 150 y a 300 m del observador
- * el relieve dibujado SUELTA UNA OCTAVA de golpe: 0,38 m de media (quad 4,8 m) y hasta 3,75 m el
- * peor (`nodeMissingReliefM`). En el sombreado eso es un cambio de RUGOSIDAD en una circunferencia
- * alrededor de la cámara — los círculos. La vista de depuración 4 los pinta por construcción.
+ * ⚠️ THE MAP IS NEVER FINER THAN THE NODE'S STRIDE (`fEff = max(fMap, skMap)`): sub-Nyquist meshes
+ * spike. Hysteresis (±25% of `want`) allows at most a 0.32-octave step at a node border.
  *
- * ⚠️ NO ES UN CORTE NUEVO: ES EL MISMO ESCALÓN, REPARTIDO. En la banda `[D·(1−ramp), D]` antes de
- * cada radio `D = STRIDE_MATCH · 2^k` el vértice mezcla el mapa `k` con el `k+1` por su propia
- * distancia (misma fórmula que el morph por distancia: función de (nivel, posición, cámara), así
- * que las dos caras de una arista compartida dan lo mismo). A `D·(1−ramp)` se dibuja lo de siempre
- * y a `D` lo que se dibujaba un metro más allá; en medio, una mezcla lineal de los dos. La
- * superficie dibujada queda entre las dos que ya se dibujaban a un lado y otro del radio: no
- * aparece disparidad con lo que se pisa que no existiera ya (Andoni: "no quiero añadir disparidad
- * en ningún concepto"). Lo que se pierde: en `[D·(1−ramp), D]` el relieve se acerca al corte grueso
- * unos metros antes que antes.
+ * Water does THE SAME with its analytic cut (`terrain_node_water.vert`).
  *
- * ⚠️ EL MAPA NUNCA ES MÁS FINO QUE LA ZANCADA DEL NODO (`fEff = max(fMap, skMap)`): una malla a
- * zancada 2 leyendo el corte del téxel es sub-Nyquist y hace picos (medido en
- * `terrain_node_octave_cut_nyquist`: 4,5× de laplaciano). Como la zancada se decide por el punto
- * MÁS CERCANO del nodo y la rampa es monótona en la distancia, todos los vértices del nodo tienen
- * `fMap >= log2(zancada)` salvo por la histéresis (±25 % de `want`), donde el `max` mete un
- * escalón de como mucho 0,32 octava en la frontera del nodo.
- *
- * El agua hace LO MISMO con su corte analítico (`terrain_node_water.vert`: mezcla de dos
- * `harukaTerrainDetail`), o la lámina se apoyaría en un fondo distinto del que se dibuja.
- *
- * 0 = sin rampa (el escalón de antes); es la contraprueba del banco (`setStrideRampOverride`).
+ * 0 = no ramp (hard step); the bench's counter-proof (`setStrideRampOverride`). See docs/history/2026-09-21-terrain-node-lod-decisions.md
  */
 inline constexpr double TERRAIN_NODE_STRIDE_RAMP = 0.25;
 
@@ -580,23 +512,13 @@ inline constexpr double TERRAIN_NODE_STRIDE_RAMP = 0.25;
  *   píxeles a cualquier distancia: `f = log2(vertexPx / téxel_px)`, con `téxel_px = téxel /
  *   (dist · radPerPx)`. Dentro de una banda de nivel el téxel va de `errorPx` a `errorPx/2` píxeles,
  *   así que `f` recorre exactamente una octava (2 → 3 con `vertexPx/errorPx = 4`) y en la frontera
- *   el hijo lee `8·téxel` = el `4·téxel` del padre: **continuo por construcción**. Sin esto cada
- *   frontera de nivel era un diente de sierra del corte (16 → 8 px y vuelta a 16): los anillos del
- *   terreno a 614 m, 1,2 km, 2,5 km, 4,9 km (0,38 m de la octava de 22 m a 1,2 km). Necesita el mapa
- *   del BISABUELO (k = 3) al final de cada banda, y el del TATARABUELO (k = 4) para los vértices
- *   lejanos de una hoja a punto de fundirse: el nivel se decide por el punto más cercano del nodo y
- *   `f` va por vértice, así que en la esquina lejana (un 35 % más lejos a 1080p) `f` llega a 3,43.
- *   Recortado en 3 quedaba un escalón de 0,075 m de media en las fronteras (medido). Y hasta 6
- *   (`slot.w` lleva los ancestros 5 y 6) porque la partición bajo agua somera baja nodos dos niveles
- *   más de lo que la pantalla pide: recortados en 4 dibujaban un mapa más fino que el vecino y
- *   abrían una costura recta de una octava en la costa (Andoni, 20-09).
- *   La malla nunca queda sub-Nyquist: su zancada es
- *   `2^floor(log2 want)` ≤ `2^f`. Y `vertexPx` es EL mando: 8 = el lado grueso del diente de hoy en
- *   todas partes, gratis; 4 = el lado fino, a ×3,5 triángulos (VERTPX=4, 22 ms medidos).
- *
- * ⚠️ Lejos SÍ se dibuja más basto que antes en la mitad lejana de cada banda (una octava menos que
- * el diente de sierra dejaba allí): a 1,2 km hasta 0,38 m (0,3 px), a 4,9 km 3,8 m (0,8 px). Es la
- * opción (A) de TODO.md, elegida por Andoni para probar primero; con `vertexPx = 4` es la (B).
+ * el hijo lee `8·téxel` = el `4·téxel` del padre: **continuous by construction** (no sawtooth at level
+ * borders). It needs the GREAT-GRANDPARENT map (k = 3) at the end of each band and the
+ * GREAT-GREAT-GRANDPARENT (k = 4) for far vertices of a leaf about to merge (`f` reaches 3.43 at the far
+ * corner), and up to 6 (`slot.w` carries ancestors 5 and 6) for nodes the shallow-water partition lowers
+ * two extra levels. The mesh is never sub-Nyquist: its stride is `2^floor(log2 want)` ≤ `2^f`.
+ * `vertexPx` is THE knob: 8 = coarse everywhere, free; 4 = fine, ×3.5 triangles.
+ * ⚠️ Far away the far half of each band is drawn one octave coarser (sub-pixel). See docs/history/2026-09-21-terrain-node-lod-decisions.md
  */
 inline double nodeStrideMapF(double distM, double texelM, double strideMatchM, double ramp,
                              double screenWant, double fineCellM,
@@ -657,13 +579,8 @@ inline double nodeScreenError(const NodeId& n, double planetRadiusM,
  *
  * ── POR QUÉ NO PUEDE SER GLOBAL ─────────────────────────────────────────────────────────────────
  *
- * Aquí había un stride único para todo el frame, con este argumento: *"el selector ya iguala el
- * tamaño en pantalla de los nodos, así que todos quieren el mismo"*. Es cierto **para la pantalla**
- * y falso para lo que de verdad fallaba: el nodo bajo tus pies se dibujaba a `stride 4`, o sea un
- * vértice cada 2,386 m, mientras la colisión bajo esos mismos pies tiene celdas de 0,5 m. Medido:
- * el triángulo del render se separa **0,0727 m** del campo que el propio nodo guarda. Eso es la
- * disparidad ver↔pisar que quedaba, y es DIEZ VECES el twist (0,0076 m) que se estuvo puliendo
- * mientras este término ni se medía, porque se dio por hecho que el render dibujaba al téxel.
+ * The screen-size argument holds for the SCREEN but not for see-vs-walk: the node under your feet must
+ * not be drawn coarser than the collision cells under them. See docs/history/2026-09-21-terrain-node-lod-decisions.md
  *
  * ── LOS DOS TOPES ───────────────────────────────────────────────────────────────────────────────
  *
@@ -678,17 +595,9 @@ inline double nodeScreenError(const NodeId& n, double planetRadiusM,
  * Se toma el MENOR de los dos: los dos son cotas superiores del stride y hay que respetar ambas.
  * Lejos manda la pantalla (y sale el mismo 4 de antes); cerca manda la colisión y baja a 1.
  *
- * ⚠️ La transición entre strides SÍ mueve la superficie —es el mismo efecto medido arriba— y NO está
- * morfeada: el geomorph existente va entre NIVELES, no entre strides. O sea que es un pop real al
- * caminar. Medido en `test_terrain_node_stride_pop`, en píxeles y no en metros, porque 5 cm a 3 m se
- * ven y a 300 m no:
- *
- *     1→2 a  76 m: 0,0133 m = 0,185 px      2→4 a 153 m: 0,0354 m = 0,247 px
- *     4→8 a 305 m: 0,1877 m = 0,654 px  ← el peor, y sigue por debajo del píxel
- *
- * Cae dentro del píxel en las tres fronteras porque el brinco crece más despacio que la distancia a
- * la que ocurre. Si algún día se afina `TERRAIN_RING_FINE_CELL` o se ensancha el fov, eso deja de
- * ser verdad y hará falta morfear también entre strides — el test lo dirá antes que el ojo.
+ * ⚠️ A stride transition DOES move the surface and is NOT morphed (the geomorph is between LEVELS): a
+ * real pop while walking, measured in PIXELS (`test_terrain_node_stride_pop`), all below one pixel. If
+ * `TERRAIN_RING_FINE_CELL` gets finer or the fov wider that may stop being true — the test will say so.
  *
  * @param collisionFineCellM celda del anillo más fino de la física (`TERRAIN_RING_FINE_CELL`).
  * @param maxIndex           mayor índice con index buffer construido.
@@ -696,7 +605,7 @@ inline double nodeScreenError(const NodeId& n, double planetRadiusM,
 /**
  * @brief METROS de relieve que se pierden al dibujar con vano `spanM` un dato horneado a `texelM`.
  *
- * ── QUE ES ESTE NUMERO Y POR QUE FALTABA ────────────────────────────────────────────────────────
+ * ── WHAT THIS NUMBER IS ─────────────────────────────────────────────────────────────────────
  *
  * El stride dibuja triangulos entre texeles NO CONSECUTIVOS: el dato tiene detalle hasta `texelM`
  * pero la malla solo puede describir hasta `spanM = stride x texelM`. Lo que hay entre esas dos
@@ -785,26 +694,10 @@ inline double nodeStrideWant(const NodeId& n, double planetRadiusM,
     // existen, y lo que se pierde depende de cuanto sube y baja el terreno dentro de ese vano — no
     // de lo lejos que esta. Por eso gastar por distancia reparte mal: paga igual donde no hace falta.
     //
-    // ⚠️ SE INTENTO REPARTIR POR RELIEVE Y NO SALE NEUTRO. MEDIDO, NO SUPUESTO.
-    //
-    // La idea: un prado liso no necesita tantos vertices como una ladera rota, asi que mover el
-    // presupuesto del uno al otro daria menos error de cuerda por el MISMO numero de triangulos.
-    // Con `nodeReliefM` y una referencia (`nodeReliefRefM`) el nodo liso pide stride mas grueso y el
-    // escarpado mas fino. Suena bien y no funciona, por el `min(screenWant, collWant)` de abajo:
-    //
-    //   · Afinar SI pasa: `screenWant` baja y el min lo deja pasar.
-    //   · Bastecer NO: `screenWant` sube, pero `collWant` lo tapa y el nodo se queda igual.
-    //
-    // O sea que la mitad que devuelve presupuesto no devuelve nada y solo queda la que gasta.
-    // Medido en la misma escena (2,5 M de triangulos con el reparto de siempre):
-    //
-    //     referencia CONSTANTE (8 x texel)   -> 8,6 M   (3,4x: casi todos los nodos la superan)
-    //     media ARITMETICA de la escena      -> 3,3 M
-    //     media GEOMETRICA de la escena      -> 4,3 M   (la correcta para un stride en potencias de 2)
-    //
-    // Ninguna es neutra. Para que lo fuera habria que repartir DESPUES del min, o sea sobre el stride
-    // ya decidido, y eso es otra estructura. Queda detras de `HARUKA_TERRAIN_V5_RELIEF`, APAGADO por
-    // defecto, para que el numero este a mano si alguien retoma la idea por el lado correcto.
+    // ⚠️ DISTRIBUTING BY RELIEF IS NOT NEUTRAL here (measured): refining passes the
+    // `min(screenWant, collWant)` below, coarsening is capped by `collWant`, so only the spending half acts.
+    // To be neutral it would have to distribute AFTER the min. Kept behind `HARUKA_TERRAIN_V5_RELIEF`, OFF.
+    // See docs/history/2026-09-21-terrain-node-lod-decisions.md
     double screenWant = vertexPx / std::max(errorPx, 1e-3);
 
     // ── CRITERIO POR ERROR, NO POR DENSIDAD (`radPerPx > 0`) ────────────────────────────────────
@@ -843,11 +736,8 @@ inline double nodeStrideWant(const NodeId& n, double planetRadiusM,
         // Relieve de referencia: el que un nodo "normal" tiene sobre su propio vano de texel. Por
         // debajo se puede diezmar mas; por encima hay que afinar. La raiz es porque el error de
         // cuerda va con el CUADRADO del vano: para doblar el error admisible basta 1,41x de vano.
-        // ⚠️ LA REFERENCIA ES LA MEDIA DE LA ESCENA, NO UNA CONSTANTE. El primer intento uso un
-        // numero fijo (`8 x texel`) y NO era neutro: en este terreno casi todos los nodos lo superan,
-        // asi que todos se afinaban y los triangulos pasaban de 2,8 a 8,6 M — o sea "gastar 3x", que
-        // es exactamente lo que esto venia a NO hacer. Con la media del conjunto dibujado, la mitad
-        // de los nodos sube y la otra baja: el total se conserva y solo cambia el REPARTO.
+        // ⚠️ THE REFERENCE IS THE SCENE MEAN, NOT A CONSTANT: with the mean of the drawn set half the nodes go
+        // up and half down — the total is kept and only the DISTRIBUTION changes.
         // El llamante la pasa en `nodeReliefRefM`; con <= 0 no se aplica nada.
         const double relief = std::max(nodeReliefM, 1e-3);
         const double f      = std::sqrt(std::max(nodeReliefRefM, 1e-3) / relief);
@@ -953,30 +843,18 @@ inline bool nodeShouldSplit(const NodeId& n, double planetRadiusM,
                             double radPerPx, double errorPx = TERRAIN_NODE_ERROR_PX,
                             double nodeElevM = 0.0) {
     if (n.level >= nodeMaxLevelFor(planetRadiusM)) return false;
-    // ⚠️ LA DISTANCIA VA AL TERRENO, NO A LA ESFERA DE REFERENCIA.
-    //
-    // Esto medía a `planetCenter + dir·R`, o sea al nivel del mar, ignorando el relieve. En una
-    // ladera de +2 km el suelo real está 2 km MÁS CERCA de una cámara por encima, así que el criterio
-    // sobreestimaba la distancia y **subdividía de menos**: terreno basto justo donde más se mira.
-    //
-    // Y el error depende de la elevación LOCAL, así que el síntoma es direccional — mirando cuesta
-    // arriba salía disparidad y cuesta abajo no. Reportado así, y es lo que lo explica: no era el
-    // ángulo, era la altura del terreno que hay en esa dirección.
-    //
-    // Se usa la cota MÁXIMA del nodo porque un pico es lo más cercano a una cámara que está arriba;
-    // sin rango conocido vale 0 y esto es exactamente lo que había.
+    // ⚠️ THE DISTANCE GOES TO THE TERRAIN, NOT THE REFERENCE SPHERE: on a high slope the real ground is
+    // much CLOSER than sea level, and measuring to the sphere under-subdivides exactly where you look (a
+    // direction-dependent symptom). The node's MAX height is used (a peak is the closest thing to a camera
+    // above); with no known range it is 0. See docs/history/2026-09-21-terrain-node-lod-decisions.md
     return nodeScreenError(n, planetRadiusM, camPos, planetCenter, radPerPx, nodeElevM) > errorPx;
 }
 
 /**
  * @brief Cuánto MORFEA este nodo hacia su padre: 0 recién nacido, 1 justo antes de fundirse en él.
  *
- * ⚠️ ESTO ES LO QUE QUITA EL POPPING AL MOVER LA CÁMARA, y es distinto del cosido entre vecinos.
- *
- * El geomorph de aristas cierra el escalón entre dos nodos que se dibujan A LA VEZ. Pero cuando te
- * alejas y un nodo se funde en su padre, la superficie SALTA de una función a otra — reportado como
- * "sobre todo al mover la cámara". Aquí se cierra en el TIEMPO: el nodo va adoptando la altura de su
- * padre conforme se acerca el relevo, así que cuando ocurre ya son idénticos y no hay salto.
+ * ⚠️ This closes the pop IN TIME (a node merging into its parent), distinct from stitching between
+ * neighbours drawn AT THE SAME TIME: the node adopts its parent's height as the hand-over approaches.
  *
  * El umbral sale de la propia regla de subdivisión, no de un número elegido: un nodo es hoja mientras
  * su error <= `errorPx`, y su padre —cuyo téxel es el doble, o sea error doble— pasa a serlo cuando
@@ -1217,32 +1095,13 @@ inline void nodeSelectVisible(double planetRadiusM, const glm::dvec3& camPos,
     out.clear();
     const uint32_t maxLevel = nodeMaxLevelFor(planetRadiusM);
     const bool waterRule = (waterReliefFrac > 0.0) && rangeFn;
-    // ── EL PRESUPUESTO VA AL QUE MAS ERROR TIENE, NO AL QUE EL RECORRIDO PILLE ANTES ─────────────
-    //
-    // Esto era una PILA (LIFO) sembrada con las seis caras del cubo. Mientras sobra presupuesto da
-    // igual el orden: todo el que quiere dividirse se divide. En cuanto `room` se agota deja de dar
-    // igual, porque el que se queda sin dividir se dibuja BASTO — y quien se quedaba basto lo
-    // decidia el orden de recorrido, no la necesidad.
-    //
-    // Medido en `terrain_node_budget_starvation`, apretando el tope: nodos bastos a 485 m mientras
-    // se dibujaba fino a 1405 m. Y como el orden efectivo cambia con lo que recorta el cono, el
-    // reparto cambiaba AL GIRAR LA CAMARA — que es como se reporto el sintoma.
-    //
-    // Con un monticulo por error en pantalla, al agotarse el presupuesto lo que queda en la cola es
-    // por construccion lo de MENOS error, y eso es lo que se emite basto. La degradacion deja de ser
-    // arbitraria y pasa a ser la correcta.
-    //
-    // ⚠️ EL DESEMPATE VA POR CLAVE, no "da igual": dos nodos con el mismo error tienen que salir
-    // siempre en el mismo orden o el selector deja de ser determinista, que es una propiedad
-    // declarada de este fichero (mismos enteros, mismos bits, en cualquier maquina).
-    // ⚠️ DOS PASADAS, Y LA CARA SOLO CUANDO HACE FALTA. Ordenar por error cuesta **x1,56** medido en
-    // -O2 (2,12 -> 3,32 ms), o sea +1,2 ms de frame, y NO sirve de nada mientras sobre presupuesto:
-    // si todo el que quiere dividirse puede, el corte final es el mismo salga en el orden que salga
-    // (comprobado: mismo conjunto y mismo peor error a 2000 y 2500 nodos).
-    //
-    // Asi que primero va la pila barata. Si NUNCA se quedo sin sitio, su resultado ya es el optimo y
-    // se devuelve tal cual. Solo si se agoto el presupuesto se repite ordenando por error — que son
-    // los frames donde importa quien se queda basto.
+    // ── THE BUDGET GOES TO THE LARGEST SCREEN ERROR, NOT TO WHOEVER THE TRAVERSAL REACHES FIRST ─────
+    // Once `room` runs out, what stays unsplit is drawn COARSE; with a max-heap by screen error what is left
+    // in the queue is by construction the LEAST error. ⚠️ TIES BREAK BY KEY: the selector is deterministic
+    // (same integers, same bits, on any machine).
+    // ⚠️ TWO PASSES: sorting is expensive and useless while the budget suffices (same result in any order),
+    // so the cheap stack runs first; only if it ran out of room is it repeated ordered by error.
+    // See docs/history/2026-09-21-terrain-node-lod-decisions.md
     struct Cand { double err; uint64_t key; NodeId n; };
     const auto worse = [](const Cand& a, const Cand& b) {
         return (a.err != b.err) ? (a.err < b.err) : (a.key > b.key);
@@ -1268,17 +1127,9 @@ inline void nodeSelectVisible(double planetRadiusM, const glm::dvec3& camPos,
         if (rangeFn) { const NodeRange r = rangeFn(n, rangeUser); if (r.valid()) elevM = r.maxM; }
         return nodeScreenError(n, planetRadiusM, camPos, planetCenter, radPerPx, drawnTopM(elevM));
     };
-    // ⚠️ RECORTAR AL METER, NO AL SACAR. La pila descartaba al sacar, que con una pila da igual —
-    // meter es gratis—. Con un monticulo NO: meter cuesta un `push_heap` y, sobre todo, calcular el
-    // error en pantalla (nueve direcciones). Hacerlo para nodos que el horizonte va a tirar salia
-    // **x1,51** frente a la pila. Recortando antes de meter, ese trabajo no se hace nunca.
-    // ⚠️ LOS DESCARTES SE CUENTAN AQUI DENTRO, y no re-ejecutando el selector fuera.
-    //
-    // El renderer los sacaba llamando DOS VECES MAS a `nodeSelectVisible` y restando tamaños... con
-    // los MISMOS argumentos en las dos llamadas. O sea que la resta era siempre 0 y el log decia
-    // `horizonte 0` en todos los frames por construccion, atribuyendole al cono todo lo que
-    // descartaban los dos. Ademas costaba dos pasadas enteras del selector por frame (~4,5 ms en
-    // -O2) para producir una constante.
+    // ⚠️ CULL ON PUSH, NOT POP: with a heap, pushing costs a `push_heap` and the screen error (nine
+    // directions); never do it for nodes the horizon will drop.
+    // ⚠️ DISCARDS ARE COUNTED HERE, not by re-running the selector outside.
     const auto admit = [&](const NodeId& n) {
         // HORIZONTE PRIMERO: descartar lo que no se ve antes de gastarle presupuesto. Ver
         // `nodeBelowHorizon` — sin esto la cara oculta se come las plazas del campo cercano.

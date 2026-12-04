@@ -301,7 +301,7 @@ public:
      * frame dan lo mismo y no hace falta repetir 28 muestreos de terreno.
      */
     const std::vector<WeatherSystem::Vortex>& activeVortices() const;
-    /** @brief (27-11) LOS RAYOS que caen entre `t0` y `t1` (s del reloj del clima, `weather().time()`) a menos de `radiusM` de donde se
+    /** /** @brief LOS RAYOS que caen entre `t0` y `t1` (s del reloj del clima, `weather().time()`) a menos de `radiusM` de donde se
      *  pregunta por el clima (el jugador): puros, con la tormenta de cada punto (ver `WeatherSystem::lightningStrikes`). Para el juego
      *  (daño, fuego, el trueno: llega a d/343 s) y para la luz. */
     int lightningStrikes(double t0, double t1, double radiusM, std::vector<WeatherSystem::Strike>& out) const;

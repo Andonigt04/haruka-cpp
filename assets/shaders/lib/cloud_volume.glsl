@@ -68,20 +68,11 @@ float harukaCloudProfile(float t) {
 // Es el mismo value-noise + fBm que ya usaba el cielo. Vive aquí para que el fondo (cirro,
 // altocúmulo) y el volumen (cúmulo) compartan la forma: si usaran ruidos distintos, la capa alta y
 // la baja parecerían de dos cielos diferentes.
-/// ⚠️ ERA `p = fract(p*0.1031); p += dot(p, p.yzx+33.33); fract((p.x+p.y)*p.z)` (el "hash 13" de
-/// Hoskins), y en coma flotante es CAOTICO: con p ~ 3 000 (las coordenadas que ve el pase) un ulp
-/// de diferencia en `p*0.1031` se multiplica por ~100 dos veces y el hash cambia del todo. Los
-/// compiladores no redondean igual: con el MISMO shader y la MISMA GPU, OpenGL y Vulkan daban
-/// hashes distintos en el 39 % de los nudos (sonda `cloud_noise_probe`), y de ahi un cirro al
-/// cenit del 53,7 % en GL contra 67,3 % en Vulkan, con facetas rectas en Vulkan (dos esquinas de
-/// una celda con hashes "de otro compilador" = una arista recta). O sea: no existia UN campo de
-/// nubes, existia uno por compilador.
-/// Ademas `fract(p·0,1031)` es casi lineal entre nudos vecinos: el ruido viejo estaba
-/// correlacionado por los ejes de la malla (hecho exacto en enteros salia un cumulo alargado 2,2:1
-/// desde el nadir), y lo unico que lo disimulaba era el caos de redondeo. Los nudos son ENTEROS y
-/// se mezclan como enteros (pcg3d, Jarzynski & Olano 2020): exacto en cualquier compilador y GPU,
-/// blanco e isotropo. El tamano de las celdas del cumulo se recalibro para este ruido
-/// (HARUKA_CLOUD_HORIZ_SCALE).
+/// ⚠️ INTEGER HASH (pcg3d, Jarzynski & Olano 2020) on INTEGER lattice points: exact on any compiler and
+/// GPU, white and isotropic. A float hash (e.g. Hoskins' "hash 13") is chaotic at these coordinates —
+/// GL and Vulkan compilers round differently, so each would have its own cloud field — and
+/// `fract(p·0.1031)` is nearly linear between neighbours (axis-correlated noise). Cumulus cell size is
+/// calibrated for this noise (HARUKA_CLOUD_HORIZ_SCALE). Notes: docs/history/2026-11-27-shader-notes.md
 float harukaCloudPcg3d(ivec3 ip) {
     uvec3 v = uvec3(ip + ivec3(0x40000000));
     v = v * 1664525u + 1013904223u;
@@ -138,37 +129,15 @@ float harukaCloudVNoise3(vec3 p) {
     return mix(mix(a, b, f.y), mix(c, d, f.y), f.z);
 }
 
-// ⚠️ EL CAMPO ERA 2D Y POR ESO LAS NUBES IBAN PEGADAS AL JUGADOR (2026-09-07) ────────────────────
+// ⚠️ THE FIELD IS 3D, INDEXED BY POSITION RELATIVE TO THE PLANET CENTRE ─────────────────────────────
 //
-// Un fBm 2D necesita DOS COORDENADAS, y sobre una esfera eso obliga a elegir un marco tangente.
-// `cloud_vol.frag` lo sacaba del OJO:
+// A 2D fBm on a sphere needs a tangent frame, and a frame from the EYE pins the field to whoever looks
+// (the zenith point always maps to uv = (0,0): clouds move with the player). No other tangent frame fixes
+// it (hairy ball theorem: every 2D choice has a singularity). The right domain is SPACE.
 //
-//     up0 = normalize(-u_planetC.xyz);            // la vertical DE LA CAMARA
-//     e1  = normalize(cross(vec3(0,1,0), up0));
-//     e2  = cross(up0, e1);
-//     uv  = vec2(dot(p, e1), dot(p, e2)) * fscale;
-//
-// La prueba de que eso ata el cielo a quien mira cabe en una linea: e1 y e2 son PERPENDICULARES a
-// up0, asi que el punto del cenit —el que esta justo encima de la camara, p = up0*(R+alt)— da
-// `uv = (0,0)` SIEMPRE, estes donde estes en el planeta. O sea que el mismo rasgo del campo se
-// queda clavado sobre tu cabeza mientras caminas: las nubes no se quedan atras nunca. Reportado
-// como "las nubes se mueven con la posicion del personaje", y es literalmente eso.
-//
-// No se arregla con otro marco tangente: por el teorema de la bola peluda NO EXISTE un campo
-// tangente continuo y no nulo sobre una esfera, asi que cualquier eleccion 2D tiene una
-// singularidad (equirect la pone en los polos y ademas parte una costura en el antimeridiano; una
-// ortografica fija estira las nubes en bandas por medio planeta). El dominio correcto de un campo
-// sobre una esfera es el ESPACIO, no un plano: se indexa por la posicion 3D relativa al CENTRO del
-// planeta y deja de haber marco que elegir.
-//
-// ⚠️ COSTE, dicho con numeros y no con adjetivos. El ruido 3D cuesta 8 hashes por octava contra 4
-// del 2D, asi que la traduccion ingenua (mismas 5 octavas, mismas 4 llamadas) seria 160 hashes por
-// muestra contra los 80 de antes: DOBLE en el bucle mas caliente del motor. No hace falta pagarlo:
-//   · el WARP es un desplazamiento suave del dominio — dos octavas ya lo dan, las tres de arriba
-//     solo le ponen grano a un offset;
-//   · la octava 5 de la FORMA pesa 1/32 y esa banda ya la cubre `harukaCloudDetail`, que sigue ahi.
-// Quedan 3*(2*8) + 2*(4*8) = 112 hashes contra 80: +40 %, no +100 %. Sin medir en maquina — el
-// pase se dibuja a 1/4 de lado y se compone, asi que el numero a mirar es el del frame, con `perf`.
+// ⚠️ COST: 3D noise is 8 hashes per octave vs 4 in 2D. The WARP needs only two octaves (a smooth domain
+// offset) and the shape's 5th octave (weight 1/32) is covered by `harukaCloudDetail`: 112 hashes vs 80,
+// +40% rather than +100%. Look at the frame with `perf`. Notes: docs/history/2026-11-27-shader-notes.md
 float harukaCloudFbm3(vec3 p, int octaves) {
     float v = 0.0, a = 0.5;
     for (int i = 0; i < octaves; ++i) { v += a * harukaCloudVNoise3(p); p *= 2.0; a *= 0.5; }
@@ -555,32 +524,17 @@ float harukaCloudDensity(float strength, float f, vec3 q, float minTop, float wa
     if (strength <= 0.0 || f <= 0.0 || f >= 1.0) return 0.0;
 
     // Techo LOCAL de esta nube dentro de la losa. El suelo evita el filo de espesor cero.
-    // ⚠️ `minTop` lo pone el LLAMADOR a partir del espesor de la losa en metros: una nube floja no
-    // puede quedar por debajo de lo que la marcha resuelve (ver `HARUKA_CLOUD_MIN_THICK_M`). Con el
-    // 22 % fijo y una losa de 280 m salían jirones de 62 m, muestreados a 50-360 m por paso con
-    // jitter por píxel: GRANO (22,8 % de píxeles a más de 10/255 de su media 3x3, medido en el
-    // banco con el horneado real; 0 % en las capas altas, que llenan su losa).
-    // ⚠️ EL TECHO SUBE CON LA FUERZA AL CUADRADO, no linealmente. Con la vertical del campo comprimida
-    // (columnas) y el techo lineal, cualquier nube que pasaba el umbral llegaba al techo de la losa:
-    // torres de 2,4 km y 1 km de ancho (medido 1,01:1). Solo los nucleos fuertes suben; el resto son
-    // cumulos bajos y anchos, que es lo que hay en un cielo de buen tiempo.
-    // ── DOMO: la seccion se ESTRECHA con la altura ─────────────────────────────────────────────
-    // Antes: `techo = f(fuerza)` y dentro `perfil(f/techo)·fuerza`. Con fuerza baja eso es una LAMINA
-    // fina (medido en el juego: parches planos con banding). Un cumulo es lo contrario: en la base
-    // TODA la huella es nube (base plana) y segun se sube solo sobreviven los picos del campo — asi
-    // salen los domos, la coliflor y los bordes que se afinan hacia arriba. Es el "gradiente de
-    // altura" clasico: el umbral de fuerza sube con la altura.
-    // El techo que puede alcanzar la columna: hasta ~el 60 % de la losa por los bultos (topMul 0,6..1,4),
-    // no la losa entera — con toda la losa salian torres de 2,4 km (1,7:1 medido).
-    // ⚠️ Se probo 0,75 (17-09) contra las "rayas" de cumulos lejanos vistos desde 1 km por encima: el
-    // banco ("encima del cumulo, -5") no cambio nada visible —esas lentes son la cima de cada nube en
-    // escorzo, a 10-20 km, y no dependen de la altura del domo— y subian los cortes del cumulo (72).
-    // ⚠️ SIN TOPE DURO. Era `min(MINTOP + 0,38·topMul, 1,0)`: con cobertura alta el exceso del campo
-    // es grande en todas partes, la torre (x1,9) llevaba `topMul` por encima de 2 y el `min` dejaba
-    // TODA la nube en el techo de la losa — un deck PLANO ("hay nubes grandes que salen planas").
-    // Ahora el techo satura suave: 1 − e^(−0,55·topMul), que con topMul 0,45..2,7 da 0,39..0,82 de la
-    // losa, y los bultos (±40 %) siguen moviendo la cima ±0,08 (200-280 m) tambien en el deck: es lo
-    // que hace celular un estratocumulo en vez de una bandeja.
+    // ⚠️ `minTop` comes from the CALLER, from the slab thickness in metres: a weak cloud cannot sit below
+    // what the march resolves (`HARUKA_CLOUD_MIN_THICK_M`), or it becomes grain.
+    // ⚠️ THE TOP RISES WITH STRENGTH SQUARED, not linearly: only strong cores rise; the rest are low wide
+    // cumulus.
+    // ── DOME: the section NARROWS with height ─────────────────────────────────────────────────────
+    // At the base the WHOLE footprint is cloud (flat base) and going up only the field's peaks survive —
+    // domes, cauliflower, edges that thin upward (the classic height gradient). The column's reachable top is
+    // ~60% of the slab via the bumps (topMul 0.6..1.4), not the whole slab.
+    // ⚠️ NO HARD CAP: the top saturates smoothly, 1 − e^(−0.55·topMul) (0.39..0.82 of the slab for topMul
+    // 0.45..2.7), and the bumps (±40%) still move the top ±0.08 in a deck: cellular stratocumulus, not a tray.
+    // See docs/history/2026-11-27-shader-notes.md
     const float tmin = max(HARUKA_CLOUD_MINTOP, minTop);
     const float topMax = tmin + (1.0 - tmin) * (1.0 - exp(-0.55 * topMul));
     if (f >= topMax) return 0.0;

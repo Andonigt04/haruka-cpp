@@ -116,12 +116,10 @@ int initSwellModes(const SpectralGrid& g, const float* E, HosOcean& h, uint64_t 
     const double grav = h.params().gravity;
     const double dkx = std::abs(h.modeKx(1)), dky = std::abs(h.modeKy((size_t)n));
     const cplx I(0.0, 1.0);
-    // LO QUE YA HAY, POR CASILLA DEL ESPECTRO (f, θ) (17-11): al doblar el trozo, la energía de cada modo viejo queda en UNO de
-    // cada 4 (con 4× la densidad que le toca) y los otros 3 a cero. Comparando modo a modo, los 3 vacíos se llenaban enteros: +75 %
-    // del objetivo en cada doblez, y de 7 a 1670 m el estado acababa con ×1,6 de Hs (`OpenSeaStartup`; en la costa, columnas
-    // llenadas con ×2,3 de energía). Por bloques de 2×2 solo se arreglaba un doblez. Ahora, en cada casilla de la rejilla del
-    // mar de fondo (tamaño físico fijo, no depende de cuántas veces se dobló): se pone LO QUE FALTA (lo que llega − lo que ya
-    // hay), repartido entre sus modos por debajo de su objetivo. En un mar vacío, todo, como antes.
+    // WHAT IS ALREADY THERE, PER SPECTRUM CELL (f, θ): after doubling the patch an old mode's energy sits in
+    // ONE of 4 modes (with 4× density) and the other 3 are zero, so a mode-by-mode comparison would refill
+    // them. Per fixed-size cell of the swell grid: add WHAT IS MISSING (arriving − present), spread among
+    // its modes below their target. See docs/history/2026-11-27-liquid-levels-changes.md
     const size_t N2 = (size_t)n * n;
     std::vector<double> eA(N2, 0.0), eB(N2, 0.0), tA(N2, 0.0), tB(N2, 0.0);
     for (int j = 0; j < n; ++j)

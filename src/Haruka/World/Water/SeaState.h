@@ -1,10 +1,8 @@
 /**
  * @file SeaState.h
- * @brief Lo que queda del mar escrito (14-11): el interruptor, el reloj del mar, la MAREA y la cota de la lámina.
- *
- * Las olas escritas (Gerstner, su trepada, su rizo y su espuma: `OceanWave.h` y `ocean_wave.glsl`) se borraron el
- * 2026-11-14 (Andoni: "una sola agua, las olas emergen"). Las olas son de la física: el líquido bajo la cámara
- * (`World/Water/LiquidSea`) y el mar abierto (`World/Water/OpenSea`). Sin ellos el agua queda QUIETA a su cota.
+ * @brief The sea switch, the sea clock, the TIDE and the sheet's height. Waves come from physics: the
+ *        liquid under the camera (`World/Water/LiquidSea`) and the open sea (`World/Water/OpenSea`);
+ *        without them water stays STILL at its height.
  */
 #pragma once
 

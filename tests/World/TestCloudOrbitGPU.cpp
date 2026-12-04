@@ -138,9 +138,8 @@ void CloudPassBench::orbit() {
                 std::printf("    HORIZONTE desde 2 m, banda 0,5-3 grados: OPACO con cobertura 0,20 -> %.1f %% (modelo viejo %.1f %%) · 0,50 -> %.1f %% (viejo %.1f %%) · 0,20 a 5-15 grados %.1f %%\n",
                             100 * h20, 100 * h20Old, 100 * h50, 100 * h50Old, 100 * h20hi);
                 // Medido (correlacion 3 celdas): 57 % con 0,20 (con 1 celda era 92 %) · 99,6 % con 0,50.
-                // ⚠️ Con el 50 % la banda SE CIERRA y es fisica (una capa vista de canto: 10 sorteos a
-                // 0,5 = 0,1 % de hueco), no un defecto: lo que no debe pasar es tapar lo que esta
-                // DELANTE de la nube o por DEBAJO de su base, y eso lo mide (6-M).
+                // ⚠️ At 50% the band CLOSES, and that is physics (a layer seen edge-on); what must not happen is covering
+                // what is IN FRONT of the cloud or BELOW its base — measured in (6-M).
                 CHECK(h20 < 0.7, "con el 20 % de cobertura el horizonte NO se cierra (menos del 70 % opaco en 0,5-3 grados)");
                 CHECK(h50 > h20, "y con mas cobertura se cierra mas");
                 std::printf("    (el modelo viejo daba menos porque dibujaba la nube lejana floja y translucida, no porque dejara huecos)\n");
@@ -198,20 +197,13 @@ void CloudPassBench::orbit() {
                 g_dev->destroy(skyJ); g_dev->destroy(depMontes);
             }
 
-            // ── (6-L) ⚠️ LA LUZ ES TRANSPORTE (2026-09-18). Andoni: "el visual tambien 100 %". La luz
-            //        de la nube pasa de un promedio con colores a mano a la integral de dispersion
-            //        (Beer-Lambert marchado hacia el Sol, fase HG de doble lobulo, octavas de dispersion
-            //        multiple, ambiente del cielo). Dos consecuencias medibles y sus contrapruebas:
-            //        (a) DIRECCION: desde encima, con el Sol de un lado, la luz de la nube se carga
-            //            hacia ese lado (centroide de luminancia); con el Sol en el cenit, no.
-            //        (b) FASE: mirando HACIA el Sol a traves de nube fina, mas radiancia (dispersion
-            //            hacia delante) que mirando en contra.
-            // ⚠️ A 64 Y A 24 PASOS (20-09). El juego baja a 24 por coste y Andoni: "no quiero que el
-            //    sol se muestre diferente". Los pasos son el muestreo de la DENSIDAD a lo largo del
-            //    rayo; la luz (marcha hacia el Sol, fase, octavas) se evalua por muestra y no depende
-            //    de cuantas hay. Se mide igualmente: las dos cifras de la luz a cada presupuesto, y se
-            //    exige que coincidan (Δr ≤ 0,05, Δfase ≤ 0,05). Si un dia el paso entra en la luz
-            //    (p. ej. una sombra por pasos), esto lo dice.
+            // ── (6-L) LIGHT IS TRANSPORT: the scattering integral (Beer-Lambert marched toward the Sun, two-lobe HG
+            //        phase, multiple-scattering octaves, sky ambient), with counter-proofs:
+            //        (a) DIRECTION: from above, with the Sun to one side, the cloud's light shifts toward that side
+            //            (luminance centroid); with the Sun at zenith, it does not.
+            //        (b) PHASE: looking TOWARD the Sun through thin cloud, more radiance than looking away.
+            // ⚠️ AT 64 AND 24 STEPS: steps sample DENSITY along the ray; light is evaluated per sample, so the two
+            //    light figures must match at both budgets (Δr ≤ 0.05, Δphase ≤ 0.05). Notes: docs/history/2026-11-17-world-test-notes.md
             double corrAt[2] = {}, faseAt[2] = {};
             const float pasosLuz[2] = { 64.0f, 24.0f };
             for (int ip = 0; ip < 2; ++ip) {
@@ -333,13 +325,9 @@ void CloudPassBench::orbit() {
                     prof[y] = n ? acc / n : 0.0;
                 }
                 // el salto mayor entre filas vecinas (dentro de |e| < 6 grados, donde vive la capa de canto)
-                // ⚠️ EL HORIZONTE MISMO NO CUENTA: debajo está el PLANETA y la nube se acaba ahí, que es
-                // un borde de verdad (a 2 m el horizonte cae 0,05°). Este caso medía hasta 2026-10-17 un
-                // perfil suave a través del horizonte porque bajo él la marcha atravesaba el planeta y
-                // recogía las nubes de las antípodas (el bug de "las nubes encima del mar"). Lo que se
-                // vigila es un corte RECTO por encima del horizonte (el tope de la marcha), así que se
-                // salta el par de filas que lo cruza. (El sentido de las filas cambia entre GL y Vulkan:
-                // por eso se mira el signo de los dos lados, no "arriba" o "abajo".)
+                // ⚠️ THE HORIZON ITSELF DOES NOT COUNT: below it is the PLANET and the cloud ends there (a real edge).
+                // What is watched is a STRAIGHT cut above the horizon (the march's limit), so the row pair crossing it is
+                // skipped. (Row order differs between GL and Vulkan: compare the sign of both sides.)
                 double worstJump = 0.0; int worstRow = 0; double eWorst = 0.0;
                 for (int y = 1; y < h; ++y) {
                     const double e = std::atan(((h * 0.5 - (y + 0.5)) / (h * 0.5)) * tanHalf) * 180.0 / 3.14159265358979;
@@ -361,14 +349,10 @@ void CloudPassBench::orbit() {
                 // corte recto es una caida de la optica a ~0 en una fila: > 1,0.
                 CHECK(worstJump < 1.0, "la capa se funde con el aire: ningun salto de optica > 1 entre filas vecinas (un tope recto da un escalon a cero; medido 0,30 de ruido)");
 
-                // ── ⚠️ A QUE DISTANCIA PIERDE LA NUBE SU FORMA (19-09) ──────────────────────
-                // Andoni: "si bajas de cierta altura se crea un fantasma de una nube, un manchurron
-                // como si estuviera lejos". Es el LOD: cuando la huella del pixel tapa la
-                // FUNDAMENTAL del campo (1,4 km) la nube pierde el relieve y queda su cobertura. Al
-                // bajar, la capa se ve mas rasante y su entrada se aleja, asi que cruza ese umbral.
-                // Se mide el contraste (desviacion de luminancia) de la nube por banda de distancia
-                // con la sonda de distancia media (dbg 512): si la forma sobrevive, el contraste no
-                // se desploma.
+                // ── AT WHAT DISTANCE A CLOUD LOSES ITS SHAPE ─────────────────────────────────────────────────
+                // LOD: when the pixel footprint covers the field's FUNDAMENTAL (1.4 km) the cloud keeps only its
+                // coverage (a "ghost smudge" when flying low and looking grazing). Contrast (luminance deviation) per
+                // distance band with the mean-distance probe (dbg 512): if shape survives, contrast does not collapse.
                 {
                     const int modosAnt2 = modosCur;
                     modosCur = 7; ojoA = 2.0f; mira = fwd;

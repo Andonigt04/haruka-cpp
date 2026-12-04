@@ -54,27 +54,11 @@ struct GraphicsSettings {
     /// "Monitor N" y guarda esa etiqueta, porque un selector no puede prometer nada que no se vea.
     /// Si el nombre ya no existe al aplicar (monitor desenchufado), se cae a la primaria sin drama.
     std::string     monitorName     = "";
-    /// ── VULKAN POR DEFECTO desde el 2026-08-31. OpenGL SIGUE SOPORTADO ──────────────────────────
-    ///
-    /// No es por milisegundos: medido a altura de ojo son parejos, y en algunos casos Vulkan sale un
-    /// pelin peor. Es por FIDELIDAD, y la razon es concreta y esta en el log del propio motor:
-    ///
-    ///     [RHI] GPU preferida por ajuste: 'NVIDIA' (IGNORADA: OpenGL no permite elegir adaptador)
-    ///
-    /// **OpenGL no deja elegir GPU.** En un portatil hibrido eso significa que el contexto cae en la
-    /// integrada salvo que el usuario sepa exportar las variables de PRIME. Y la diferencia entre
-    /// tarjetas NO es cosmetica — medido con la misma sonda, el mismo shader y el mismo dato:
-    ///
-    ///     colocacion del vertice dibujado   AMD integrada 0,089 m   ·   NVIDIA 0,011 m    27x
-    ///     bake contra la referencia CPU     AMD integrada 0,020 m   ·   NVIDIA 0,0001 m  200x
-    ///
-    /// Con Vulkan la seleccion automatica coge la dedicada, asi que el backend por defecto es lo que
-    /// hace efectiva la GPU por defecto. Por eso NO se fija aqui una `preferredGpus` con un nombre:
-    /// un nombre hardcodeado no existe en otra maquina, y la automatica ya prefiere la discreta.
-    ///
-    /// ⚠️ OpenGL no se retira: `HARUKA_BACKEND=opengl` o el panel de ajustes lo devuelven, y el banco
-    /// sigue pasando los dos. Es cobertura de hardware viejo y un segundo par de ojos sobre el RHI —
-    /// varios bugs de esta sesion salieron justo de comparar los dos backends.
+    /// ── VULKAN BY DEFAULT. OpenGL IS STILL SUPPORTED ──────────────────────────────────────────────
+    /// Not for milliseconds: for FIDELITY. **OpenGL cannot choose the GPU**, so on a hybrid laptop it
+    /// lands on the integrated one, and the difference between cards is not cosmetic. Vulkan's automatic
+    /// selection takes the dedicated GPU. No hardcoded `preferredGpus` name (it would not exist on another
+    /// machine). OpenGL stays: `HARUKA_BACKEND=opengl` or the settings panel. See docs/history/2026-09-01-vulkan-default-backend.md
     RenderBackend   renderBackend   = RenderBackend::Vulkan; // API gráfica (requiere reinicio)
 
     /// GPUs preferidas, por NOMBRE y en orden. Vacío = elección automática (discreta > integrada).
@@ -97,14 +81,8 @@ struct GraphicsSettings {
     /// franja 3D 7,5). De serie Alto desde el 15-11 (Andoni): con 4 ms la banda donde entra el mar se quedaba gruesa y el
     /// oleaje no llegaba a la costa.
     WaterQuality    waterQuality    = WaterQuality::High;
-    // ⚠️ MEDIUM, NO LOW. Low = 2048, y los PNG del terreno son 4096: estaba tirando la MITAD de la
-    // resolución de cada textura antes de subirla, que es la pixelación del suelo que se veía de
-    // cerca. Medium = 4096 = el tamaño nativo del asset; por encima no hay nada que ganar (el
-    // reescalado nunca SUBE de resolución, así que High/Ultra con estos assets dan lo mismo).
-    //
-    // Y cabe porque la deduplicación de capas lo hizo posible: el array pasó de 9 capas a 4 (las 9
-    // contenían 4 imágenes distintas — `grass_albedo` cargada CUATRO veces). A 4096 con mipmaps son
-    // ~358 MB por array, ~716 MB entre albedo y normal. Con las 9 capas de antes habrían sido 1,6 GB.
+    // ⚠️ MEDIUM, NOT LOW: Medium = 4096 = the terrain PNGs' native size (Low would halve every texture
+    // before upload; above Medium there is nothing to gain, rescaling never goes up). See docs/history/2026-08-17-terrain-texture-quality-medium.md
     TerrainQuality  terrainQuality  = TerrainQuality::Medium;
     FoliageQuality  foliageQuality  = FoliageQuality::Medium; // densidad/alcance de árboles/rocas
     /// La HIERBA (`GrassSystem`: matas + cubierta densa en la GPU). Apagada por defecto (17-10): hoy

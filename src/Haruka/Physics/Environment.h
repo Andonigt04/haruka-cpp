@@ -7,9 +7,7 @@
  * ser igual". Los rígidos (Jolt), las telas (XPBD) y los líquidos se distinguen por CÓMO resuelven,
  * no por qué mundo ven.
  *
- * ⚠️ Antes cada tela traía su gravedad (un lambda de 9,81 hacia el centro, no la suma N-cuerpos que
- * mueve a los rígidos), su suelo (`getTerrainHeightAt` por partícula y subpaso, o una esfera a la
- * cota de debajo) y su viento (un `WindField` propio). Tres mundos para la misma tela.
+ * ⚠️ One gravity (the N-body sum), one ground and one wind for every solver. See docs/history/2026-11-14-one-physics-environment.md
  *
  * Lo implementa `PhysicsEngine`. Sin GL: lo usa también el servidor.
  */

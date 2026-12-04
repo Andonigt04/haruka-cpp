@@ -6,8 +6,8 @@
 // ----------------------
 //  1. DOS SISTEMAS = UN SCATTER: cada sistema re-siembra solo SUS capas (`layerOwned`, reparto por
 //     `isMassLayer`). El de PropSystem da los MISMOS árboles —mismas semillas— que el scatter de
-//     toda la tabla, y los brotes de GrassSystem representan EXACTAMENTE las matas que antes eran
-//     instancias. Si no, separar los sistemas habría cambiado el bosque o raleado el prado.
+//     toda la tabla, y los brotes de GrassSystem representan EXACTAMENTE las mismas matas (splitting
+//     the systems must not change the forest or thin the meadow).
 //  2. LA MEMORIA BAJA DE VERDAD: muchos menos registros que matas (es para lo que existe).
 //  3. EL ESTADO: destruir por zona alcanza EXACTAMENTE las matas de la esfera (contra la posición de
 //     la función compartida con la GPU), destruir dos veces no cuenta dos, la pisada no resucita lo

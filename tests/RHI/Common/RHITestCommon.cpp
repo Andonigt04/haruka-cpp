@@ -13,18 +13,9 @@ DriverDefect g_driverDefects[16] = {
       HARUKA_AMD_GL_FP64, 0 },
     { Backend::OpenGL, "AMD", "DOUBLE, o la degrada a float", "(6) `inversesqrt(double)`",
       HARUKA_AMD_GL_FP64, 0 },
-    // ⚠️ (7) y (8) YA NO ESTAN, Y NO PORQUE EL DRIVER MEJORARA: `harukaCubeFaceToDir` dejo de usar
-    // `sqrt(double)` del driver y hace la raiz con `harukaSqrtD` (ver cube_face.glsl, 16-09).
-    //
-    // ⚠️ Y (10), (11), (12) Y LOS DOS DE LA BISECCION TAMPOCO (16-10): NUNCA FUERON DEL DRIVER. La
-    // sonda media el residuo con `a - double(float(a))`, y el compilador (NIR) pliega esa ida y
-    // vuelta: el residuo salia CERO con un producto que era EXACTO (los 16 bits bajos de
-    // `6371000*0.31f` dan 30720 en la GPU y en la CPU, en GL y en Vulkan). Con el redondeo a float
-    // hecho sobre los bits (`lib/fp64.glsl`) los cinco casan con la CPU en AMD+OpenGL, y la regla de
-    // "entrada muerta = fallo" lo dijo. En Vulkan el mismo artefacto daba seis FALLOS en rojo.
-    // Lo que SI degrada AMD+OpenGL es la raiz en doble: (3) pasa por `normalize` y (6) es la raiz.
-    // ...y su consecuencia en el SUELO DIBUJADO: la misma raiz en doble en el vertice. Vulkan, mismo
-    // hardware y mismo frame: 0,19 cm de media a menos de 150 m; OpenGL: 4,2 cm (16-10).
+    // ⚠️ What AMD+OpenGL really degrades is the double square root ((3) via `normalize`, (6) the root) and
+    // its effect on the DRAWN ground. Removed entries were not driver faults (a residue probe folded by the
+    // compiler; the root now done with `harukaSqrtD`). Notes: docs/history/2026-11-28-engine-test-notes.md
     { Backend::OpenGL, "AMD", "un frame entero contra el relieve horneado", "a menos de 150 m",
       HARUKA_AMD_GL_FP64, 0 },
     { Backend::OpenGL, "AMD", "un frame entero contra el relieve horneado", "de 300 a 1000 m",

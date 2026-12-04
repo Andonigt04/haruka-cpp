@@ -93,9 +93,7 @@ precise double harukaSqrtD(double a) {
  * @brief (cara, lx, ly) → dirección unitaria. Spherify de Cobb. **Gemelo de `cubeFaceToDir`**
  *        (core/terrain/cube_sphere.cpp) — cualquier cambio va en los dos.
  *
- * ⚠️ Faltaba: este fichero solo tenía la INVERSA, porque hasta ahora ningún shader necesitaba ir de
- * cara a dirección — el clipmap parte de un marco tangente, no de coordenadas de cara. El quadtree
- * del v5 sí: su téxel se identifica por (cara, nivel, i, j, u, v) y la dirección se DERIVA de ahí.
+ * The v5 quadtree identifies a texel by (face, level, i, j, u, v) and DERIVES the direction from it.
  *
  * En DOUBLE a propósito. La coordenada de cara del nodo es exacta (sale de enteros) y redondearla a
  * float aquí tiraría justo lo que ese diseño compra: a radio terrestre un ulp de dirección unitaria

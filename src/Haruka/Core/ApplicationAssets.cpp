@@ -1,6 +1,5 @@
 // Application — asset/GL caches.
-// Owns the model cache and the shared primitive meshes (the GL-owning statics
-// that used to be a per-TU anonymous namespace), plus the camera-relative
+// Owns the model cache and the shared primitive meshes (the GL-owning statics), plus the
 // transform helper and the model-bounds query. Kept apart from rendering and
 // lifecycle so those files read as orchestration, not asset bookkeeping.
 

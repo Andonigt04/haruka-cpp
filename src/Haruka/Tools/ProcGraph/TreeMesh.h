@@ -121,9 +121,8 @@ struct TreeSkeleton {
 /**
  * @brief Deriva el esqueleto determinista de un árbol. Función PURA de (seed, height, trunkR).
  *
- * Es la MISMA aritmética que emitía `build()` antes de extraerla — mismos hashes, mismos índices
- * de canal (0,1 para la inclinación; 3..6 por rama), mismas constantes. Cambiar cualquiera de
- * ellas mueve árboles ya generados, así que se tocan a sabiendas.
+ * Changing any hash, channel index (0,1 for the lean; 3..6 per branch) or constant moves trees that
+ * were already generated, so touch them knowingly.
  */
 inline TreeSkeleton treeSkeleton(int seed, float height, float trunkR,
                                  TreeStyle style = TreeStyle::Broadleaf) {
@@ -405,8 +404,8 @@ inline void TreeMeshNode::build(int seed, float height, float trunkR,
     };
 
     // ---- tronco y ramas: LOS EMITE EL ESQUELETO -----------------------------
-    // La forma ya no se calcula aquí. `treeSkeleton` es la única fuente, y este bucle solo decide
-    // CUÁNTOS anillos gasta en cada segmento (eso sí es LOD) y qué partes se dibujan.
+    // `treeSkeleton` is the only source of the shape; this loop only decides HOW MANY rings each segment
+    // gets (that is LOD) and which parts are drawn.
     const TreeSkeleton sk = treeSkeleton(seed, height, trunkR, style);
     const float trunkH = sk.trunkH;
     for (size_t pi = 0; pi < sk.parts.size(); ++pi) {

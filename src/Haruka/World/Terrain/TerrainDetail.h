@@ -12,7 +12,7 @@
  * ficheros a la vez**, y el orden de las operaciones importa: en float32 `(a*b)*c` y `a*(b*c)` no
  * dan lo mismo.
  *
- * ## Reglas de paridad (pagadas ya una vez, ver docs/HISTORIAL.md)
+ * ## Reglas de paridad (pagadas ya una vez, ver docs/history/)
  *
  * - **Todo en `float`, no en `double`.** GLSL calcula en float32; usar double aquí daría un
  *   resultado "mejor" que no es el que dibuja la GPU, y la diferencia se vería como terreno que

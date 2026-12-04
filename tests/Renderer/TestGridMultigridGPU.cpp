@@ -127,7 +127,7 @@ void testGridMultigrid() {
     }
 }
 
-// ── EL MULTIGRID EN 2D (ny = 1), PERIÓDICO EN X Y Z (20-11): el de la corrección barotrópica de la celda alta (`ApicFluid`,
+// ── 2D MULTIGRID (ny = 1), PERIODIC IN X AND Z: the tall-cell barotropic correction (`ApicFluid`,
 // `P_TALL` 4/5) — (Σm + 1)·δ − Σ m·δ_vecina = b, m = 85 (filas de la capa). Cada V-ciclo tiene que dividir el residuo.
 void testGridMultigrid2D() {
     BEGIN("multigrid de rejilla: 2D (ny = 1), periodico en x y z, acoplamientos grandes (la capa de la celda alta)");

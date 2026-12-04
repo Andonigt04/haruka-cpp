@@ -172,9 +172,8 @@ void DebugOverlay::render() {
                                    n.pingsLost > 0 ? ("  perdidos " + std::to_string(n.pingsLost)).c_str() : "");
         else if (!n.zone.empty()) line("zona -- ms (sin pong%s)", n.pingsLost > 0 ? (": " + std::to_string(n.pingsLost) + " perdidos").c_str() : "");
         line("tx %.1f  rx %.1f KiB/s", m_txKiBs, m_rxKiBs);
-        // ⚠️ ESTO ES LO QUE FALTABA: "jugadores 0" tiene dos causas y ninguna se distinguia. La zona
-        // te devuelve tu propio eco por su broadcast (filtrado abajo antes de contar), asi que aqui se
-        // ve SI tu transform le llega: "ecо: no" separado de "no hay nadie mas".
+        // ⚠️ "players 0" has two causes: the zone returns your own echo in its broadcast (filtered out below
+        // before counting), so this shows WHETHER your transform reaches it: "echo: no" vs "nobody else".
         if (n.selfEchoMs >= 0.0f) line("zona te oye: si (eco hace %.2f s)", n.selfEchoMs / 1000.0f);
         else                      line("zona te oye: NO (aun sin eco)");
     } else {

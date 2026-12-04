@@ -49,10 +49,8 @@ void Camera::ProcessMouseScroll(float yoffset) {
 }
 
 // --- REVERSED-Z con FAR INFINITO ---------------------------------------------------------
-// Antes: glm::perspective(fov, aspect, 0.1, 3e11). A escala planetaria eso destruía la precisión
-// de profundidad: TODO el terreno caía entre 0.99996 y 1.0 (medido) → el z-buffer no distinguía el
-// mar del suelo (z-fighting, y el agua sin poder ocluirse por depth → tenía que recortar la costa
-// re-evaluando el ruido del terreno per-píxel).
+// A standard projection with a huge far plane puts ALL terrain between 0.99996 and 1.0 at planetary
+// scale (z-fighting sea/ground). See docs/history/2026-07-17-reversed-z-infinite-far.md
 //
 // Reversed-Z: near mapea a 1 y el infinito a 0. Como el float tiene MUCHA más resolución cerca de
 // 0, la precisión se reparte bien por todo el rango → profundidad utilizable a escala de planeta.

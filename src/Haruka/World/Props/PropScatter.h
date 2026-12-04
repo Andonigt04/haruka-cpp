@@ -415,8 +415,7 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                 if ((int)out.size() >= params.maxProps) return out;
 
                 // Ecología/pendiente locales → ¿cuánto cumple la capa? 0 = fuera de su territorio.
-                // La cota del suelo se muestrea UNA vez y se reusa para la pendiente y para asentar
-                // el prop (antes se llamaba `heightAt(dir)` 2× más dentro de sphereSlopeAt).
+                // La cota del suelo se muestrea UNA vez y se reusa para la pendiente y para asentar el prop.
                 const Planet::FieldSample fs = field.sampleAt(dir);
                 const float hM    = field.heightAt(dir);         // cota del suelo (m), precisión exacta
                 // BAJO EL NIVEL DEL MAR se salta por CAPA, no global: la mayoría de los props

@@ -4,10 +4,9 @@
  * @brief EL OLEAJE DEL PLANETA EN EL JUEGO: `SpectralOcean` sobre el océano del mundo, con el viento del clima, al día
  *        con el reloj del mundo y sin parar el frame.
  *
- * Andoni (14-11): el mar nuevo sale "liso, sin oleaje ni olas". En la franja de 30° el viento local es ~1 m/s (allí el
- * zonal cruza cero) y el mar de un sitio solo sabía de SU viento: el MAR DE FONDO que llega de borrascas lejanas no
- * existía en el juego. La física ya está (`SpectralWaves`: Plant + DIA + ST4, las constantes del HOS; `SpectralOcean`:
- * velocidad de grupo y círculos máximos). Esto es su servicio:
+ * A place's sea only knows ITS wind; SWELL arriving from distant storms must be carried across the
+ * ocean (at 30° latitude the local wind is ~1 m/s). The physics is `SpectralWaves` (Plant + DIA + ST4,
+ * the HOS constants) and `SpectralOcean` (group velocity, great circles). This is its service:
  *
  *   · el OCÉANO es el del mundo (`OceanFn`: el lecho del planeta bajo el nivel del mar, como el de las columnas);
  *   · el VIENTO es el del clima (una copia de `WeatherSystem` llevada a la hora del mar: el clima es determinista);

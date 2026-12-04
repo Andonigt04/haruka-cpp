@@ -2,9 +2,8 @@
  * @file Planet.cpp
  * @brief TerrestrialPlanet — la implementación de un planeta que se crea a sí mismo.
  *
- * Migración de `PlanetarySystem::SimplePlanetInternal`: TODO lo que antes vivía dentro del sistema
- * (shaders inline, construcción de malla, mapas de zona/elevación, nivel del mar, texturas de bioma,
- * clipmap, render) es ahora de la clase `TerrestrialPlanet`. El PlanetarySystem solo orquesta.
+ *  Everything about the planet (mesh, zone/elevation maps, sea level, biome textures, render) belongs
+ *  to `TerrestrialPlanet`; `PlanetarySystem` only orchestrates.
  */
 #include "Haruka/World/Planet/Planet.h"
 #include "Haruka/Core/Jobs/JobSystem.h"
@@ -67,9 +66,8 @@ struct SimplePlanetVertex {
 namespace {
 
 // Resolución objetivo (lado largo en px) según la calidad de terreno activa. 0 = usar el maestro
-// completo, sin degradar. La escalera antigua era por CARPETAS (`src/16k/8k/4k/hd`) y con Ultra
-// caía en `src` (a menudo 512 px). Ahora el MAESTRO es siempre la imagen de mayor área disponible y
-// la calidad decide cuánto se reduce antes de subirla a la GPU.
+// completo, sin degradar. The MASTER is always the largest available image and the quality decides how
+// much it is reduced before uploading.
 int terrainQualityTarget() {
     switch (Settings::SettingsManager::get().graphics().terrainQuality) {
         case Settings::TerrainQuality::Ultra:  return 0;      // maestro completo
@@ -201,24 +199,13 @@ void TerrestrialPlanet::ensureShaders() {
     pd.cull = RHI::CullMode::Back;
     s_pipeline = dev->createPipeline(pd);
 
-    // ── EL TERRENO DE RESPALDO SE BORRÓ (2026-10-18) ──────────────────────────────────────────────
-    //
-    // Aquí se creaban el clipmap TESELADO (`terrain.vert/.tesc/.tese` + `biome.frag`), la malla de
-    // biomas sin teselar, la triplanar (`textured.frag`, nunca dibujada), el anillo de suelo cercano
-    // desde la física (`nearground.vert`) y el compute que recortaba sus parches (`terrain_cull.comp`).
-    // Todo eso era el terreno de antes del pase de nodos (v5): con el v5 activo no se dibujaba, pero
-    // los buffers del recorte (~25 MB de envolventes + el índice de parches) se subían a la VRAM
-    // igualmente. Queda solo `simple.vert/.frag`, el respaldo básico por color de vértice
-    // (`HARUKA_TERRAIN_V5=0`).
+    // ── FALLBACK TERRAIN ──────────────────────────────────────────────────────────────────────────
+    // Only `simple.vert/.frag` remains, the basic vertex-colour fallback (`HARUKA_TERRAIN_V5=0`); the node
+    // pass (v5) draws the terrain. See docs/history/2026-08-29-planet-changes.md
 
-    // ── EL MAR: SUS PIPELINES SE BORRARON CON SU GEOMETRIA (2026-09-01) ─────────────────────────
-    //
-    // Aqui se creaban `ocean.*` (la rejilla de anillos del clipmap, teselada) y `ocean_far.*` (la
-    // esfera lisa). Las dos desaparecen con el pase de agua del quadtree: el agua ya no tiene
-    // geometria propia ni ley de LOD propia, usa la del terreno. Ver `terrain_node_water.vert`.
-    //
-    // ⚠️ Y NO ES SOLO LIMPIEZA: crear pipelines que nunca dibujan cuesta. Ya se midio una vez —187 ms
-    // en las del bioma y la teselacion, que se dejaron de crear al pasar el terreno al v5.
+    // ── THE SEA HAS NO PIPELINES HERE ─────────────────────────────────────────────────────────
+    // Water uses the terrain's geometry and LOD (see `terrain_node_water.vert`). ⚠️ Do not create
+    // pipelines that never draw: they cost start-up time. See docs/history/2026-08-29-planet-changes.md
 
     struct SimplePlanetUBO {
         glm::mat4 uMVP;
@@ -262,8 +249,7 @@ void TerrestrialPlanet::setOceanState(const Water::OceanState& st) {
     RHI::Device* dev = RHI::device();
     if (!dev) { m_oceanParamsValid = false; return; }
     // Gemelo EXACTO del bloque `OceanParams` de `lib/ocean_params.glsl`: x = la cota de la lámina (con la marea),
-    // y = 1 (hay estado), z = el reloj del mar. Los trenes, su fase, su ancla y su mar de fondo se fueron con el
-    // Gerstner (14-11).
+    // y = 1 (hay estado), z = el reloj del mar.
     struct OceanParamsUBO { glm::vec4 misc; } up{};
     static_assert(sizeof(OceanParamsUBO) == 16, "OceanParams descuadrado");
     up.misc = glm::vec4(st.seaLevelM, 1.0f, Water::oceanClockSeconds(), 0.0f);
@@ -275,9 +261,8 @@ void TerrestrialPlanet::setOceanState(const Water::OceanState& st) {
     m_oceanParamsValid = RHI::valid(m_oceanParamsUBO);
 }
 
-// EL SUELO CERCANO QUE VIENE DE LA FÍSICA. Ya no se dibuja (su pipeline, `nearground.vert`, se borró
-// con el terreno de respaldo el 2026-10-18); solo queda su ANCLA, que fija la retícula del bloque de
-// ClipParams en `render` (ver allí).
+// THE NEAR GROUND FROM PHYSICS: not drawn; only its ANCHOR remains, which fixes the lattice of the
+// ClipParams block in `render` (see there).
 void TerrestrialPlanet::setNearGroundRing(const std::vector<glm::vec3>* verts,
                                           const std::vector<uint32_t>* tris,
                                           const glm::vec3& /*anchorRelEye*/, const glm::vec3& /*anchorUp*/,
@@ -326,15 +311,9 @@ void TerrestrialPlanet::buildMesh(
             heights[idx] = heightFn(faceDirs[idx]);
         }
 
-        // NORMAL DEL TERRENO, no de la esfera. Antes era `normalize(dir)` —la normal de una esfera
-        // perfecta— y eso tenía dos consecuencias que se veían: (1) el relieve NO EXISTÍA en la
-        // iluminación, una cordillera se sombreaba igual que una llanura; (2) `slope` en el shader
-        // es `1 - dot(n, up)`, y con n == up daba **0 en todo el planeta**, así que ningún material
-        // de pendiente (la roca) podía seleccionarse jamás.
-        //
-        // Se calcula por DIFERENCIAS CENTRALES sobre la retícula de la cara: el producto vectorial
-        // de las dos tangentes construidas con los vecinos. En el borde de la cara se cae a
-        // diferencia lateral (clamp del índice).
+        // TERRAIN NORMAL, not the sphere's: with the sphere's normal relief would not show in lighting and
+        // `slope` (`1 - dot(n, up)`) would be 0 everywhere (no slope material could be selected). Computed by
+        // CENTRAL DIFFERENCES on the face lattice (one-sided at face edges). See docs/history/2026-08-29-planet-changes.md
         auto posAt = [&](int i, int j) {
             i = glm::clamp(i, 0, res); j = glm::clamp(j, 0, res);
             const int k = j * (res + 1) + i;
@@ -450,10 +429,6 @@ void TerrestrialPlanet::buildMesh(
         m_ringVertexCount = (uint32_t)cv.size();
     }
 
-    // (Aqui se construia la MALLA DEL MAR LEJANO: la esfera a nivel del mar. Se borro con el resto
-    // del mar del clipmap — su resolucion era la de la malla base, decenas de km por quad, asi que
-    // no podia representar un lago ni con el campo horneado delante. Hoy el agua la dibuja el pase
-    // de nodos, que tiene la resolucion del terreno.)
 
     // ── SONDA: ¿QUÉ RANGO DE CLIMA PRODUCE DE VERDAD ESTE PLANETA? ─────────────────────────────
     //
@@ -824,20 +799,9 @@ Haruka::RHI::TextureHandle TerrestrialPlanet::loadTextureArray(
     layerH.reserve(paths.size());
     int minLong = 0;
 
-    // ── LAS CAPAS SE DECODIFICAN EN PARALELO ────────────────────────────────────────────────────
-    //
-    // ⚠️ ESTE BUCLE ERA SERIE Y ES EL ARRANQUE ENTERO. Un `perf record` de 40 s del juego sale
-    // dominado por el decodificador de PNG, no por el render:
-    //
-    //     15,71 %  stbi__create_png_image_raw      5,34 %  stbi__fill_bits
-    //     12,83 %  stbi__parse_zlib                3,81 %  memmove
-    //
-    // ~35 % de TODOS los ciclos del proceso descomprimiendo PNG, y ni un punto caliente de render en
-    // CPU (el frame es GPU-bound: `present.swap` se lleva el 83 %). Medido aqui: **4 240 ms + 5 654 ms
-    // = 9,9 s** para las ocho capas de 4096x4096.
-    //
-    // Las capas son INDEPENDIENTES —cada una escribe su propio hueco y nada mas— asi que el bucle es
-    // paralelo por construccion. `minLong` se calcula DESPUES de unir, que es lo unico compartido.
+    // ── LAYERS ARE DECODED IN PARALLEL ─────────────────────────────────────────────────────────
+    // PNG decoding dominates start-up. Layers are INDEPENDENT (each writes its own slot), so the loop is
+    // parallel by construction; `minLong` is computed AFTER joining (the only shared value). See docs/history/2026-08-29-planet-changes.md
     layerData.resize(paths.size());
     layerW.assign(paths.size(), 0);
     layerH.assign(paths.size(), 0);
@@ -926,11 +890,9 @@ Haruka::RHI::TextureHandle TerrestrialPlanet::loadTextureArray(
     td.maxAnisotropy = 8.0f;
     td.initialData = all.data();
     outLayers = (int)layerData.size();
-    // ⚠️ EL LOG IBA ANTES DE CREAR LA TEXTURA, así que decía "array de terreno: 9 capas" aunque la
-    // creación fallara — y el sitio donde se enlaza tiene un `if (RHI::valid(...))` que se salta el
-    // bind en silencio. Resultado: el shader muestrea un sampler2DArray SIN ENLAZAR, que es
-    // comportamiento indefinido (en muchos drivers, valores que varían por téxel). Un array de 9 capas
-    // de 2048² RGBA con mipmaps son ~200 MB de VRAM: es un fallo perfectamente posible, y era invisible.
+    // ⚠️ LOG AFTER CREATING THE TEXTURE, and say if it failed: the bind site skips an invalid handle in
+    // silence, and the shader would sample an UNBOUND sampler2DArray (undefined behaviour). ~200 MB of VRAM
+    // is a plausible failure.
     RHI::TextureHandle tex = dev->createTexture(td);
     if (!RHI::valid(tex)) {
         HARUKA_LOGE("Terrain", "NO se pudo crear el array de terreno (%d capas de %dx%d, ~%.0f MB): "
@@ -1069,9 +1031,8 @@ float TerrestrialPlanet::baseHeight(const glm::dvec3& dir) const {
 }
 
 double TerrestrialPlanet::sampleHeight(const glm::dvec3& dirIn) const {
-    // Campo cercano: el piso de `terrainTriM`, que es el lado real del quad del clipmap. Aquí había
-    // un `2.0f` literal y es el camino por el que se anclan LOS PROPS — con el render evaluando a
-    // 4 m y el ancla a 2 m, cada prop quedaba ~9 cm en el aire.
+    // Near field: the floor of `terrainTriM`, the clipmap quad's real side — the props anchor through this
+    // path, so it must match the render's evaluation spacing (or props float).
     return sampleHeight(dirIn, Terrain::terrainTriM(0.0));
 }
 
@@ -1292,17 +1253,9 @@ static RGBAImage evaluateBiomeAlbedo(int biomeIdx,
                                      float warmth, float humidity,
                                      int texSize);
 
-// ⚠️ `loadBiomeTextures` YA NO EXISTE.
-//
-// Cargaba ocho texturas sueltas de bioma (sand/grass/land/rock × albedo/normal) y, si faltaban los
-// PNG, las generaba procedurales con su normal map derivado. Ninguna la muestreaba ya ningún shader:
-// el terreno elige su textura por CAPA del array de materiales desde hace tiempo, y estas eran el
-// camino anterior que nadie retiró. Medido: 8 cargas de ~3 s y ~176 MB de VRAM por planeta.
-//
-// La última que sobrevivía era la arena de la orilla, y era el caso más claro del problema: cargaba
-// OTRA VEZ el mismo `sand_albedo.png` que ya vive en el array. Ahora la orilla usa la capa del array
-// que la tabla de materiales declara (`TerrainMaterialTable::shoreLayer`), así que hay un solo
-// fichero, una sola copia en VRAM y una sola verdad sobre cuál es la arena.
+// The terrain picks its texture by LAYER of the material array; the shore uses the layer the material
+// table declares (`TerrainMaterialTable::shoreLayer`): one file, one VRAM copy, one truth about which
+// sand it is. See docs/history/2026-08-29-planet-changes.md
 
 // ── ProcGraph biome texture generation ──────────────────────────────────
 
@@ -1359,10 +1312,8 @@ static RGBAImage evaluateBiomeAlbedo(int biomeIdx,
     graph.connect(mainSeed, 0, mainNoise, 4);
 
     // Layer 2: Voronoi cell noise for cracks/patches
-    // ⚠️ Antes era `emplaceNode<VoronoiNode>(VoronoiNode::F1, VoronoiNode::Euclidean)`: los enums se
-    // convertían a int y caían en (seed, scale) = (0, 0.0f), no en (metric, output). No cambiaba nada
-    // —la escala llega por la conexión de abajo y F1/Euclidean eran los valores por defecto— pero era
-    // un accidente; lo destapó pasarlos a `enum class`. La semilla 0 se mantiene: `evaluate` la SUMA.
+    // ⚠️ Construct with named fields: enums passed positionally would convert to (seed, scale). Seed 0 is
+    // kept: `evaluate` ADDS it.
     int voronoi = graph.emplaceNode<VoronoiNode>(0, 2.0f, VoronoiNode::Metric::Euclidean,
                                                  VoronoiNode::Output::F1);
     int voronoiScale = graph.emplaceNode<ConstNode>(pal.noiseScale * 2.0f);
@@ -1449,13 +1400,8 @@ static RGBAImage evaluateBiomeAlbedo(int biomeIdx,
 // mueve. `rowFn(graph, y)` pinta la fila `y` — cada thread escribe filas disjuntas, sin races.
 template<typename BuildGraphFn, typename RowFn>
 static void parallelBake(int width, int height, BuildGraphFn&& buildGraph, RowFn&& rowFn) {
-    // ⚠️ EL TOPE ERA 8 Y DEJABA MEDIA CPU PARADA. En una máquina de 16 hilos, el horneado del mapa
-    // de biomas —22 s medidos con caché fría— usaba la mitad del equipo mientras el usuario mira una
-    // ventana congelada. No había razón para el 8: este bucle escribe FILAS DISJUNTAS y cada hilo
-    // construye su propio grafo, así que no comparte nada que haya que serializar.
-    //
-    // Se deja un tope alto por cordura (una máquina de 128 hilos no gana nada repartiendo filas en
-    // 128 trozos: el coste de arrancar el hilo y construir su grafo se comería la ganancia).
+    // Rows are DISJOINT and each thread builds its own graph, so use the whole machine (with a high cap:
+    // on 128 threads splitting rows that finely costs more than it gains).
     // UN TRAMO POR HILO DEL POOL, no uno por fila: cada tramo construye su grafo privado, y eso cuesta.
     // Se ENCOLAN y no se usa `parallelFor`: con `parallelFor` quien llama trabaja, y quien llama es el
     // hilo principal, que tiene que quedarse sondeando (ver abajo).
@@ -1743,12 +1689,9 @@ bool loadBakedPNG(const std::string& path, RGBAImage& out) {
     int w = 0, h = 0, n = 0;
     unsigned char* p = stbi_load(path.c_str(), &w, &h, &n, 4);
     if (!p) {
-        // ⚠️ POR QUÉ SE REGISTRA EL MOTIVO. Sin esto, un fallo de lectura era indistinguible de "no
-        // había caché": `loadOrBake` se ponía a hornear 3 MINUTOS sin decir por qué. Pasó de verdad —
-        // el fichero era válido (PIL y stb lo leían por separado) y el motor lo re-horneó igual. La
-        // causa más probable a estos tamaños es la MEMORIA: un bake de 18750×9375 son 703 MB para stb
-        // más otros 703 MB del vector de salida, 1,4 GB de pico, y si el malloc falla `stbi_load`
-        // devuelve null. Con el motivo a la vista se distingue en un segundo.
+        // ⚠️ LOG THE REASON: otherwise a read failure is indistinguishable from "no cache" and `loadOrBake`
+        // re-bakes for minutes without saying why (at these sizes, memory: a 18750×9375 bake needs ~1.4 GB
+        // at peak through stb). See docs/history/2026-08-29-planet-changes.md
         if (std::filesystem::exists(path))
             HARUKA_LOGW("BakeCache", "el fichero EXISTE pero no se pudo leer (%s): '%s' -> se re-hornea",
                         stbi_failure_reason() ? stbi_failure_reason() : "sin motivo", path.c_str());
@@ -2272,11 +2215,9 @@ bool TerrestrialPlanet::build(const TerrestrialPlanetConfig& cfg) {
             m_zoneCPU.assign(zp, zp + (size_t)zw * zh * 4);
             m_zoneW = zw; m_zoneH = zh;
             stbi_image_free(zp);
-            // Filtrado LINEAL + mipmaps (antes Nearest): el shader ya cae el color interpolado a
-            // la zona más cercana (harukaSelectMaterial), así que interpolar dos zonas no inventa
-            // un material. Con Nearest, los texeles de ~10 km se veían como cuadros duros en la
-            // costa. La calidad de terreno decide la resolución que se sube a la GPU (m_zoneCPU
-            // conserva el maestro completo para la CPU).
+            // LINEAR filtering + mipmaps: the shader snaps the interpolated colour to the nearest zone
+            // (harukaSelectMaterial). The terrain quality decides the uploaded resolution (m_zoneCPU keeps the full
+            // master for the CPU).
             int zt = terrainQualityTarget();
             int zf = qualityDownscaleFactor(std::max(zw, zh), zt);
             // ⚠️ ES UN MAPA DE ÍNDICES, NO UNA IMAGEN. Cada color IDENTIFICA un material; los valores
@@ -2288,8 +2229,8 @@ bool TerrestrialPlanet::build(const TerrestrialPlanetConfig& cfg) {
             // hacen falta — con `boxDownsample` el téxel ya nace promediado, con `Linear` se mezcla
             // con sus vecinos, y con mipmaps se mezcla además entre niveles.
             //
-            // Con 5 colores muy separados el daño quedaba disimulado; con 12, varios a poca distancia
-            // entre sí, la frontera se vuelve ruido. El bug era el mismo antes.
+            // With few, distant colours the damage is hidden; with many close ones the border becomes noise.
+            // See docs/history/2026-08-29-planet-changes.md
             std::vector<unsigned char> zResized;
             unsigned char* zUpload = m_zoneCPU.data();
             if (zf > 1) {
@@ -2426,8 +2367,7 @@ void TerrestrialPlanet::rebuild(const GeologyConfig& geo, int faceRes) {
     // El campo cambió con la geología nueva: se recalcula el nivel del mar con la MISMA regla que
     // `build` (mapa de elevación → 0; mapa de zonas sin elevación → cuantil 0.5; sin mapas → la
     // fracción de tierra pedida) y la MISMA función de altura base (mapa de elevación + recorte
-    // por zonas). Antes `rebuild` construía una malla SOLO con la geología cruda: un planeta con
-    // mapa de elevación o zonas se regeneraba sin su relieve y con todo el mar/tierra borrado.
+    // por zonas) — `rebuild` must keep the elevation/zone relief and the sea/land split. See docs/history/2026-08-29-planet-changes.md
     const bool hasElevMap = !m_elevCPU.empty();
     const bool hasZoneMap = !m_zoneCPU.empty();
     auto rawHeightFn = [this](const glm::dvec3& dir) -> float { return rawHeight(dir); };
@@ -2473,16 +2413,13 @@ void TerrestrialPlanet::rebuildWithEdits(const std::function<float(const glm::dv
 /**
  * @brief Rellena las cuencas del planeta hasta su punto de derrame, UNA VEZ, al crear el mundo.
  *
- * Sustituye a `ShallowWaterSim::seedLakes`, que hacía lo mismo sobre un parche de 420 m anclado al
- * jugador — y de ahí colgaban sus tres limitaciones: no había agua fuera del parche, el resultado
- * dependía de su BORDE (una cuenca que asomara se consideraba abierta, así que un lago APARECÍA al
- * caminar) y no era función de la posición, así que dos clientes no podían coincidir.
+ * A whole-planet fill (not a patch around the player): lakes exist everywhere, do not depend on a
+ * patch BORDER (a lake would APPEAR while walking), and are a function of position (clients agree).
  *
  * ⚠️ NO SE CACHEA EN DISCO, a diferencia del bake de altura, y es a propósito: el relleno es un
  * priority-flood sobre el campo que ACABA de cargarse, o sea barato (512x256 = 131 072 téxeles) y
  * derivado al 100% de un dato que ya está en memoria. Un PNG más en el caché sería otra cosa que
- * puede quedarse desfasada del campo del que salió — y `world-load-cost` ya dice que el 78% de
- * cargar un mundo era ESCRIBIR PNG, no calcular.
+ * puede quedarse desfasada del campo del que salió (and writing PNGs dominates world load time).
  */
 void TerrestrialPlanet::bakeWaterMap() {
     m_waterCPU.clear();
@@ -2572,16 +2509,9 @@ void TerrestrialPlanet::updateLakeWindow(const glm::dvec3& observerDir) {
     const double R = m_config.radius;
     if (!(R > 0.0)) return;
 
-    // ⚠️ NI DESDE ARRIBA. La ventana refina lagos a 62 m/texel, y un detalle de 62 m visto desde 500 km
-    // subtiende 0,12 mrad — muy por debajo de un pixel. Ahi no aporta NADA y cuesta 20,7 ms de hilo
-    // cada vez que el observador se mueve mas de 4 km, que en orbita es todo el rato.
-    //
-    // Lo destapo el banco: `terrain_node_orbit_coverage` barre altitudes de 500 a 2000 km y la suite
-    // entera paso de menos de 500 s a no terminar en 900. No era el test, era esta ventana
-    // recalculandose a cada salto para mirar lagos que no se ven.
-    //
-    // El corte sale de cuando el texel deja de ser resoluble: 62 m a 20 km son 3,1 mrad, que a un fov
-    // y una resolucion normales es del orden de UN pixel. Por encima manda el campo global.
+    // ⚠️ NOR FROM HIGH UP: the window refines lakes at 62 m/texel, sub-pixel from orbit, and costs ~20 ms
+    // of thread time every 4 km of movement (constant in orbit). The cut is where a texel stops being
+    // resolvable (62 m at 20 km ≈ 3.1 mrad ≈ one pixel); above it the global field rules. See docs/history/2026-08-29-planet-changes.md
     {
         const double alt = glm::length(observerDir) > 1e-9
                          ? (glm::length(observerDir) - R) : 0.0;
@@ -2671,10 +2601,8 @@ void TerrestrialPlanet::updateLakeWindow(const glm::dvec3& observerDir) {
     m_lakeWinJobLonC = lon; m_lakeWinJobLatC = lat;
 
     // Copias por VALOR de lo que el hilo necesita. Nada de capturar `this` para leer miembros que el
-    // hilo principal puede reasignar (`rebuild` reconstruye `m_waterCPU` entero). ⚠️ SON SNAPSHOTS
-    // COMPARTIDOS, NO COPÍAS: `m_heightCPUsh`/`m_waterCPUsh` solo se reemplazan en el bake, así que
-    // el job se lleva el puntero de un tirón. Antes se copiaba aquí (134 + 134 MB por recentre,
-    // ~10 ms en `compute.prepare`); compartir el puntero da los mismos datos sin pagarlo.
+    // ⚠️ THEY ARE SHARED SNAPSHOTS, NOT COPIES: `m_heightCPUsh`/`m_waterCPUsh` are only replaced in the
+    // bake, so the job takes the pointer (copying them per recentre costs hundreds of MB).
     const int   hw = m_heightW, hh = m_heightH;
     const float baseR = m_baseRadius;
     auto heightCPU = (m_heightCPUsh && (int)m_heightCPUsh->size() == hw * hh)
@@ -2852,15 +2780,9 @@ void TerrestrialPlanet::bakeHeightMap() {
     m_heightH    = up.h;
     m_heightSamplerDirty = true;   // el retrato cambió: re-acotar el rango de los residentes (1 vez)
 
-    // EL SUELO PARA EL SERVIDOR. El validador del DGS juzgaba el noclip contra el analítico, que en
-    // esta rama es un stub (esfera lisa a nivel del mar): un jugador legítimo en un valle se
-    // expulsaba como tramposo y una montaña se podía atravesar hasta la cota 0. El módulo de reglas
-    // sabe muestrear ESTE campo sin GL (`src/Haruka/Network/HeightField.h`); lo único que le faltaba era
-    // tenerlo, así que el bake lo deja escrito al lado de su PNG.
-    //
-    // ⚠️ En FLOAT y no en el PNG de 16 bits que ya se guarda: ese cuantiza a ~1 m por paso, y el
-    // suelo del servidor y el del cliente se comparan en centímetros. Es el mismo dato que la física
-    // muestrea aquí, no una reconstrucción.
+    // THE SERVER'S GROUND: the DGS rules module samples THIS field without GL
+    // (`src/Haruka/Network/HeightField.h`), so the bake writes it next to its PNG. ⚠️ In FLOAT, not the
+    // 16-bit PNG (~1 m steps): server and client ground are compared in centimetres. See docs/history/2026-09-07-server-ground-flat-sphere.md
     if (!m_heightCPU.empty() && m_heightW > 0 && m_heightH > 0 && m_baseRadius > 0.0f) {
         Haruka::Network::HeightField hf;
         hf.w = m_heightW; hf.h = m_heightH; hf.baseRadiusM = m_baseRadius;
@@ -2967,10 +2889,8 @@ void TerrestrialPlanet::streamVox(const glm::dvec3& camRelPlanet) {
         const Vox::VoxKey ks = m_vox.keyAt(dir * (m_config.radius + sampleHeight(dir)));
         for (int dk = -3; dk <= 0; ++dk) { Vox::VoxKey k = ks; k.k += dk; m_vox.ensure(k); }
     }
-    // ⚠️ UNA CUEVA CERCANA SE CARGA ENTERA. Con el radio de 260 m, una caja de 700 m se quedaba a
-    // medias: al quitar la pared del borde (delantal con el campo) lo que se veía era el HUECO
-    // donde la galería sigue y no hay malla ("el cacho que falta"). Si la caja está a menos de
-    // `kVoxCaveLoadM`, se cargan todas sus columnas, en toda su profundidad.
+    // ⚠️ A NEARBY CAVE IS LOADED WHOLE: if its box is within `kVoxCaveLoadM`, all its columns, at full depth
+    // (a half-loaded cave shows the hole where the gallery continues once the edge wall is removed).
     for (const Vox::CaveBox& b : m_vox.placedCaveBoxes()) {
         const double dist = std::acos(std::clamp(glm::dot(b.centerDir, up), -1.0, 1.0)) * m_config.radius;
         if (dist > kVoxCaveLoadM + (double)b.radiusM) continue;
@@ -3087,13 +3007,11 @@ void TerrestrialPlanet::prepare(const ViewCull& view) {
     // que el fallo tarde en encontrarse. Es el mismo aviso que ya estaba escrito arriba de la llamada
     // a `prepareSimplePlanets` en ApplicationRender.cpp — y aun así lo repetí.
     if (m_nodeRenderer.enabled()) {
-        // ⚠️ EL BAKE, ANTES DE GENERAR NADA. Sin él el nodo sale `R + detalle` en vez de
-        // `R + baseH + detalle`, o sea un planeta sin continentes ni costa y ±4 km por debajo de lo
-        // que dibuja el clipmap — un escalón en la transición entre los dos.
-        // ⚠️ EL MUESTREADOR DE ALTURA, o el pool publica rangos vacios y TODO se mide al nivel del
-        // mar: el criterio de subdivision, el stride por nodo y la envolvente del frustum. El log lo
-        // decia con `SIN RANGO 3070` de 3070. Se usa `sampleHeight`, que es la MISMA altura que
-        // consulta la fisica — asi la cota que decide el LOD y la que se pisa no pueden divergir.
+        // ⚠️ THE BAKE, BEFORE GENERATING ANYTHING: without it a node is `R + detail` instead of
+        // `R + baseH + detail` (no continents, km below).
+        // ⚠️ THE HEIGHT SAMPLER too, or the pool publishes empty ranges and LOD, per-node stride and the
+        // frustum envelope are all measured at sea level. `sampleHeight` is the SAME height physics queries,
+        // so the height that decides LOD and the one you stand on cannot diverge. See docs/history/2026-08-29-planet-changes.md
         if (m_heightSamplerDirty) {
             HARUKA_PROFILE("planet.sampler");
             m_nodeRenderer.setHeightSampler(
@@ -3159,9 +3077,7 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
     ubo.uCenter  = glm::vec4(glm::vec3(centerRelD), 0.0f);
     ubo.uLightDir   = glm::vec4(m_sunDir, 0.0f);
     ubo.uLightColor = glm::vec4(m_sunColor, 1.0f);
-    // Ambiente día/noche desde la elevación solar (el mismo que usa el cielo): de día luz
-    // ambiental clara, de noche casi nada. Antes era fijo y diminuto → el lado noche del
-    // terreno era una lámina negra que parecía "planeta sin dibujar".
+    // Day/night ambient from the solar elevation (the same the sky uses).
     // uAmbient.w = SOMBRAS DE TERRENO por ray-march en biome.frag (ajuste TerrainShadows).
     //
     // El mapa de sombras del motor no contiene el terreno —solo lo que dibuja el hook del juego—, así
@@ -3171,8 +3087,7 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
     // el coste real en una escena concreta sin tocar el .ini.
     const bool terrainShadow = settingWithEnvOverride(
         Settings::SettingsManager::get().graphics().terrainShadows, "HARUKA_TERRAIN_SHADOW");
-    // El ambiente llega ya en COLOR desde el cielo integrado (ver `setSunLight`); antes era un
-    // escalar por un tinte fijo, 5-8× por debajo de la luz real del sitio.
+    // The ambient arrives already in COLOUR from the integrated sky (see `setSunLight`).
     ubo.uAmbient    = glm::vec4(m_ambientColor, terrainShadow ? 1.0f : 0.0f);
 
     // ── EL CIELO EN SH (binding 28), PARA QUE LA SOMBRA NO SEA PLANA ────────────────────────────
@@ -3242,103 +3157,45 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
             if (camUnderground) break;
         }
     }
-    // ⚠️ ALTURA SOBRE EL SUELO, no sobre la esfera. (Este número ya no enciende ni apaga nada —el
-    // clipmap vive a cualquier altura, ver abajo—, pero sigue decidiendo CUÁNTOS ANILLOS hay, así que
-    // la trampa de medirla mal sigue viva y por eso se conserva la nota.) `camAlt` se mide desde el radio de referencia, así
-    // que sobre terreno a 216 m valía 218 m y la condición `< 20 m` **nunca** se cumplía: el clipmap
-    // solo se encendía donde el terreno está a menos de 20 m del nivel del mar, o sea casi en ningún
-    // sitio. Tierra adentro el sistema de terreno fino estaba APAGADO y la malla base dibujaba con
-    // quads de ~650 m bajo los pies: el suelo salía como una lámina plana decenas de metros por
-    // debajo (banda lejana en el horizonte con hueco delante) y la física, que muestrea la función
-    // exacta, se separaba metros de lo dibujado. Era la disparidad grande.
-    //
-    // `camUnderground` (arriba) ya lo hacía bien —compara `camAlt` contra `sampleHeight`—, lo que
-    // delata que el error está solo aquí: dos usos del mismo número con referencias distintas.
+    // ⚠️ HEIGHT ABOVE THE GROUND, not above the sphere (`camAlt` is measured from the reference radius).
+    // It decides HOW MANY RINGS there are; `camUnderground` above compares against `sampleHeight` the
+    // same way. See docs/history/2026-08-29-planet-changes.md
     const double camAltGround = camAlt - sampleHeight(camDir);
 
-    // ── COBERTURA DEL CLIPMAP ESCALADA CON LA ALTITUD ───────────────────────────────────────────
+    // ── NESTED RINGS ──────────────────────────────────────────────────────────────────────────────
+    // Several grids at once, each with twice the scale of the previous and a HOLLOW centre where the
+    // inner one lives:
+    //     level 0: quad 4 m   · ±1.9 km  (full, except the collision ring's hole)
+    //     level 1: quad 8 m   · ±4.0 km  (hollow centre ±1.9 km)
+    //     level k: quad 4·2^k · ±1.9·2^k km
+    // `clipK` is the OUTER ring's index. Near resolution does not depend on altitude.
     //
-    // El clipmap se apagaba por encima de 20 m y el suelo pasaba a pintarlo la malla base, cuyo quad
-    // crece con la distancia: a 936 m medía **306 m por polígono**. Bastaba saltar o subir una loma
-    // para que el terreno se volviera facetones. Y apagarlo era la única salida porque la rejilla
-    // tiene tamaño fijo (±1984 m): desde el aire eso no es horizonte, es una alfombra bajo los pies.
+    // ⚠️ THE FACTOR IS A POWER OF TWO: collision parity requires vertices on multiples of the quad
+    // (§ `clipmap.tesc`); with 2^k the coarse lattice stays a SUBSET of the fine one.
     //
-    // La rejilla no cambia — mismos NC×NC parches, mismo coste de teselación — solo se ESTIRA. Cubrir
-    // más sale gratis; lo que se paga es resolución, que es exactamente el intercambio correcto
-    // cuando te alejas.
-    //
-    // ⚠️ EL FACTOR ES POTENCIA DE DOS, y no es estética. Toda la paridad con la colisión cuelga de
-    // que los vértices caigan en múltiplos del quad (§ `clipmap.tesc`): con un factor arbitrario
-    // (1,7) los nodos caerían en 6,8 m y la retícula gruesa dejaría de ser un SUBCONJUNTO de la
-    // fina. Con 2^k el quad pasa a 8, 16, 32 m… y la propiedad se conserva intacta.
-    //
-    // A ras de suelo (k=0) todo queda EXACTAMENTE como estaba: mismo quad de 4 m, misma cobertura.
-    //
-    // ── ANILLOS ANIDADOS (no una sola rejilla estirada) ─────────────────────────────────────────
-    //
-    // El estiramiento global resolvía la COBERTURA y estropeaba la RESOLUCIÓN CERCANA: `clipScale`
-    // multiplica la rejilla ENTERA, así que a 640 m de altura el suelo bajo los pies también pasaba a
-    // quads de 128 m. La resolución la decidía TU ALTURA, no la distancia a lo que mirabas — y eso es
-    // la "capa nueva muy cerca" que se ve al subir.
-    //
-    // Ahora se dibujan VARIAS rejillas a la vez, cada una con el doble de escala que la anterior y con
-    // el CENTRO HUECO justo donde vive la de dentro (de ahí "anillos"): son marcos encajados.
-    //
-    //     nivel 0: quad 4 m   · ±1,9 km  (lleno, salvo el hueco del anillo de colisión)
-    //     nivel 1: quad 8 m   · ±4,0 km  (hueco central de ±1,9 km)
-    //     nivel k: quad 4·2^k · ±1,9·2^k km
-    //
-    // `clipK` deja de ser un factor de estirado y pasa a ser el ÍNDICE DEL ANILLO EXTERIOR, con la
-    // misma fórmula de antes: la cobertura total no cambia (±63 km con k=5), pero cerca se conserva
-    // el quad de 4 m a cualquier altura.
-    //
-    // ⚠️ POR QUÉ NO HAY GRIETAS ENTRE ANILLOS, que es la duda obvia:
-    //
-    //  · En ALTURA: `clipmap.tese` evalúa el detalle con `clipM = max(rad*0.002, 4)`, que depende solo
-    //    del RADIO en el plano, no del nivel. Dos anillos vecinos evalúan la MISMA función en el mismo
-    //    punto → la misma altura. No hay escalón que coser entre ellos.
-    //  · En TESELACIÓN: `edgeFactor` da nivel ∝ arista/distancia, o sea quad ≈ distancia·0,004
-    //    INDEPENDIENTE del tamaño de parche. En la frontera el anillo de fuera tiene aristas 2× más
-    //    largas y pide nivel 2× mayor, y como el nivel se redondea a potencia de dos, el quad sale
-    //    IDÉNTICO por los dos lados. Sin T-junctions.
-    //  · El hueco se descarta por PARCHE ENTERO (`clipmap.tesc`), así que el recorte es conservador:
-    //    el anillo de fuera empieza un poco ANTES de donde acaba el de dentro (64·2^k m de solape).
-    //    Se solapan dos superficies idénticas —misma altura, mismo quad— lo cual es feo pero inocuo;
-    //    un hueco, en cambio, sería un agujero por el que se ve el espacio. Se elige el solape.
-    // ── CUÁNTOS ANILLOS: LOS QUE TAPEN EL HORIZONTE ─────────────────────────────────────────────
-    //
-    // El número de anillos ya no sale de una heurística sobre la altura (`ceil(log2(alt/20))`), sino
-    // de la distancia a la que de verdad se deja de ver suelo: el HORIZONTE, `sqrt(2·R·h)`.
-    //
-    // El objetivo es que la MALLA BASE no se vea NUNCA desde el suelo. Esa malla es la rejilla
-    // antigua del planeta —cientos de metros por polígono— y es la "capa gorda" que aparece al subir:
-    // el clipmap se acababa antes que la vista y a partir de ahí dibujaba ella. Si el anillo exterior
-    // llega más lejos que el horizonte, la base queda recortada entera (`terrain.tese` la recorta con
-    // `uClipCover.x`) y no hay distancia a la que se pueda ver.
-    //
-    //   a la altura de los ojos (1,7 m): horizonte 4,7 km  -> 3 anillos (±7,9 km)
-    //   a 355 m:                         horizonte  67 km  -> 7 anillos (±127 km)
-    //   a 2,5 km (donde el clipmap se apaga): horizonte 178 km -> 8 anillos (±254 km)
-    //
-    // ⚠️ ESTO CUESTA. A ras de suelo pasa de 1 anillo a 3: ~2 433 parches contra 961. La resolución
-    // no cambia (cada anillo mantiene su quad), lo que se paga es cubrir con geometría fina lo que
-    // antes tapaba una malla basta. Es el intercambio que se pidió, pero hay que MIRAR el profiler:
-    // `planet.clipmap.draw`. Si no cabe, la salida no es volver a la malla basta sino cullear los
-    // parches fuera de cámara en el TCS (hoy el clipmap no lo hace; la malla base sí).
+    // ⚠️ WHY THERE ARE NO CRACKS BETWEEN RINGS:
+    //  · HEIGHT: `clipmap.tese` evaluates detail with `clipM = max(rad*0.002, 4)`, a function of the radius
+    //    in the plane only, not the level → same height on both sides.
+    //  · TESSELLATION: `edgeFactor` gives level ∝ edge/distance (quad ≈ distance·0.004 regardless of patch
+    //    size), rounded to powers of two → identical quads on both sides. No T-junctions.
+    //  · The hole is discarded per WHOLE PATCH (`clipmap.tesc`), conservatively: the outer ring starts a bit
+    //    BEFORE the inner one ends (64·2^k m overlap) — two identical surfaces overlapping, never a gap.
+    // ── HOW MANY RINGS: ENOUGH TO COVER THE HORIZON, `sqrt(2·R·h)` ────────────────────────────────
+    // The BASE MESH (hundreds of metres per polygon) must NEVER be visible from the ground: if the outer
+    // ring reaches beyond the horizon, the base is clipped entirely (`terrain.tese`, `uClipCover.x`).
+    // ⚠️ THIS COSTS (more fine patches near the ground than one ring). Watch the profiler; if it does not
+    // fit, the answer is culling patches in the TCS, not going back to the coarse mesh. See docs/history/2026-08-29-planet-changes.md
     const double horizonM = std::sqrt(std::max(0.0, 2.0 * m_config.radius * std::max(camAltGround, 1.7)));
     int ringCount = Terrain::terrainClipRingIndex(horizonM, (double)m_ringCoverM) + 1;
     ringCount = std::max(1, std::min(ringCount, kMaxClipRings));
     const int clipK = ringCount - 1;                // índice del anillo exterior
 
-    // ⚠️ A/B SIN RECOMPILAR: `HARUKA_CLIP_RINGS=N` topa el número de anillos.
-    //
-    //   =1  → UN solo anillo, estirado 2^k: EXACTAMENTE el comportamiento anterior a los anillos
-    //         anidados. Es la única forma de saber si un defecto que se ve al subir lo trajo este
-    //         cambio o ya estaba — y el síntoma "aparece una capa al subir" se reportó ANTES.
-    //   =0 / sin definir → sin tope (por defecto).
-    //
-    // El anillo EXTERIOR conserva el estirado `2^k`, así que con N=1 la cobertura sigue siendo la de
-    // siempre (±63 km) y no se abre un agujero entre el clipmap y la malla base.
+    // ⚠️ A/B WITHOUT RECOMPILING: `HARUKA_CLIP_RINGS=N` caps the ring count.
+    //   =1  → ONE ring, stretched 2^k (the single-grid scheme), to tell whether a defect comes from the
+    //         nesting.
+    //   =0 / unset → no cap (default).
+    // The OUTER ring keeps the `2^k` stretch, so with N=1 coverage is unchanged (±63 km) and no gap opens
+    // between the clipmap and the base mesh.
     static const int s_ringCap = [] {
         const char* e = std::getenv("HARUKA_CLIP_RINGS");
         return e ? std::atoi(e) : 0;
@@ -3377,32 +3234,13 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
         }
     }
 
-    // ── EL CLIPMAP NO SE APAGA POR ALTURA ───────────────────────────────────────────────────────
-    //
-    // ⚠️ AQUÍ HABÍA UN UMBRAL (`20·2^5·4` ≈ 2,5 km, con histéresis 2,9 km), heredado del esquema de
-    // la rejilla ESTIRADA. Al cruzarlo, el clipmap se apagaba ENTERO — y con él el descarte de la
-    // malla base, que cuelga de `uDebug.w`—, así que la rejilla gruesa reaparecía DE GOLPE encima del
-    // terreno fino. Eso era la "capa a +3 km": no una capa nueva, sino la malla base recuperando el
-    // control en un escalón.
-    //
-    // Mover el umbral solo habría movido el escalón, que es exactamente el error que ya se cometió
-    // dos veces en este terreno (el corte del relieve fino se ALEJÓ de 2 km a 20 km y la línea siguió
-    // ahí). Un interruptor duro sobre lo que se dibuja SIEMPRE se ve. Así que no hay umbral: el
-    // clipmap vive a cualquier altura.
-    //
-    // No hace falta apagarlo para que sea barato. `edgeFactor` reparte por TAMAÑO ANGULAR: desde
-    // órbita los parches piden nivel 1 y la rejilla entera colapsa a su malla mínima. Y la cobertura
-    // ya no es fija — el número de anillos sale del horizonte —, así que desde arriba el clipmap
-    // ocupa lo que debe ocupar y la malla base dibuja el resto del planeta, cosidos por el anillo de
-    // mezcla del exterior.
-    //
-    // Lo único que sigue apagándolo es estar BAJO TIERRA (`camUnderground`), que no es una cuestión
-    // de escala sino de que la rejilla no describe nada útil desde dentro del terreno.
-    // ⚠️ LA REJILLA DE ANILLOS ES DEL MAR, NO DEL CLIPMAP. Se llamaba `clipActive` y exigía que el
-    // pipeline del CLIPMAP existiera; al borrar el clipmap eso se llevaba el mar por delante, porque
-    // el mar cercano no tiene geometría propia y usa esta rejilla y sus `ClipParams`.
-    //
-    // La condición correcta es que existan la REJILLA y el bake — nada del terreno del clipmap.
+    // ── THE CLIPMAP IS NOT SWITCHED OFF BY ALTITUDE ──────────────────────────────────────────────
+    // A hard switch on what is drawn ALWAYS shows (the base mesh would reappear at once). It need not be
+    // off to be cheap: `edgeFactor` distributes by ANGULAR size, so from orbit patches ask for level 1 and
+    // the grid collapses; the ring count comes from the horizon. Only being UNDERGROUND (`camUnderground`)
+    // turns it off: from inside the terrain the grid describes nothing useful. See docs/history/2026-08-29-planet-changes.md
+    // ⚠️ THE RING GRID BELONGS TO THE SEA, NOT THE CLIPMAP: the near sea has no geometry of its own and
+    // uses this grid and its `ClipParams`. The condition is that the GRID and the bake exist.
     const bool clipActive = RHI::valid(m_ringGridVB) && RHI::valid(m_ringGridIB) &&
                             RHI::valid(m_baseFieldTex) && hasBiome && !camUnderground;
     m_ringGridActive = clipActive;
@@ -3632,8 +3470,8 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
     // sets/bindings separados igualmente).
     if (RHI::valid(m_terrainAlbedoArray)) ctx->bindTexture(12, m_terrainAlbedoArray);
     if (RHI::valid(m_terrainNormalArray)) ctx->bindTexture(13, m_terrainNormalArray);
-    // El estado INCOHERENTE que hay que delatar: la tabla declara materiales con textura pero el array
-    // no existe. Antes esto era silencioso y el shader leía un sampler sin enlazar.
+    // The INCOHERENT state to report: the table declares textured materials but the array does not exist
+    // (the shader would read an unbound sampler).
     if (!RHI::valid(m_terrainAlbedoArray) && !m_materialTable.albedoPaths().empty()) {
         static std::unordered_set<std::string> s_warned;
         if (s_warned.insert(m_config.name).second)
@@ -3694,11 +3532,8 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
         // Solo cuando hay anillo que lo rellene: sin él, un hueco es un agujero por el que se ve el
         // espacio.
         //
-        // ⚠️ SIGUE ATADO A ESTAR A RAS DE SUELO, y no por la razón de antes. Antes era obligatorio:
-        // con la rejilla estirada los parches medían `128·2^k` y el borde de 192 m ya no caía en un
-        // borde de parche. Ahora el NIVEL 0 nunca se estira, así que el hueco sería legal a cualquier
-        // altura — se mantiene la condición porque 192 m de detalle fino bajo un jugador que está a
-        // cientos de metros no aporta nada, no porque la geometría lo impida.
+        // ⚠️ STILL TIED TO BEING AT GROUND LEVEL, by choice: level 0 is never stretched, so the hole would be
+        // legal at any height, but 192 m of fine detail under a player hundreds of metres up adds nothing.
         const bool nearRingOK = (m_nearRingIndices >= 3
                                  && camAltGround <= 20.0);
         const float hole0 = nearRingOK ? (float)Terrain::TERRAIN_CLIP_HOLE_M : 0.0f;
@@ -3728,10 +3563,9 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
         // Va en `tanV.w`: `tanU.w` NO estaba libre (lleva la escala 2^r de su anillo).
         float waveOuterM = m_ringCoverM;
         for (int r = 0; r < ringCount; ++r) {
-            // El anillo EXTERIOR lleva `clipScale` (2^k), no `2^r`. Sin tope los dos coinciden
-            // —`ringCount-1 == clipK`— así que esto no cambia nada en el camino normal; es lo que
-            // hace que `HARUKA_CLIP_RINGS=1` reproduzca de verdad la rejilla estirada de antes en vez
-            // de dejar una rejilla sin estirar que cubriría 32× menos.
+            // The OUTER ring carries `clipScale` (2^k), not `2^r`. Without a cap they are equal
+            // (`ringCount-1 == clipK`); this is what makes `HARUKA_CLIP_RINGS=1` reproduce the stretched grid
+            // instead of an unstretched one covering 32× less.
             const float scale = (r == ringCount - 1) ? clipScale : (float)std::exp2((double)r);
             const float half  = m_ringCoverM * scale;
             if (r == ringCount - 1) m_ringOuterCoverM = half;   // lo usa el hueco de la esfera lejana
@@ -3749,38 +3583,9 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
             // Fuera del exterior se empuja la banda más allá de la cobertura: el tese toma entonces
             // siempre la rama `rad <= blendStart`, o sea detalle fino puro.
             //
-            // ⚠️ ERA 0,70-0,95 Y ESO APLANABA EL 30 % EXTERIOR DEL TERRENO VISIBLE. La mezcla lleva
-            // el detalle de la geometría de `rad·0.002` a `camD·0.012` — un factor 6. En pantalla:
-            //
-            //     geometria del clipmap  rad·0.002  ->  2,1 px de rasgo minimo
-            //     geometria de la malla  camD·0.012 -> 12,4 px
-            //     normal per-pixel       dist·0.002 ->  2,1 px
-            //
-            // O sea que en esa franja el SOMBREADO resuelve 2 px pero la FORMA solo 12: los cerros se
-            // iluminan bien y no tienen silueta. No se lee como facetado —la normal per-píxel lo
-            // impide— sino como terreno aplanado, que es el "lejos se ve basto".
-            //
-            // Y la franja no es pequeña: `ringCount` sale del HORIZONTE, así que el anillo exterior
-            // llega hasta él y su 30 % exterior es la mayor parte del suelo en pantalla.
-            //
-            // Empujarla a 0,90-1,00 no cuesta un solo vértice: `triM` no cambia la teselación, cambia
-            // cuántas octavas de ruido evalúa cada vértice. Se paga más octavas en ese anillo y se
-            // gana la silueta. Sigue habiendo banda —el 10 % de un semi-lado de 30 km son 3 km— así
-            // que el codo de ±1,2 m que la mezcla existe para evitar tiene sitio de sobra.
-            //
-            // ⚠️ SE PROBÓ A EMPUJARLA A 0,88-0,98 Y SE REVIRTIÓ, con el motivo, para que nadie lo
-            // reintente a ciegas: la hipótesis era que esta banda causaba el "lejos se ve basto"
-            // aplanando el 30 % exterior del terreno (mezcla el detalle de `rad·0.002` a
-            // `camD·0.012`, un factor 6). Los números la refutan.
-            //
-            // `ringCount` sale del HORIZONTE, así que el anillo exterior es SIEMPRE ≥ horizonte por
-            // construcción y esta banda cae DETRÁS de él: a pie el horizonte está a 4,65 km y el
-            // semi-lado exterior en 6-8 km; a 640 m de altura, 90,3 km contra 127 km. Con 0,70 asoma
-            // un hilo justo en el horizonte; empujarla solo lo esconde y paga más octavas por vértice
-            // en un anillo enorme. Coste sin beneficio.
-            //
-            // (La causa real era otra: la octava más fina del terreno no se activaba nunca. Ver
-            // `TERRAIN_TRIM_FLOOR_PIXEL` en core/planet/terrain_lod.h.)
+            // ⚠️ Do not push this band out "to sharpen the distance": the outer ring is ALWAYS ≥ the horizon (ring
+            // count comes from it), so the band lies BEHIND it; pushing it only pays more octaves per vertex.
+            // See docs/history/2026-08-29-planet-changes.md
             const bool outer = (r == ringCount - 1);
             const float blendS = outer ? half * 0.70f : 1e9f;
             const float blendE = outer ? half * 0.95f : 1e9f;
@@ -3829,8 +3634,7 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
     // El v5 cubre del suelo a la órbita (quadtree sobre cube-sphere, sin el techo de ~20-30° de la
     // proyección gnomónica del clipmap), así que no hay rango que la base tenga que rellenar.
     if (!Terrain::TerrainNodeRenderer::enabled()) {
-    // El respaldo BÁSICO (por color de vértice): el teselado y el de biomas se borraron con
-    // `planet/terrain.*` y `biome.frag` (2026-10-18).
+    // The BASIC fallback (vertex colour).
     ctx->bindPipeline(s_pipeline);
     ctx->bindVertexBuffer(m_vertexBuffer);
     ctx->bindIndexBuffer(m_indexBuffer);
@@ -3841,10 +3645,8 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
     // El clipmap va DESPUÉS de la malla del planeta, no antes. Las dos describen el MISMO
     // suelo —misma altura base, misma función de detalle—, así que son coplanares a propósito y
     // el orden no las separa: lo que decide es el sesgo de profundidad del pipeline.
-    // ⚠️ SE LLAMABA `planet.clipmap.draw` Y EL CLIPMAP NO EXISTE DESDE EL 2026-08-24. Andoni lo vio
-    // en el panel con `planet.v5.draw` ANIDADO DENTRO, que es exactamente la lectura que induce el
-    // nombre: parece que el v5 cuelga del clipmap. Un nombre obsoleto en un instrumento cuesta mas
-    // que codigo obsoleto — esta sesion ya se fue por ese camino con el comentario de `terrainTriM`.
+    // ⚠️ Profiler scope names must match what exists: an obsolete name in an instrument misleads more
+    // than obsolete code.
     { HARUKA_PROFILE("planet.terrain.draw"); HARUKA_GPU_SCOPE("planet.terrain.draw");
     // ── PASE v5: TERRENO POR NODOS (HARUKA_TERRAIN_V5=1) ────────────────────────────────────────
     //
@@ -3863,11 +3665,8 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
         if (!s_initLogged) {
             s_initLogged = true;
             HARUKA_LOGI("TerrenoV5", "init %s · dir='%s'", v5Ok ? "OK" : "FALLO", v5Dir.c_str());
-            // ⚠️ QUE EL LOG DIGA SI EL INTERRUPTOR LLEGÓ. Sin esto, un experimento de bisección que
-            // no surte efecto es indistinguible de "esta causa no era": los tres arranques se ven
-            // iguales y se concluye lo contrario de lo que ha pasado. Ya ocurrió una vez con
-            // `HARUKA_TERRAIN_V5_DEBUG` ("veo con los 3 igual") y costó dar por descartada una
-            // hipótesis correcta. `STRIDE` además se puede contrastar con el `stride a..b` de abajo.
+            // ⚠️ THE LOG MUST SAY WHETHER THE SWITCH ARRIVED: otherwise a bisection experiment with no effect is
+            // indistinguishable from "this was not the cause". `STRIDE` can be checked against `stride a..b` below.
             {
                 using V5 = Terrain::TerrainNodeRenderer;
                 const uint32_t fs = V5::forcedStride();
@@ -3877,17 +3676,9 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
             }
         }
         if (v5Ok) {
-            // ⚠️ AQUI SE SACABAN fovY, ASPECTO Y CONO DE `proj`, Y EN VULKAN ESO DA UN CONO NEGATIVO.
-            //
-            // `Camera.cpp` NIEGA `p[1][1]` en Vulkan (compensa el eje Y del clip; ver la nota de ese
-            // archivo). Entonces `tanHalfY = 1/proj[1][1]` sale NEGATIVO, `fovY` sale negativo y
-            // `nodeFrustumConeHalfAngle` devuelve un semiangulo NEGATIVO — con lo que
-            // `nodeOutsideFrustum` descarta practicamente todo. En OpenGL, con `p[1][1]` positivo,
-            // el mismo codigo funciona. Otro caso del patron de siempre.
-            //
-            // La seleccion ya no se hace aqui: la hace `prepare()` fuera del render pass, con la FOV
-            // de la camara y el aspecto del FRAMEBUFFER REAL (ApplicationRender.cpp). Se deja escrito
-            // para que nadie vuelva a derivarlo de `proj` sin acordarse del signo.
+            // ⚠️ DO NOT DERIVE fovY/ASPECT/CONE FROM `proj`: `Camera.cpp` NEGATES `p[1][1]` on Vulkan, so the cone
+            // half-angle would come out negative and cull almost everything. Selection is done in `prepare()`,
+            // outside the render pass, with the camera FOV and the REAL framebuffer aspect (ApplicationRender.cpp).
             // ⚠️ `rotOnlyVP`, NO `proj * view`. Las posiciones del pase ya son RELATIVAS AL OJO
             // (`uCenter = centro - cámara`), que es la convención de todo el planeta para no hacer
             // aritmética a escala astronómica en float. Con la vista completa se restaría la cámara
@@ -4162,20 +3953,15 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
                 s_peakAnc = 0; s_peakLive = 0; s_peakRate = 0.0;
                 s_peakDeep = 0; s_peakDepth = 0; s_peakCovers = 0; s_peakBudget = 0;
             }
-            // LOS NODOS DE AGUA SIN VISTA (14-11): con las columnas mandando, cuántos no se dibujan este frame porque su
+            // WATER NODES WITHOUT A VIEW: con las columnas mandando, cuántos no se dibujan este frame porque su
             // vista aún no está (no hay agua de reserva) o el atlas está lleno. Cada ~5 s.
             v5Drew = st.drawn > 0;
         }
     }
-    // ── EL CLIPMAP SE BORRO (2026-08-24) ────────────────────────────────────────────────────────
-    //
-    // Aquí iba el draw del terreno del clipmap: un pase por anillo con `s_clipPipeline`. Lo sustituye
-    // el pase de nodos (v5), que cubre del suelo a la órbita con un solo quadtree — sin banda de
-    // mezcla, sin sesgo de profundidad y sin la malla base debajo.
-    //
-    // ⚠️ LA REJILLA DE ANILLOS **SE QUEDA**, y no es un resto: el mar cercano no tiene geometría
-    // propia y la usa con sus `ClipParams` para teselar las olas Gerstner. Por eso `clipActive` ya no
-    // mira el pipeline del clipmap sino la rejilla, y por eso `m_ringGridVB`/`m_ringGridIB` siguen vivos.
+    // ── TERRAIN: the node pass (v5) covers ground to orbit with one quadtree ───────────────────────
+    // ⚠️ THE RING GRID STAYS, on purpose: the near sea has no geometry of its own and tessellates its
+    // Gerstner waves on it with its `ClipParams`. So `clipActive` checks the grid, and
+    // `m_ringGridVB`/`m_ringGridIB` stay alive. See docs/history/2026-08-29-planet-changes.md
     }  // fin planet.terrain.draw
 
     // ── SUELO CERCANO DESDE LA COLISIÓN ─────────────────────────────────────────────────────────
@@ -4187,19 +3973,16 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
     // ── EL MAR ──────────────────────────────────────────────────────────────────────────────────
     //
     // Va DESPUÉS de todo el terreno: es transparente y se mezcla sobre el fondo marino ya dibujado,
-    // que es lo que hace que el agua somera deje ver la arena y la profunda no. (⚠️ Nota vieja: hoy el agua del pase de nodos SÍ
-    // escribe profundidad desde el 25-10 — `TerrainNodeRenderer` —, para que las nubes y la lluvia no se pinten encima.)
+    // que es lo que hace que el agua somera deje ver la arena y la profunda no. The node pass's water
+    // also WRITES depth (`TerrainNodeRenderer`), so clouds and rain are not painted over it.
     //
     // ⚠️ El ORDEN importa: primero los anillos (de dentro afuera) y después la esfera. El agua
     // cercana lleva las olas y la lejana es lisa; si la esfera fuera primero, sus fragmentos
     // pasarían el depth test bajo las crestas y se verían a través de ellas.
     // ── PUERTA RÁPIDA DEL CUERPO SECO ───────────────────────────────────────────────────────────
     //
-    // ⚠️ ANTES NO EXISTÍA, Y EL MAR SE DIBUJABA EN UNA LUNA. La guarda de más abajo (`clipActive`)
-    // sólo exige que existan la rejilla y el bake del TERRENO: nada de agua. En un cuerpo sin océano
-    // la superficie a cota 0 queda enterrada bajo el relieve, así que no se ve nada — pero la rejilla
-    // de anillos se teselaba igual a 4 m por segmento, y la esfera lejana también se dibujaba.
-    // Trabajo entero para un resultado invisible.
+    // ⚠️ A DRY BODY DRAWS NO SEA: the guard below (`clipActive`) only requires the terrain grid and bake,
+    // and on a body without ocean the level-0 surface is buried under relief — tessellated for nothing.
     //
     // `m_hasWater` sale del CAMPO (`bakeWaterMap`), no de la configuración: sin téxeles bajo el nivel
     // del mar no hay semilla para el relleno de cuencas, y el cuerpo es seco por construcción. Ver
@@ -4211,22 +3994,10 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
     // Alcance que los anillos han dibujado DE VERDAD este frame. Es el hueco de la esfera lejana:
     // 0 si no ha dibujado ninguno, y entonces la esfera cubre todo, que es lo correcto.
     double drawnWaterReachM = 0.0;
-    // ── EL MAR DEL CLIPMAP: BORRADO (2026-09-01) ────────────────────────────────────────────────
-    //
-    // Aquí se dibujaba el agua sobre `m_ringGridVB` —la rejilla CUADRADA que el clipmap del terreno
-    // dejó al borrarse— con sus `ClipParams` por anillo, anclada bajo la cámara y con una ley de LOD
-    // propia. Era el último resto del clipmap vivo en el motor, y de él colgaban sus defectos:
-    // esquinas dibujadas planas (fundido radial sobre cobertura cuadrada), aros de mar liso en cada
-    // frontera de anillo, una teselación que no se hablaba con la amplitud de la ola, y una esfera
-    // lejana que se solapaba con los anillos en doble mezcla alfa.
-    //
-    // Lo sustituye el pase de agua del quadtree (`terrain_node_water.vert`): mismos nodos, mismo
-    // direccionamiento entero, mismo LOD por error en pantalla que el terreno. El agua deja de tener
-    // sitio propio — está donde está el terreno.
-    //
-    // ⚠️ CON `HARUKA_TERRAIN_V5=0` NO HAY AGUA, y se dice. Esa variable es un escape de depuración del
-    // TERRENO (que ahí cae a la malla base); mantener vivo un segundo sistema de agua entero sólo
-    // para ella era exactamente lo que este borrado viene a quitar. Callarlo sería peor.
+    // ── THE SEA IS DRAWN BY THE QUADTREE WATER PASS (`terrain_node_water.vert`): same nodes, same integer
+    // addressing, same screen-error LOD as the terrain. Water has no place of its own.
+    // ⚠️ WITH `HARUKA_TERRAIN_V5=0` THERE IS NO WATER, and it says so (that variable is a TERRAIN debug
+    // escape). See docs/history/2026-08-29-planet-changes.md
     if (m_hasWater && !Terrain::TerrainNodeRenderer::enabled()) {
         static bool s_said = false;
         if (!s_said) {
@@ -4242,11 +4013,8 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
     // cuando pinta,. Triángulos = índices/3.
     m_lastRenderStats.baseVertices  = m_vertexCount;
     m_lastRenderStats.baseTriangles = m_indexCount / 3;
-    // × anillos: el clipmap ya no es un draw sino `m_ringCount`. Sin multiplicar, el panel
-    // seguiría enseñando el coste de UN anillo y el cambio saldría gratis en pantalla.
-    // (Es una cota ALTA: los anillos exteriores descartan su centro en el TCS, ~736 de 961 parches.)
-    // El clipmap ya no dibuja terreno: lo que queda de su rejilla es el mar. Las cifras del suelo
-    // salen ahora del pase de nodos (ver el log de `TerrenoV5`).
+    // What remains of the ring grid is the sea; ground figures come from the node pass (see the
+    // `TerrenoV5` log).
     m_lastRenderStats.clipVertices  = 0;
     m_lastRenderStats.clipTriangles = 0;
     m_lastRenderStats.drawCalls = 1;

@@ -65,20 +65,19 @@
 #include "Haruka/Core/Logger.h"
 
 #ifdef HARUKA_HAS_JOLT
-/// (29-11) EL ROZAMIENTO DEL TERRENO (tierra, hierba): ~0,8. Antes no se ponía y era el de serie de Jolt (0,2, casi hielo): una rueda de
-/// goma (1,0) agarraba √(1·0,2) = 0,45. Con este, √(1·0,8) = 0,9, lo de un neumático en tierra seca.
+/// TERRAIN FRICTION (dirt, grass): ~0.8. A rubber wheel (1.0) then grips √(1·0.8) = 0.9, a tyre on
+/// dry dirt (Jolt's default 0.2 is almost ice). See docs/history/2026-11-29-vehicle-physics-changes.md
 constexpr float kTerrainFriction = 0.8f;
 #endif
 
 // Boilerplate de Jolt (capas + filtros), aislado en este .cpp — el header NO ve Jolt.
 namespace {
     void jphTrace(const char* fmt, ...) { va_list a; va_start(a, fmt); char b[512]; vsnprintf(b, sizeof(b), fmt, a); va_end(a); HARUKA_LOGI("Jolt", "%s", b); }
-    // PROP y MOVING_NO_PROPS (2026-09-26): los props (árboles, rocas) van en su propia capa estática, y un
-    // cuerpo puede pedir NO chocar con ella (`RigidBody::ignoreProps`). Existe por las criaturas enormes:
-    // un hueso de 100 t con bisagras de motor contra un árbol inamovible hacía pelear al solver de
-    // contactos con el de juntas y el cuerpo acababa NO FINITO. Lo que una criatura así hace con un
-    // árbol no es chocar: lo ARRANCA, y eso lo decide el juego por energía. Todo lo demás (el jugador,
-    // los vehículos, los escombros) sigue chocando con los props igual que antes.
+    // PROP and MOVING_NO_PROPS: props (trees, rocks) live in their own static layer, and a body may ask NOT
+    // to collide with it (`RigidBody::ignoreProps`) — huge creatures: a heavy bone with motor hinges
+    // against an immovable tree makes the contact and joint solvers fight until the body goes non-finite.
+    // What such a creature does to a tree is UPROOT it, decided by the game by energy. Everything else
+    // collides with props. See docs/history/2026-11-29-vehicle-physics-changes.md
     namespace JLayers { static constexpr JPH::ObjectLayer NON_MOVING = 0, MOVING = 1, PROP = 2, MOVING_NO_PROPS = 3, NUM = 4; }
     namespace JBP     { static constexpr JPH::BroadPhaseLayer NON_MOVING{0}, MOVING{1}; static constexpr JPH::uint NUM = 2; }
     inline bool isStaticLayer(JPH::ObjectLayer l) { return l == JLayers::NON_MOVING || l == JLayers::PROP; }
@@ -146,17 +145,10 @@ struct PhysicsEngine::JoltImpl {
     double simTime = 0.0, lastRebuildT = -1e9;   // reloj de simulación para rate-limitar la reconstrucción
     double lastParityLogT = -1e9;                // rate-limit de la sonda de paridad suelo↔render
 
-    // ── EL SUELO CERCANO Y EL LEJANO SON DOS CUERPOS, CON DOS CADENCIAS ─────────────────────────
-    //
-    // Antes eran uno solo, reconstruido cada 48 m de deriva. Eso deja el suelo que se PISA anclado
-    // donde estabas hace hasta 48 m, mientras el clipmap que se DIBUJA se re-ancla cada 4 m (el paso
-    // de `terrainClipFrame`): las dos superficies nacen de anclas distintas casi todo el rato, y como
-    // ningún nodo sobrevive a un cambio de ancla (medido: 8 de 257 049) la disparidad no puede bajar
-    // de la sagita de la celda por mucho que se afine la aritmética. Era un desfase ESTRUCTURAL, no
-    // un error numérico.
-    //
-    // El anillo 0 (±256 m, 16 900 nodos, ~20 ms) puede seguir al anclaje sin coste apreciable; los
-    // diez de fuera (213 000 nodos, ~280 ms) no, y tampoco hace falta — a >256 m no se camina.
+    // ── NEAR AND FAR GROUND ARE TWO BODIES, WITH TWO CADENCES ─────────────────────────────────────
+    // The ground you STAND on must re-anchor as often as the drawn surface, or the two come from
+    // different anchors (a structural disparity no arithmetic can remove). Ring 0 (±256 m) can follow
+    // the anchor cheaply; the outer rings cannot, and need not (nobody walks at >256 m). See docs/history/2026-08-12-ground-collision-changes.md
     JPH::BodyID nearId, farId;
     bool   haveNear = false, haveFar = false, groundIsMesh = false;
     glm::dvec3 meshCenter{0.0};
@@ -220,9 +212,8 @@ struct PhysicsEngine::JoltImpl {
         runner([task] { (*task)(); }, urgent);
         return fut;
     }
-    // ⚠️ LAS TAREAS CAPTURAN `this`. Con `std::async` el destructor del `future` esperaba solo, y
-    // eso era lo ÚNICO que impedía que una malla a medio construir usara un JoltImpl ya destruido.
-    // Con el pool central el `future` no espera: hay que hacerlo aquí, antes que nada se destruya.
+    // ⚠️ THE TASKS CAPTURE `this`, and the central pool's `future` does not wait on destruction: wait here,
+    // before anything is destroyed, or a half-built mesh uses a destroyed JoltImpl.
     ~JoltImpl() {
         if (nearJob.valid())   nearJob.wait();
         if (groundJob.valid()) groundJob.wait();
@@ -246,18 +237,9 @@ struct PhysicsEngine::JoltImpl {
     /**
      * @brief Primer anillo del suelo LEJANO: el primero cuyo hueco ya alcanza el borde del cercano.
      *
-     * ⚠️ ESTO ERA UN LITERAL `1` EN DOS SITIOS Y SOLO SE ARREGLO UNO. El build inicial pasó a
-     * derivarlo (10 anillos, 854 KB) y la RECONSTRUCCION se quedó con el `1` (13 anillos, 1052 KB),
-     * asi que el suelo lejano volvia a duplicar los anillos 1-3 del cercano en cuanto derivabas.
-     * En el log de Andoni se ve el salto exacto: `10 anillos · 854 KB` al arrancar y `13 anillos ·
-     * 1052 KB` a los 50 segundos.
-     *
-     * ⚠️ Y NO ES SOLO MEMORIA TIRADA, COMO DECIA EL COMENTARIO ANTERIOR. Ese comentario razonaba que
-     * la geometria duplicada es identica —mismos specs, mismas muestras— y que por tanto el
-     * personaje se apoya igual en cualquiera de las dos. **Falso, y el log lo desmiente**: los dos
-     * cuerpos se reconstruyen con cadencias muy distintas (12 revisiones del cercano contra 3 del
-     * lejano en cinco segundos), asi que las dos copias son de INSTANTES y ANCLAS distintos. Son dos
-     * superficies diferentes ocupando el mismo sitio, y el personaje se apoya en la mas alta.
+     * ⚠️ DERIVED, in the initial build AND in every rebuild: duplicated rings are not just wasted memory —
+     * the two bodies rebuild at different cadences, so the copies are two different surfaces in the same
+     * place and the character stands on the higher. See docs/history/2026-08-12-ground-collision-changes.md
      */
     static size_t farFirstRing() {
         const std::vector<World::Terrain::TerrainRingSpec> probe =
@@ -302,23 +284,13 @@ struct PhysicsEngine::JoltImpl {
             return org + rx * x + rz * z + rup * (double)r.samples[(size_t)j * r.spec.samples + i];
         };
 
-        // ── EL TWIST DEL QUAD: la disparidad que NINGUNA comparación de nodos puede ver ──────────
-        //
-        // Los cuatro nodos de un quad los comparten render y colisión EXACTAMENTE (eso ya está
-        // demostrado: 0 de 59 785 fuera de la retícula, medido por `clipmap_vertex_lattice` antes de
-        // borrarlo con el clipmap). Pero un quad no es
-        // plano: para dibujarlo hay que partirlo en dos triángulos, y las dos diagonales posibles dan
-        // superficies DISTINTAS que solo coinciden en los cuatro nodos. En el centro del quad se
-        // separan por `|h00 + h11 − h10 − h01| / 4`.
-        //
-        // Y las dos diagonales NO tienen por qué coincidir: `clipmap.tese` declara
-        // `layout(quads, equal_spacing, ccw)`, y qué diagonal usa el teselador para partir un quad
-        // NO lo fija el spec de OpenGL — lo elige la implementación. Jolt sí la fija: parte por
-        // `(x,y)→(x+1,y+1)` (ver `HeightFieldShape::GetSurfacePosition`).
-        //
-        // Por eso este número: es la disparidad MÁXIMA atribuible a que las diagonales no casen, y
-        // existe a CUALQUIER distancia — a 2 m del jugador igual que a 200 m. Toda la paridad medida
-        // hasta ahora es estructuralmente ciega a ella, porque compara valores EN los nodos.
+        // ── THE QUAD TWIST: the disparity no node comparison can see ─────────────────────────────────
+        // Render and collision share a quad's four nodes exactly, but a quad is split into two triangles and
+        // the two diagonals give DIFFERENT surfaces that separate by `|h00 + h11 − h10 − h01| / 4` at the
+        // centre. The tessellator's diagonal (`clipmap.tese`, `layout(quads, equal_spacing, ccw)`) is
+        // implementation-defined; Jolt splits by `(x,y)→(x+1,y+1)` (`HeightFieldShape::GetSurfacePosition`).
+        // This is the MAXIMUM disparity from mismatched diagonals, at ANY distance; node comparisons are
+        // blind to it.
         double twistNear = 0.0, twistBlock = 0.0;
         if (firstRing == 0) {
             const auto& r0 = rings[0];
@@ -585,16 +557,9 @@ struct PhysicsEngine::JoltImpl {
     /**
      * @brief Cambia la FORMA del suelo conservando el CUERPO.
      *
-     * ⚠️ ANTES DESTRUÍA Y RECREABA EL CUERPO (`RemoveBody` + `DestroyBody` + `CreateAndAddBody`), y
-     * eso le daba un `BodyID` NUEVO en cada reconstrucción. El `CharacterVirtual` arrastra sus
-     * contactos entre updates identificados por `BodyID` (`mActiveContacts`, `mGroundBodyID`): al
-     * cambiar el identificador, el personaje deja de reconocer el suelo que ya pisaba y ese update
-     * empieza de cero. Un frame sin el apoyo que tenía, EN CUESTA, es resbalar hacia abajo — que es
-     * exactamente el "pelea al subir por una ladera" reportado.
-     *
-     * Y ocurría a menudo: el anillo cercano se reconstruye cada vez que salta el anclaje, o sea cada
-     * pocos metros caminando (y, antes de la banda muerta de `terrainAnchorShouldJump`, en CADA
-     * FRAME estando quieto sobre un borde de celda).
+     * ⚠️ KEEP THE BODY: `CharacterVirtual` tracks its contacts by `BodyID` (`mActiveContacts`,
+     * `mGroundBodyID`); a new id makes it forget the ground it stood on for one update — on a slope,
+     * sliding down. The near ring rebuilds every few metres. See docs/history/2026-08-12-ground-collision-changes.md
      *
      * `SetShape` mantiene el `BodyID`, invalida la caché de contactos de ese cuerpo y avisa al
      * broadphase del nuevo AABB — sin ventana en la que el suelo no exista.
@@ -634,28 +599,16 @@ struct PhysicsEngine::JoltImpl {
     // moverse el jugador (sigue la región); la esfera (fallback: servidor/test) es fija → una vez basta.
     void rebuildGround(IWorldProvider* w, const glm::dvec3& near) {
         if (!w || !w->hasActivePlanet()) return;
-        // ⚠️ LA MISMA GEOMETRÍA QUE EL REFRESCO ASÍNCRONO, no una segunda versión. Aquí había una copia
-        // del montaje de la MeshShape, así que el suelo del SPAWN y el de después de caminar 48 m eran
-        // dos códigos distintos que había que mantener a la vez — y el del spawn se quedó sin los
-        // anillos y sin el heightfield cercano. Ahora los dos pasan por `buildGroundShape`.
+        // ⚠️ THE SAME GEOMETRY AS THE ASYNC REFRESH (`buildGroundShape`): the spawn ground must not be a second
+        // copy of the assembly.
         // Camino de ANILLOS: dos cuerpos, dos cadencias (ver los miembros `nearId`/`farId`).
         JPH::Ref<JPH::Shape> nearShape =
             buildGroundRings(w, near, 0, World::Terrain::TERRAIN_COLLIDE_UNIFORM_M, 0);
         if (nearShape) {
-            // ⚠️ EL LEJANO EMPIEZA DONDE ACABA EL CERCANO, NO EN EL ANILLO 1.
-            //
-            // Los anillos teselan el plano sin solaparse: el 0 cubre [0, 32 m], el 1 [32, 64], el 2
-            // [64, 128], el 3 [128, 256]... El cuerpo CERCANO se construye con `halfExtent` = 256 m,
-            // o sea los anillos 0..3. Y el LEJANO empezaba en el 1 — asi que los anillos 1, 2 y 3
-            // estaban en LOS DOS: de 32 a 256 m habia dos superficies de colision identicas,
-            // muestreadas dos veces, subidas a Jolt dos veces y consultadas dos veces por consulta.
-            //
-            // No daba un fallo visible porque la geometria duplicada es la MISMA (mismos specs de
-            // anillo, mismas muestras), asi que el personaje se apoya igual en cualquiera de las dos.
-            // Era trabajo y memoria tirados, no un bug de comportamiento.
-            //
-            // El primer anillo del lejano se DERIVA del alcance del cercano en vez de ser un literal:
-            // asi no pueden separarse si alguien cambia `TERRAIN_COLLIDE_UNIFORM_M`.
+            // ⚠️ THE FAR BODY STARTS WHERE THE NEAR ONE ENDS. Rings tile the plane without overlap (0 covers
+            // [0, 32 m], 1 [32, 64], 2 [64, 128], 3 [128, 256]…); the near body (`halfExtent` 256 m) is rings
+            // 0..3. The far body's first ring is DERIVED from the near body's reach, so they cannot drift apart
+            // if `TERRAIN_COLLIDE_UNIFORM_M` changes. See docs/history/2026-08-12-ground-collision-changes.md
             JPH::Ref<JPH::Shape> farShape = buildGroundRings(w, near, farFirstRing(), 200000.0, 1);
             swapBody(nearId, haveNear, nearShape);
             swapBody(farId,  haveFar,  farShape);
@@ -1038,12 +991,8 @@ struct PhysicsEngine::JoltImpl {
 
     // Gravedad en un punto: SUMA de todos los cuerpos masivos, con su masa real.
     //
-    // ⚠️ Esto era `9.81·R²/r²` hacia el planeta activo, con este comentario: «`gravBodies()` solo trae
-    // los cuerpos que EMITEN luz (estrellas) → el planeta sobre el que andas NO está ahí». El parche
-    // era correcto sobre un dato que no lo era, y tenía dos costes: TODO cuerpo tenía la gravedad de
-    // la Tierra (una luna te frenaba como un planeta) y la regla de gravedad existía por duplicado —
-    // aquí y en el camino de los cuerpos dinámicos. Arreglada la lista (ver WorldSystemProvider.h),
-    // los dos parches se van y queda una sola función.
+    // ONE gravity rule for every body (the list of massive bodies includes planets; see
+    // WorldSystemProvider.h). See docs/history/2026-08-12-gravity-three-copies.md
     glm::dvec3 gravityAtPoint(IWorldProvider* w, const glm::dvec3& pos) const {
         if (!w) return glm::dvec3(0.0);
         const glm::dvec3 g = World::Planet::gravityAt(w->gravBodies(), pos);
@@ -1166,16 +1115,8 @@ struct PhysicsEngine::JoltImpl {
 
         // Escalones y "pegado al suelo" en el marco RADIAL (por defecto Jolt los da en ±Y del mundo,
         // que en una esfera solo vale en el polo).
-        // ⚠️ ESTOS DOS NUMEROS SE ELIGIERON CON UNA REJILLA DE COLISION DE 4 m, Y HOY ES DE 0,5 m.
-        //
-        // La celda del anillo fino bajo de 4 m a 0,5 m para perseguir la paridad con el texel del
-        // render (`TERRAIN_RING_FINE_CELL`). Efecto colateral no evaluado: la huella de la capsula
-        // pasa de tocar 1-2 triangulos a tocar ~7 — medido con la sonda `CharContacts`, **7 contactos
-        // de suelo estando QUIETO**. Y con `stepUp = 0,40 m` sobre baches de 0,12 m
-        // (`terrain_collision_walkability`), el camino de "subir escalera" de Jolt se dispara
-        // constantemente donde antes no habia nada que subir: es mas caro y mas brusco que el de
-        // andar normal, y se siente como atascarse y ir pesado.
-        //
+        // ⚠️ With a fine collision grid (0.5 m) the capsule touches several triangles and a large `stepUp`
+        // triggers Jolt's stair path on ordinary bumps (stuck, heavy). See docs/history/2026-08-12-ground-collision-changes.md
         // Ajustables sin recompilar porque la SENSACION no se mide desde un test: hay que andar.
         //   HARUKA_CHAR_STEPUP    (m, def 0.40) — cuanto sube sin saltar. Bajarlo a ~0,15 lo saca del
         //                          camino de escalera en terreno normal y lo deja para escalones de verdad.
@@ -1460,11 +1401,9 @@ struct PhysicsEngine::JoltImpl {
                 if (sr > 0.0f) { sd->SetMotorState(A::RotationX, JPH::EMotorState::Position); sd->SetTargetOrientationCS(JPH::Quat::sIdentity()); }
             }
         } else if (spec.dof == PhysicsEngine::RailSpec::Dof::Weld) {
-            // ⚠️ ESTA RAMA NO EXISTÍA Y SU AUSENCIA ERA UN `static_cast` MAL. Sin ella un `weld` caía
-            // al `else` y se construía como SliderConstraint, mientras que `updateRails` lo lee con
-            // `static_cast<FixedConstraint*>` — leer un objeto de una clase por un puntero a otra es
-            // comportamiento indefinido, no un fallo que se vea. Es exactamente la trampa que ya cayó
-            // una vez con el pestillo del portalón, y esta vez está antes de ejecutarse.
+            // ⚠️ A `weld` MUST BUILD A FixedConstraint: `updateRails` reads it with `static_cast<FixedConstraint*>`,
+            // and reading an object through a pointer to another class is undefined behaviour, not a visible
+            // failure.
             //
             // Es el mismo montaje que `addLatch`; se separa porque el que la crea es otro (un puerto
             // del dato, no una llamada del juego) y porque aquí sí hay `breakForce` que respetar.
@@ -1607,7 +1546,7 @@ struct PhysicsEngine::JoltImpl {
 
                 // EL CABRESTANTE. Se acorta (o se larga) hacia el objetivo a `speed` m/s, y esto está
                 // DENTRO del paso fijo: la maniobra tarda lo mismo a cualquier fps. Con `speed` a
-                // cero se va de una vez, que es el comportamiento de antes para quien lo quiera.
+                // zero it goes at once.
                 if (e.spec.drive == PhysicsEngine::RailSpec::Drive::Motor) {
                     const double hi = std::max(e.spec.limits.x, e.spec.limits.y);
                     double L = (double)pu->GetMaxLength();
@@ -1626,7 +1565,7 @@ struct PhysicsEngine::JoltImpl {
                 e.info.value = glm::degrees((double)h->GetCurrentAngle());
                 force = (double)h->GetTotalLambdaPosition().Length() / dt;
                 // El par del MOTOR (no el del pasador): si llega a su tope, la junta NO aguanta lo que se
-                // le pide — cede. Antes `blocked` sólo se calculaba en cuerdas y guías.
+                // le pide — cede (`blocked` for every motorised joint, not only ropes and guides).
                 e.info.motorLoad = std::abs((double)h->GetTotalLambdaMotor()) / dt;
                 if (e.spec.drive == PhysicsEngine::RailSpec::Drive::Motor && e.spec.motorForce > 0.0)
                     e.info.blocked = e.info.motorLoad >= 0.98 * e.spec.motorForce;
@@ -1750,9 +1689,8 @@ struct PhysicsEngine::JoltImpl {
                                World::Terrain::terrainAnchorShouldJump(
                                    nearAnchor, near - w->activePlanetCenter(),
                                    w->activePlanetRadius());
-            // ⚠️ Y TAMBIÉN CUANDO EL SUELO CAMBIA SIN MOVERSE: una boca de cueva que acaba de
-            // cargar, un trazo del pico. Si no, el anillo se hizo antes de que existiera el campo y
-            // el jugador flota sobre el agujero hasta que anda 4 m.
+            // ⚠️ ALSO WHEN THE GROUND CHANGES WITHOUT MOVING: a cave mouth that just loaded, a pickaxe stroke —
+            // otherwise the player floats over the hole until walking 4 m.
             const uint64_t edits = w->groundEditsVersion();
             const bool editado = edits != lastEditsVersion;
             if (!nearAnchorSet || moved || editado) {
@@ -1810,16 +1748,9 @@ struct PhysicsEngine::JoltImpl {
         }
 
         const bool drifted = groundIsMesh && glm::length(near - meshCenter) > 48.0;
-        // ⚠️ EL UMBRAL VA A LA ESCALA DEL CUERPO LEJANO, NO A 0,5 m. Esto dispara la reconstruccion
-        // del suelo LEJANO (±262 km, 45-51 ms), y estaba en medio metro: **treinta veces mas fino que
-        // la celda de su propio anillo interior** (16 m). Bajando una cuesta, la altura del ancla
-        // cambia medio metro cada pocos pasos, asi que se reconstruian ±262 km de malla cada 0,25 s
-        // —el rate-limit— sin que la superficie resultante cambiara de forma apreciable. En el log de
-        // Andoni: doce reconstrucciones del lejano en diez segundos, a 41-51 ms cada una, andando.
-        //
-        // El 0,5 m venia de cuando el suelo era UN cuerpo que incluia los anillos finos; al separarse
-        // el cercano (que tiene su propia cadencia) el umbral se quedo con la escala del que ya no
-        // esta. Ahora se deriva de la celda del primer anillo lejano, para que no puedan divergir.
+        // ⚠️ THE THRESHOLD IS AT THE FAR BODY'S SCALE, derived from the cell of the first far ring: this
+        // triggers rebuilding ±262 km of far ground (45-51 ms), so a threshold far finer than its own cells
+        // rebuilds it constantly while walking downhill. See docs/history/2026-08-12-ground-collision-changes.md
         double farCellM = 16.0;
         {
             const std::vector<World::Terrain::TerrainRingSpec> lay =
@@ -1841,9 +1772,7 @@ struct PhysicsEngine::JoltImpl {
             groundJob = runInBackground(false, [this, w, near] {
                 // Solo los anillos de FUERA: el 0 lo lleva `nearJob` con su propia cadencia. Si el
                 // provider no da anillos, `buildGroundShape` cae a la malla/esfera de respaldo.
-                // ⚠️ `farFirstRing()`, NO UN 1. Ver la nota de la funcion: este era el sitio que se
-                // quedo con el literal cuando el build inicial paso a derivarlo, y por eso el suelo
-                // lejano volvia a 13 anillos en cuanto se reconstruia.
+                // ⚠️ `farFirstRing()`, NOT A LITERAL 1 (see the function's note).
                 if (JPH::Ref<JPH::Shape> r = buildGroundRings(w, near, farFirstRing(), 200000.0, 1))
                     return r;
                 return buildGroundShape(w, near);
@@ -1876,10 +1805,9 @@ struct PhysicsEngine::JoltImpl {
                 continue;
             }
             // ¿Lo manda el JUEGO ahora mismo (volar, nadar)? Entonces Jolt NO debe integrarlo: pasa a
-            // KINEMÁTICO y se le lleva a la posición que dicta el juego. Antes el juego ponía
-            // `isKinematic=true` pero Jolt lo ignoraba y lo seguía simulando con gravedad → los dos
-            // peleaban por la posición y volar no funcionaba. Kinemático en Jolt además EMPUJA a los
-            // cuerpos dinámicos con los que choque, que es justo lo que quieres al volar contra algo.
+            // KINEMATIC and taken to the game's position (otherwise Jolt keeps simulating it with gravity and the
+            // two fight). Kinematic in Jolt also PUSHES dynamic bodies it hits — what you want when flying into
+            // something.
             if (sp->isKinematic) {
                 if (bi.GetMotionType(it->second) != JPH::EMotionType::Kinematic)
                     bi.SetMotionType(it->second, JPH::EMotionType::Kinematic, JPH::EActivation::Activate);
@@ -1917,10 +1845,7 @@ struct PhysicsEngine::JoltImpl {
                 bi.ActivateBody(it->second);
                 sp->velocityDirty = false;
             }
-            // MISMA función que el personaje. Antes eran dos: la suma de `gravBodies()` (que no tenía
-            // planetas, así que solo aportaba el Sol y era «insignificante» como decía el comentario)
-            // más un parche radial de 9.81 hacia el planeta activo. Un escombro y el jugador caían por
-            // reglas distintas, y ninguna de las dos usaba la masa del cuerpo.
+            // SAME function as the character: one gravity rule, with the body's mass. See docs/history/2026-08-12-gravity-three-copies.md
             const glm::dvec3 gAcc = gravityAtPoint(w, sp->position);
             glm::dvec3 F = gAcc * sp->mass;
             // CORIOLIS (el marco del planeta gira, ver IEnvironment::frameRotation): −2·m·Ω×v.
@@ -1928,13 +1853,9 @@ struct PhysicsEngine::JoltImpl {
                 const JPH::Vec3 lv = bi.GetLinearVelocity(it->second);
                 F += eng->coriolis(glm::dvec3(lv.GetX(), lv.GetY(), lv.GetZ())) * sp->mass;
             }
-            // ── Y EL AGUA, QUE AQUÍ NO EXISTÍA ──────────────────────────────────────────────────
-            //
-            // ⚠️ ESTE CAMINO SOLO APLICABA GRAVEDAD. Toda la flotación del motor vivía en
-            // `integrateForces`, y con Jolt compilado `update()` retorna antes de llegar allí — o sea
-            // que en el JUEGO REAL nada flotaba: los cuerpos dinámicos caían al fondo del mar. La
-            // fórmula es la misma que usa el otro integrador (una sola función, `waterForceOn`), así
-            // que los dos caminos no pueden separarse.
+            // ── AND THE WATER ─────────────────────────────────────────────────────────────────────────
+            // ⚠️ With Jolt compiled, `integrateForces` never runs, so buoyancy must be applied here. Same formula
+            // as the other integrator (`waterForceOn`), so the two paths cannot drift. See docs/history/2026-08-24-buoyancy-dead-in-game.md
             // Con casco (`hull`) el agua también da PAR, sobre el centro de masas que Jolt calculó.
             glm::dvec3 Tw(0.0);
             if (!sp->hull.empty()) {
@@ -1951,17 +1872,9 @@ struct PhysicsEngine::JoltImpl {
             if (finite3(Tsum) && glm::dot(Tsum, Tsum) > 0.0)
                 bi.AddTorque(it->second, JPH::Vec3((float)Tsum.x, (float)Tsum.y, (float)Tsum.z));
         }
-        // ⚠️ SUB-PASOS SEGUN EL `dt`, NO UNO FIJO. Aqui iba `1` a secas con el `dt` crudo del frame.
-        //
-        // Jolt pide no pasar de ~1/60 s por paso de colision: por encima, el integrador avanza al
-        // personaje mas de lo que su forma puede resolver contra la geometria y aparecen enganches y
-        // atravesados. Y este motor ya corre por encima de ese limite SIN que nadie lo tocara —
-        // medido en partida: el frame va de 17 a 32 ms, o sea 1/59 a 1/31, con un solo paso.
-        //
-        // Se noto al subir el presupuesto de generacion del terreno: +4,7 ms de frame y el personaje
-        // empezaba a atascarse (habia que saltar para soltarse). La causa no era el terreno — era que
-        // la fisica no aguanta un `dt` grande y cualquier cosa que encarezca el frame la rompe. Con
-        // los sub-pasos, el coste de un frame caro deja de convertirse en un bug de movimiento.
+        // ⚠️ SUB-STEPS BY `dt`, NOT A FIXED ONE: Jolt wants no more than ~1/60 s per collision step; above it
+        // the character advances more than its shape can resolve (snags, tunnelling), and frames here easily
+        // exceed it. With sub-steps an expensive frame does not become a movement bug. See docs/history/2026-08-12-ground-collision-changes.md
         //
         // El tope de 4 acota el trabajo si un frame se dispara de verdad (una carga, un autoguardado):
         // preferimos avanzar menos preciso un frame suelto que gastar 20 pasos y encadenar el tiron.
@@ -1972,30 +1885,12 @@ struct PhysicsEngine::JoltImpl {
 
         // ── EL SUELO DE LOS CUERPOS LEJANOS SALE DE LA CONSULTA, NO DE LA MALLA ─────────────────
         //
-        // Requisito de Andoni (2026-08-31): **lo visible tiene que ser colisionable, 10-100 km**, y
-        // las colisiones tienen que ser LAS MISMAS entre clientes. La malla de anillos no puede dar
-        // eso, y no es cuestion de afinarla: esta medido en `terrain_collision_client_agreement`.
-        //
-        //     distancia   celda      lo que presenta el anillo vs el suelo que SE PISA
-        //       10000 m   256.00 m      media 3,12 m · peor  8,12 m
-        //      100000 m  2048.00 m      media 23,6 m · peor 39,4 m
-        //
-        // ⚠️ Y NO SE ARREGLA CAMBIANDO EL CORTE DE OCTAVAS. Se probaron las tres politicas posibles
-        // y las tres dan lo mismo a 10 km: por distancia (8,12 m), por celda del anillo (18,15 m —
-        // PEOR, y ese era el arreglo que parecia obvio) y con el corte del pie (8,08 m). El error no
-        // es que octavas se evaluan: es que **una celda de 256 m no puede llevar relieve de 4,5 m**, y
-        // la cuerda entre vertices vale 8 m pongas lo que pongas en ellos.
-        //
-        // La consulta si puede, porque no tiene rejilla NI OBSERVADOR: `terrainHeightAt` usa
-        // `terrainTriM(0)`, constante, asi que es funcion pura de la posicion en el mundo. Dos
-        // clientes a cualquier distancia obtienen el MISMO numero por construccion, no por tolerancia.
-        // Coste medido: **109 ns por consulta** (Release), o sea 9 150 consultas por ms — una por
-        // cuerpo lejano y por paso es ruido al lado de los 0,02 ms/frame que cuesta Jolt entero.
-        //
-        // ⚠️ NO SE TOCA EL CAMPO CERCANO. Dentro de `TERRAIN_COLLIDE_UNIFORM_M` (256 m) manda la malla
-        // fina, que ahi ya casa con lo que se pisa (0,0376 m peor a 100 m) y es sobre la que camina el
-        // personaje. El jugador nunca esta a 10 km de si mismo, asi que este camino no puede
-        // estropear el caminar — es lo que lo hace seguro.
+        // Requirement: **what is visible must be collidable, 10-100 km**, and collisions must be THE SAME for
+        // all clients. A coarse ring mesh cannot do it (a 256 m cell cannot carry metres of relief, whatever
+        // octaves are evaluated); the query can, because it has neither grid NOR OBSERVER: `terrainHeightAt`
+        // uses constant `terrainTriM(0)`, a pure function of world position (~100 ns per query).
+        // ⚠️ THE NEAR FIELD IS UNTOUCHED: within `TERRAIN_COLLIDE_UNIFORM_M` (256 m) the fine mesh rules, and
+        // the character walks on it. See docs/history/2026-08-12-ground-collision-changes.md
         const bool farQuery = groundIsMesh && w && w->hasActivePlanet()
                            && !(std::getenv("HARUKA_FAR_GROUND_QUERY")
                                 && std::getenv("HARUKA_FAR_GROUND_QUERY")[0] == '0');
@@ -2374,9 +2269,7 @@ glm::dvec3 PhysicsEngine::waterForceOn(RigidBody& body, const glm::dvec3& gravit
 
     // ── EL AGUA BLANCA ──────────────────────────────────────────────────────────────────────────
     //
-    // ⚠️ HASTA AHORA LA ROMPIENTE SOLO EXISTIA PARA LA CAMARA. La espuma se calculaba en el shader y
-    // en `oceanFoam`, pero nadie la consultaba: un cuerpo flotando en plena rompiente notaba
-    // exactamente lo mismo que en un mar en calma.
+    // The surf's foam is consulted by physics, not only drawn. See docs/history/2026-08-24-buoyancy-dead-in-game.md
     //
     // El agua blanca es agua AIREADA, y de ahi salen los dos efectos, los dos con la misma causa:
     //  · PESA MENOS -> menos empuje. La fraccion de aire de una rompiente va del pequeno porcentaje a
@@ -2389,18 +2282,15 @@ glm::dvec3 PhysicsEngine::waterForceOn(RigidBody& body, const glm::dvec3& gravit
     const double buoyFoam = 1.0 - 0.25 * foam;       // aire mezclado: el agua pesa menos
     glm::dvec3 F = -gravityAcc * (f * buoyRatio * buoyFoam * body.mass);
 
-    // ARRASTRE HACIA LA VELOCIDAD DEL AGUA — lo que TRANSPORTA. Con arrastre hacia cero (lo que había)
-    // el mar mece pero no lleva: la flotación era puramente vertical y nada alcanzaba la orilla por sí
-    // solo. `waterVelocityAt` da el movimiento orbital de Gerstner, horizontal y hacia delante en la
-    // cresta (transporte de Stokes). Con agua quieta se reduce exactamente al amortiguado anterior.
+    // DRAG TOWARD THE WATER'S VELOCITY — what CARRIES: `waterVelocityAt` gives Gerstner's orbital motion,
+    // horizontal and forward at the crest (Stokes transport). With still water it reduces to plain damping.
     const glm::dvec3 vWater = m_world->waterVelocityAt(body.position);
     // Tasa de relajación (1/s) proporcional a lo sumergido. Se expresa como FUERZA para que los dos
     // integradores (Jolt y el de aquí) la apliquen igual; con `3·f·dt << 1` coincide con el
     // amortiguado exponencial que usaba este camino.
     constexpr double kDragRate = 3.0;
-    // ⚠️ EL AGUA BLANCA AGARRA. `1 + 2·foam` lleva la tasa de 3 a 9 en espuma plena: el cuerpo sigue
-    // la velocidad del agua mucho mas deprisa, que es literalmente lo que hace una rompiente. Con
-    // `foam = 0` queda EXACTAMENTE el arrastre de antes, asi que el mar abierto no cambia ni un bit.
+    // ⚠️ WHITE WATER GRIPS: `1 + 2·foam` takes the rate from 3 to 9 at full foam (the body follows the
+    // water much faster: a breaking wave CARRIES you). `foam = 0` leaves open sea unchanged.
     F += (vWater - body.velocity) * (kDragRate * (1.0 + 2.0 * foam) * f * body.mass);
     return F;
 }
@@ -2575,10 +2465,8 @@ void PhysicsEngine::integrateForces(double dt) {
     for (auto& body : bodies) {
         if (body->isKinematic) continue;
 
-        // Gravedad RADIAL hacia el planeta (antes era plana -Y, que solo valía cerca del polo). La
-        // suma newtoniana de los cuerpos vía calculateGravityAtPosition da la dirección y magnitud
-        // reales; sin m_world cae a (0,-1,0)·9.81. Es lo que permite que un cuerpo dinámico "caiga
-        // hacia el suelo" en cualquier punto del planeta.
+        // RADIAL gravity toward the planet: the Newtonian sum via calculateGravityAtPosition gives the real
+        // direction and magnitude; without m_world it falls back to (0,-1,0)·9.81.
         glm::dvec3 gDir;
         double gMag = calculateGravityAtPosition(body->position, gDir);
         body->acceleration = gDir * gMag + coriolis(body->velocity);   // + Coriolis (IEnvironment::frameRotation)
@@ -2629,9 +2517,8 @@ void PhysicsEngine::integrateForces(double dt) {
                     // sus `points` (casco convexo del objeto), se prueba cada uno; si no, la caja usa sus
                     // 8 esquinas. Así la colisión sigue la FORMA del objeto (no una esfera/caja fija). El
                     // cuerpo se apoya en su cara/vértices y VUELCA sobre la arista si el centro de masa se
-                    // sale del apoyo. ⚠️ ESTABILIDAD (antes "flotaba/giraba"): posición corregida por la
-                    // penetración MÁXIMA una vez (no sumada → no se autolanza), impulsos REPARTIDOS entre
-                    // contactos, y amortiguación angular fuerte + asentamiento al descansar lento.
+                    // ⚠️ STABILITY: position corrected by the MAXIMUM penetration once (not summed → no self-launch),
+                    // impulses SHARED between contacts, strong angular damping + settling when resting slowly.
                     const glm::dvec3 comW = body->orientation * body->comOffset;
                     const double invM = 1.0 / body->mass;
                     const double havg = (body->halfExtents.x + body->halfExtents.y + body->halfExtents.z) / 3.0;
@@ -3049,8 +2936,8 @@ glm::dvec3 PhysicsEngine::resolveSphere(const glm::dvec3& center0, double radius
     process(placedOBBs);
     process(transientList);
     process(propOBBs);
-    // El solver a mano (para cuerpos que no son de Jolt) no sabe de conos: se aproximan por su caja
-    // envolvente, que es lo que había antes para todo. Jolt sí usa la forma exacta.
+    // The hand solver (non-Jolt bodies) does not know cones: they use their bounding box. Jolt uses the
+    // exact shape.
     {
         std::vector<StaticOBB> coneBoxes;
         coneBoxes.reserve(propCones.size());
@@ -3124,15 +3011,10 @@ double PhysicsEngine::calculateGravityAtPosition(const glm::dvec3& worldPos, glm
         return 9.81;  // Default Earth gravity
     }
 
-    // UNA sola implementación de la suma (core/planet/soi.h). Este bucle era la tercera copia de la
-    // regla de gravedad del motor —con las dos de `stepCharacter` y los cuerpos dinámicos— y además la
-    // única que no trataba el interior del cuerpo: `GM/r²` con r → 0 dispara a un objeto que atraviese
-    // el suelo un frame, en vez de frenarlo como hace una esfera uniforme.
-    //
-    // ⚠️ `gravitationalConstant` (el miembro, con su setter público) deja de intervenir aquí. Hoy vale
-    // exactamente `Planet::kGravConstant` y nadie llama al setter, así que el resultado es idéntico;
-    // si algún día alguien lo cambia, el sitio a cambiar es la constante compartida — tener G en dos
-    // sitios es exactamente el tipo de duplicado que este cambio viene a quitar.
+    // ONE implementation of the sum (core/planet/soi.h), including the uniform-sphere interior (`GM/r²`
+    // with r → 0 would shoot an object that passes through the ground for a frame).
+    // ⚠️ `gravitationalConstant` (the member) does not take part: the shared constant is
+    // `Planet::kGravConstant` — G in one place. See docs/history/2026-08-12-gravity-three-copies.md
     const glm::dvec3 totalGravity = World::Planet::gravityAt(m_world->gravBodies(), worldPos);
 
 
@@ -3227,26 +3109,10 @@ bool PhysicsEngine::getCollisionMeshDebug(std::vector<glm::dvec3>& outVerts,
     outVerts.clear(); outTris.clear();
     outVerts.reserve(m_jolt->debugMeshVerts[0].size() + m_jolt->debugMeshVerts[1].size());
     outTris.reserve(m_jolt->debugMeshTris[0].size() + m_jolt->debugMeshTris[1].size());
-    // ⚠️ LOS DOS SLOTS YA ESTAN EN MUNDO. NO SE REBASA NADA, Y REBASARLOS ERA UN BUG.
-    //
-    // Aqui hubo un `shift = debugMeshCenter[slot] - ref` que sumaba a cada vertice la diferencia
-    // entre las dos anclas, con el comentario "cada slot vive en su propio marco". **Es falso**:
-    // `emitRing` emite `ringPoint`, que es `org + rx·x + rz·z + rup·h` — coordenadas de MUNDO. El
-    // `debugMeshCenter` no es el origen de esos vertices, solo el ancla con la que se construyeron.
-    //
-    // El efecto: el cercano y el lejano se reconstruyen con cadencias MUY distintas (el lejano solo
-    // al derivar 48 m), asi que en cuanto el cercano se rehacia las dos anclas dejaban de coincidir
-    // y el cuerpo LEJANO salia dibujado desplazado justo esa deriva. En el log se ve exacto:
-    //
-    //     rev 1 (anclas iguales)      autotest del alambre: peor 0,0051 m
-    //     rev 2 (el cercano se rehizo)                      peor 2,2039 m   <- anillo 4, el lejano
-    //     rev 3                                             peor 2,4276 m
-    //
-    // Y el alambre es el instrumento con el que se estaba juzgando la disparidad, asi que se estaba
-    // midiendo con una regla que se torcia sola al caminar. `outCenter` es solo el origen de
-    // rebasado para el dibujo (el consumidor hace `v - outCenter` y la matriz lo devuelve): vale
-    // cualquier punto cercano a la malla, y por eso el bug original —los dos slots compartiendo UN
-    // centro— no era tal.
+    // ⚠️ BOTH SLOTS ARE ALREADY IN WORLD SPACE — DO NOT RE-BASE: `emitRing` emits `ringPoint`
+    // (`org + rx·x + rz·z + rup·h`), world coordinates; `debugMeshCenter` is only the anchor they were
+    // built with. `outCenter` is just a re-basing origin for drawing (the consumer does `v - outCenter`
+    // and the matrix restores it): any point near the mesh works. See docs/history/2026-08-12-ground-collision-changes.md
     const glm::dvec3 ref = m_jolt->debugMeshVerts[0].empty() ? m_jolt->debugMeshCenter[1]
                                                              : m_jolt->debugMeshCenter[0];
     for (int slot = 0; slot < 2; ++slot) {

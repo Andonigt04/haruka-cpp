@@ -12,10 +12,9 @@
 #include "lib/backend.glsl"
 #include "lib/fullscreen.glsl"
 
-// UBO compartido con sky.frag (binding 5) — antes eran uniforms sueltos (glUniformMatrix4fv/
-// glUniform3fv/1f). Los glUniform* NO existen en Vulkan → van por UBO (ruta PSO/RHI). El bloque
-// debe declararse IDÉNTICO en ambas etapas. Truco std140: un vec3 (align 16, size 12) deja 4 B
-// libres → el float que le sigue entra en el mismo slot de 16 B (por eso van emparejados).
+// UBO shared with sky.frag (binding 5); glUniform* do not exist in Vulkan. The block must be declared
+// IDENTICALLY in both stages. std140 trick: a vec3 (align 16, size 12) leaves 4 B free → the float
+// after it fits in the same 16 B slot (hence the pairs).
 layout(std140, binding = 5) uniform SkyParams {
     mat4  u_invViewProjRot; // inv(proj * mat4(mat3(view)))
     vec3  u_sunDir;         // hacia el Sol (mundo, normalizado)

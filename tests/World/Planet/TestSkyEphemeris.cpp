@@ -1,12 +1,11 @@
 // ================================================================================================
-// EL SOL QUIETO Y EL PLANETA QUE SE MUEVE (`World/Planet/SkyEphemeris.h`), 2026-10-17.
+// THE STILL SUN AND THE MOVING PLANET (`World/Planet/SkyEphemeris.h`).
 //
-// Andoni: "haz que el sol este quieto y que el planeta se mueva y la luna". Lo que se demuestra, con el
-// reloj del juego (dia de 24 h) y sin motor:
+// What is shown, with the game clock (24 h day) and without the engine:
 //  - el Sol sale por el este y se pone por el oeste, y vuelve al mismo sitio cada dia SOLAR;
 //  - las ESTACIONES: el Sol de mediodia recorre de +23,4° a -23,4° de latitud en un año;
-//  - la Luna sale y se pone cada dia (antes no: no la afectaba el giro), unos 50 min mas tarde cada
-//    dia, y sus fases van al ritmo del mes SINODICO (29,5 dias), no del sidereo;
+//  - the Moon rises and sets every day, ~50 min later each day, and its phases follow the SYNODIC
+//    month (29.5 days), not the sidereal one;
 //  - la MAREA con las masas reales: dos pleamares por dia lunar, y viva/muerta segun la fase.
 // ================================================================================================
 #include "Common/TestCommon.h"

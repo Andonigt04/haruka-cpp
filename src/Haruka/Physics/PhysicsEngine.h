@@ -35,8 +35,8 @@ struct RigidBody {
     bool inWater = false;   // estado agua↔aire para disparar el splash SOLO al ENTRAR (no cada frame)
     std::string name;
 
-    // --- Estado ANGULAR (opt-in). Por defecto identidad/cero y comOffset=0 → los cuerpos que no lo
-    // usan (jugador, props existentes) NO rotan y el motor se comporta igual que antes. ---
+    // --- ANGULAR state (opt-in). Default identity/zero and comOffset=0 → bodies that do not use it
+    // (player, props) do NOT rotate. ---
     glm::dquat orientation{1, 0, 0, 0};   // rotación del cuerpo (identidad = sin girar)
     glm::dvec3 angularVel{0, 0, 0};       // velocidad angular (rad/s, en el mundo)
     glm::dvec3 comOffset{0, 0, 0};        // centro de masa DESPLAZADO del centro geométrico (LOCAL, m).
@@ -85,9 +85,9 @@ struct RigidBody {
     // "estar en el suelo" y la fricción sale mal pieza a pieza; el controlador lo hace nativo.
     bool isCharacter = false;
         /// PERSONAJE: si `characterHeight > 0` la forma es una CAPSULA de esa altura total y `characterRadius`
-    /// de radio, con la base en `position − arriba·radius` (o sea: `radius` sigue siendo la altura del
-    /// centro sobre el pie y el juego no cambia su matematica). Con 0 es la esfera de `radius` de antes:
-    /// 0,8 m de bola en los pies y la cabeza (1,7 m) sin volumen — se metia bajo ramas y muros de cintura.
+    /// de radio, con la base en `position − arriba·radius` (`radius` stays the height of the
+    /// centre above the foot and the game's maths does not change). With 0 it is a sphere of `radius`
+    /// (a 0.8 m ball at the feet and a head without volume: it slips under branches and waist-high walls).
     double characterHeight = 0.0;
     double characterRadius = 0.35;
     // Lo RELLENA la física: ¿el controlador dice que pisa suelo? (fuente de verdad para el salto).
@@ -107,10 +107,9 @@ struct RigidBody {
     // FUERZA Y PAR QUE PONE EL JUEGO (N y N·m, en el MUNDO, sobre el centro de masas). La física los
     // aplica en CADA paso fijo hasta que el juego los cambie: no se consumen.
     //
-    // ⚠️ Existen porque la única palanca era `velocityDirty`, y eso IMPONE una velocidad: vale para un
-    // empujón, no para algo que se sostiene solo. Un ala que sustenta es una fuerza que compite con la
-    // gravedad en cada paso; imponiendo velocidades por frame, la criatura dependería de los fps y
-    // anularía lo que la física le haga (un golpe, una bisagra que tira).
+    // ⚠️ `velocityDirty` IMPOSES a velocity: fine for a push, not for something self-sustained. A lifting
+    // wing is a force competing with gravity every step; imposing velocities per frame would depend on fps
+    // and cancel what physics does to it (a hit, a hinge pulling).
     glm::dvec3 externalForce{0.0};
     glm::dvec3 externalTorque{0.0};
 
@@ -264,8 +263,8 @@ public:
      *
      * La física es una biblioteca aparte (`HarukaPhysics`) que también usa el servidor DGS sin el
      * motor, así que no puede llamar al pool central (`Core::Jobs::jobs()`, en `libHarukaEngine`). El motor se
-     * lo pasa aquí al crearla. Sin ejecutor —servidor, tests— cada tarea corre en su propio hilo, como
-     * antes. `urgent` = el suelo cercano, que el personaje pisa YA (prioridad de frame).
+     * pasa aquí al crearla. Without an executor (server, tests) each task runs on its own thread.
+     * `urgent` = the near ground, which the character stands on NOW (frame priority).
      * El paso de Jolt NO pasa por aquí: va en un hilo a propósito, por determinismo.
      */
     using TaskRunner = std::function<void(std::function<void()> task, bool urgent)>;
@@ -435,10 +434,8 @@ public:
         double motorLoad = 0.0;  ///< BISAGRA con motor: par que usa el motor (N·m), para saber si aguanta
         bool   blocked = false;  ///< el motor no puede con lo que se le opone → se queda a medias
         bool   broken  = false;  ///< la unión cedió; el mecanismo ya no obedece
-        /// ⚠️ Y DÓNDE ESTÁ, que es la otra mitad y faltaba. Esto decía cómo está el mecanismo y se
-        /// callaba dónde: quien quisiera dibujarlo o inspeccionarlo tenía que guardarse el `RailSpec`
-        /// por su cuenta, en paralelo al id, y mantener las dos listas de acuerdo. El raíl ya sabe su
-        /// eje y sus topes — el motor los guarda para simular—, así que los cuenta.
+        /// AND WHERE IT IS: the rail's axis and limits, so whoever draws or inspects it needs no parallel
+        /// list of `RailSpec`s.
         RailSpec spec{};
     };
 
@@ -458,13 +455,10 @@ public:
      * @brief Los cuerpos de `bodyNames` dejan de chocar ENTRE LAS PAREJAS indicadas (índices en esa
      *        lista). Todo lo demás sigue chocando como siempre.
      *
-     * ⚠️ HACÍA FALTA Y NO EXISTÍA. Este motor sólo tiene dos capas (`NON_MOVING`/`MOVING`) y ningún
-     * filtro por grupo: TODO lo móvil choca con todo lo móvil, incluidas dos piezas que una
-     * restricción mantiene unidas a propósito. Una suspensión telescópica es justo ese caso — la
-     * camisa y el vástago se solapan 0,35 m porque uno DESLIZA DENTRO del otro—, así que el solver
-     * de contactos estaba empujándolos para separarlos mientras el muelle tiraba: dos sistemas
-     * peleándose por la misma pieza. Lo mismo con el brazo que abraza la rueda o el pestillo que
-     * encaja un portalón en la borda.
+     * ⚠️ WHY: there are only two layers (`NON_MOVING`/`MOVING`) and no group filter, so everything moving
+     * collides with everything moving, including two pieces a constraint holds together on purpose (a
+     * telescopic suspension's sleeve and rod overlap 0.35 m because one SLIDES inside the other: the
+     * contact solver pushes them apart while the spring pulls).
      *
      * Se resuelve con el `GroupFilterTable` de Jolt: un grupo por vehículo, un subgrupo por cuerpo,
      * y se desactivan sólo las parejas que van unidas. La banda de oruga y la rueda NO son una de
@@ -597,20 +591,15 @@ public:
     /**
      * @brief FUERZA del agua sobre un cuerpo (N): empuje de Arquímedes + arrastre. 0 si no hay agua.
      *
-     * ⚠️ VIVE AQUÍ, EN UN SOLO SITIO, PORQUE HAY DOS INTEGRADORES. Con Jolt compilado `update()`
-     * delega en él y `integrateForces()` NO SE EJECUTA — la flotación que vivía allí era código muerto
-     * en el juego real (solo corría en el camino a mano, o sea en tests y en el DGS). Duplicar la
-     * fórmula en los dos sitios habría dejado dos mares que se separan al primer retoque; esto la deja
-     * en una función que ambos llaman.
+     * ⚠️ IT LIVES HERE, IN ONE PLACE, BECAUSE THERE ARE TWO INTEGRATORS (with Jolt compiled
+     * `integrateForces()` does not run). Two copies would drift at the first tweak.
      *
-     * Qué hace, y contra qué:
-     *  · La superficie es `IWorldProvider::waterSurfaceAt` — la cota CON LA OLA, la misma que dibuja
-     *    el shader. No una esfera de radio R (que era lo que había: la ola no existía para la física,
-     *    cualquier cuerpo bajo R flotaba aunque estuviera en un hoyo, y los lagos no contaban).
-     *  · El empuje se opone a LA GRAVEDAD, no a un "arriba" inventado: `-g·f·ratio·m`.
-     *  · El arrastre lleva la velocidad hacia la DEL AGUA (`waterVelocityAt`), no hacia cero. Eso es
-     *    lo que transporta: con arrastre hacia el marco del mundo el mar te mece y te deja donde
-     *    estabas, y nada llega nunca a la orilla.
+     * What it does, and against what:
+     *  · The surface is `IWorldProvider::waterSurfaceAt` — the height WITH THE WAVE, the same the shader
+     *    draws (not a sphere of radius R).
+     *  · Buoyancy opposes GRAVITY: `-g·f·ratio·m`.
+     *  · Drag pulls the velocity toward THE WATER'S (`waterVelocityAt`), not zero: that is what carries
+     *    things ashore. See docs/history/2026-08-24-buoyancy-dead-in-game.md
      *
      * También dispara el callback de splash y mantiene `body.inWater` (por eso no es `const` en el
      * cuerpo). `dt` solo se usa para el amortiguado; la fuerza devuelta ya es la del instante.

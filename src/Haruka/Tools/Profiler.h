@@ -27,12 +27,10 @@ namespace Haruka::Tools {
 
 class Profiler {
 public:
-    // THREAD-LOCAL: cada hilo acumula su PROPIO árbol. El profiler no es thread-safe (una sola
-    // pila m_cur/m_stack), así que con el recompute del LOD en un hilo worker (ver lodasync) un
-    // singleton global se corrompía (enter/leave concurrentes → índices fuera de rango). Con
-    // thread_local el hilo de render lee su árbol (el HUD, vía newFrame/nodes en el main) y el
-    // worker el suyo (nunca leído, inofensivo). Es lo correcto además: el trabajo movido al worker
-    // NO debe aparecer en el árbol del frame del hilo de render.
+    // THREAD-LOCAL: each thread accumulates its OWN tree. The profiler is not thread-safe (one
+    // m_cur/m_stack), so a global singleton would be corrupted by concurrent enter/leave from workers
+    // (e.g. the LOD recompute). The render thread reads its tree (the HUD); work moved to a worker must
+    // NOT appear in the render thread's frame tree anyway.
     static Profiler& get() { thread_local Profiler p; return p; }
 
     /** @brief Un nodo del árbol de perfilado (tiempo INCLUSIVO = self + hijos). */
