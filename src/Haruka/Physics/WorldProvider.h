@@ -105,6 +105,20 @@ public:
      */
     virtual float waterFoamAt(const glm::dvec3& /*worldPos*/) const { return 0.0f; }
 
+    /**
+     * @brief LA PRESIÓN DEL LÍQUIDO sobre la piel de un cuerpo (Pa manométricos, el aire = 0), en lote.
+     *
+     * Para cada cara (punto `p` en el mundo, normal `n` hacia el agua) la presión del agua que la toca, tal
+     * como la calcula el LÍQUIDO que tiene ese cuerpo dentro (lo ve como sólido, lo empuja y lo nota). Es la
+     * única verdad de la fuerza del agua sobre un casco: empuje, ola de proa, resistencia por olas, sustentación,
+     * todo sale de −p·n·A sumado sobre la piel.
+     *
+     * Devuelve false si el líquido NO resuelve ese cuerpo (no lo tiene, o sus celdas son más gordas que lo que
+     * hace falta): entonces el cuerpo flota con la cota (`waterSurfaceAt`) — lo que el líquido sabe a su escala.
+     * `outPa` puede quedar a medias si devuelve false. El default (DGS, tests sin líquido): false.
+     */
+    virtual bool waterPressureAt(const glm::dvec3* /*p*/, const glm::dvec3* /*n*/, size_t /*count*/, double* /*outPa*/) const { return false; }
+
     /** @brief (Fase 2) Geometría LOCAL del terreno alrededor de `center` (radio `radius`, m), para
      *  colisión REAL con la malla (no una altura vertical). Rellena `outVerts` (posiciones mundo) y
      *  `outTris` (índices de triángulo, 3 por cara) y devuelve true si hay malla. Por defecto false →

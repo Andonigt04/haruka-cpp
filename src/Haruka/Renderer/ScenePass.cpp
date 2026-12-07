@@ -86,6 +86,7 @@ static std::string instancedMaterialKey(const Core::Components::MaterialComponen
 struct ConstInstGroup {
     std::string  meshKey;
     int          primitive = -1;
+    bool         perMesh = false;   ///< material de CADA malla del modelo (`ScenePass::ModelBatch`)
     ConstGroupMaterial mat;
     std::vector<InstanceDataFloat> instances;
 };
@@ -418,6 +419,18 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
     }
     } // scene.objects.draw
 
+    // Los LOTES de otros sistemas (asentamientos): ya vienen recortados y con su LOD.
+    if (f.batches)
+        for (const ModelBatch& b : *f.batches) {
+            if (b.instances.empty() || (b.modelPath.empty() && b.primitive < 0)) continue;
+            const bool prim = b.primitive >= 0;
+            ConstInstGroup& g = constGroups[prim ? "batchprim:" + std::to_string(b.primitive) : "batch:" + b.modelPath];
+            if (g.instances.empty()) {
+                g.meshKey = prim ? std::string() : b.modelPath; g.primitive = b.primitive; g.perMesh = !prim;
+            }
+            g.instances.insert(g.instances.end(), b.instances.begin(), b.instances.end());
+        }
+
     // --- Pase INSTANCIADO de piezas de construcción (mismo render pass/depth que la escena) ---
     if (!constGroups.empty() && RHI::valid(m_scenePSO)) {
         HARUKA_PROFILE("scene.construction.instanced"); HARUKA_GPU_SCOPE("scene.construction.instanced");
@@ -498,12 +511,22 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
                 // desbindeado el VAO del pipeline justo antes del draw (GL_INVALID_OPERATION).
                 // Re-bindear tras resolver la malla. Misma trampa que documenta el pase de escena.
                 ctx->bindPipeline(m_constInstPSO);
-                bindGroupMaterial(g.mat);
+                // Material por malla: la máscara pide SIEMPRE la albedo (la malla sin color ata el
+                // blanco), así el UBO es el mismo para todas las mallas y solo cambia la textura.
+                ConstGroupMaterial meshMat = g.mat;
+                if (g.perMesh) meshMat.mask |= 1u;   // kTexAlbedo (SceneUBO.h)
+                bindGroupMaterial(meshMat);
                 for (std::size_t off = 0; off < g.instances.size(); off += cap) {
                     const std::size_t n = std::min(cap, g.instances.size() - off);
                     fillChunk(g.instances, off);
                     if (model) {
-                        model->drawInstancedRHI(*ctx, *m_instancing, 1);   // 1 draw por malla del modelo
+                        if (g.perMesh)
+                            model->drawInstancedRHI(*ctx, *m_instancing, 1, [&](const Mesh& m) {
+                                const RHI::TextureHandle a = m.albedoTexture();
+                                ctx->bindTexture(0, RHI::valid(a) ? a : fallbackTexture(FallbackTex::White));
+                            });
+                        else
+                            model->drawInstancedRHI(*ctx, *m_instancing, 1);   // 1 draw por malla del modelo
                         ++st.renderedDrawCalls;
                         // Piezas de OBRA (casas/puentes): contaban 0 en el panel — se cuentan
                         // aquí por instancia del lote (TOTAL == RENDERED: sin cull, todas entran).

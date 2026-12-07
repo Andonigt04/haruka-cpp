@@ -82,7 +82,7 @@ void PrefabEditPanel::onImGuiRender() {
 
     if (m_prefabDir.empty()) {
         ImGui::TextWrapped("Sin carpeta de prefabricados. El anfitrión tiene que llamar a "
-                           "setPrefabDir() — en el editor, al abrir un proyecto.");
+                           "setPrefabDir() - en el editor, al abrir un proyecto.");
         ImGui::End();
         return;
     }
@@ -149,7 +149,7 @@ void PrefabEditPanel::onImGuiRender() {
     // `ImGuiListClipper` draws ONLY the visible rows (~6), and only those ask for their preview texture.
     const float kThumb = 32.0f;
     ImGui::SetNextItemWidth(220.0f);
-    ImGui::InputTextWithHint("##filtro", "filtrar por item…", m_filter, sizeof(m_filter));
+    ImGui::InputTextWithHint("##filtro", "filtrar por item...", m_filter, sizeof(m_filter));
     ImGui::SameLine();
     ImGui::TextDisabled("%zu piezas", m_prefab.pieces.size());
 
@@ -195,7 +195,7 @@ void PrefabEditPanel::onImGuiRender() {
 
     // ── LA PIEZA SELECCIONADA ───────────────────────────────────────────────────────────────────
     if (Game::Prefab::PrefabPiece* p = selectedPiece()) {
-        ImGui::Text("Pieza %d — %s", m_selected, p->id.c_str());
+        ImGui::Text("Pieza %d - %s", m_selected, p->id.c_str());
 
         glm::vec3 pos = glm::vec3(p->pos);
         if (ImGui::DragFloat3("Posición (m)", &pos.x, 0.01f)) p->pos = glm::dvec3(pos);

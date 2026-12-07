@@ -410,7 +410,8 @@ class GradientNode : public Node {
 public:
     enum class Type { LinearX, LinearY, LinearZ, Radial, Spherical };
 
-    GradientNode(Type type = Type::LinearX) : m_type(type) {}
+    /// `scale` and `offset`: the values of its Scale and Offset inputs when nothing is connected (value = coord / scale + offset).
+    GradientNode(Type type = Type::LinearX, float scale = 1.0f, float offset = 0.0f) : m_type(type), m_scale(scale), m_offset(offset) {}
 
     std::string name() const override {
         switch (m_type) {
@@ -424,8 +425,8 @@ public:
     }
 
     std::vector<SocketDesc> inputs() const override {
-        return {{"Scale", DataType::Float, Value::Float(1.0f)},
-                {"Offset", DataType::Float, Value::Float(0.0f)}};
+        return {{"Scale", DataType::Float, Value::Float(m_scale)},
+                {"Offset", DataType::Float, Value::Float(m_offset)}};
     }
     std::vector<SocketDesc> outputs() const override {
         return {{"Value", DataType::Float}};
@@ -448,6 +449,7 @@ public:
 
 private:
     Type m_type;
+    float m_scale = 1.0f, m_offset = 0.0f;
 };
 
 // ===========================================================================

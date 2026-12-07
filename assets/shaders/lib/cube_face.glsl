@@ -51,6 +51,9 @@ void harukaDirToCubeFace(vec3 d, out int face, out vec2 uv) {
 }
 
 #endif // HARUKA_CUBE_FACE_GLSL
+// The double-precision half has its own guard: lib/terrain_detail.glsl includes this file too.
+#ifndef HARUKA_CUBE_FACE_FP64_GLSL
+#define HARUKA_CUBE_FACE_FP64_GLSL
 /**
  * @brief RAÍZ EN DOBLE QUE NO PASA POR `sqrt(double)` DEL DRIVER. Newton desde una semilla en float.
  *
@@ -150,3 +153,5 @@ vec3 harukaCubeFaceToDirF(int face, float lx, float ly) {
                 p.y * sqrt(1.0 - z2 * 0.5 - x2 * 0.5 + z2 * x2 / 3.0),
                 p.z * sqrt(1.0 - x2 * 0.5 - y2 * 0.5 + x2 * y2 / 3.0));
 }
+
+#endif // HARUKA_CUBE_FACE_FP64_GLSL

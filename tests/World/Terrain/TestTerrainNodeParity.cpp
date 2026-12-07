@@ -431,8 +431,7 @@ void test_terrain_backup_bake_cost() {
             const double lon = (-179.0 + b * 2.0) * 3.14159265358979 / 180.0;
             const glm::dvec3 d = glm::normalize(glm::dvec3(
                 std::cos(lat) * std::cos(lon), std::sin(lat), std::cos(lat) * std::sin(lon)));
-            const float hEq = sampleHeightField(
-                equirectUV(glm::vec3(d)), EW, EH, eq.data());
+            const float hEq = sampleHeightField(d, EW, EH, eq.data());
             const float hCu = baseFieldHeightAt(cube.data(), CR, d);
             const double e = std::fabs((double)hEq - (double)hCu);
             if (e > worst) { worst = e; worstDir = d; }

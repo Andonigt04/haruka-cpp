@@ -1008,26 +1008,17 @@ float TerrestrialPlanet::sampleElevMap(const glm::dvec3& d) const {
 }
 
 float TerrestrialPlanet::baseHeight(const glm::dvec3& dir) const {
-    const bool hasElevMap = !m_elevCPU.empty();
-    const bool hasZoneMap = !m_zoneCPU.empty();
-    // Recorte SUAVE de ±8 m: solo garantiza el SIGNO (el mapa manda sobre mar/tierra) y no roza
-    // la amplitud del detalle (±130 m). Con ±40 m la tierra de costa quedaba aplanada en un
-    // estante y la línea de agua no podía seguirlo — la costa salía lisa. Con el mapa de
-    // elevación actual (plataforma costera de ±60..100 m) el agua corta el relieve y la costa
-    // sale dentada.
-    constexpr float kZoneClearanceM = 8.0f;
+    // ⚠️ EL MAPA DE ALTURA DECIDE SIEMPRE LA FORMA DEL TERRENO. El mapa de zonas solo pone MATERIALES.
+    //
+    // Antes la zona RECORTABA el signo: tierra pintada >= +8 m, mar pintado <= -8 m. La frontera
+    // tierra/mar salia entonces de `sampleZone` (color bilineal + zona mas cercana) sobre un mapa de
+    // ~5 km por texel: la curva de nivel de una imagen binaria interpolada, o sea una ESCALERA CON
+    // LAS ESQUINAS EN SEMICIRCULO — y el horneado la grababa en el relieve como una meseta de 6-8 m
+    // junto a un acantilado. Son los "semicirculos / rectangulos de bordes redondos" de la costa
+    // (05-12, docs/history/2026-12-05-coast-zone-clamp.md). Si el mapa de zonas y el de altura no
+    // coinciden en la costa, se arregla el DATO (el de altura), no se fuerza aqui.
     // Con mapa de elevación manda el AUTOR; sin él, geología menos el nivel del mar.
-    float h = hasElevMap ? sampleElevMap(dir) : (rawHeight(dir) - m_seaLevelOffsetM);
-    if (!hasZoneMap) return h;
-    glm::vec3 zc;
-    if (!sampleZone(m_zoneCPU, m_zoneW, m_zoneH, dir, zc)) return h;
-    const int mi = zoneToMaterial(m_materialTable, zc);
-    if (mi < 0) return h;
-    // El mapa MANDA sobre el signo, el campo procedural sigue poniendo el relieve dentro de la
-    // zona. Es un recorte, no una sustitución.
-    return m_materialTable.materials[mi].submerged
-         ? std::min(h, -kZoneClearanceM)
-         : std::max(h,  kZoneClearanceM);
+    return !m_elevCPU.empty() ? sampleElevMap(dir) : (rawHeight(dir) - m_seaLevelOffsetM);
 }
 
 double TerrestrialPlanet::sampleHeight(const glm::dvec3& dirIn) const {
@@ -1056,9 +1047,8 @@ double TerrestrialPlanet::sampleHeight(const glm::dvec3& dirIn, float minFeature
     // con la misma bilineal (mismo orden de operaciones, TerrainDetail.h) que los shaders. Así la
     // física, la malla y el clipmap nacen del mismo dato y no pueden divergir (paridad por
     // construcción, fase 2b).
-    const glm::vec2 uv    = Terrain::equirectUV(glm::vec3(dir));
-    const float     baseH = Terrain::sampleHeightField(uv, m_heightW, m_heightH,
-                                                              m_heightCPU.data());
+    const float     baseH = Terrain::sampleHeightField(dir, m_heightW, m_heightH,
+                                                      m_heightCPU.data());   // double texel coord
 
     // Y el detalle, con la MISMA función que la GPU y el `minFeatureM` que el render usa EN ESTE
     // punto (§9 Fase 3): el clipmap evalúa la rejilla con `max(rad·0.002, 2.0)` y el per-pixel con
@@ -1071,6 +1061,9 @@ double TerrestrialPlanet::sampleHeight(const glm::dvec3& dirIn, float minFeature
     // Paridad con los eval de teselado: en TIERRA (baseH > 0) se desliza la función del nivel del mar,
     // o el océano (esfera en R) lo taparía. La tierra queda ≥ R, el agua solo rellena los océanos.
     if (baseH > 0.0f) det = glm::max(det, -baseH);
+    // Las plataformas, como `terrain_node.comp`: sobre la suma EN FLOAT y con el radio en float.
+    if (!m_pads.empty())
+        return (double)m_pads.apply(dir, (double)(float)m_config.radius, baseH + det);
     return (double)baseH + (double)det;
 }
 
@@ -1803,7 +1796,8 @@ std::string heightBakeKey(uint32_t seed, int w, int h,
                           const Terrain::TerrainMaterialTable& mats,
                           float seaLevelM) {
     uint64_t hsh = 1469598103934665603ull;
-    const char* version = "planet-height-v2";   // v2: convención equirect = inversa de `equirectUV`
+    // v2: convención equirect = inversa de `equirectUV` · v3: la zona ya NO recorta la altura (05-12)
+    const char* version = "planet-height-v3";
     bakeHashMix(hsh, version, std::strlen(version));
     bakeHashMix(hsh, &seed, sizeof(seed));
     bakeHashMix(hsh, &w, sizeof(w));
@@ -1811,14 +1805,8 @@ std::string heightBakeKey(uint32_t seed, int w, int h,
     bakeHashMix(hsh, &seaLevelM, sizeof(seaLevelM));
     bakeHashMix(hsh, &elevRange, sizeof(elevRange));
     if (!elevCPU.empty()) bakeHashMix(hsh, elevCPU.data(), elevCPU.size());
-    if (!zoneCPU.empty())  bakeHashMix(hsh, zoneCPU.data(),  zoneCPU.size());
-    // Solo lo que decide la altura: zona (color) y submersion. Lo demás (tint, texturas…) no afecta
-    // a la geometría y no debe invalidar el horneado.
-    for (const auto& m : mats.materials) {
-        if (!m.hasZone()) continue;
-        bakeHashMix(hsh, &m.zoneColor, sizeof(m.zoneColor));
-        bakeHashMix(hsh, &m.submerged, sizeof(m.submerged));
-    }
+    // La zona y los materiales YA NO deciden la altura (ver `baseHeight`): no entran en la clave.
+    (void)zoneCPU; (void)mats;
     char hex[20];
     std::snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)hsh);
     return std::string(hex);
@@ -2624,8 +2612,7 @@ void TerrestrialPlanet::updateLakeWindow(const glm::dvec3& observerDir) {
         // exactamente el error que hace inutil un refinamiento.
         auto terreno = [&](double lo, double la) -> float {
             const glm::dvec3 d = dirOf(lo, la);
-            const glm::vec2  uv = Terrain::equirectUV(glm::vec3(d));
-            const float baseH = Terrain::sampleHeightField(uv, hw, hh, heightCPU->data());
+            const float baseH = Terrain::sampleHeightField(d, hw, hh, heightCPU->data());
             float det = Terrain::terrainDetail(glm::vec3(d), baseR + baseH, triM)
                       * Terrain::seaLevelAttenuation(baseH);
             if (baseH > 0.0f) det = glm::max(det, -baseH);
@@ -3021,6 +3008,7 @@ void TerrestrialPlanet::prepare(const ViewCull& view) {
             m_heightSamplerDirty = false;
         }
         m_nodeRenderer.setBaseField(m_baseFieldTex);
+        m_nodeRenderer.setPads(&m_pads);   // el suelo allanado: el mismo buffer que `sampleHeight`
         m_nodeRenderer.setHeightTex(m_heightTex);   // la MISMA elevación que el clipmap y la física
         const double radPerPx = view.radPerPx;
         const double cone     = view.coneHalf;
@@ -3835,9 +3823,8 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
                 // Y el careo que de verdad importa: el camino FLOAT de `sampleHeight` (colision y
                 // props) contra el camino DOUBLE que usa el render. Misma funcion, misma entrada,
                 // solo cambia la precision con la que se le pasa la direccion y el radio.
-                const glm::vec2 uvP = Terrain::equirectUV(glm::vec3(dirP));
-                const float bH = Terrain::sampleHeightField(uvP, m_heightW, m_heightH,
-                                                                   m_heightCPU.data());
+                const float bH = Terrain::sampleHeightField(dirP, m_heightW, m_heightH,
+                                                            m_heightCPU.data());
                 float detD = Terrain::terrainDetail(dirP, (double)m_config.radius + (double)bH,
                                                            cutColl)
                            * Terrain::seaLevelAttenuation(bH);
@@ -3911,9 +3898,8 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
                         const glm::dvec3 d = glm::normalize(dirC + (t1 * std::cos(ang) +
                                                                    t2 * std::sin(ang)) * (dist / m_config.radius));
                         const double gFull = sampleHeight(d);                       // lo que se ve
-                        const glm::vec2 uv = Terrain::equirectUV(glm::vec3(d));
                         const double gBake = (double)Terrain::sampleHeightField(
-                                                 uv, m_heightW, m_heightH, m_heightCPU.data());
+                                                 d, m_heightW, m_heightH, m_heightCPU.data());
                         worstBakeGap = std::max(worstBakeGap, std::abs(gFull - gBake));
                         const double lv  = (double)lakeLevelAt(d);
                         const double wlv = (double)lakeWindowLevelAt(d);

@@ -179,6 +179,13 @@ bool SceneLoader::loadFromFile(const std::string& filepath) {
     // 3. Cargar objetos
     parseObjects(data["objects"]);
 
+    // 4. Los asentamientos (carpetas exportadas por el editor de planos; ver World/Settlement).
+    if (data.contains("settlements") && data["settlements"].is_array()) {
+        std::vector<std::string> s;
+        for (const auto& v : data["settlements"]) if (v.is_string()) s.push_back(v.get<std::string>());
+        m_manager.setSettlements(std::move(s));
+    }
+
     return true;
 }
 
@@ -396,6 +403,7 @@ bool SceneManager::save(const std::string& filepath) const {
     root["sceneName"] = m_name;
     root["version"] = "2.0";
     root["objects"] = nlohmann::json::array();
+    if (!m_settlements.empty()) root["settlements"] = m_settlements;
 
     // ── REMAPEO DE LA JERARQUÍA ─────────────────────────────────────────────────────────────────
     //

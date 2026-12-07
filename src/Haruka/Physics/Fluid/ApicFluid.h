@@ -195,6 +195,24 @@ public:
     /// Un sólido que se mueve y empuja el agua (un cuerpo, el jugador): esfera en coordenadas locales.
     struct Sphere { glm::vec3 center; float radius; glm::vec3 velocity; };
     static constexpr int kMaxSpheres = 16;
+    /// (05-12) UN CASCO que se mueve (un barco, cualquier cuerpo con `RigidBody::hull`): sólido rígido dado por un MAPA en su marco — por
+    /// columna (x, z) de su planta, la cota de abajo y la de arriba de lo que desplaza (`HullSolidMap`, `Physics/Fluid/HullSolid.h`). El agua
+    /// no entra, toma en su borde la velocidad del sólido (v + ω × r) y las partículas que caen dentro salen por la cara más cercana.
+    struct HullSolid {
+        glm::vec3 position{ 0.0f };    ///< origen del marco del cuerpo, en coordenadas locales del líquido
+        glm::vec4 rotation{ 0, 0, 0, 1 };   ///< cuaternión (x, y, z, w) del marco del cuerpo a los ejes del líquido
+        glm::vec3 velocity{ 0.0f };    ///< del punto `position`
+        glm::vec3 angularVel{ 0.0f };  ///< rad/s, ejes del líquido
+        glm::vec2 mapOrigin{ 0.0f };   ///< (x, z) del cuerpo de la esquina del texel (0, 0)
+        float     cell = 0.0f;         ///< lado del texel (m)
+        int       nx = 0, nz = 0;
+        const std::vector<glm::vec4>* map = nullptr;   ///< nx·nz: (y abajo, y arriba, distancia al borde de la planta, ángulo de esa salida); vacío: abajo > arriba
+    };
+    static constexpr int kMaxHulls = 4;
+    static constexpr int kMaxHullTexels = 16384;   ///< entre todos los cascos de un nivel
+    /// Lo que ocupa en `uSolid` (vec4): 2 por esfera, 1 de cuenta, 6 por casco, los mapas.
+    static constexpr int kHullBase = 2 * kMaxSpheres, kHullHeader = 6;
+    static constexpr int kSolidSlots = kHullBase + 1 + kMaxHulls * kHullHeader + kMaxHullTexels;
 
     struct ParticleState { glm::vec3 x; glm::vec3 v; float m = 1.0f; };   ///< m = masa (1 = la nominal)
 
@@ -208,7 +226,15 @@ public:
 
     /// Lo que empuja el agua desde fuera, por frame (antes de `step`). `windAccel`: aceleración de
     /// la capa de superficie (m/s², x y z locales) = esfuerzo del viento / (ρ agua · dx).
-    void setForcing(const glm::vec2& windAccel, const std::vector<Sphere>& spheres);
+    void setForcing(const glm::vec2& windAccel, const std::vector<Sphere>& spheres, const std::vector<HullSolid>& hulls = {});
+    int  hullCount() const { return m_numHulls; }
+    /// LA PRESIÓN tal como la deja el último paso (Pa manométricos por celda, `numCells`; la del aire es la del viento) y el tipo de cada celda
+    /// (0 aire, 1 agua, 2 sólido). Bloqueante: para los tests (en el juego, `LiquidLevels` la lee sin parar el frame: ver `pressureScale`).
+    bool readPressure(std::vector<float>& pa, std::vector<uint32_t>* types = nullptr);
+    /// Lo guardado por celda es p·dt/ρ (lo que resta la proyección a la velocidad): por esto se multiplica para Pa.
+    float pressureScale() const { return 1025.0f / m_cfg.dt; }
+    RHI::BufferHandle pressureCells() const { return m_pressure; }
+    RHI::BufferHandle cellTypes() const { return m_count; }   ///< [cuentas | tipo]: el tipo desde `numCells`
     /// LAS OLAS QUE ENTRAN POR EL BORDE ABIERTO (21-11): de la lista `packed` (2 vec4 por ola: (kx, kz, ω, a), (fase, λ, -, -), ejes del
     /// mar, amplitud de aguas hondas), las de λ en [lambdaMin, lambdaMax) se suman a lo que da la fuente (cota y velocidad, teoría lineal
     /// con el calado de aquí). `t` = la hora del mar cuando el tiempo simulado de ÉSTE era 0 (s; la GPU le suma el suyo paso a paso, ver
@@ -421,6 +447,8 @@ public:
                 static const double s_viEnv = std::getenv("APIC_VALVE_TI") ? std::atof(std::getenv("APIC_VALVE_TI")) : -1.0;
                 const double s_vi = s_viEnv > 0.0 ? s_viEnv : valveTiS;
                 massRate = (float)(-(errSmooth + massInteg / s_vi) / s_vt);
+                static const char* s_force = std::getenv("APIC_VALVE_FORCE");   // (diagnóstico: ritmo fijo de la válvula, m/s)
+                if (s_force) massRate = (float)std::atof(s_force);
             }
             f.setDensityGain(g); f.setThinBudget(thinBudget); f.setMassRate(massRate);
             return g;
@@ -481,6 +509,7 @@ private:
     float m_inColWidth = 0.0f;
     Inflow m_in;
     int m_numSpheres = 0;
+    int m_numHulls = 0;
     std::unique_ptr<Renderer::GpuGridMultigrid> m_mg;   ///< la presión por multigrid (`Config::pressureMgCycles`)
     std::unique_ptr<Renderer::GpuCellSort> m_sort;      ///< el orden por celda (`Config::sortEvery`)
     RHI::BufferHandle m_particlesAlt{};                 ///< el otro buffer de partículas (se intercambian al ordenar)

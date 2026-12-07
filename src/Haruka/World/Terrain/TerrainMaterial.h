@@ -119,9 +119,10 @@ struct TerrainMaterial {
      * agua, aunque la humedad y la temperatura de ese punto dijeran otra cosa. Las reglas siguen
      * decidiendo en los materiales que NO declaran zona.
      *
-     * `submerged` es lo que hace que el mapa sea creíble: una zona de agua tiene que estar POR
-     * DEBAJO del nivel del mar en el campo de alturas. Sin eso saldría terreno asomando por encima
-     * del océano pintado — el mapa diría una cosa y la geometría otra.
+     * `submerged` marca un material de AGUA: el sombreado lo salta (el lecho lleva el material de
+     * tierra que le toque) y es el que encenderá el agua cuando se rehaga. ⚠️ YA NO RECORTA LA
+     * ALTURA (05-12): forzar el signo con un mapa de zonas de ~5 km/texel grababa su escalera en la
+     * costa. El mapa de altura decide la forma; si no coincide con el de zonas, se arregla el dato.
      */
     ///@{
     glm::vec3 zoneColor = glm::vec3(-1.0f);      ///< negativo = este material no tiene zona

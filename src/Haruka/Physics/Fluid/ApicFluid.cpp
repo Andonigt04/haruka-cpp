@@ -136,7 +136,11 @@ bool ApicFluid::init(RHI::Device* dev, const Config& cfg) {
 
     m_perCellSeeded = sub * sub * sub;
     m_params = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(ParamsUBO), nullptr, RHI::BufferMemory::Dynamic);
-    m_solids = dev->createBuffer(RHI::BufferUsage::Storage, kMaxSpheres * 2 * sizeof(glm::vec4), nullptr, RHI::BufferMemory::Dynamic);
+    {   // esferas + cascos (05-12): la cuenta de cascos a 0 desde el principio (el shader la lee siempre)
+        std::vector<glm::vec4> zero((size_t)kHullBase + 1, glm::vec4(0.0f));
+        m_solids = dev->createBuffer(RHI::BufferUsage::Storage, (size_t)kSolidSlots * sizeof(glm::vec4), nullptr, RHI::BufferMemory::Dynamic);
+        dev->updateBuffer(m_solids, 0, zero.size() * sizeof(glm::vec4), zero.data());
+    }
     m_wind = glm::vec2(0.0f); m_numSpheres = 0; m_air = glm::vec4(0.0f);
     uploadParams();
     // Un UBO por (pase, color), fijos: cambiar UNO entre dispatches del mismo frame no vale en
@@ -238,6 +242,10 @@ bool ApicFluid::init(RHI::Device* dev, const Config& cfg) {
     for (int k = 0; k < nz; ++k) for (int i = 0; i < nx; ++i) {
         const float top = (cfg.fill.size() == (size_t)nx * nz) ? cfg.fill[(size_t)k * nx + i] : cfg.fillLevel;
         zeroS[(size_t)3 * nx * nz + (size_t)k * nx + i] = top;
+        // LA COTA DE PARTIDA, también en 3D (05-12): a 0 hasta el primer paso, quien la leyera antes veía la superficie en el fondo de la
+        // rejilla — `LiquidLevels::step` (`followSurface`) bajaba la rejilla 10 filas, el agua quedaba sobre el techo y el hijo se vaciaba
+        // (`LiquidDeepRoot` con `LDR_TRACE=1`: 60 de 256 columnas mojadas, el anillo del borde).
+        zeroS[(size_t)k * nx + i] = std::max(top, m_cfg.bed[(size_t)k * nx + i]);
         // Starting mean height (integrated-level criterion): the TRUE one — the bed when dry, not the starting
         // water level. See docs/history/2026-11-20-apic-fluid-changes.md
         zeroS[(size_t)21 * nx * nz + (size_t)k * nx + i] = std::max(top, m_cfg.bed[(size_t)k * nx + i]);
@@ -393,19 +401,61 @@ void ApicFluid::uploadParams() {
     m_dev->updateBuffer(m_params, 0, sizeof(pu), &pu);
 }
 
-void ApicFluid::setForcing(const glm::vec2& windAccel, const std::vector<Sphere>& spheres) {
+void ApicFluid::setForcing(const glm::vec2& windAccel, const std::vector<Sphere>& spheres, const std::vector<HullSolid>& hulls) {
     if (!m_dev || !RHI::valid(m_params)) return;
     m_wind = windAccel;
     m_numSpheres = std::min((int)spheres.size(), kMaxSpheres);
-    if (m_numSpheres > 0) {
-        glm::vec4 data[kMaxSpheres * 2];
-        for (int i = 0; i < m_numSpheres; ++i) {
-            data[2 * i]     = glm::vec4(spheres[(size_t)i].center, spheres[(size_t)i].radius);
-            data[2 * i + 1] = glm::vec4(spheres[(size_t)i].velocity, 0.0f);
-        }
-        m_dev->updateBuffer(m_solids, 0, (size_t)m_numSpheres * 2 * sizeof(glm::vec4), data);
+    // TODO LO QUE SE USA, en un solo envío (Vulkan: un buffer dinámico tiene una copia por frame, así que se reescribe ENTERO lo que se usa cada frame —
+    // también la cuenta de cascos, aunque sea 0).
+    thread_local std::vector<glm::vec4> data;
+    data.assign((size_t)kHullBase + 1, glm::vec4(0.0f));
+    for (int i = 0; i < m_numSpheres; ++i) {
+        data[(size_t)2 * i]     = glm::vec4(spheres[(size_t)i].center, spheres[(size_t)i].radius);
+        data[(size_t)2 * i + 1] = glm::vec4(spheres[(size_t)i].velocity, 0.0f);
     }
+    // LOS CASCOS: cabecera de 6 vec4 cada uno y sus mapas detrás, mientras quepan.
+    int nh = 0, texels = 0;
+    for (const HullSolid& h : hulls) {
+        if (nh >= kMaxHulls) break;
+        const int nt = h.nx * h.nz;
+        if (!h.map || nt <= 0 || (int)h.map->size() < nt || texels + nt > kMaxHullTexels || !(h.cell > 0.0f)) continue;
+        ++nh; texels += nt;
+    }
+    data.resize((size_t)kHullBase + 1 + (size_t)kMaxHulls * kHullHeader + (size_t)texels, glm::vec4(0.0f));
+    int at = 0, off = 0;
+    for (const HullSolid& h : hulls) {
+        if (at >= nh) break;
+        const int nt = h.nx * h.nz;
+        if (!h.map || nt <= 0 || (int)h.map->size() < nt || off + nt > kMaxHullTexels || !(h.cell > 0.0f)) continue;
+        glm::vec4* hd = &data[(size_t)kHullBase + 1 + (size_t)at * kHullHeader];
+        hd[0] = glm::vec4(h.position, h.cell);
+        hd[1] = h.rotation;
+        hd[2] = glm::vec4(h.velocity, (float)h.nx);
+        hd[3] = glm::vec4(h.angularVel, (float)h.nz);
+        hd[4] = glm::vec4(h.mapOrigin, (float)off, 0.0f);
+        std::copy(h.map->begin(), h.map->begin() + nt, data.begin() + (ptrdiff_t)((size_t)kHullBase + 1 + (size_t)kMaxHulls * kHullHeader + off));
+        off += nt; ++at;
+    }
+    m_numHulls = at;
+    data[(size_t)kHullBase] = glm::vec4((float)m_numHulls, 0.0f, 0.0f, 0.0f);
+    const size_t used = m_numHulls > 0 ? data.size() : (size_t)kHullBase + 1;
+    m_dev->updateBuffer(m_solids, 0, used * sizeof(glm::vec4), data.data());
     uploadParams();
+}
+
+bool ApicFluid::readPressure(std::vector<float>& pa, std::vector<uint32_t>* types) {
+    pa.clear();
+    const size_t cells = (size_t)m_cfg.nx * m_cfg.ny * m_cfg.nz;
+    if (!readFloats(m_pressure, cells, pa)) return false;
+    const float k = pressureScale();
+    for (float& v : pa) v *= k;
+    if (types) {
+        std::vector<float> f;
+        if (!readFloats(m_count, 2 * cells, f)) return false;
+        types->resize(cells);
+        for (size_t c = 0; c < cells; ++c) { uint32_t u; std::memcpy(&u, &f[cells + c], 4); (*types)[c] = u; }
+    }
+    return true;
 }
 
 void ApicFluid::setInflow(const ApicFluid* source, const Inflow& in) {
@@ -833,7 +883,11 @@ int ApicFluid::followSurface(double meanSurfLocal, double needDepthM, int hyster
     want = std::max(want, (int)std::ceil(bedMin / dx));               // no bajar del lecho real
     const int topRoom = (int)std::floor((m_cfg.ny * dx - meanSurfLocal) / dx) - m_cfg.ny / 4;
     want = std::max(want, -std::max(topRoom, 0));                     // al bajar, la superficie sube en la rejilla: que quepa
-    if (std::abs(want) <= hysteresisRows) return 0;
+    // HACIA ARRIBA, LA HISTÉRESIS CABE EN EL AIRE (05-12): sobre la superficie objetivo quedan `ny − needDepth/dx` filas (3 en un nivel 3D,
+    // `LiquidLevels::kAirCells3D`); con 4 de histéresis el agua que sube choca con el techo antes de pedir el desplazamiento y la rejilla no la
+    // seguía NUNCA (`LiquidDeepRoot`, marea de 20 m: 0 desplazamientos, el hijo 11,5 m bajo la raíz). Hacia abajo hay sitio: la de siempre.
+    const int upHyst = std::min(std::max((int)std::floor((m_cfg.ny * dx - needDepthM) / dx) - 1, 1), hysteresisRows);
+    if (want > 0 ? want <= upHyst : -want <= hysteresisRows) return 0;
     return shiftGrid(want, inFrame) ? want : 0;
 }
 

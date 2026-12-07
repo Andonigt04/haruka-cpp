@@ -917,7 +917,7 @@ void Application::run(const std::string& startScenePath, bool headless) {
                             io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y, uiW, uiH,
                             (fbw && (std::fabs(uiW - (float)fbw) > 1.0f ||
                                      std::fabs(uiH - (float)fbh) > 1.0f))
-                                ? "  ⚠️ NO COINCIDE con el framebuffer: el texto se ESTIRA" : "",
+                                ? "  (!) NO COINCIDE con el framebuffer: el texto se ESTIRA" : "",
                             atlasW, atlasH, io.FontGlobalScale);
                     }
                 }
@@ -990,7 +990,7 @@ void Application::run(const std::string& startScenePath, bool headless) {
                 static bool s_said = false;
                 if (!s_said) { s_said = true;
                     HARUKA_LOGI("Camera", "pitch FIJADO a %.1f grados sobre el horizonte local "
-                                "(HARUKA_CAM_PITCH) — para que dos capturas miren al MISMO sitio",
+                                "(HARUKA_CAM_PITCH) - para que dos capturas miren al MISMO sitio",
                                 s_pitch); }
             }
         }
@@ -1003,6 +1003,7 @@ void Application::run(const std::string& startScenePath, bool headless) {
         m_entitySync.sync(m_dgs, _currentScene);
 #endif
         syncVoxColliders();
+        syncSettlements();
 
         renderFrameContent();
 

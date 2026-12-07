@@ -179,6 +179,8 @@ public:
     struct WaterOwner : TerrestrialPlanet::WaterOwnerRect {
         std::function<double(const glm::dvec3&)> level;
         std::function<glm::dvec3(const glm::dvec3&)> velocity;
+        /// (05-12) LA PRESIÓN del líquido sobre la piel de un cuerpo que él resuelve (ver `IWorldProvider::waterPressureAt`).
+        std::function<bool(const glm::dvec3*, const glm::dvec3*, size_t, double*)> pressure;
     };
     void setWaterOwner(const WaterOwner& o);
     /** @brief QUIÉN DECIDE EL AGUA para la física (20-11, punto 15, decidido con Andoni). `true`: el ESTADO DEL MAR determinista
@@ -205,6 +207,10 @@ public:
      *  mecerlo. Ver `Haruka::World::Water::oceanWaveVelocity` para la derivación y sus límites (es la
      *  velocidad en la superficie; no decae con la inmersión). */
     glm::dvec3 sampleWaterVelocity(const glm::dvec3& worldPos) const;
+    /** @brief (05-12) La PRESIÓN del líquido (Pa) en cada cara de una piel (`p`, normal `n` hacia el agua), si el líquido con dueño resuelve
+     *  ese cuerpo. false = no (fuera de su zona, en red con el estado del mar determinista, o con celdas que no lo resuelven): el cuerpo flota
+     *  con la cota. Ver `IWorldProvider::waterPressureAt`. */
+    bool sampleWaterPressure(const glm::dvec3* p, const glm::dvec3* n, size_t count, double* outPa) const;
     /// Espuma (0..1) en la superficie del agua. Gemela de `sampleWaterVelocity`; ver `oceanFoam`.
     float      sampleWaterFoam(const glm::dvec3& worldPos) const;
 

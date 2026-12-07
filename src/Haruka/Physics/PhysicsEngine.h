@@ -6,6 +6,7 @@
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <limits>
 #include <vector>
 #include <unordered_map>
 #include <memory>
@@ -180,9 +181,15 @@ struct RigidBody {
         float     area   = 0.0f;  ///< m²
         float     extent = 0.0f;  ///< medio lado del panel (para cuánto de él está mojado)
         uint32_t  box    = 0;     ///< de qué caja de `compound` es (la pieza que recibe el agua)
+        /// (05-12) Cota LOCAL a la que el agua llega a esta cara: −inf = cara de fuera (siempre piel); finita = cara de DENTRO de un hueco
+        /// que se inunda (bote abierto, boquete): es piel solo cuando el agua de fuera pasa de esa cota.
+        float     spillY = -std::numeric_limits<float>::infinity();
     };
     std::vector<HullPanel> hullPanels;
-    double hullDragCd = 1.0;      ///< Cp de impacto (1 = estancamiento de una cara de frente)
+    /// (05-12) Este paso el agua lo empujó con la PRESIÓN del líquido que lo resuelve (`IWorldProvider::waterPressureAt`),
+    /// no con la cota: diagnóstico y tests.
+    bool waterByPressure = false;
+    double hullDragCd = 1.0;     ///< Cp de impacto (1 = estancamiento de una cara de frente)
 };
 
 /** @brief Un CONTACTO entre dos cuerpos. `normal` apunta de A hacia B (dirección para separarlos).
@@ -555,6 +562,13 @@ public:
     void clearPropMeshInstances();
     const std::vector<StaticMeshInstance>& getPropMeshInstances() const { return propMeshes; }
 
+    /** @brief Mallas de colisión de lo CONSTRUIDO (asentamientos): misma forma compartida que los
+     *  props (`registerPropMesh`), pero en una lista APARTE — la de props se vacía entera en cada
+     *  `syncPropColliders`. Quien las pone las renueva (p. ej. solo las cercanas al jugador). */
+    void setPlacedMeshes(std::vector<StaticMeshInstance> list);
+    void clearPlacedMeshes();
+    const std::vector<StaticMeshInstance>& getPlacedMeshes() const { return placedMeshes; }
+
     const std::vector<StaticBox>& getStaticBoxes() const { return staticBoxes; }
     /** @brief Empuja una esfera fuera de los OBB colocados (te subes encima o te frena).
      *  Devuelve el centro corregido; pone grounded=true si el empuje fue a favor de 'up'. */
@@ -712,6 +726,7 @@ private:
     std::vector<StaticOBB>                  propOBBs;     // recursos del mundo (rocas/casas)
     std::vector<StaticCone>                 propCones;    // troncos y ramas (forma real)
     std::vector<StaticMeshInstance>         propMeshes;   // props con su MALLA exacta
+    std::vector<StaticMeshInstance>         placedMeshes; // lo construido (asentamientos), ver `setPlacedMeshes`
     std::vector<CollisionInfo> collisions;
     glm::dvec3 gravity{0.0, -9.81, 0.0};
 

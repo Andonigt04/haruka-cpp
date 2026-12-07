@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 
 #include <assimp/Importer.hpp>
 #include <assimp/scene.h>
@@ -25,6 +26,10 @@ public:
     void drawRHI(Haruka::RHI::Context& ctx);
     void drawInstancedRHI(Haruka::RHI::Context& ctx, Haruka::Renderer::GPUInstancing& inst,
                           uint32_t instanceBinding = 1);
+    /// Ídem, llamando a `perMesh(malla)` antes de cada draw: para atar el MATERIAL DE CADA MALLA
+    /// (`Mesh::albedoTexture`) cuando el grupo no trae uno propio.
+    void drawInstancedRHI(Haruka::RHI::Context& ctx, Haruka::Renderer::GPUInstancing& inst,
+                          uint32_t instanceBinding, const std::function<void(const Mesh&)>& perMesh);
 
     int getVertexCount() const {
         int total = 0;

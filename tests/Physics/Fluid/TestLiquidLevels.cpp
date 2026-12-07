@@ -267,7 +267,85 @@ void test_subcell_sea_complement() {
     CHECK((int)w8.size() <= SubcellSea::kMaxWaves, "como mucho kMaxWaves olas (lo que el shader suma)");
 }
 
+// ── EL PLAN DEL JUEGO CON UN CASCO (05-12, diagnóstico): ¿por qué no le da la celda que lo resuelve? ───────────────────────────────────
+// Lee `HARUKA_LIQUID_NEEDS_DUMP` de una partida (`LVP_DUMP=<fichero>`; sin él, se salta) y rehace `plan` con lo mismo: la disposición,
+// lo que cuesta cada profundidad (celdas · peso = medido por celda × pasos por paso de la raíz / 2^d + dibujo) y la celda que llega al
+// casco (la petición de prioridad 6). Y lo mismo contando los pasos de cada profundidad por SU CFL (`allowedDt`) en vez de ×2 por nivel.
+void test_liquid_levels_plan_hull_dump() {
+    beginTest("liquid_levels_plan_hull_dump");
+    using Haruka::Physics::Fluid::LiquidLevels;
+    const char* path = std::getenv("LVP_DUMP");
+    if (!path) { std::printf("    (sin LVP_DUMP: nada que medir)\n"); return; }
+    FILE* fi = std::fopen(path, "r");
+    CHECK(fi != nullptr, "el volcado se abre");
+    if (!fi) return;
+    LiquidLevels::Rect root{}; double dxRoot = 0; int maxLevels = 0, band = 0, ny = 0; long maxC = 0;
+    std::fscanf(fi, "root %lf %lf %lf %lf dxRoot %lf maxLevels %d band %d ny %d max %ld\n", &root.x0, &root.z0, &root.x1, &root.z1, &dxRoot, &maxLevels, &band, &ny, &maxC);
+    constexpr int D = LiquidLevels::kMaxDepths;
+    double w[D]{}, base[D]{}, steps[D]{}, draw[D]{};
+    for (int d = 0; d < D; ++d) std::fscanf(fi, "%lf", &w[d]);
+    long budget = 0; double ms = 0, dtRoot = 0, frameDt = 0;
+    std::fscanf(fi, " partes budget %ld msGPU %lf dtRoot %lf frameDt %lf\n", &budget, &ms, &dtRoot, &frameDt);
+    for (int d = 0; d < D; ++d) std::fscanf(fi, "%lf %lf %lf", &base[d], &steps[d], &draw[d]);
+    std::vector<LiquidLevels::Need> needs;
+    LiquidLevels::Need n;
+    while (std::fscanf(fi, "%lf %lf %lf %lf %d", &n.center.x, &n.center.y, &n.radius, &n.wantDx, &n.priority) == 5) needs.push_back(n);
+    std::fclose(fi);
+    const LiquidLevels::Need* hull = nullptr;
+    for (const auto& q : needs) if (q.priority == 6) hull = &q;
+    std::printf("    %zu peticiones · presupuesto %ld (plan hasta %ld) · GPU medida %.2f ms · casco: %s\n", needs.size(), budget, maxC, ms,
+                hull ? "pide celda" : "NO está");
+    if (hull) std::printf("    casco en (%.0f, %.0f) pide %.3f m en %.1f m\n", hull->center.x, hull->center.y, hull->wantDx, hull->radius);
+    auto report = [&](const char* title, const double* wt) {
+        const auto lay = LiquidLevels::plan(needs, root, dxRoot, maxLevels, band, ny, maxC, wt);
+        const long total = LiquidLevels::planCells(lay, dxRoot, ny, wt);
+        std::printf("    %s: %zu profundidades · coste %ld de %ld (%.0f %%)\n", title, lay.size(), total, maxC, 100.0 * total / std::max(maxC, 1L));
+        double hullDx = 0.0;
+        for (size_t L = 0; L < lay.size(); ++L) {
+            const double d = dxRoot / std::pow(2.0, (double)L);
+            std::vector<std::vector<LiquidLevels::Rect>> one(L + 1); one[L] = lay[L];
+            const long c = LiquidLevels::planCells(one, dxRoot, ny, wt);
+            long cols = 0; for (const auto& r : lay[L]) cols += std::lround(r.w() / d) * std::lround(r.h() / d);
+            std::printf("      prof %2zu (%.3f m): %zu rect · %ld columnas · coste %ld (%.0f %%) · peso %.3f\n", L, d, lay[L].size(), cols, c, 100.0 * c / std::max(maxC, 1L),
+                        wt[std::min(L, (size_t)D - 1)]);
+            if (hull) for (const auto& r : lay[L]) if (hull->center.x >= r.x0 && hull->center.x <= r.x1 && hull->center.y >= r.z0 && hull->center.y <= r.z1) hullDx = d;
+        }
+        if (hull) std::printf("      → al casco llega la celda %.3f m (pide %.3f)\n", hullDx, hull->wantDx);
+        return hullDx;
+    };
+    report("como en el juego", w);
+    // Los pasos de cada profundidad por SU CFL (los de un nivel 3D de esa celda), no ×2 por nivel de la cascada.
+    double wc[D];
+    for (int d = 0; d < D; ++d) {
+        const double dx = dxRoot / std::pow(2.0, (double)d);
+        const double cfl = std::max(1.0, dtRoot / LiquidLevels::allowedDt(dx, 9.81, 3.0));
+        wc[d] = base[d] * std::min(cfl, steps[d]) / std::pow(2.0, (double)d) + draw[d];
+        std::printf("      prof %2d (%.3f m): pasos por paso de la raíz %.0f en el juego · %.1f por su CFL\n", d, dx, steps[d], cfl);
+    }
+    report("pasos por su CFL", wc);
+    // LO QUE COSTARÍA DARLE SU CELDA: solo la cadena del casco por debajo de 1,92 m (lo de arriba ya está en el plan del juego), con lo
+    // que pide (0,465 m: el plan lo redondea a la profundidad de celda ≤, 0,24 m) y con 0,48 m.
+    if (hull) for (double want : { hull->wantDx, dxRoot / std::pow(2.0, 9.0) })
+        for (int v = 0; v < 2; ++v) {
+            const double* wt = v == 0 ? w : wc;
+            LiquidLevels::Need h1 = *hull; h1.wantDx = want;
+            const auto lay = LiquidLevels::plan({ h1 }, root, dxRoot, maxLevels, band, ny, 1L << 60, wt);
+            double extra = 0.0; std::string parts;
+            for (size_t L = 8; L < lay.size(); ++L) {
+                std::vector<std::vector<LiquidLevels::Rect>> one(L + 1); one[L] = lay[L];
+                const double d = dxRoot / std::pow(2.0, (double)L);
+                long cols = 0; for (const auto& r : lay[L]) cols += std::lround(r.w() / d) * std::lround(r.h() / d);
+                const double c = (double)LiquidLevels::planCells(one, dxRoot, ny, wt);
+                extra += c;
+                char buf[96]; std::snprintf(buf, sizeof buf, " · %.2f m %ld col %.0f %%", d, cols, 100.0 * c / std::max(maxC, 1L)); parts += buf;
+            }
+            std::printf("    casco pidiendo %.3f m (%s): bajo 1,92 m %.0f %% del plan%s\n", want, v == 0 ? "pesos del juego" : "pasos por CFL",
+                        100.0 * extra / std::max(maxC, 1L), parts.c_str());
+        }
+}
+
 HARUKA_REGISTER_TESTS(
+    { "liquid_levels_plan_hull_dump", test_liquid_levels_plan_hull_dump },
     { "liquid_levels_criterion", test_liquid_levels_criterion },
     { "liquid_levels_plan", test_liquid_levels_plan },
     { "liquid_levels_plan_cost", test_liquid_levels_plan_cost },

@@ -80,8 +80,12 @@ static Renderer::InstanceDataFloat propInstance(const InstancedObject& io, const
     // prototipo y DESPUÉS la vertical up→dir. Hacerlo al revés (yaw sobre `io.dir`) TUMBABA el
     // objeto tanto como lo giraba ("los arboles estan tumbados"). Es el mismo orden que tenía la
     // matriz: translate · rotation(up,dir) · rotate(yaw, up) · scale.
-    const glm::quat q = glm::rotation(up, io.dir) * glm::angleAxis(io.yaw, up);
-    return Renderer::InstanceDataFloat::make(posF, q, glm::vec3(io.scale), io.tint, (float)io.breakMask);
+    // `io.up` (≠ 0) = apoyado en el plano del suelo (cúmulo de lejanía), no en la vertical. Misma
+    // receta que `propInstanceBasis` (colliders).
+    const glm::vec3 n = (glm::dot(io.up, io.up) > 0.0f) ? io.up : io.dir;
+    const glm::quat q = glm::rotation(up, n) * glm::angleAxis(io.yaw, up);
+    return Renderer::InstanceDataFloat::make(posF, q, glm::vec3(io.scale), io.tint,
+                                             instanceBreakTag(io.breakMask, io.lodKind, io.lodLevel));
 }
 
 // Las instancias GPU, UNA vez por scatter. El origen es la camara en ese momento: las
@@ -101,6 +105,11 @@ void PropSystem::rebuildGpu(const glm::dvec3& planetC, double planetR, Core::Cam
 // ── scatter ───────────────────────────────────────────────────────────────────────────────────
 
 // ── re-siembra (los huecos de PropSystemBase) ─────────────────────────────────────────────────
+
+bool PropSystem::nestedOn() const {
+    static const bool s_on = [] { const char* e = std::getenv("HARUKA_PROP_NESTED"); return !(e && e[0] == '0'); }();
+    return s_on && m_pixPerRad > 0.0f;
+}
 
 void PropSystem::configureScatter(PropScatterParams& params) {
     params.maxProps = 300000;
@@ -124,6 +133,17 @@ void PropSystem::configureScatter(PropScatterParams& params) {
         for (float rad = 9000.0f; rad <= m_ringM; rad += 3000.0f)
             params.lods.push_back({ rad, 120.0f * (rad / 6000.0f), 0.30f });   // ceil gruesa y creciente
         if (params.lods.empty()) params.lods.push_back({ m_ringM, 12.0f, 0.30f });
+    }
+    // ANIDADO POR PÍXELES: sustituye a las bandas de arriba (solo usa `lods[0]` = la celda fina).
+    // Ver `PropPixelLod` y docs/history/2026-12-05-props-nested-pixel-lod.md
+    if (nestedOn()) {
+        params.pixelLod.pixPerRad = m_pixPerRad;
+        params.pixelLod.clumpPx   = kNestedClumpPx;
+        params.pixelLod.indPx     = kNestedIndPx;
+        params.pixelLod.marginM   = kNestedMarginM;
+        params.pixelLod.rangeM    = m_ringM;
+        m_launchPixPerRad = m_pixPerRad;
+        m_rangeLaunchM    = m_ringM;
     }
 
 }
@@ -157,6 +177,9 @@ PropSystem::ScatterJob PropSystem::makeJob(const ScatterContext& ctx) {
             InstancedObject io;
             io.prototype = itP->second;
             io.dir       = sp.dir;
+            io.up        = sp.up;
+            io.lodKind   = sp.lodKind;
+            io.lodLevel  = sp.lodLevel;
             io.heightM   = sp.heightM;
             io.scale     = sp.scale;
             io.tint      = sp.tint;
@@ -188,6 +211,7 @@ PropSystem::ScatterJob PropSystem::makeJob(const ScatterContext& ctx) {
 
 void PropSystem::applyScatter(std::shared_ptr<ScatterOutput> outBase, const ApplyContext& ctx) {
     PropOutput& res = static_cast<PropOutput&>(*outBase);
+    m_rangeAppliedM = m_rangeLaunchM;   // lo que la GPU ya puede pesar (lo emitió este scatter)
     const glm::dvec3 planetC = ctx.planetC;
     const double     planetR = ctx.planetR;
     Core::Camera*    camera  = ctx.camera;
@@ -259,7 +283,7 @@ void PropSystem::applyScatter(std::shared_ptr<ScatterOutput> outBase, const Appl
                 }
             }
             Renderer::InstanceDataFloat inst = res.gpu[i];
-            inst.breakMask = (float)io.breakMask;
+            inst.breakMask = instanceBreakTag(io.breakMask, io.lodKind, io.lodLevel);
             lo.push_back(std::move(io));
             li.push_back(inst);
         }
@@ -298,7 +322,7 @@ void PropSystem::applyScatter(std::shared_ptr<ScatterOutput> outBase, const Appl
                 }
             }
             Renderer::InstanceDataFloat inst = res.gpu[i];
-            inst.breakMask = (float)io.breakMask;
+            inst.breakMask = instanceBreakTag(io.breakMask, io.lodKind, io.lodLevel);
             objs.push_back(io);
             m_gpu.push_back(inst);
         }
@@ -324,6 +348,33 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
     RHI::Device* dev = RHI::device();
     if (!dev) return;
     HARUKA_PROFILE("scene.prop.instanced"); HARUKA_GPU_SCOPE("scene.prop.instanced");
+
+    // ── ANIDADO: px/rad de la vista, alcance suave y los pesos que verá la GPU ──
+    m_pixPerRad = (float)f.view.focalPx();
+    // Zoom/resolución: los niveles emitidos ya no son los que piden los píxeles → re-sembrar.
+    if (nestedOn() && m_launchPixPerRad > 0.0f &&
+        std::abs(m_pixPerRad / m_launchPixPerRad - 1.0f) > 0.15f) m_rescatter = true;
+    {
+        const double dt = m_rangeClock < 0.0 ? 0.0 : std::max(0.0, f.diagClock - m_rangeClock);
+        m_rangeClock = f.diagClock;
+        const float target = std::min(m_ringM, m_rangeAppliedM);
+        if (target < m_rangeShownM || m_rangeShownM <= 0.0f) m_rangeShownM = target;   // encoger: ya
+        else m_rangeShownM = std::min(target, m_rangeShownM + kRangeEaseMps * (float)dt);
+    }
+    PropNestedLod nl;
+    float lodDHi2[32], lodDLo2[32];   // tienda de la masa de nivel L: peso > 0 si dLo < d < dHi
+    const bool nested = nestedOn() && m_rangeAppliedM > 0.0f;
+    if (nested) {
+        PropPixelLod pl; pl.pixPerRad = m_pixPerRad; pl.clumpPx = kNestedClumpPx; pl.indPx = kNestedIndPx;
+        pl.rangeM = m_rangeShownM;
+        nl = propNestedLod(pl, m_planetR > 0.0 ? m_planetR : 6371000.0, 12.0f);
+        for (int L = 0; L < 32; ++L) {
+            const double hi = (L <= nl.lTop) ? 1e30 : std::exp2(nl.k - (L - 1));
+            const double lo = (L >= nl.lMax) ? 0.0  : std::exp2(nl.k - (L + 1));
+            lodDHi2[L] = (float)std::min(hi * hi, 1e30);
+            lodDLo2[L] = (float)(lo * lo);
+        }
+    }
 
     if (!valid(m_instPSO)) {
         const std::string vs = Renderer::Shader::baseDir() + "shaders/prop_inst.vert";
@@ -541,6 +592,15 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
             ++m_aliveCounts[(size_t)pi];
             const glm::vec3 posF = m_gpu[ii].position + originRel;
             int lod = 0;
+            // Peso CERO en la GPU (`lib/instance_lod.glsl`) = ni se envía: mismas cotas, al cuadrado.
+            if (nested && io.lodKind != 0) {
+                const float d2 = glm::dot(posF, posF);
+                const bool none = d2 >= nl.range * nl.range ||
+                    (io.lodKind == 1 ? d2 >= nl.ind1 * nl.ind1
+                                     : (d2 <= nl.ind0 * nl.ind0 || d2 >= lodDHi2[io.lodLevel & 31] ||
+                                        d2 <= lodDLo2[io.lodLevel & 31]));
+                if (none) continue;
+            }
             cull = propCull(posF, io.scale * cullRadius[(size_t)pi], lod);
             if (cull == 0) { m_buckets[(size_t)(pi * kLods + lod)].push_back(ii); ++nKept; }
         }
@@ -584,7 +644,11 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
         stats.totalTriangles += (int)(pg.indexCount[0] / 3) * aliveN;
         ++stats.totalDrawCalls;
 
-        const PropParams pp = makeParams(pg, windWorld, propTime, originRel, f);
+        PropParams pp = makeParams(pg, windWorld, propTime, originRel, f);
+        if (nested) {
+            pp.lodA = glm::vec4((float)nl.k, nl.ind0, nl.ind1, nl.range);
+            pp.lodB = glm::vec4((float)nl.lTop, (float)nl.lMax, 0.0f, 0.0f);
+        }
 
         // UN DRAW POR NIVEL: el instancing sigue intacto y lo que baja es la geometria por instancia.
         int drawnTotal = 0;
@@ -802,7 +866,7 @@ PropSystem::Hit PropSystem::breakAt(const glm::dvec3& center, double radius, Cor
         const double reach = radius + 12.0 * (double)io.scale;   // alto maximo razonable de un prop
         if (glm::length(wp - center) > reach) continue;
         const auto boxes = propWorldColliders(protoParts[(size_t)io.prototype], io.dir, io.heightM,
-                                                              io.scale, io.yaw, planetC, planetR, io.breakMask);
+                                                              io.scale, io.yaw, planetC, planetR, io.breakMask, io.up);
         for (const auto& b : boxes) {
             if (!b.breakable) continue;
             const double d = distToOBB(b, center);
@@ -868,7 +932,7 @@ std::vector<PropSystem::NearPart> PropSystem::partsNear(const glm::dvec3& center
             it = protoParts.emplace(io.prototype, propColliderParts(
                      m_registry.prototype(io.prototype).name, m_registry.prototype(io.prototype).meshSeed)).first;
         for (const auto& b : propWorldColliders(it->second, io.dir, io.heightM, io.scale, io.yaw,
-                                                                planetC, planetR, io.breakMask)) {
+                                                                planetC, planetR, io.breakMask, io.up)) {
             if (!b.breakable) continue;
             NearPart np;
             np.seed = io.seed; np.prototype = m_registry.prototype(io.prototype).name;
@@ -1000,7 +1064,7 @@ void PropSystem::refreshColliders(const glm::dvec3& planetC, double planetR, con
         if (glm::dot(d, d) > r2) continue;
         ++nProps;
         const auto boxes = Haruka::World::Props::propWorldColliders(protoParts[(size_t)io.prototype], io.dir, io.heightM,
-                                                              io.scale, io.yaw, planetC, planetR, io.breakMask);
+                                                              io.scale, io.yaw, planetC, planetR, io.breakMask, io.up);
         perProtoProps[(size_t)io.prototype]++;
         for (const auto& b : boxes) {
             // LA MALLA REAL DEL PROP, no primitivas: con caja o cono queda holgura o se atraviesa.
@@ -1010,7 +1074,7 @@ void PropSystem::refreshColliders(const glm::dvec3& planetC, double planetR, con
             if (shapeId >= 0) {
                 // La malla esta en el marco local sin escalar y con la base en el origen; la base de
                 // rotacion es la MISMA que usa el render (`propInstanceBasis`).
-                phys->addPropMeshInstance(shapeId, wp, Haruka::World::Props::propInstanceBasis(io.dir, io.yaw), (double)io.scale);
+                phys->addPropMeshInstance(shapeId, wp, Haruka::World::Props::propInstanceBasis(io.dir, io.yaw, io.up), (double)io.scale);
             } else if (b.isCone && !s_forcePrims) {
                 phys->addPropCone(b.center, b.halfExtents.y, b.rTop, b.rBottom, b.rot);
             } else {

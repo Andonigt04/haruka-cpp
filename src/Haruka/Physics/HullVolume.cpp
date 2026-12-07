@@ -47,7 +47,10 @@ std::vector<RigidBody::HullSegment> buildHullSegments(const std::vector<RigidBod
     std::vector<float> mat(N, 0.0f);
     std::vector<size_t> marked;
     std::vector<float> weight;
-    for (const auto& b : boxes) {
+    // (05-12) QUÉ PIEZAS TOCA CADA CELDA (pares celda·pieza, para la piel: una cara TAPADA por otra pieza no es piel).
+    std::vector<std::pair<size_t, uint32_t>> cellBox;
+    for (size_t bi = 0; bi < boxes.size(); ++bi) {
+        const auto& b = boxes[bi];
         marked.clear(); weight.clear();
         const glm::dquat qi = glm::conjugate(glm::normalize(b.rotation));
         const glm::dmat3 r = glm::mat3_cast(glm::normalize(b.rotation));
@@ -65,6 +68,7 @@ std::vector<RigidBody::HullSegment> buildHullSegments(const std::vector<RigidBod
                     if (std::abs(l.x) < he.x && std::abs(l.y) < he.y && std::abs(l.z) < he.z) {
                         solid[idx(i, j, k)] = 1;
                         marked.push_back(idx(i, j, k));
+                        if (panels) cellBox.push_back({ idx(i, j, k), (uint32_t)bi });
                         int in = 0;
                         for (int sz = 0; sz < 4; ++sz)
                             for (int sy = 0; sy < 4; ++sy)
@@ -279,11 +283,30 @@ std::vector<RigidBody::HullSegment> buildHullSegments(const std::vector<RigidBod
     // 6. LA PIEL: cada cara de cada pieza, troceada, es panel si delante de ella hay agua de fuera.
     if (panels) {
         panels->clear();
-        auto exteriorAt = [&](const glm::dvec3& p) {
+        // DELANTE de la cara: agua de fuera (−inf) o un hueco que SE INUNDA (su cota de entrada, finita): la cara de dentro de un bote abierto
+        // o de un compartimento con boquete es piel en cuanto el agua entra (05-12: sin ella, una barcaza abierta hundida seguía con todo el
+        // empuje del fondo y nada encima — `hull_pressure_swamps`). +inf = no (sólido, o hueco estanco: el agua no llega nunca).
+        auto frontSpill = [&](const glm::dvec3& p) {
             const glm::ivec3 g = glm::ivec3(glm::floor((p - lo) / cell));
-            if (g.x < 0 || g.y < 0 || g.z < 0 || g.x >= nx || g.y >= ny || g.z >= nz) return true;
+            if (g.x < 0 || g.y < 0 || g.z < 0 || g.x >= nx || g.y >= ny || g.z >= nz) return -kInf;
             const size_t c = idx(g.x, g.y, g.z);
-            return !solid[c] && spill[c] == -kInf;
+            return solid[c] ? kInf : spill[c];
+        };
+        // UNA CARA TAPADA no es piel (05-12, `hull_pressure_draft` −6 %): el fondo de una pared apoyada en la chapa del fondo tiene agua
+        // de fuera a celda y media (atravesando la chapa de 10 cm), pero el agua no la toca — la tapa la chapa. Justo delante de la cara
+        // (una milésima de celda), ¿hay OTRA pieza? Exacto, con las piezas que marcan esa celda.
+        std::sort(cellBox.begin(), cellBox.end());
+        auto coveredAt = [&](const glm::dvec3& p, size_t self) {
+            const glm::ivec3 g = glm::ivec3(glm::floor((p - lo) / cell));
+            if (g.x < 0 || g.y < 0 || g.z < 0 || g.x >= nx || g.y >= ny || g.z >= nz) return false;
+            const size_t c = idx(g.x, g.y, g.z);
+            for (auto it = std::lower_bound(cellBox.begin(), cellBox.end(), std::make_pair(c, (uint32_t)0)); it != cellBox.end() && it->first == c; ++it) {
+                if (it->second == self) continue;
+                const auto& o = boxes[it->second];
+                const glm::dvec3 l = glm::conjugate(glm::normalize(o.rotation)) * (p - o.center);
+                if (std::abs(l.x) < o.halfExtents.x && std::abs(l.y) < o.halfExtents.y && std::abs(l.z) < o.halfExtents.z) return true;
+            }
+            return false;
         };
         const double tile = 2.0 * cell;
         for (size_t bi = 0; bi < boxes.size(); ++bi) {
@@ -302,8 +325,11 @@ std::vector<RigidBody::HullSegment> buildHullSegments(const std::vector<RigidBod
                             const double ou = -0.5 * lu + (iu + 0.5) * du, ov = -0.5 * lv + (iv + 0.5) * dv;
                             const glm::dvec3 c = b.center + n * b.halfExtents[ax] + r[u] * ou + r[v] * ov;
                             // Agua de fuera a celda y media de la cara: más allá del engorde de la voxelización.
-                            if (!exteriorAt(c + n * (1.5 * cell))) continue;
+                            const float sp = frontSpill(c + n * (1.5 * cell));
+                            if (sp == kInf) continue;
+                            if (coveredAt(c + n * (1e-3 * cell), bi)) continue;
                             RigidBody::HullPanel pn;
+                            pn.spillY = sp;
                             pn.center = glm::vec3(c); pn.normal = glm::vec3(n);
                             pn.area = (float)(du * dv);
                             pn.extent = (float)(0.5 * std::max(du, dv));

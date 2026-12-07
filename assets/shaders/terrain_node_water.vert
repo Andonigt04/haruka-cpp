@@ -46,6 +46,8 @@ layout(std140, binding = 0) uniform NodeDraw {
 struct NodeInst { ivec4 node; ivec4 edge; ivec4 slot; vec4 misc; };
 layout(std430, binding = 2) readonly buffer Insts { NodeInst uInst[]; };
 layout(binding = 16) uniform sampler2D uHeightTex;
+layout(std430, binding = 3) readonly buffer TerrainPadsBuf { float uPads[]; };   // `TerrainPads::packed()`
+#include "lib/terrain_pads.glsl"     // harukaTerrainPads: el suelo allanado (gemelo de TerrainPads.h)
 // La ventana de recorte del campo volumétrico (ver `terrain_node.frag`): aquí se lee el LECHO.
 layout(binding = 17) uniform sampler2D uVoxCut;
 layout(std140, binding = 3) uniform VoxCut {
@@ -148,7 +150,7 @@ void main() {
     // que se ata cuando no hay bake es de 1x1, asi que el tamano lo distingue sin ambiguedad.
     const ivec2 hSize = textureSize(uHeightTex, 0);
     const float baseH = (hSize.x > 2)
-                      ? harukaSampleHeightField(uHeightTex, hSize, harukaEquirectUV(dir))
+                      ? harukaSampleHeightFieldD(uHeightTex, hSize, dirD)   // double: twin of terrain_node.comp
                       : 0.0;
 
     // El relieve, con EL MISMO orden de operaciones que `terrain_node.comp` —incluido el tope de "el
@@ -223,6 +225,9 @@ void main() {
         if (baseH > 0.0 && det < -baseH) det = -baseH;
         groundH = baseH + det;
     }
+    // Las PLATAFORMAS (suelo allanado), como `terrain_node.comp`: un puerto excavado o un muelle
+    // relleno cambian el fondo del agua igual que el suelo que se dibuja y se pisa.
+    groundH = harukaTerrainPads(dirD, double(R), groundH);
 
     // ── EL LECHO BAJO UNA BOCA DE CUEVA ─────────────────────────────────────────────────────────
     // El suelo del agua no es el heightfield donde hay boca: es el fondo del foso (canal G de la

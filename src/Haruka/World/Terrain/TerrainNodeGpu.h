@@ -69,7 +69,8 @@ public:
         static const float zero1 = 0.0f;
         hd.initialData = &zero1;
         m_heightDummy = m_dev->createTexture(hd);
-        return RHI::valid(m_heights) && RHI::valid(m_params);
+        setPads(std::vector<float>(4, 0.0f));      // binding 3: sin plataformas, 0 grupos
+        return RHI::valid(m_heights) && RHI::valid(m_params) && RHI::valid(m_pads);
     }
 
     void shutdown() {
@@ -78,6 +79,7 @@ public:
         for (auto& b : m_paramRing) if (RHI::valid(b)) m_dev->destroy(b);
         m_paramRing.clear();
         if (RHI::valid(m_baseDummy)) { m_dev->destroy(m_baseDummy); m_baseDummy = {}; }
+        if (RHI::valid(m_pads)) { m_dev->destroy(m_pads); m_pads = {}; }
         if (RHI::valid(m_heightDummy)) { m_dev->destroy(m_heightDummy); m_heightDummy = {}; }
         if (RHI::valid(m_heights)) { m_dev->destroy(m_heights); m_heights = {}; }
         if (RHI::valid(m_pipe))    { m_dev->destroy(m_pipe);    m_pipe    = {}; }
@@ -133,6 +135,7 @@ public:
         const bool hasBase = RHI::valid(m_baseField);
         ctx->bindTexture(15, baseFieldOrDummy());
         ctx->bindTexture(16, heightTexOrDummy());
+        ctx->bindStorageBuffer(3, m_pads);
 
         // ⚠️ THE CAP APPLIES HERE TOO: `prioritisePending` trims first, but a caller that generates unsorted (a
         // test, another caller) must not silently exceed the budget.
@@ -216,6 +219,19 @@ public:
     }
     bool hasHeightTex() const { return RHI::valid(m_heightTex); }
 
+    /**
+     * @brief Las plataformas (`TerrainPads::packed()`), binding 3. Se sube entero en cada cambio: son
+     *  pocas palabras (una ciudad, ~50 000 floats) y cambian al cargar o editar, no por frame. El
+     *  buffer viejo se destruye diferido (el RHI espera a que la GPU lo suelte).
+     */
+    void setPads(const std::vector<float>& words) {
+        if (!m_dev || words.size() < 4) return;
+        if (RHI::valid(m_pads)) m_dev->destroy(m_pads);
+        m_pads = m_dev->createBuffer(RHI::BufferUsage::Storage, words.size() * sizeof(float), words.data(),
+                                     RHI::BufferMemory::Static);
+    }
+    RHI::BufferHandle pads() const { return m_pads; }
+
     /// Modo de salida del compute para BISECAR (0 = producción). Ver `uGrid.z` en el shader.
     void setDebugMode(int m) { m_debugMode = m; }
 
@@ -238,6 +254,7 @@ private:
     RHI::Device*       m_dev = nullptr;
     RHI::PipelineHandle m_pipe{};
     RHI::BufferHandle   m_heights{};
+    RHI::BufferHandle   m_pads{};          ///< binding 3: `TerrainPads::packed()` (o 4 ceros)
     int                 m_debugMode = 0;
     RHI::TextureHandle  m_baseField{}, m_baseDummy{};
     RHI::TextureHandle  m_heightTex{}, m_heightDummy{};

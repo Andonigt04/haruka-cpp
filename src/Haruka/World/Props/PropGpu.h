@@ -33,8 +33,12 @@ struct PropParams {
     glm::vec4 weather;                  // nieve acumulada · suelo mojado · lluvia · nevada
     glm::vec4 flags;                    // x = 1 en Vulkan (prop_burst.vert: quién suma firstInstance) ·
                                         // y = rim · z = especular (prop_inst.frag; obra: 0,35 y 0)
+    /// Fade by scatter LEVEL (`lib/instance_lod.glsl`): lodA = (k, ind0, ind1, range) ·
+    /// lodB = (lTop, lMax, -, -). Zero = no fade (every pass without a nested scatter).
+    glm::vec4 lodA{0.0f};
+    glm::vec4 lodB{0.0f};
 };
-static_assert(sizeof(PropParams) == 96, "PropParams std140 size mismatch (gemelo: lib/prop_params.glsl)");
+static_assert(sizeof(PropParams) == 128, "PropParams std140 size mismatch (gemelo: lib/prop_params.glsl)");
 
 // Vertice del PROTOTIPO (binding 0): Pos(0)/Normal(1)/Color(2)/Uv(9)/Parte(11). El `Vertex` de
 // escena no tiene canal de color, asi que el prototipo usa su propio layout (el Uv a 9 no choca con

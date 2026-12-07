@@ -598,7 +598,7 @@ void testFrameDrawnVsBaked()
         cubeTex = g_dev->createTexture(td);
     }
     auto baseAt = [&](const glm::dvec3& d) -> float {
-        return Haruka::World::Terrain::sampleHeightField(Haruka::World::Terrain::equirectUV(glm::vec3(d)), BW, BH, s_bake.data());
+        return Haruka::World::Terrain::sampleHeightField(glm::dvec3(d), BW, BH, s_bake.data());
     };
 
     Haruka::World::Terrain::TerrainNodeRenderer r;
@@ -606,7 +606,7 @@ void testFrameDrawnVsBaked()
     r.setBaseField(cubeTex);
     r.setHeightTex(bakeTex);
     r.setHeightSampler([](const glm::dvec3& d, void*) {
-        return Haruka::World::Terrain::sampleHeightField(Haruka::World::Terrain::equirectUV(glm::vec3(d)), 128, 64, s_bake.data());
+        return Haruka::World::Terrain::sampleHeightField(glm::dvec3(d), 128, 64, s_bake.data());
     }, nullptr);
 
     // A la altura del ojo, sobre el suelo horneado FINAL (bake + detalle con el corte de la colision).

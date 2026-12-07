@@ -1,6 +1,8 @@
 #include "Model.h"
 
 #include <iostream>
+#include <cmath>
+#include <cstdio>
 #include "stb_image.h"
 #include "Haruka/Tools/ErrorReporter.h"
 #include "Haruka/RHI/RHIDevice.h"
@@ -35,6 +37,18 @@ void Model::drawInstancedRHI(Haruka::RHI::Context& ctx, Haruka::Renderer::GPUIns
     for (const auto& m : meshes) {
         if (m.getIndexCount() == 0) continue;
         if (!Haruka::RHI::valid(m.vertexBuffer()) || !Haruka::RHI::valid(m.indexBuffer())) continue;
+        ctx.bindVertexBuffer(m.vertexBuffer(), 0);
+        ctx.bindIndexBuffer(m.indexBuffer());
+        inst.render(&ctx, (uint32_t)m.getIndexCount(), instanceBinding);
+    }
+}
+
+void Model::drawInstancedRHI(Haruka::RHI::Context& ctx, Haruka::Renderer::GPUInstancing& inst,
+                             uint32_t instanceBinding, const std::function<void(const Mesh&)>& perMesh) {
+    for (const auto& m : meshes) {
+        if (m.getIndexCount() == 0) continue;
+        if (!Haruka::RHI::valid(m.vertexBuffer()) || !Haruka::RHI::valid(m.indexBuffer())) continue;
+        if (perMesh) perMesh(m);
         ctx.bindVertexBuffer(m.vertexBuffer(), 0);
         ctx.bindIndexBuffer(m.indexBuffer());
         inst.render(&ctx, (uint32_t)m.getIndexCount(), instanceBinding);
@@ -116,7 +130,35 @@ Mesh Model::processMesh(aiMesh *mesh, const aiScene *scene, const glm::mat4& tra
         return false;
     };
 
-    tryLoadTexture({aiTextureType_BASE_COLOR, aiTextureType_DIFFUSE}, "texture_diffuse");
+    if (!tryLoadTexture({aiTextureType_BASE_COLOR, aiTextureType_DIFFUSE}, "texture_diffuse")) {
+        // ⚠️ SIN TEXTURA, EL COLOR DEL MATERIAL (glTF `baseColorFactor`). Se perdía: la malla salía con
+        // el gris del objeto. Una textura 1×1 de ese color hace que quien ata la albedo de la malla
+        // (el pase instanciado por malla) la vea sin un camino aparte. Blanco = como si no hubiera.
+        aiColor4D c(1.0f, 1.0f, 1.0f, 1.0f);
+        if (material->Get(AI_MATKEY_BASE_COLOR, c) != AI_SUCCESS)
+            material->Get(AI_MATKEY_COLOR_DIFFUSE, c);
+        const glm::vec3 col = glm::clamp(glm::vec3(c.r, c.g, c.b), glm::vec3(0.0f), glm::vec3(1.0f));
+        if (glm::any(glm::lessThan(col, glm::vec3(0.999f)))) {
+            const uint8_t px[4] = { (uint8_t)std::lround(col.r * 255.0f), (uint8_t)std::lround(col.g * 255.0f),
+                                    (uint8_t)std::lround(col.b * 255.0f), 255 };
+            char key[32];
+            std::snprintf(key, sizeof(key), "color:%02x%02x%02x", px[0], px[1], px[2]);
+            const MeshTexture* found = nullptr;
+            for (const MeshTexture& t : textures_loaded) if (t.path == key) { found = &t; break; }
+            if (found) textures.push_back(*found);
+            else if (RHI::Device* dev = RHI::device()) {
+                RHI::TextureDesc td;
+                td.width = td.height = 1; td.format = RHI::Format::RGBA8;
+                td.filter = RHI::Filter::Nearest; td.wrap = RHI::Wrap::Repeat;
+                td.initialData = px;
+                MeshTexture t;
+                t.rhiHandle = dev->createTexture(td);
+                t.id = dev->nativeTexture(t.rhiHandle);
+                t.type = "texture_diffuse"; t.path = key;
+                if (RHI::valid(t.rhiHandle)) { textures.push_back(t); textures_loaded.push_back(t); }
+            }
+        }
+    }
     tryLoadTexture({aiTextureType_NORMALS, aiTextureType_HEIGHT}, "texture_normal");
     tryLoadTexture({aiTextureType_SPECULAR}, "texture_specular");
     tryLoadTexture({aiTextureType_UNKNOWN}, "texture_metallic_roughness");

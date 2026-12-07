@@ -297,6 +297,5 @@ Third-party components keep their own licenses; NOTICE lists them.
 
 ## Related projects
 
-- **[Survival](https://github.com/Andonigt04/Survival)**: the game built on this engine.
-- **[haruka](https://github.com/Andonigt04/haruka)**: the editor. It loads this engine as a
-  backend plugin and can also drive a remote engine.
+- **[haruka](https://github.com/Andonigt04/haruka)**: the project editor.
+- **[dgs](https://github.com/Andonigt04/dgs)**: the network system.

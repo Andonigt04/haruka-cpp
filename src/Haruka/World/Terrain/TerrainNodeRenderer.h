@@ -527,6 +527,14 @@ public:
 
     void setBaseField(RHI::TextureHandle t) { m_gpu.setBaseField(t); m_baseField = t; }
 
+    /**
+     * @brief Las plataformas del planeta (suelo allanado, `TerrainPads`). El pase las lee en cada
+     *  `prepare`: si cambió la revisión, sube el buffer y marca CADUCADOS los nodos residentes que tocan
+     *  un casquete de antes o de ahora (lo quitado también hay que rehacerlo). Los caducados se siguen
+     *  dibujando y se regeneran en su hueco (`TerrainNodePool::markStale`).
+     */
+    void setPads(const TerrainPads* pads) { m_pads = pads; }
+
     /// El bake, o el 1x1 de relleno si todavía no lo hay. **Siempre válido** (mientras el pase esté
     /// inicializado), que es lo que necesita cualquier otro pase que declare la ranura 15.
     ///
@@ -646,6 +654,7 @@ public:
         FrameStats fs;
         m_stats = fs;
         if (!m_ready || !ctx) return fs;
+        syncPads();
 
         // ⚠️ EL RITMO DE CARGA DEPENDE DE LOS FPS, Y NO SE PUEDE COMPENSAR SUBIENDO EL PRESUPUESTO.
         // Es `capacity/24` nodos POR FRAME, asi que a 30 fps carga la mitad que a 60 — justo al reves
@@ -1318,6 +1327,7 @@ m_dev->updateBuffer(m_instWaterSSBO[k], 0, needB, m_instWater.data() + m_groupWa
         ctx->bindPipeline(m_pipe);
         ctx->bindUniformBuffer(0, m_ubo);
         ctx->bindStorageBuffer(1, m_gpu.heights());
+        ctx->bindStorageBuffer(3, m_gpu.pads());   // plataformas: las vistas 11/14 comparan contra el suelo allanado
         // La ranura 2 la reata cada grupo justo antes de su draw (abajo).
         // ⚠️ TODOS los samplers que el shader DECLARA se atan, se usen o no. En Vulkan un descriptor
         // sin escribir es INDEFINIDO —no ceros— y muestrearlo puede perder el dispositivo. Los flags
@@ -1394,6 +1404,7 @@ m_dev->updateBuffer(m_instWaterSSBO[k], 0, needB, m_instWater.data() + m_groupWa
             ctx->bindTexture(19, RHI::valid(m_water.lakeWinTex) ? m_water.lakeWinTex : m_lakeDummy);
             // El recorte volumétrico, igual que en el pase de suelo (UBO 3 ya está relleno arriba).
             ctx->bindUniformBuffer(3, m_voxCutUBO);
+            ctx->bindStorageBuffer(3, m_gpu.pads());   // plataformas: el fondo del agua allanado como el suelo
             ctx->bindTexture(17, RHI::valid(m_shade.cutTex) ? m_shade.cutTex : m_lakeDummy);
             // Los cráteres (UBO 4, relleno arriba): el fondo del agua baja con el hoyo.
             ctx->bindUniformBuffer(4, m_craterUBO);
@@ -1588,6 +1599,36 @@ private:
     RHI::BufferHandle        m_oceanDummyUBO{};   ///< relleno a ceros del binding 29 (ver su creación)
     RHI::BufferHandle        m_openSeaDummyUBO{}, m_openSeaDummySSBO{};   ///< rellenos del mar abierto (27, 22, 23)
     RHI::TextureHandle       m_baseField{};
+    const TerrainPads*       m_pads = nullptr;
+    uint64_t                 m_padsRev = 0;
+    std::vector<TerrainPads::Cap> m_padsCaps;   ///< los casquetes de la revisión subida
+
+    /// ¿Toca el nodo `n` algún casquete? Por ángulos: el del nodo (centro → esquina más lejana) más el
+    /// del casquete.
+    static bool nodeTouchesCaps(const NodeId& n, const std::vector<TerrainPads::Cap>& caps) {
+        const glm::dvec3 c = nodeTexelDir(n, TERRAIN_NODE_CELLS / 2, TERRAIN_NODE_CELLS / 2);
+        double nodeAng = 0.0;
+        const uint32_t E = TERRAIN_NODE_CELLS;
+        const uint32_t cu[4] = { 0, E, 0, E }, cv[4] = { 0, 0, E, E };
+        for (int k = 0; k < 4; ++k)
+            nodeAng = std::max(nodeAng, std::acos(std::clamp(glm::dot(c, nodeTexelDir(n, cu[k], cv[k])), -1.0, 1.0)));
+        for (const TerrainPads::Cap& cap : caps) {
+            const double a = std::acos(std::clamp(glm::dot(c, cap.center), -1.0, 1.0));
+            if (a <= nodeAng + std::acos(std::clamp(cap.cosRadius, -1.0, 1.0)) + 1e-9) return true;
+        }
+        return false;
+    }
+    void syncPads() {
+        if (!m_pads || m_pads->revision() == m_padsRev) return;
+        m_padsRev = m_pads->revision();
+        m_gpu.setPads(m_pads->packed());
+        std::vector<TerrainPads::Cap> caps = m_padsCaps;
+        caps.insert(caps.end(), m_pads->caps().begin(), m_pads->caps().end());
+        const size_t n = m_pool.markStale([&](const NodeId& nd) { return nodeTouchesCaps(nd, caps); });
+        m_padsCaps = m_pads->caps();
+        HARUKA_LOGI("Terrain", "plataformas: %zu en %zu grupos -> %zu nodos a rehacer",
+                    m_pads->padCount(), m_padsCaps.size(), n);
+    }
     std::vector<NodeInstGPU> m_inst;      ///< ORDENADO por grupo de stride; `m_group` los delimita
     const World::OcclusionMap* m_occ = nullptr;   ///< ver `setOcclusion`
     std::vector<size_t>      m_group;     ///< `m_group[k]` = primera instancia del stride `k`

@@ -268,6 +268,12 @@ void LiquidSea::planLevels(RHI::Context* ctx, const Frame& f) {
             needs.push_back({ glm::dvec2(xs, zs), 2.0 * bd->radius + 2.0, LiquidLevels::neededDx(l, dxFinest), 5 });
         }
     }
+    // Y LOS CASCOS (05-12): la celda que los resuelve (su calado y su manga), en su planta y un poco más (la ola de proa, la estela).
+    for (const auto& n : m_hullNeeds) {
+        LiquidLevels::Need q = n;
+        q.wantDx = std::max(q.wantDx, dxFinest);
+        needs.push_back(q);
+    }
     HARUKA_PROFILE("liquidsea.plan.replan");
     // THE REAL FRAME: the liquid runs in real time, so its per-frame cost grows with the frame's duration
     // (a fixed 1/60 makes the plan believe it fits).
@@ -461,7 +467,58 @@ void LiquidSea::forces(const Frame& f) {
             if ((int)spheres.size() >= Physics::Fluid::ApicFluid::kMaxSpheres) break;
         }
     }
-    m_levels.setForcing(stress, spheres);
+    // LOS CASCOS (05-12): cada cuerpo con casco entra en el líquido como SÓLIDO rígido (su mapa, `HullSolid.h`), y el líquido que lo resuelve
+    // le devuelve su presión (`publishOwner` → `IWorldProvider::waterPressureAt`). La celda que lo resuelve: 2 por calado y 4 por manga; se
+    // pide esa (`m_hullNeeds`; la mitad no cabía en 5-7,5 ms a 46 m de fondo y no llegaba ni esa: 05-12), y el presupuesto decide.
+    std::vector<LiquidLevels::HullSea> hulls;
+    m_hullNeeds.clear();
+    for (auto& [k, c] : m_hullMaps) c.seen = false;
+    if (f.physics) {
+        const glm::dmat3 seaAxes(m_axisX, m_axisY, m_axisZ);   // columnas: los ejes del mar en el mundo
+        const glm::dmat3 toSea = glm::transpose(seaAxes);
+        for (const auto& b : f.physics->getBodies()) {
+            if (!b || b->anchored || b->hull.empty() || b->hullPanels.empty()) continue;
+            if ((int)hulls.size() >= Physics::Fluid::ApicFluid::kMaxHulls) break;
+            HullCache& hc = m_hullMaps[b.get()];
+            hc.seen = true;
+            if (!hc.map || hc.segments != b->hull.size()) {
+                hc.map = std::make_shared<Physics::Fluid::HullSolidMap>(Physics::Fluid::buildHullSolidMap(b->hull));
+                hc.segments = b->hull.size();
+            }
+            const Physics::Fluid::HullSolidMap& m = *hc.map;
+            if (m.empty()) continue;
+            const glm::dvec3 rel = b->position - m_tangent;
+            const glm::dvec3 ps(glm::dot(rel, m_axisX), glm::length(b->position - m_center) - m_radius, glm::dot(rel, m_axisZ));
+            if (std::abs(ps.x) > 0.5 * m_rootSide || std::abs(ps.z) > 0.5 * m_rootSide) continue;
+            const glm::dmat3 rs = toSea * glm::mat3_cast(glm::normalize(b->orientation));
+            const glm::dquat qs = glm::normalize(glm::quat_cast(rs));
+            // La QUILLA frente al agua de aquí: el calado de ahora (el de reposo si aún no hay agua leída).
+            const double keel = ps.y + (rs * glm::dvec3(0.0, m.bottomY, 0.0)).y;
+            const double water = f.planets ? f.planets->sampleWaterLevel(b->position) : m_rest;
+            const double draft = std::clamp((std::isfinite(water) && water > -1e20 ? water : m_rest) - keel, 0.1, 50.0);
+            const double resolve = std::min(0.5 * draft, 0.25 * (double)m.beam);
+            LiquidLevels::HullSea h;
+            h.solid.position = glm::vec3(ps);
+            h.solid.rotation = glm::vec4((float)qs.x, (float)qs.y, (float)qs.z, (float)qs.w);
+            h.solid.velocity = glm::vec3(toSea * b->velocity);
+            h.solid.angularVel = glm::vec3(toSea * b->angularVel);
+            h.solid.mapOrigin = m.origin; h.solid.cell = m.cell; h.solid.nx = m.nx; h.solid.nz = m.nz; h.solid.map = &hc.map->texels;
+            h.resolveDx = resolve;
+            // Su planta en xz del mar: las 4 esquinas del mapa giradas.
+            glm::dvec2 lo(1e30), hi(-1e30);
+            for (int c = 0; c < 4; ++c) {
+                const glm::dvec3 corner(m.origin.x + ((c & 1) ? m.nx * m.cell : 0.0), 0.0, m.origin.y + ((c & 2) ? m.nz * m.cell : 0.0));
+                const glm::dvec3 w = ps + rs * corner;
+                lo = glm::min(lo, glm::dvec2(w.x, w.z)); hi = glm::max(hi, glm::dvec2(w.x, w.z));
+            }
+            h.footMin = lo; h.footMax = hi;
+            hulls.push_back(h);
+            const double reach = 0.5 * glm::length(hi - lo) + std::max(0.5 * (double)m.length, 4.0);   // + la ola de proa y la estela
+            m_hullNeeds.push_back({ 0.5 * (lo + hi), reach, resolve, 6 });
+        }
+    }
+    for (auto it = m_hullMaps.begin(); it != m_hullMaps.end();) it = it->second.seen ? std::next(it) : m_hullMaps.erase(it);
+    m_levels.setForcing(stress, spheres, hulls);
     // LA MAREA del propio líquido (el potencial de `oceanTideAt`).
     if (const auto* tp = f.planets->activeTerrestrial()) {
         const auto& bodies = tp->tidalBodies();
@@ -543,7 +600,8 @@ void LiquidSea::publishOwner(const Frame& f) {
     // LA FOTO es AUTÓNOMA (21-11, SIGSEGV en el juego): copia de lo que hace falta de cada nivel, sin punteros a sus `ApicFluid`. Con
     // punteros, al recolocar el mar los niveles se destruían y el dueño viejo seguía publicado hasta que la raíz nueva tuviera superficie:
     // el sonido del juego preguntaba la cota a un nivel ya borrado.
-    struct LevelSnap { Physics::Fluid::LiquidLevels::Rect rect; glm::dvec2 origin; double dx = 0.0, y0 = 0.0; int nx = 0, nz = 0; bool integrated = false;
+    struct LevelSnap { Physics::Fluid::LiquidLevels::Rect rect; glm::dvec2 origin; double dx = 0.0, y0 = 0.0; int nx = 0, ny = 0, nz = 0; bool integrated = false;
+                       std::vector<float> pres; std::vector<uint32_t> types;   // (05-12) con cascos: su presión leída (Pa) y el tipo de celda
                        std::vector<float> bed;   // el lecho por columna: sin agua encima, la cota no vale (manda lo de fuera)
                        std::vector<float> surf, vel; };
     struct Snap { glm::dvec3 tangent, ax, az; std::vector<LevelSnap> levels; };
@@ -558,6 +616,9 @@ void LiquidSea::publishOwner(const Frame& f) {
         if (v.drawSurface && !v.drawSurface->empty()) L.surf = *v.drawSurface; else if (v.surface) L.surf = *v.surface;
         L.bed = v.sim->config().bed;
         if (v.velocity) L.vel = *v.velocity;
+        L.ny = v.sim->config().ny;
+        if (v.pressure && v.cellTypes && v.hulls && !v.hulls->empty() && v.pressure->size() == (size_t)L.nx * L.ny * L.nz
+            && v.cellTypes->size() == v.pressure->size()) { L.pres = *v.pressure; L.types = *v.cellTypes; }
         s->levels.push_back(std::move(L));
     }
     const LiquidLevels::View root = m_levels.view(0);
@@ -621,6 +682,33 @@ void LiquidSea::publishOwner(const Frame& f) {
         const LevelSnap& L = s->levels[b.li];
         double ux = 0.0, uz = 0.0; for (int c = 0; c < 4; ++c) { ux += b.w[c] * (double)L.vel[2 * b.q[c]]; uz += b.w[c] * (double)L.vel[2 * b.q[c] + 1]; }
         return s->ax * ux + s->az * uz;
+    };
+    // (05-12) LA PRESIÓN sobre la piel de un casco: del nivel MÁS FINO con presión leída que tenga todas sus caras (el que lo resuelve con
+    // más detalle; los cascos solo van a los que lo resuelven, ver `forces`). Ninguno: false — el cuerpo flota con la cota.
+    const glm::dvec3 cen = m_center; const double rad = m_radius;
+    o.pressure = [s, cen, rad](const glm::dvec3* p, const glm::dvec3* n, size_t count, double* out) {
+        if (count == 0) return false;
+        double x0 = 1e30, x1 = -1e30, z0 = 1e30, z1 = -1e30;
+        for (size_t i = 0; i < count; ++i) {
+            const glm::dvec3 rel = p[i] - s->tangent;
+            const double xs = glm::dot(rel, s->ax), zs = glm::dot(rel, s->az);
+            x0 = std::min(x0, xs); x1 = std::max(x1, xs); z0 = std::min(z0, zs); z1 = std::max(z1, zs);
+        }
+        for (int li = (int)s->levels.size() - 1; li >= 0; --li) {
+            const LevelSnap& L = s->levels[(size_t)li];
+            if (L.pres.empty() || x0 < L.rect.x0 || x1 > L.rect.x1 || z0 < L.rect.z0 || z1 > L.rect.z1) continue;
+            Physics::Fluid::PressureGrid g;
+            g.nx = L.nx; g.ny = L.ny; g.nz = L.nz; g.dx = (float)L.dx; g.pa = L.pres.data(); g.types = L.types.data();
+            const glm::dvec3 ay = glm::normalize(glm::cross(s->az, s->ax));   // la vertical del mar
+            for (size_t i = 0; i < count; ++i) {
+                const glm::dvec3 rel = p[i] - s->tangent;
+                const glm::dvec3 q(glm::dot(rel, s->ax) - L.origin.x, glm::length(p[i] - cen) - rad - L.y0, glm::dot(rel, s->az) - L.origin.y);
+                const glm::dvec3 nl(glm::dot(n[i], s->ax), glm::dot(n[i], ay), glm::dot(n[i], s->az));
+                out[i] = Physics::Fluid::sampleLiquidPressure(g, q, nl);
+            }
+            return true;
+        }
+        return false;
     };
     f.planets->setWaterOwner(o);
     m_ownerPlanets = f.planets;
@@ -701,6 +789,12 @@ void LiquidSea::prepare(RHI::Context* ctx, const Frame& f) {
             HARUKA_LOGI("LiquidSea", "traza ojo: %.2f m sobre el reposo · el agua ahí %+.2f m · el ojo %+.2f m sobre la superficie", camY - m_rest,
                         std::isfinite(lvl) ? lvl - m_rest : 0.0, std::isfinite(lvl) ? camY - lvl : 0.0);
         }
+        // (05-12) LOS CASCOS: cuáles flotan por la presión del líquido y la celda que piden.
+        if (f.physics) for (const auto& b : f.physics->getBodies())
+            if (b && !b->hull.empty() && !b->hullPanels.empty())
+                HARUKA_LOGI("LiquidSea", "traza casco %s: %s · %zu paneles", b->name.c_str(),
+                            b->waterByPressure ? "flota por la PRESIÓN del líquido" : "flota por la cota (el líquido no lo resuelve aquí)", b->hullPanels.size());
+        for (const auto& hn : m_hullNeeds) HARUKA_LOGI("LiquidSea", "traza casco pide celda %.3f m en %.0f m", hn.wantDx, hn.radius);
         for (int i = 0; i < n; ++i) {
             const LiquidLevels::View v = m_levels.view(i);
             if (!v.sim) continue;
@@ -712,8 +806,9 @@ void LiquidSea::prepare(RHI::Context* ctx, const Frame& f) {
             const int64_t verts = i < (int)m_iso.size() ? m_iso[(size_t)i]->pollCount(ctx) : -1;
             if (verts >= 0 && i < (int)m_iso.size() && (uint64_t)verts >= m_iso[(size_t)i]->capacity())
                 HARUKA_LOGW("LiquidSea", "nivel %d: la malla LLENA (%lld vértices de %u): falta agua por dibujar", i, (long long)verts, m_iso[(size_t)i]->capacity());
-            HARUKA_LOGI("LiquidSea", "traza nivel %d (%.2f m, %s): cota media %+.3f m (%d columnas leídas, %d secas) · vértices %lld · agujeros %zu",
-                        i, v.dx, v.integrated ? "int" : "3D", cnt ? sum / cnt + v.y0 - m_rest : 0.0, cnt, dry, (long long)verts, v.holes.size());
+            HARUKA_LOGI("LiquidSea", "traza nivel %d (%.2f m, %s): cota media %+.3f m (%d columnas leídas, %d secas) · vértices %lld · agujeros %zu · cascos %zu (presión %zu celdas)",
+                        i, v.dx, v.integrated ? "int" : "3D", cnt ? sum / cnt + v.y0 - m_rest : 0.0, cnt, dry, (long long)verts, v.holes.size(),
+                        v.hulls ? v.hulls->size() : (size_t)0, v.pressure ? v.pressure->size() : (size_t)0);
         }
     }
     { HARUKA_PROFILE("liquidsea.publishOwner"); publishOwner(f); }

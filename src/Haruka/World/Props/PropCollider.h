@@ -247,9 +247,11 @@ inline std::vector<PropColliderPart> propColliderParts(const std::string& protoN
  * sobre un árbol de 6,5 m: aquí el radio del planeta NO multiplica el error, al contrario que en
  * el terreno, donde 1 ulp de dirección son decímetros de superficie.
  */
-inline glm::dmat3 propInstanceBasis(const glm::vec3& dir, float yaw) {
+inline glm::dmat3 propInstanceBasis(const glm::vec3& dir, float yaw,
+                                    const glm::vec3& groundUp = glm::vec3(0.0f)) {
     const glm::dvec3 up(0.0, 1.0, 0.0);
-    const glm::dvec3 d = glm::normalize(glm::dvec3(dir));
+    // `groundUp` (≠ 0) = the instance stands on the GROUND's plane, not the planet's vertical (far clumps).
+    const glm::dvec3 d = glm::normalize(glm::dvec3(glm::dot(groundUp, groundUp) > 0.0f ? groundUp : dir));
     const glm::dmat3 toUp = glm::mat3_cast(glm::rotation(up, d));
     const glm::dmat3 spin = glm::mat3_cast(glm::angleAxis((double)yaw, up));
     return toUp * spin;   // primero el yaw en local, luego llevar +Y a la vertical
@@ -282,16 +284,18 @@ struct PropWorldOBB {
  * @param planetC   centro del planeta (m).
  * @param planetR   radio del planeta (m).
  * @param breakMask máscara de partes ROTAS: las que tengan su bit puesto no generan collider.
+ * @param groundUp  normal del suelo de la instancia (0 = la vertical `dir`), la misma que el render.
  */
 inline std::vector<PropWorldOBB> propWorldColliders(
         const std::vector<PropColliderPart>& parts,
         const glm::vec3& dir, float heightM, float scale, float yaw,
-        const glm::dvec3& planetC, double planetR, uint32_t breakMask = 0u) {
+        const glm::dvec3& planetC, double planetR, uint32_t breakMask = 0u,
+        const glm::vec3& groundUp = glm::vec3(0.0f)) {
     std::vector<PropWorldOBB> out;
     out.reserve(parts.size());
 
     const glm::dvec3 base = planetC + glm::dvec3(glm::normalize(dir)) * (planetR + (double)heightM);
-    const glm::dmat3 B    = propInstanceBasis(dir, yaw);
+    const glm::dmat3 B    = propInstanceBasis(dir, yaw, groundUp);
     const double s        = (double)scale;
 
     for (const auto& p : parts) {

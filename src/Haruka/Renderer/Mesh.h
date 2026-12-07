@@ -47,6 +47,11 @@ public:
     size_t getIndexCount() const { return index.size(); }
     int getVertexCount() const { return static_cast<int>(vertex.size()); }
     int getTriangleCount() const { return static_cast<int>(index.size() / 3); }
+    /// La textura de color de la malla (`texture_diffuse`: la del material o el 1×1 de su color), o inválida.
+    Haruka::RHI::TextureHandle albedoTexture() const {
+        for (const MeshTexture& t : textures) if (t.type == "texture_diffuse") return t.rhiHandle;
+        return {};
+    }
 
     Haruka::RHI::BufferHandle vertexBuffer() const { return m_vbo; }
     Haruka::RHI::BufferHandle indexBuffer()  const { return m_ebo; }

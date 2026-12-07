@@ -34,10 +34,25 @@ Lo que se cierre se mueve a docs/history/ y desaparece de aquí.
   38); Hs 2 a 10-60 m.
 
 **Abierto del líquido**
-- [ ] **Tests que fallan (de antes del 27-11)**: `LiquidLevels3` (3), `LiquidLevelsMove` (2), `LiquidLevelsCost` (19 ms con
+- [ ] **Tests que fallan (de antes del 27-11)**: `LiquidLevels3` (3), `LiquidLevelsMove` (2; 05-12 "sin burbujas" pasó en una regresión), `LiquidLevelsCost` (19 ms con
   tres niveles 3D finos en 5), `LiquidLevelsSeaWaves` hijo 3D a x+70 74 % (< 80: amortiguación de olas largas en niveles 3D,
   aceptado por Andoni 22-11), `ApicFluidEdgeDraw` contraprueba 121 filas (límite 122; deriva desde el 22-11, sin atribuir).
-- [ ] **Transitorio al nacer un nivel**: una vez, `ola` bajo el jugador dio +24 m justo al crear un nivel 3D (sin aislar).
+- [ ] **Transitorio al nacer un nivel 3D**: una vez, `ola` bajo el jugador dio +24 m justo al crear un nivel 3D (sin aislar).
+  05-12 ARREGLADA la cúpula sobre fondo hondo (el "tumulto" de la lancha): el emisor del borde (`P_EMIT`) llenaba las celdas solo
+  rejilla en cada paso (35 000 partículas/s) y contaban doble en la compresión; + `openEdgeFill` desde el suelo de la banda y
+  `kernelClear` sin el suelo. `LiquidDeepRoot` 7,68/37 m: hijo +0,19 → +0,024 m. Acorazado OK en el juego (23 ms/frame, sin
+  cambio de coste). Falta: ver en el juego que no queda tumulto (lancha) y el +24 m de `ola` (Andoni: en esos momentos se ven
+  "muchos vértices", picos en la malla). (El acorazado sin estela del autotest: mar en calma, sin olas — no es un fallo.)
+  05-12 ARREGLADO (sin ver en el juego): al desplazarse la rejilla (`followSurface`) la cota del dibujo quedaba en la y local de antes — en la
+  CPU (`drawSurf`, lo que se nada y `ola`) y en la GPU (`S_DRAWETA`, a la que van los vértices). + `followSurface` no seguía al agua que
+  SUBE (histéresis 4 > 3 filas de aire) y una columna llena hasta el techo se leía SECA. Test `LiquidDeepRootGame` (marea de −20 m).
+- [x] ~~**El 3D pierde masa al romper**~~ (05-12, MAL DIAGNOSTICADO): `LVL_NOLOOP` apaga también la compresión (la pone `LevelLoop::drive`);
+  con compresión y sin válvula (`APIC_VALVE_FORCE=0`) `LiquidLevelsSlope` deja el nivel en +1,8 mm — no se pierde agua. Abierto: CON la
+  válvula, −25 mm (pasa ±3 cm): la válvula del lazo lo empeora con olas (mide el error con la ola dentro).
+- [ ] **05-12, quitado el parche de agua honda** (los niveles hondos nacían integrados): causas arregladas (aire en celdas
+  `headroom3D`, cota de partida en 3D); criterio 3D = 5 celdas sobre min(fondo, λ/2). Autotest `acorazado` OK (05-12). Sin pasar:
+  coste en el juego con mar de fondo, regresión GL. `ApicFluidTallStrip` sigue fallando (deriva −0,09 m, 8 burbujas;
+  su check "el fondo se mueve" es imposible con su montaje) y `ApicFluidNested` (3, ya fallaba antes).
 - [ ] **Costuras** finas oscuras y rectas a lo lejos (entre niveles, o entre el líquido y el pase del terreno): sin mirar.
 - [ ] **3D en las crestas que rompen**: el plan ya gasta su presupuesto de verdad (27-11: coste con los pasos reales y el frame
   real), pero en la rompiente el 3D sale casi siempre solo alrededor del cuerpo; rollos en toda la playa = calidad Ultra (10-15 ms).
@@ -61,10 +76,20 @@ Lo que se cierre se mueve a docs/history/ y desaparece de aquí.
 
 **Abierto del resto del agua**
 - [ ] **Una sola agua**: siguen `ShallowWater`, `PBFSolver`, `HybridWater`, `FluidRenderer` (`fluid_*`), `inland_water.glsl` y
-  la ventana de lagos (`FluidBridge`: ríos, charcos, salpicaduras). ¿Los sustituye el líquido? `WaterFill`, solo estado inicial.
+  la ventana de lagos (`FluidBridge`: ríos, charcos, salpicaduras). DECIDIDO 05-12 (Andoni): el líquido los SUSTITUYE (ríos, lagos,
+  charcos); `WaterFill`, solo estado inicial.
 - [ ] **Red (DGS)**: las columnas eran el agua determinista de la CPU; ya no están. El HOS de la GPU no sale igual en cada
   cliente: repensar qué valida el servidor (la autoridad es el estado del mar, `setWaterAuthoritySeaState`).
 - [ ] Opcional: manchas oscuras tenues en el techo del agua vista desde dentro, fuera de la ventana de Snell.
+
+- **Casco ↔ líquido (05-12/06-12, docs/history/2026-12-05-hull-in-liquid.md)**: verde en la suite; **en el juego aún NO actúa** (el plan
+  no da la celda: lancha se queda en 1,92 m, acorazado sin 3D). Medido 06-12 (`LiquidLevelsHullCost`): 0,96 + 0,48 m = +4,1 ms/frame
+  (a tirones), quedaban ~3 libres. Siguiente, en orden: (1) el casco pide 0,48 y no 0,465 (si no, el plan baja a 0,24 m, ×5);
+  (2) el plan cuenta pasos por CFL, no ×2 por nivel; (3) niveles solo-casco con pocas filas (64 hoy, por λ/2) — medir con el mismo test;
+  (4) si no, algo cede. Luego: estela en capturas, oscilación por la latencia de la presión.
+- Raro (05-12, acorazado en 45,10): el nivel integrado de 30,72 m con cota media +9..+12 m (los demás ±0,2). Sin casco dentro: no es de esto.
+- `red_barco` (Survival) falla "cortado el mando, el timón se queda": la fuerza a 20° es ~0 en los dos casos (0,00 vs −0,21 kN antes de
+  quitar las caras tapadas de la piel); el test mide en pleno giro — frágil. Decidir si se cambia la medida.
 
 ## 2. Clima, nubes y luz
 
@@ -237,6 +262,26 @@ Lo que se cierre se mueve a docs/history/ y desaparece de aquí.
 
 ## 4. Terreno, colisión y props
 
+- [ ] **Asentamientos en el juego (07-12)**: `World/Settlement/` + `"settlements"` en la escena (la capital en
+  `main.scene`). Suite verde, sin ver en el juego. Falta: verlo y medir ms (A/B); los modelos se cargan al primer
+  dibujo (tirón); tirones de 0,5–1,9 s vistos en el juego 07-12 (sin perfilar: ¿carga perezosa? ¿colisión cada
+  50 m rehace TODOS los estáticos?). 07-12: capital movida 9,75 km al E a la costa real (island.plan) sobre una
+  TERRAZA de 6 m (GroundRules::terraceM, 782 casillas) — test settlement_capital_coast con el bake real.
+  07-12: edificios completos (../haruka plan_mesh: huecos, forjados 20 cm, `Plan::roof` flat/gable, sin UI en el
+  panel todavía). Puertas: hoja = colocación hija con `joint` (bisagra 0→100°), cuerpos+raíl a < 40 m del
+  jugador (`SettlementSystem::syncJoints`); test settlement_door_hinge. 24 505 hojas en la capital: medir collect
+  (30 k piezas) y ver en juego. Siguiente (acordado): calles con el sistema de carreteras (llevar Survival
+  Roads.h al motor + superficie). El build del editor (../haruka/build, Debug) ya no configura
+  con el guard de HarukaBuildFlags: reconfigurar RelWithDebInfo.
+- [ ] **Plataformas (suelo allanado, 07-12)**: `World/Terrain/TerrainPads.h` + `lib/terrain_pads.glsl`, en nodo (SSBO 3),
+  `sampleHeight`, servidor (`HeightField::pads`), lecho del agua y vistas 11/14; `levelTerrain` ya allana por aquí.
+  Paridad GPU↔CPU 0,12 mm (GL y VK). Falta: A/B de coste en máquina libre (sin y con la capital); la ventana de lagos
+  (`Planet.cpp`, lambda `terreno`) no las ve; `editTerrain` (cavar) sigue inerte; `TerrainDeform.h` +
+  `lib/terrain_deform.glsl` huérfanos (sustituidos: borrar).
+- [ ] **Costa (05-12), visto bueno de Andoni en el juego**: falta pasar la suite (cambian el hash golden y las alturas de
+  referencia: bake de altura v3 y mapas regenerados con `Survival/tools/gen_maps.py`) y medir el coste del agua por vértice
+  (~40 operaciones fp64). `earth_elev_4096.png` sin regenerar (no lo usa `main.scene`). Playa más estrecha (cota < 30 m).
+  [→ docs/history/2026-12-05-terrain-equirect-float-steps.md, 2026-12-05-coast-zone-clamp.md]
 - [ ] **La colisión no coincide con el render en un vértice**: radio 78,4 m, −0,042 m, anillo 2. La causa
   está sin identificar; la media ya es 0,4 mm. [→ la colisión no coincide con el render]
   - Efecto colateral: la cápsula toca 7 triángulos estando quieta y se dispara el "subir escalera" de Jolt.
@@ -276,6 +321,10 @@ Lo que se cierre se mueve a docs/history/ y desaparece de aquí.
   "chunks cortados".
   - Sigue sin aclarar el *"veo con los 3 igual"* de las vistas de depuración.
 - [ ] **Círculos en el terreno y anillos en el agua de costa** (19-09): los dos arreglos, más el coste de vértice.
+- [ ] **Props anidados por píxeles** (05-12): sin arcos ni props que aparecen de golpe en la costa
+  (31.08, 126.10); masas lejanas apoyadas en la ladera. A/B con `HARUKA_PROP_NESTED=0` y
+  `HARUKA_MAX_FPS=0`. Luego: que el presupuesto en ms mueva `clumpPx`/`indPx`.
+  Ver docs/history/2026-12-05-props-nested-pixel-lod.md
 - [ ] **Sombreado toon unificado** (`lib/surface_shade.glsl`), a distintas horas.
 - [ ] **Vulkan**:
   - El uso-después-de-liberar de `forgetBuffer`.

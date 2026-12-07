@@ -633,6 +633,9 @@ void Application::passSceneObjects(RenderFrame& f) {
     sf.camera = _camera.get(); sf.planets = _planetarySystem.get(); sf.perFrameUBO = m_uboPerFrameH;
     sf.sceneTargetPass = f.sceneTargetPass; sf.width = f.width; sf.height = f.height;
     sf.view = m_frameView;
+    m_settlementBatches.clear();
+    m_settlements.collect(m_frameView, glm::dvec3(_camera->position), _planetarySystem.get(), m_settlementBatches);
+    sf.batches = &m_settlementBatches;
     Haruka::Renderer::ScenePass::DrawStats st;
     m_scene.drawObjects(f.sceneCtx, sf, g_sceneRenderQueue, st);
     f.renderedDrawCalls += st.renderedDrawCalls; f.renderedVertices += st.renderedVertices; f.renderedTriangles += st.renderedTriangles;

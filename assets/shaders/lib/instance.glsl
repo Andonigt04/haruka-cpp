@@ -37,9 +37,10 @@ vec3 harukaInstanceNormal(vec4 q, vec3 n) { return normalize(harukaQuatRotate(q,
 /// El tinte desempaquetado.
 vec3 harukaInstanceTint() { return iColorPk.rgb * (iColorPk.a * 4.0); }
 
-/// ¿Está rota la parte `part` de esta instancia?
+/// ¿Está rota la parte `part` de esta instancia? La máscara son los bits 0-15; los altos llevan la
+/// etiqueta de nivel del scatter (`lib/instance_lod.glsl`).
 bool harukaInstancePartBroken(float part) {
-    return (uint(iBreakMask) & (1u << uint(part + 0.5))) != 0u;
+    return ((uint(iBreakMask) & 0xFFFFu) & (1u << uint(part + 0.5))) != 0u;
 }
 
 #endif // HARUKA_INSTANCE_GLSL

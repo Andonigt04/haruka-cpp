@@ -40,6 +40,7 @@
 #include "Haruka/Tools/Profiler.h"   // HARUKA_PROFILE (sub-scopes de planetary.update: lod.recompute / lod.stream)
 
 #include <chrono>
+#include <glm/gtc/constants.hpp>   // two_pi (levelTerrain)
 #include <algorithm>
 #include <functional>
 #include <cmath>
@@ -195,12 +196,30 @@ void PlanetarySystem::craterTerrain(const glm::dvec3& worldPos, double radiusM, 
     HARUKA_LOGDIAG("Vox", "crater r=%.2f m, hondo %.2f m", radiusM, depthM);
 }
 
+// Allanar = una PLATAFORMA (`Terrain::TerrainPads`): un octógono de `radius` a `targetHeight` (m sobre
+// el radio base, la misma cota que `sampleHeight`) que se funde con el terreno en `radius/2`. La leen el
+// render (pase de nodos) y la física (`sampleHeight`) del mismo buffer; ya no pasa por la malla que el
+// bake tapaba. Cada llamada es un grupo nuevo: lo último manda.
 void PlanetarySystem::levelTerrain(const glm::dvec3& worldPos, double radius, double targetHeight) {
-    const int refLod = 4;
-    const int chunkSize = 24;
-    editHeightsInRadius(m_heightEdits, worldPos, radius, m_planets, refLod, chunkSize,
-                        [&](float) { return (float)targetHeight; });
-    rebuildPlanetMeshes();
+    TerrestrialPlanet* tp = activeTerrestrialMut();
+    glm::dvec3 pc; double pr = 0.0;
+    if (!tp || !getActivePlanet(pc, pr) || pr <= 0.0 || radius <= 0.0) return;
+    const glm::dvec3 rel = worldPos - pc;
+    const double len = glm::length(rel);
+    if (!(len > 1e-9)) return;
+    Terrain::TerrainPad pad;
+    pad.center = rel / len;
+    Terrain::tangentFrame(pad.center, pad.east, pad.north);
+    pad.count = 8;
+    for (int i = 0; i < 8; ++i) {
+        const double a = (double)i * glm::two_pi<double>() / 8.0;
+        pad.poly[i] = glm::dvec2(std::cos(a), std::sin(a)) * radius;
+    }
+    pad.heightM = targetHeight;
+    pad.marginM = std::max(radius * 0.5, 1.0);
+    tp->terrainPads().addGroup({ pad });
+    HARUKA_LOGDIAG("Terrain", "allanado r=%.1f m a %.2f m (%zu plataformas)", radius, targetHeight,
+                   tp->terrainPads().padCount());
 }
 
 // ⚠️ LA DEFORMACIÓN DEL TERRENO NO LLEGA A LA SUPERFICIE. Aviso una vez, porque fallar en silencio
@@ -1154,6 +1173,12 @@ glm::dvec3 PlanetarySystem::sampleWaterVelocity(const glm::dvec3& worldPos) cons
     const double depth  = levelM - double(s.elevKm) * 1000.0;
     if (depth <= 0.0) return glm::dvec3(0.0);
     return glm::dvec3(0.0);   // fuera del líquido: sin corriente (las columnas, que la llevaban, se quitaron el 27-11)
+}
+
+bool PlanetarySystem::sampleWaterPressure(const glm::dvec3* p, const glm::dvec3* n, size_t count, double* outPa) const {
+    // Como la cota y la corriente: del dueño (el líquido fino), salvo en red (ahí manda el estado del mar determinista, que no ve cuerpos).
+    if (count == 0 || !(m_waterOwner.lengthX > 0.0) || !m_waterOwner.pressure || m_waterAuthoritySea) return false;
+    return m_waterOwner.pressure(p, n, count, outPa);
 }
 
 float PlanetarySystem::sampleWaterFoam(const glm::dvec3&) const {

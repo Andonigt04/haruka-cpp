@@ -48,6 +48,9 @@ struct InstancedObject {
     float    scale       = 1.0f;    ///< escala del objeto
     glm::vec3 tint       = glm::vec3(1.0f);    ///< tinte por instancia (variedad)
     float    yaw         = 0.0f;    ///< giro alrededor del "up" de la superficie (rad)
+    /// Normal del SUELO sobre la que se apoya (0 = la vertical `dir`). Solo los cúmulos de lejanía la
+    /// llevan: una masa de 40-120 m en ladera, puesta en vertical, se entierra arriba y flota abajo.
+    glm::vec3 up         = glm::vec3(0.0f);
     uint32_t seed        = 0;       ///< identidad determinista (celda del mundo, id de cosecha)
     uint32_t state       = 0;       ///< InstancedObjectState
     float    regrow      = 0.0f;    ///< 0..1 progreso de rebrote (si state == Regrowing)
@@ -57,7 +60,18 @@ struct InstancedObject {
     /// tronco + 2-3 ramas. Ortogonal a `state`: se puede tener un árbol vivo al que le falta una
     /// rama, y `state=Destroyed` (tronco talado) se lleva el árbol entero sin mirar la máscara.
     uint32_t breakMask   = 0;
+    /// NIVEL en el scatter anidado (`ScatteredProp::lodKind/lodLevel`): 0 = sin nivel (siempre entero) ·
+    /// 1 = individuo · 2 = masa. La GPU lo funde por distancia en cada frame (`lib/instance_lod.glsl`).
+    uint8_t  lodKind     = 0;
+    uint8_t  lodLevel    = 0;
 };
+
+/// La máscara de partes rotas + la etiqueta de nivel, en el float de instancia (`iBreakMask`):
+/// bits 0-15 máscara · 16-17 tipo · 18-22 nivel. Entero exacto en float (< 2^24).
+inline float instanceBreakTag(uint32_t breakMask, uint8_t lodKind, uint8_t lodLevel) {
+    const uint32_t v = (breakMask & 0xFFFFu) | ((uint32_t)(lodKind & 3u) << 16) | ((uint32_t)(lodLevel & 31u) << 18);
+    return (float)v;
+}
 
 /** @brief Un prototipo: la malla COMPARTIDA que dibujan todas sus instancias.
  *  `meshPath` (Model cargado por path) o malla procedimental (bakeTreeMesh con `seed` fija).

@@ -61,6 +61,7 @@
 
 #include "Haruka/Tools/PlanetaryTypes.h"   // PlanetFace
 #include "Haruka/World/Terrain/CubeSphere.h"             // cubeFaceToDir — la proyección, que NO se reimplementa aquí
+#include "Haruka/World/Terrain/TerrainPads.h"    // plataformas (suelo allanado), gemelo de lib/terrain_pads.glsl
 #include "Haruka/World/Terrain/TerrainDetail.h"   // terrainDetail(dvec3,...) — la altura, gemela del .glsl
 
 namespace Haruka::World { namespace Terrain {
@@ -392,7 +393,8 @@ inline NodeRange nodeEstimateRange(const NodeId& n, double planetRadiusM,
 
 inline void nodeFillHeights(const NodeId& n, double planetRadiusM, float* out,
                             NodeRange* outRange = nullptr,
-                            NodeBaseHeightFn baseFn = nullptr, void* baseCtx = nullptr) {
+                            NodeBaseHeightFn baseFn = nullptr, void* baseCtx = nullptr,
+                            const TerrainPads* pads = nullptr) {
     const float triM = (float)nodeTexelM(n, planetRadiusM);
     NodeRange rg;
     for (uint32_t v = 0; v < TERRAIN_NODE_TEXELS; ++v)
@@ -413,6 +415,8 @@ inline void nodeFillHeights(const NodeId& n, double planetRadiusM, float* out,
             } else {
                 h = terrainDetail(d, planetRadiusM, triM);
             }
+            // Las plataformas, con el radio en FLOAT como el compute (`double(uMisc.x)`).
+            if (pads) h = pads->apply(d, (double)(float)planetRadiusM, h);
             out[(size_t)v * TERRAIN_NODE_TEXELS + u] = h;
             rg.minM = std::min(rg.minM, h);
             rg.maxM = std::max(rg.maxM, h);

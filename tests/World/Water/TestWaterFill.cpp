@@ -346,8 +346,7 @@ void test_water_window_policy() {
         };
         auto terreno = [&](double lo, double la) -> float {
             const glm::dvec3 d = dirOfLL(lo, la);
-            const glm::vec2 uv = Haruka::World::Terrain::equirectUV(glm::vec3(d));
-            const float baseH = Haruka::World::Terrain::sampleHeightField(uv, HW, HH, base.data());
+            const float baseH = Haruka::World::Terrain::sampleHeightField(d, HW, HH, base.data());
             float det = Haruka::World::Terrain::terrainDetail(glm::vec3(d), (float)R + baseH, triM) * Haruka::World::Terrain::seaLevelAttenuation(baseH);
             if (baseH > 0.0f) det = glm::max(det, -baseH);
             return baseH + det;

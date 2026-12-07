@@ -70,7 +70,7 @@ void testOpenSeaStartup() {
     OpenSea::Frame f;
     f.planetCenter = glm::dvec3(0.0); f.planetRadius = R; f.seaLevelM = 0.0; f.weather = &wx;
     f.cameraPos = dir * (R + 1.7);
-    f.bed = [&](const glm::dvec3& d) { return (double)T::sampleHeightField(T::equirectUV(glm::vec3(glm::normalize(d))), hw, hh, height.data()); };
+    f.bed = [&](const glm::dvec3& d) { return (double)T::sampleHeightField(glm::normalize(d), hw, hh, height.data()); };
     f.dt = 1.0 / 60.0;
     // EN CALMA, como en el juego (31,09 / 126,07 a ~1 m/s: el trozo arranca en 7 m y se dobla 7-8 veces): la hora de menos
     // viento aquí en 3 días (cada 10 min). `OPENSEA_T0=<s>` para otra.

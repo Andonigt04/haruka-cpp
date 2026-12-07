@@ -910,7 +910,12 @@ struct PhysicsEngine::JoltImpl {
         // MALLAS EXACTAS: la geometría real del prop. La forma se comparte; lo único por instancia
         // es la transformación y la escala (`ScaledShape`, que no reconstruye el árbol AABB).
         size_t meshMade = 0;
-        for (const StaticMeshInstance& mi : eng->getPropMeshInstances()) {
+        std::vector<const StaticMeshInstance*> meshList;
+        meshList.reserve(eng->getPropMeshInstances().size() + eng->getPlacedMeshes().size());
+        for (const StaticMeshInstance& mi : eng->getPropMeshInstances()) meshList.push_back(&mi);
+        for (const StaticMeshInstance& mi : eng->getPlacedMeshes())      meshList.push_back(&mi);
+        for (const StaticMeshInstance* mip : meshList) {
+            const StaticMeshInstance& mi = *mip;
             if (mi.shapeId < 0 || mi.shapeId >= (int)propMeshShapes.size()) continue;
             const glm::dvec3 lp = mi.center - origin;
             const glm::dquat q0 = glm::quat_cast(mi.rot);
@@ -2355,6 +2360,61 @@ glm::dvec3 PhysicsEngine::hullWaterForce(RigidBody& body, const glm::dvec3& grav
     };
 
     glm::dvec3 F(0.0), T(0.0);
+
+    // ── EL LÍQUIDO QUE RESUELVE EL CASCO (05-12): la fuerza es su PRESIÓN sobre la piel ──────────────
+    // Si el líquido tiene este cuerpo dentro (lo ve como sólido) con celdas que lo resuelven, el agua empuja
+    // cada panel con −p·n·A, y de ahí sale TODO: el empuje (la integral de la hidrostática sobre la piel mojada
+    // es Arquímedes), la ola de proa y la resistencia por olas, la sustentación del planeo. Sin el empuje por
+    // segmentos ni la presión de impacto ½·ρ·Cp·(v·n)²: los dos eran un modelo de lo que ahora calcula el agua.
+    // Queda la FRICCIÓN ITTC: la capa límite (milímetros) no la resuelve ninguna rejilla.
+    // Sin él (líquido que no lo resuelve, DGS, tests sin líquido): abajo, con la cota — lo que el agua sabe a su escala.
+    body.waterByPressure = false;
+    if (!body.hullPanels.empty()) {
+        thread_local std::vector<glm::dvec3> pP, pN;
+        thread_local std::vector<double> pPa;
+        const size_t np = body.hullPanels.size();
+        pP.resize(np); pN.resize(np); pPa.assign(np, 0.0);
+        for (size_t i = 0; i < np; ++i) {
+            pP[i] = body.position + rot * glm::dvec3(body.hullPanels[i].center);
+            pN[i] = rot * glm::dvec3(body.hullPanels[i].normal);
+        }
+        bool ok = m_world->waterPressureAt(pP.data(), pN.data(), np, pPa.data());
+        for (size_t i = 0; ok && i < np; ++i) ok = std::isfinite(pPa[i]);
+        if (ok) {
+            body.waterByPressure = true;
+            for (size_t i = 0; i < np; ++i) {
+                const double p = pPa[i];
+                if (p <= 0.0) continue;   // aire (o succión que el agua no puede tirar de una cara: se despega)
+                const RigidBody::HullPanel& pn = body.hullPanels[i];
+                // Cara de DENTRO de un hueco que se inunda: piel solo con el agua de fuera por encima de su entrada (la borda, el boquete).
+                if (std::isfinite(pn.spillY)) {
+                    double waterH; glm::dvec3 vW;
+                    waterAt(pn.center, waterH, vW);
+                    const glm::dvec3 spill = body.position + rot * glm::dvec3(pn.center.x, pn.spillY, pn.center.z);
+                    if (!(waterH > IWorldProvider::kNoWater * 0.5) || waterH <= glm::length(spill - center) - R) continue;
+                }
+                body.inWater = true;
+                const glm::dvec3 n = pN[i];
+                const double A = pn.area;
+                glm::dvec3 Fp = -n * (p * A);
+                double waterH; glm::dvec3 vWaterP;
+                waterAt(pn.center, waterH, vWaterP);
+                const glm::dvec3 vRel = vWaterP - (body.velocity + glm::cross(body.angularVel, pP[i] - com));
+                const glm::dvec3 vt = vRel - n * glm::dot(vRel, n);
+                const double vtl = glm::length(vt);
+                if (vtl > 1e-6) {
+                    const double Re = std::max(vtl * hullLen / kWaterNu, 1.0e4);
+                    const double lg = std::log10(Re) - 2.0;
+                    Fp += vt * (0.5 * rho * (0.075 / (lg * lg)) * A * vtl);
+                }
+                F += Fp;
+                T += glm::cross(pP[i] - com, Fp);
+            }
+            if (torqueOut) *torqueOut = T;
+            return F;
+        }
+    }
+
     for (const RigidBody::HullSegment& s : body.hull) {
         const glm::dvec3 pc = body.position + rot * glm::dvec3(s.center);
         double waterH; glm::dvec3 vWaterS;
@@ -2421,6 +2481,7 @@ glm::dvec3 PhysicsEngine::hullWaterForce(RigidBody& body, const glm::dvec3& grav
     // ≈ 3 %, y un fondo en V que avanza con asiento recibe empuje hacia arriba (sustentación). Más la
     // fricción ITTC-57 con la velocidad tangente a la cara.
     for (const RigidBody::HullPanel& pn : body.hullPanels) {
+        if (std::isfinite(pn.spillY)) continue;   // las caras de dentro son del camino de la presión (aquí el inundado lo llevan los segmentos)
         const glm::dvec3 pc = body.position + rot * glm::dvec3(pn.center);
         double waterH; glm::dvec3 vWaterP;
         waterAt(pn.center, waterH, vWaterP);
@@ -2887,6 +2948,17 @@ void PhysicsEngine::removeVoxMesh(uint64_t key) {
 
 void PhysicsEngine::clearPropMeshInstances() {
     propMeshes.clear();
+    ++m_staticsVersion;
+}
+
+void PhysicsEngine::setPlacedMeshes(std::vector<StaticMeshInstance> list) {
+    placedMeshes = std::move(list);
+    ++m_staticsVersion;
+}
+
+void PhysicsEngine::clearPlacedMeshes() {
+    if (placedMeshes.empty()) return;
+    placedMeshes.clear();
     ++m_staticsVersion;
 }
 

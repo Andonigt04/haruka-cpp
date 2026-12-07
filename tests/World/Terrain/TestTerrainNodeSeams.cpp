@@ -1103,8 +1103,7 @@ void test_terrain_node_spike_hunt() {
                 + (float)terrainDetail(dd, R, 20000.0f);   // relieve continental
         }
     auto bakeChain = [&](const glm::dvec3& d, double triM) {
-        const glm::vec2 uv = equirectUV(glm::vec3(d));
-        const float baseH = sampleHeightField(uv, BW, BH, bake.data());
+        const float baseH = sampleHeightField(d, BW, BH, bake.data());
         const double baseR = R + (double)baseH;
         float det = terrainDetail(d, baseR, (float)triM)
                   * seaLevelAttenuation(baseH);

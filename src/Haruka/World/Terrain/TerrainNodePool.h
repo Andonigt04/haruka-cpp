@@ -140,6 +140,9 @@ public:
             s.lastUsed = m_frame;
             touchAncestors(n);
             ++m_stats.hitsExact;
+            // CADUCADO (cambió el suelo, `markStale`): se sigue dibujando lo que hay —sin agujero— y
+            // se encola para rehacerlo en su mismo hueco.
+            if (!m_stale.empty() && m_stale.count(nodeKey(n))) enqueue(n);
             return Resolved{ it->second, true, n };
         }
         // No está: encolar (con presupuesto) y buscar ancestro.
@@ -232,7 +235,7 @@ public:
             chain.clear();
             for (NodeId a = n;; ) {
                 const uint64_t k = nodeKey(a);
-                if (m_index.find(k) == m_index.end() && taken.find(k) == taken.end())
+                if ((m_index.find(k) == m_index.end() || m_stale.count(k)) && taken.find(k) == taken.end())
                     chain.push_back(a);
                 if (a.level == 0) break;
                 a.level--; a.i /= 2; a.j /= 2;
@@ -286,7 +289,13 @@ public:
      */
     int publish(const NodeId& n, const NodeRange& range, bool pin = false) {
         auto it = m_index.find(nodeKey(n));
-        if (it != m_index.end()) return it->second;          // ya estaba
+        if (it != m_index.end()) {                           // ya estaba
+            if (m_stale.erase(nodeKey(n))) {                 // rehecho en su hueco: rango nuevo
+                m_slots[(size_t)it->second].range = range;
+                ++m_stats.generated;
+            }
+            return it->second;
+        }
 
         int slot = -1;
         if (!m_free.empty()) { slot = m_free.back(); m_free.pop_back(); }
@@ -305,6 +314,7 @@ public:
             }
             if (slot < 0) return -1;                         // todo en uso: entra más tarde
             m_index.erase(nodeKey(m_slots[(size_t)slot].node));
+            m_stale.erase(nodeKey(m_slots[(size_t)slot].node));
             ++m_stats.evicted;
         }
         Slot& s = m_slots[(size_t)slot];
@@ -348,6 +358,20 @@ public:
     template <class F> void rerange(F&& f) {
         for (Slot& s : m_slots) if (s.used) s.range = f(s.node);
     }
+
+    /**
+     * @brief Marca CADUCADOS los residentes con `pred(node)`: su contenido ya no es el del suelo (se
+     *  añadieron o quitaron plataformas, `TerrainPads`). No se desalojan —se seguirían pidiendo y el
+     *  hueco quedaría con el ancestro, más basto, mientras se regenera—: se siguen dibujando y
+     *  `request` los encola para rehacerlos en su mismo hueco (ver `publish`). Devuelve cuántos.
+     */
+    template <class F> size_t markStale(F&& pred) {
+        size_t n = 0;
+        for (const Slot& s : m_slots)
+            if (s.used && pred(s.node) && m_stale.insert(nodeKey(s.node)).second) ++n;
+        return n;
+    }
+    size_t staleCount() const { return m_stale.size(); }
 
     /// Adaptador para `nodeSelectVisible`: `rangeFn = &TerrainNodePool::rangeFnAdapter`.
     static NodeRange rangeFnAdapter(const NodeId& n, void* user) {
@@ -421,6 +445,7 @@ private:
     std::vector<Slot> m_slots;
     std::vector<int>  m_free;
     std::unordered_map<uint64_t, int> m_index;
+    std::unordered_set<uint64_t>      m_stale;   ///< residentes cuyo contenido hay que rehacer (`markStale`)
     std::vector<NodeId> m_pending;
     std::unordered_set<uint64_t> m_pendingSet;   ///< dedup de `m_pending` dentro del frame
     Stats m_stats;

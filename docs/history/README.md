@@ -120,3 +120,7 @@ What is still open is in [TODO.md](../../TODO.md).
 | 2026-11-28 | [Engine tests: what motivated each](2026-11-28-engine-test-notes.md) | tests (Common, Network, Physics, RHI, Renderer) |
 | 2026-11-29 | [Sound could not find the open door](2026-11-29-sound-propagation-nodes.md) | core (Propagation) |
 | 2026-11-29 | [Vehicles and hull physics: changes](2026-11-29-vehicle-physics-changes.md) | physics (PhysicsEngine, WheelRig, HullVolume) |
+| 2026-12-05 | [Terraces on the ground at the coast](2026-12-05-terrain-equirect-float-steps.md) | terrain (bake sampling, TerrainDetail) |
+| 2026-12-05 | [Far clumps upright on slopes: half-circles and steps](2026-12-05-far-clumps-on-slopes.md) | props (PropScatter clumps, PropSystem/PropCollider basis) |
+| 2026-12-05 | [Props by nested pixel levels instead of distance rings](2026-12-05-props-nested-pixel-lod.md) | props (PropScatter, PropSystem, lib/instance_lod.glsl) |
+| 2026-12-05 | [Coast half-circles come from the data, not the render](2026-12-05-coast-zone-clamp.md) | planet (Planet.cpp baseHeight, bake key; Survival tools/gen_maps.py) |

@@ -84,6 +84,30 @@ inline float sphereSlopeWithHeightAt(const IPropSphereField& f, const glm::vec3&
     return std::atan(std::sqrt(dx * dx + dy * dy));   // rad
 }
 
+/** @brief Normal del SUELO en `dir` a la escala `eps` (m): el plano por el punto (cota `h0`) y dos
+ *  vecinos a `eps` en tangente y bitangente. Mismas lecturas que `sphereSlopeWithHeightAt`, pero
+ *  devuelve el vector (hacia fuera), no el ángulo. Lo usa el cúmulo de lejanía para apoyarse en la
+ *  ladera a SU tamaño (decenas de m), no al de un paso. */
+inline glm::vec3 sphereGroundNormalAt(const IPropSphereField& f, const glm::vec3& dir,
+                                      double radius, float h0, float eps) {
+    const glm::dvec3 up = glm::normalize(glm::dvec3(dir));
+    const glm::dvec3 ref = (std::abs(up.y) < 0.99) ? glm::dvec3(0,1,0) : glm::dvec3(1,0,0);
+    const glm::dvec3 t = glm::normalize(glm::cross(ref, up));
+    const glm::dvec3 b = glm::cross(up, t);
+    const double arc = (double)eps / radius;
+    const glm::dvec3 dtx = up * std::cos(arc) + t * std::sin(arc);
+    const glm::dvec3 dty = up * std::cos(arc) + b * std::sin(arc);
+    // En DOBLE: a R = 6371 km la resta de posiciones absolutas en float pierde decímetros.
+    const glm::dvec3 p0 = up  * (radius + (double)h0);
+    const glm::dvec3 px = dtx * (radius + (double)f.heightAt(glm::vec3(dtx)));
+    const glm::dvec3 py = dty * (radius + (double)f.heightAt(glm::vec3(dty)));
+    glm::dvec3 n = glm::cross(px - p0, py - p0);   // t × b = up en llano
+    const double l2 = glm::dot(n, n);
+    if (!(l2 > 0.0)) return glm::vec3(up);
+    n /= std::sqrt(l2);
+    return glm::vec3(glm::dot(n, up) < 0.0 ? -n : n);
+}
+
 /** @brief Igual, muestreando el centro dentro (comodidad: llama a sphereSlopeWithHeightAt). */
 inline float sphereSlopeAt(const IPropSphereField& f, const glm::vec3& dir,
                            double radius, float eps = 2.0f) {
@@ -96,6 +120,65 @@ struct PropScatterLod {
     float cellM    = 12.0f;     ///< tamaño de celda del mundo (m) — resolución del Poisson
     float minSep   = 0.30f;     ///< separación mínima dentro de la celda (fracción de celda)
 };
+
+/** @brief Scatter ANIDADO por píxeles en vez de bandas de distancia (`pixPerRad` > 0 lo enciende).
+ *
+ *  Por qué: las bandas iban con la cámara y se re-sembraban cada ~30 m; en su borde las celdas
+ *  cambiaban de golpe de sueltos a masa (arcos alrededor del jugador: "semicírculos", props que
+ *  aparecen). Aquí el NIVEL de cada celda sale de cuántos píxeles ocupa:
+ *   · INDIVIDUOS en las celdas finas (`lods[0].cellM`) mientras una celda fina mida ≥ `indPx` px;
+ *   · más allá, UNA MASA por nodo del quadtree de la cara del cubo, al nivel cuya celda mide
+ *     ~`clumpPx` px. Padre e hijos se reparten el peso (tienda 1 − |t − L|).
+ *  La CPU emite un SUPERCONJUNTO (con `marginM` por lo que se mueve la cámara hasta la próxima
+ *  re-siembra) y la GPU pesa cada instancia con la distancia del frame (`lib/instance_lod.glsl`).
+ *  Ver docs/history/2026-12-05-props-nested-pixel-lod.md */
+struct PropPixelLod {
+    float pixPerRad = 0.0f;    ///< píxeles por radián de la vista (alto / (2·tan(fovY/2))); 0 = bandas
+    float clumpPx   = 40.0f;   ///< lado en px de la celda de una masa
+    float indPx     = 15.0f;   ///< lado en px de la celda fina por debajo del cual los sueltos se funden
+    float marginM   = 120.0f;  ///< lo que puede moverse la cámara antes de la siguiente re-siembra
+    float rangeM    = 6000.0f; ///< alcance (la GPU funde el último 10 %)
+};
+
+/** @brief Lo que comparten CPU (qué emitir) y GPU (cuánto pesa): t(d) = k − log2(d) es el nivel
+ *  continuo que pide la distancia d. Una sola receta, o lo emitido y lo pesado no casarían. */
+struct PropNestedLod {
+    double k = 0.0;            ///< t(d) = k − log2(d)
+    float  ind0 = 0.0f, ind1 = 0.0f;   ///< sueltos enteros antes de ind0, fuera tras ind1 (m)
+    float  range = 0.0f;
+    int    lFine = 0, lTop = 0, lMax = 0;   ///< nivel de los sueltos · masa más gruesa · masa más fina
+    double t(double d) const { return k - std::log2(std::max(d, 1.0)); }
+};
+inline PropNestedLod propNestedLod(const PropPixelLod& p, double radius, float fineCellM) {
+    PropNestedLod n;
+    const double faceArc = radius * 1.5707963267948966;
+    n.lFine = std::max(1, std::min(28, (int)std::lround(std::log2(faceArc / (double)fineCellM))));
+    const double fineM = faceArc / (double)(1u << n.lFine);
+    n.k = std::log2(faceArc * (double)p.pixPerRad / (double)p.clumpPx);
+    const double dInd = fineM * (double)p.pixPerRad / (double)p.indPx;
+    n.ind0  = (float)(0.75 * dInd);
+    n.ind1  = (float)(1.25 * dInd);
+    n.range = p.rangeM;
+    n.lMax = std::max(0, std::min(n.lFine - 1, (int)std::ceil(n.t(n.ind0))));
+    n.lTop = std::max(0, std::min(n.lMax, (int)std::floor(n.t(p.rangeM))));
+    return n;
+}
+
+/** @brief Peso 0..1 de una instancia del scatter anidado a la distancia `d`: GEMELO de
+ *  `harukaInstanceLodFade` (lib/instance_lod.glsl). Lo usan los tests; si uno cambia, el otro. */
+inline float propNestedWeight(const PropNestedLod& n, int kind, int level, double d) {
+    if (kind == 0 || n.k <= 0.0) return 1.0f;
+    const double e = std::clamp((d - n.ind0) / std::max(1e-6, (double)(n.ind1 - n.ind0)), 0.0, 1.0);
+    const double ind = e * e * (3.0 - 2.0 * e);   // smoothstep
+    double a;
+    if (kind == 1) a = 1.0 - ind;
+    else {
+        const double t = std::clamp(n.t(d), (double)n.lTop, (double)n.lMax);
+        a = std::clamp(1.0 - std::abs(t - (double)level), 0.0, 1.0) * ind;
+    }
+    if (n.range > 0.0f) a *= std::clamp(((double)n.range - d) / (0.1 * n.range), 0.0, 1.0);
+    return (float)a;
+}
 
 /** @brief Configuración global del scatter. Por defecto: 3 bandas que llegan al horizonte. */
 struct PropScatterParams {
@@ -112,6 +195,8 @@ struct PropScatterParams {
     /// (la fina agota y la siguiente entra), para que no se vean "anillos". El resto de llamadas
     /// con el default no cambian: solo PropSystem lo enciende.
     float fadeInM = 0.0f;
+    /// Scatter ANIDADO por píxeles (`pixPerRad` > 0): sustituye a las bandas (`lods[0]` da la celda fina).
+    PropPixelLod pixelLod;
     /// ── PRIMER PLANO DE HIERBA (dentro del instancing de props) ──────────────────────────────
     /// La capa libre de HIERBA (`isGrassProp`, claimRadius == 0) multiplica su `perCell` hasta
     /// `grassNearMul` x dentro de `grassNearM` m de la camara, y vuelve a x1 tras `grassNearFadeM`
@@ -166,6 +251,12 @@ struct ScatteredProp {
     uint32_t    burst      = 0;
     float       burstCellM = 0.0f;              ///< lado de la celda del brote (m)
     float       burstScaleMax = 1.0f;           ///< escala MÁXIMA de la capa
+    /// Normal del SUELO para apoyar la instancia (0 = la vertical `dir`). Solo el cúmulo de lejanía.
+    glm::vec3   up         = glm::vec3(0.0f);
+    /// Scatter ANIDADO (`params.pixelLod`): 1 = individuo, 2 = masa; 0 = scatter por bandas. Con el
+    /// nivel de su celda, la GPU calcula su peso a la distancia de cada frame (`lib/instance_lod.glsl`).
+    uint8_t     lodKind    = 0;
+    uint8_t     lodLevel   = 0;
 };
 
 /** @brief Coloca las capas de props delante del jugador, determinista por celda mundial.
@@ -286,119 +377,14 @@ inline std::vector<ScatteredProp> scatterPropsNear(
     //
     // De rebote sale mas barato: un circulo es el 78,5% del cuadrado que lo contiene, asi que se
     // enumeran ~21% menos celdas — y la parte cara del scatter es justo muestrear la celda.
-    float prevRad = 0.0f;
-    for (size_t bi = 0; bi < params.lods.size(); ++bi) {
-        const PropScatterLod& lod = params.lods[bi];
-        const float cell  = lod.cellM;
-        const float rad   = lod.radiusM;
-        // ── ⚠️ SE ENUMERA AL DOBLE DE FINO QUE LA CELDA, Y NO ES DERROCHE: ES LO QUE LO HACE ESTABLE.
-        //
-        // Aqui habia UN punto por celda, y eso es un aliasing de libro: la rejilla de enumeracion va
-        // anclada a la CAMARA y la cuantizacion va a la rejilla del MUNDO, las dos con el mismo paso.
-        // Dos rejillas iguales desplazadas una fraccion arbitraria —donde este el jugador— no se
-        // corresponden una a una: hay celdas del mundo que no reciben ningun punto (y su prop
-        // desaparece) y otras que reciben dos (se deduplican). Al caminar cambia cuales.
-        //
-        // Medido con `prop_scatter_stability`, andando 5 m: **desaparecia el 15,9% de los props de
-        // los primeros 900 m**. No era el borde de banda, era en todas partes.
-        //
-        // Un cuadrado de lado `cell` SIEMPRE contiene al menos un punto de una rejilla de paso
-        // `cell/2`, asi que con esto ninguna celda del mundo se queda sin visitar. Cuesta 4x puntos
-        // de enumeracion, pero el trabajo caro (muestrear el campo) va DESPUES del deduplicado, asi
-        // que se paga en la parte barata. Medido: **15,9% -> 3,2%** de props perdidos al andar 5 m.
-        //
-        // ⚠️ EL 3% QUE QUEDA ES ESTRUCTURAL Y NO SE ARREGLA SOBREMUESTREANDO MAS. La celda del mundo
-        // es un CUBO de una rejilla 3D, y lo que se recorre es la SUPERFICIE de una esfera: la
-        // interseccion de un cubo con la esfera tiene area muy variable —casi cero cuando la esfera
-        // roza una esquina— y esas celdas diminutas se saltan aunque afines el paso. Es el
-        // cuantizador equivocado para una esfera.
-        //
-        // Lo correcto es direccionar los props por la parametrizacion de CARA DE CUBO del planeta
-        // (`face,level,i,j`, la misma que los nodos del terreno): celdas de area pareja, enumeracion
-        // exacta recorriendo enteros, e identidad que no depende de donde este la camara. Es el
-        // "sistema propio con enlace al del planeta" — y ahora hay medida que lo justifica.
-        const float step  = cell * 0.5f;
-        const int   n     = (int)std::ceil(rad / step);
-
-        // ── ⚠️ LA CELDA ES DE LA CARA DEL CUBO DEL PLANETA, NO DE UNA REJILLA CUBICA 3D ──────────
-        //
-        // Antes se cuantizaba con `floor(posicionEnLaEsfera / cell)` sobre una rejilla cubica de 3D.
-        // Ese es el cuantizador equivocado para una superficie esferica: la interseccion de un cubo
-        // con la esfera tiene area MUY variable —casi cero cuando la esfera roza una esquina del
-        // cubo— y esas celdas diminutas se saltaban en la enumeracion aunque se afinara el paso. Es
-        // lo que dejaba un 3% de props parpadeando al caminar despues de arreglar el aliasing.
-        //
-        // Ahora la celda es `(cara, nivel, i, j)` de la misma parametrizacion que usan los nodos del
-        // terreno: celdas de area pareja, identidad que no depende de donde este la camara, y la
-        // enumeracion solo tiene que ACERTAR la celda, no adivinar su tamaño.
-        //
-        // El nivel sale del `cellM` que pide la banda: una cara abarca `pi/2` de arco, asi que al
-        // nivel L la celda mide `R*(pi/2)/2^L`. Se redondea al nivel mas cercano — el `cellM` de la
-        // configuracion es un objetivo, no un contrato.
-        const double faceArc = kFaceArc;
-        const int    lvl     = std::max(0, std::min(28,
-                                   (int)std::lround(std::log2(faceArc / (double)cell))));
-        const double cells   = (double)(1u << lvl);      // celdas por lado de cara
-        const float inner = prevRad;      // lo que ya cubre la banda anterior
-        prevRad = rad;
-
-        // ── CROSSFADE ENTRE BANDAS (borde compartido) ─────────────────────────────
-        // El fundido viejo apagaba las DOS bandas a la vez en el borde → un ARO casi
-        // vacío ("el claro") y las masas haciendo "pop" al cruzar. Ahora: la banda de
-        // NIVEL distinto empieza a enumerar `f` metros ANTES de `inner` y entra con
-        // rampa 0→1 mientras la anterior agota la suya 1→0 → la densidad suma ~constante
-        // y la morfología cruza de árboles sueltos a masa sin hueco. Si la siguiente
-        // banda comparte nivel, corte seco (es la misma rejilla, el contenido encaja).
-        const bool isLast   = (bi + 1 == params.lods.size());
-        const bool change   = (bi > 0) && bandLvl[bi] != bandLvl[bi - 1];
-        const bool nextChng = !isLast && bandLvl[bi + 1] != bandLvl[bi];
-        const float innerTo = change ? std::max(0.0f, inner - std::max(params.fadeInM, 1.0f))
-                                     : inner;
-
-        for (int j = -n; j <= n; ++j) {
-            for (int i = -n; i <= n; ++i) {
-                // Corona euclidea: dentro de ESTA banda y fuera de la anterior. El corte exterior
-                // es lo que quita el cuadrado; el interior evita apilar un prop sobre otro.
-                float d = 0.0f, siteFade = 1.0f;
-                {
-                    const float cx = (float)i * step, cy = (float)j * step;
-                    d = std::sqrt(cx * cx + cy * cy);
-                    if (d >= rad) continue;                  // fuera del alcance de la banda
-                    if (inner > 0.0f && d < innerTo) continue; // ya la sembro (o la solapa) la banda anterior
-                    // ── CROSSFADE: un borde se "apaga" solo si el vecino lo "enciende" ──
-                    // edgeT (exterior) rampa 1→0 sobre los últimos `fadeInM` m; innerT
-                    // (interior de la banda siguiente, que ya solapa ese trecho) rampa
-                    // 0→1 sobre lo mismo. Las dos rampas lineales se compensan → la
-                    // densidad NO cae a cero en el borde (antes caía: aro vacío). Solo el
-                    // borde de la ÚLTIMA banda agota de verdad (ahí el mundo acaba) y las
-                    // bandas que no cambian de nivel cortan en seco (misma rejilla).
-                    if (params.fadeInM > 0.0f) {
-                        const float f = std::max(params.fadeInM, 1.0f);
-                        const float edgeT  = (isLast || nextChng)
-                                           ? std::max(0.0f, std::min(1.0f, (rad - d) / f)) : 1.0f;
-                        const float innerT = change
-                                           ? std::max(0.0f, std::min(1.0f, (d - innerTo) / f)) : 1.0f;
-                        siteFade = edgeT * innerT;
-                    }
-                }
-                // Punto de la rejilla tangente (solo ENUMERA qué zona cubrir).
-                const glm::dvec3 wp = planetC + glm::dvec3(dirCam) * R
-                                    + glm::dvec3(Td) * (double)(i * step)
-                                    + glm::dvec3(Bd) * (double)(j * step);
-                // CELDA DEL PLANETA: (cara, nivel, i, j). La identidad de un prop sale SOLO de eso
-                // y de la semilla — ni de la camara, ni de la banda, ni del paso de enumeracion.
-                Tools::PlanetFace face; double lx = 0.0, ly = 0.0;
-                Terrain::dirToCubeFaceClosed(glm::normalize(wp - planetC), face, lx, ly);
-                const int gi = (int)std::floor((lx * 0.5 + 0.5) * cells);
-                const int gj = (int)std::floor((ly * 0.5 + 0.5) * cells);
-                if (gi < 0 || gj < 0 || gi >= (int)cells || gj >= (int)cells) continue;
-                // ⚠️ La clave lleva el NIVEL, no el indice de banda. Con `bi` dentro, el mismo sitio
-                // del mundo visto desde dos bandas distintas daba dos props apilados; con el nivel,
-                // dos bandas que compartieran nivel comparten celda, que es lo correcto.
-                const uint64_t cellKey = ((uint64_t)face << 60) ^ ((uint64_t)lvl << 54)
-                                       ^ ((uint64_t)(uint32_t)gi << 27) ^ (uint64_t)(uint32_t)gj;
-                if (!seenCells.insert(cellKey).second) continue;
-
+    // ── EL CUERPO DE UNA CELDA (ecología, sorteo entre capas, emisión) ──────────────────────────
+    // Lo usan los dos recorridos: el de BANDAS (`Legacy`, el de siempre) y el ANIDADO por píxeles
+    // (`Individual` = celdas finas cerca, `Clump` = una masa por nodo del quadtree de la cara).
+    // Devuelve true = tope `maxProps` alcanzado (parar).
+    enum class CellMode { Legacy, Individual, Clump };
+    auto visitCell = [&](Tools::PlanetFace face, int lvl, double cells, int gi, int gj, float cell,
+                         float d, float siteFade, float rad, CellMode mode) -> bool {
+                const uint8_t tagKind = mode == CellMode::Individual ? 1 : mode == CellMode::Clump ? 2 : 0;
                 const uint32_t hc = PG::hash32(PG::hash32(PG::hash32(PG::hash32(
                     params.seed ^ (uint32_t)face) ^ (uint32_t)lvl) ^ (uint32_t)gi) ^ (uint32_t)gj);
 
@@ -412,7 +398,7 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                 const glm::vec3 dir = glm::vec3(Terrain::cubeFaceToDir(face, clx, cly));
 
                 // Cota de seguridad: no rellenar el buffer si hay demasiado (LOD bajo / planeta raro).
-                if ((int)out.size() >= params.maxProps) return out;
+                if ((int)out.size() >= params.maxProps) return true;
 
                 // Ecología/pendiente locales → ¿cuánto cumple la capa? 0 = fuera de su territorio.
                 // La cota del suelo se muestrea UNA vez y se reusa para la pendiente y para asentar el prop.
@@ -529,7 +515,7 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                     // kind (forma), la escala y el tinte salen del hash de la celda: mismo sitio,
                     // mismo mundo → REPRODUCIBLE entre jugadores, y con estado destruible (un golpe
                     // tumba la masa, seed = hc).
-                    if (lvl <= clumpLvlMax && shouldClumpFar(protoOf[li])) {
+                    if ((mode == CellMode::Clump || (mode == CellMode::Legacy && lvl <= clumpLvlMax)) && shouldClumpFar(protoOf[li])) {
                         const uint32_t hk = PG::hash32(hc ^ (uint32_t)(li * 0x9E3779B1u) ^ params.seed);
                         ScatteredProp pr;
                         pr.mesh       = clumpProtoName(protoOf[li], (int)(hk % (uint32_t)kClumpKinds));
@@ -542,6 +528,15 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                         const float tv = PG::WhiteNode::hashFloat((int)hc, 400 + li, 0, params.seed);
                         pr.tint = glm::vec3(0.85f + 0.30f * tv);
                         pr.state = 0;
+                        // APOYADA EN LA LADERA, no en la vertical: la masa es un disco de 40-120 m;
+                        // en vertical sobre una ladera la mitad de arriba se enterraba y la de abajo
+                        // flotaba → lo que asomaba era MEDIO disco ("semicírculos"), uno por celda
+                        // de la rejilla (escalones). Pendiente medida a la escala de la masa (medio
+                        // ancho), 2 lecturas más por celda gruesa. Ver
+                        // docs/history/2026-12-05-far-clumps-on-slopes.md
+                        pr.up = sphereGroundNormalAt(field, dir, R, hM,
+                                                     0.5f * pr.scale * PG::kClumpFootprintM);
+                        pr.lodKind = tagKind; pr.lodLevel = (uint8_t)lvl;
                         out.push_back(pr);
                         return;
                     }
@@ -558,6 +553,7 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                         pr.burstScaleMax = L.scaleMax;
                         pr.burst         = (uint32_t)std::min(nInst, (int)kMassMaxCount);
                         pr.burstCellM    = cell;
+                        pr.lodKind = tagKind; pr.lodLevel = (uint8_t)lvl;
                         out.push_back(pr);
                         return;
                     }
@@ -582,6 +578,7 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                         const float tv = PG::WhiteNode::hashFloat((int)hk, 400 + li, 0, params.seed);
                         pr.tint = glm::vec3(0.85f + 0.30f * tv);
                         pr.state = 0;
+                        pr.lodKind = tagKind; pr.lodLevel = (uint8_t)lvl;
                         out.push_back(pr);
                     }
                 };
@@ -609,9 +606,9 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                     const float rf = PG::WhiteNode::hashFloat((int)hc, 250 + li, 0, params.seed);
                     if (rf > wEff) { if (stats) ++stats->noDensity[(size_t)li]; continue; }
                     emit(li, nearD(li, d));
-                    if ((int)out.size() >= params.maxProps) return out;
+                    if ((int)out.size() >= params.maxProps) return true;
                 }
-                if (total <= 0.0f) continue;
+                if (total <= 0.0f) return false;
 
                 // Capas EXCLUSIVAS: ¿se ocupa la celda? Dado contra el peso MAYOR (una capa sola
                 // conserva su densidad). ¿Qué capa? Proporcional al peso.
@@ -619,7 +616,7 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                 if (r > wmax) {
                     if (stats) for (int li = 0; li < nL; ++li)
                         if (w[li] > 0.0f && table.layers[li].claimRadius > 0.0f) ++stats->noDensity[(size_t)li];
-                    continue;
+                    return false;
                 }
                 int li = -1;
                 {
@@ -632,11 +629,218 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                         if (pick < acc) break;
                     }
                 }
-                if (li < 0) continue;
+                if (li < 0) return false;
                 if (stats) for (int k = 0; k < nL; ++k)
                     if (k != li && w[k] > 0.0f && table.layers[k].claimRadius > 0.0f) ++stats->noDensity[(size_t)k];
                 emit(li);
-                if ((int)out.size() >= params.maxProps) return out;
+                if ((int)out.size() >= params.maxProps) return true;
+                return false;
+    };
+
+    // ── SCATTER ANIDADO POR PÍXELES (ver `PropPixelLod`) ───────────────────────────────────────
+    if (params.pixelLod.pixPerRad > 0.0f && !params.lods.empty()) {
+        const PropNestedLod nl = propNestedLod(params.pixelLod, R, params.lods[0].cellM);
+        const double margin = (double)params.pixelLod.marginM;
+        const glm::dvec3 groundCam = planetC + glm::dvec3(dirCam) * R;
+        // La GPU pesa con la distancia 3D; aquí se decide con la horizontal. Cota de la diferencia:
+        // la altura de la cámara sobre el mar + relieve (la cota del nodo no se conoce sin muestrearlo).
+        const double hSpan = std::abs(cdist - R) + 1500.0;
+
+        // 1) INDIVIDUOS: celdas finas hasta donde la GPU aún les da peso (ind1) + margen.
+        {
+            const int    lvl   = nl.lFine;
+            const double cells = (double)(1u << lvl);
+            const float  cellM = (float)(kFaceArc / cells);
+            const float  radI  = nl.ind1 + (float)margin;
+            const float  step  = cellM * 0.5f;     // ≥ 1 punto por celda (ver el recorrido por bandas)
+            const int    n     = (int)std::ceil(radI / step);
+            for (int j = -n; j <= n; ++j) {
+                for (int i = -n; i <= n; ++i) {
+                    const float cx = (float)i * step, cy = (float)j * step;
+                    const float d = std::sqrt(cx * cx + cy * cy);
+                    if (d >= radI) continue;
+                    const glm::dvec3 wp = groundCam + glm::dvec3(Td) * (double)cx + glm::dvec3(Bd) * (double)cy;
+                    Tools::PlanetFace face; double lx = 0.0, ly = 0.0;
+                    Terrain::dirToCubeFaceClosed(glm::normalize(wp - planetC), face, lx, ly);
+                    const int gi = (int)std::floor((lx * 0.5 + 0.5) * cells);
+                    const int gj = (int)std::floor((ly * 0.5 + 0.5) * cells);
+                    if (gi < 0 || gj < 0 || gi >= (int)cells || gj >= (int)cells) continue;
+                    const uint64_t key = ((uint64_t)face << 60) ^ ((uint64_t)lvl << 54)
+                                       ^ ((uint64_t)(uint32_t)gi << 27) ^ (uint64_t)(uint32_t)gj;
+                    if (!seenCells.insert(key).second) continue;
+                    if (visitCell(face, lvl, cells, gi, gj, cellM, d, 1.0f, d, CellMode::Individual)) return out;
+                }
+            }
+        }
+
+        // 2) MASAS: quadtree de la cara desde `lTop`. Un nodo se emite si su tienda de peso cabe en
+        // el intervalo de niveles que piden sus distancias (cerca/lejos, con margen); se baja a los
+        // hijos mientras alguna parte del nodo pida un nivel más fino.
+        struct Node { Tools::PlanetFace face; int lvl, gi, gj; };
+        std::vector<Node> stack;
+        {
+            const int    lvl   = nl.lTop;
+            const double cells = (double)(1u << lvl);
+            const float  cellM = (float)(kFaceArc / cells);
+            const float  radC  = nl.range + (float)margin + cellM;
+            const float  step  = cellM * 0.5f;
+            const int    n     = (int)std::ceil(radC / step);
+            std::unordered_set<uint64_t> seenTop;
+            for (int j = -n; j <= n; ++j) {
+                for (int i = -n; i <= n; ++i) {
+                    const float cx = (float)i * step, cy = (float)j * step;
+                    if (cx * cx + cy * cy >= radC * radC) continue;
+                    const glm::dvec3 wp = groundCam + glm::dvec3(Td) * (double)cx + glm::dvec3(Bd) * (double)cy;
+                    Tools::PlanetFace face; double lx = 0.0, ly = 0.0;
+                    Terrain::dirToCubeFaceClosed(glm::normalize(wp - planetC), face, lx, ly);
+                    const int gi = (int)std::floor((lx * 0.5 + 0.5) * cells);
+                    const int gj = (int)std::floor((ly * 0.5 + 0.5) * cells);
+                    if (gi < 0 || gj < 0 || gi >= (int)cells || gj >= (int)cells) continue;
+                    const uint64_t key = ((uint64_t)face << 60) ^ ((uint64_t)(uint32_t)gi << 27) ^ (uint64_t)(uint32_t)gj;
+                    if (seenTop.insert(key).second) stack.push_back({ face, lvl, gi, gj });
+                }
+            }
+        }
+        while (!stack.empty()) {
+            const Node nd = stack.back();
+            stack.pop_back();
+            const double cells = (double)(1u << nd.lvl);
+            const double cw    = 2.0 / cells;
+            const double cellM = kFaceArc / cells;
+            const glm::dvec3 cdir = Terrain::cubeFaceToDir(nd.face, -1.0 + ((double)nd.gi + 0.5) * cw,
+                                                                     -1.0 + ((double)nd.gj + 0.5) * cw);
+            const double dc   = glm::length(planetC + cdir * R - groundCam);
+            const double half = cellM * 0.75;   // medio lado × holgura de la deformación de la cara
+            const double dN   = std::max(1.0, dc - half - margin);
+            const double dF   = std::sqrt((dc + half + margin) * (dc + half + margin) + hSpan * hSpan);
+            if (dN > (double)nl.range + margin) continue;    // fuera del alcance
+            if (dF < (double)nl.ind0) continue;              // todo él es de sueltos: masa sin peso
+            const double tHi = nl.t(dN), tLo = nl.t(dF);
+            const bool wantHere = (nd.lvl == nl.lTop || tHi > nd.lvl - 1) &&
+                                  (nd.lvl == nl.lMax || tLo < nd.lvl + 1);
+            if (wantHere && visitCell(nd.face, nd.lvl, cells, nd.gi, nd.gj, (float)cellM, (float)dc, 1.0f,
+                                      (float)dc, CellMode::Clump)) return out;
+            if (nd.lvl < nl.lMax && tHi > nd.lvl)
+                for (int c = 0; c < 4; ++c)
+                    stack.push_back({ nd.face, nd.lvl + 1, nd.gi * 2 + (c & 1), nd.gj * 2 + (c >> 1) });
+        }
+        return out;
+    }
+
+    float prevRad = 0.0f;
+    for (size_t bi = 0; bi < params.lods.size(); ++bi) {
+        const PropScatterLod& lod = params.lods[bi];
+        const float cell  = lod.cellM;
+        const float rad   = lod.radiusM;
+        // ── ⚠️ SE ENUMERA AL DOBLE DE FINO QUE LA CELDA, Y NO ES DERROCHE: ES LO QUE LO HACE ESTABLE.
+        //
+        // Aqui habia UN punto por celda, y eso es un aliasing de libro: la rejilla de enumeracion va
+        // anclada a la CAMARA y la cuantizacion va a la rejilla del MUNDO, las dos con el mismo paso.
+        // Dos rejillas iguales desplazadas una fraccion arbitraria —donde este el jugador— no se
+        // corresponden una a una: hay celdas del mundo que no reciben ningun punto (y su prop
+        // desaparece) y otras que reciben dos (se deduplican). Al caminar cambia cuales.
+        //
+        // Medido con `prop_scatter_stability`, andando 5 m: **desaparecia el 15,9% de los props de
+        // los primeros 900 m**. No era el borde de banda, era en todas partes.
+        //
+        // Un cuadrado de lado `cell` SIEMPRE contiene al menos un punto de una rejilla de paso
+        // `cell/2`, asi que con esto ninguna celda del mundo se queda sin visitar. Cuesta 4x puntos
+        // de enumeracion, pero el trabajo caro (muestrear el campo) va DESPUES del deduplicado, asi
+        // que se paga en la parte barata. Medido: **15,9% -> 3,2%** de props perdidos al andar 5 m.
+        //
+        // ⚠️ EL 3% QUE QUEDA ES ESTRUCTURAL Y NO SE ARREGLA SOBREMUESTREANDO MAS. La celda del mundo
+        // es un CUBO de una rejilla 3D, y lo que se recorre es la SUPERFICIE de una esfera: la
+        // interseccion de un cubo con la esfera tiene area muy variable —casi cero cuando la esfera
+        // roza una esquina— y esas celdas diminutas se saltan aunque afines el paso. Es el
+        // cuantizador equivocado para una esfera.
+        //
+        // Lo correcto es direccionar los props por la parametrizacion de CARA DE CUBO del planeta
+        // (`face,level,i,j`, la misma que los nodos del terreno): celdas de area pareja, enumeracion
+        // exacta recorriendo enteros, e identidad que no depende de donde este la camara. Es el
+        // "sistema propio con enlace al del planeta" — y ahora hay medida que lo justifica.
+        const float step  = cell * 0.5f;
+        const int   n     = (int)std::ceil(rad / step);
+
+        // ── ⚠️ LA CELDA ES DE LA CARA DEL CUBO DEL PLANETA, NO DE UNA REJILLA CUBICA 3D ──────────
+        //
+        // Antes se cuantizaba con `floor(posicionEnLaEsfera / cell)` sobre una rejilla cubica de 3D.
+        // Ese es el cuantizador equivocado para una superficie esferica: la interseccion de un cubo
+        // con la esfera tiene area MUY variable —casi cero cuando la esfera roza una esquina del
+        // cubo— y esas celdas diminutas se saltaban en la enumeracion aunque se afinara el paso. Es
+        // lo que dejaba un 3% de props parpadeando al caminar despues de arreglar el aliasing.
+        //
+        // Ahora la celda es `(cara, nivel, i, j)` de la misma parametrizacion que usan los nodos del
+        // terreno: celdas de area pareja, identidad que no depende de donde este la camara, y la
+        // enumeracion solo tiene que ACERTAR la celda, no adivinar su tamaño.
+        //
+        // El nivel sale del `cellM` que pide la banda: una cara abarca `pi/2` de arco, asi que al
+        // nivel L la celda mide `R*(pi/2)/2^L`. Se redondea al nivel mas cercano — el `cellM` de la
+        // configuracion es un objetivo, no un contrato.
+        const double faceArc = kFaceArc;
+        const int    lvl     = std::max(0, std::min(28,
+                                   (int)std::lround(std::log2(faceArc / (double)cell))));
+        const double cells   = (double)(1u << lvl);      // celdas por lado de cara
+        const float inner = prevRad;      // lo que ya cubre la banda anterior
+        prevRad = rad;
+
+        // ── CROSSFADE ENTRE BANDAS (borde compartido) ─────────────────────────────
+        // El fundido viejo apagaba las DOS bandas a la vez en el borde → un ARO casi
+        // vacío ("el claro") y las masas haciendo "pop" al cruzar. Ahora: la banda de
+        // NIVEL distinto empieza a enumerar `f` metros ANTES de `inner` y entra con
+        // rampa 0→1 mientras la anterior agota la suya 1→0 → la densidad suma ~constante
+        // y la morfología cruza de árboles sueltos a masa sin hueco. Si la siguiente
+        // banda comparte nivel, corte seco (es la misma rejilla, el contenido encaja).
+        const bool isLast   = (bi + 1 == params.lods.size());
+        const bool change   = (bi > 0) && bandLvl[bi] != bandLvl[bi - 1];
+        const bool nextChng = !isLast && bandLvl[bi + 1] != bandLvl[bi];
+        const float innerTo = change ? std::max(0.0f, inner - std::max(params.fadeInM, 1.0f))
+                                     : inner;
+
+        for (int j = -n; j <= n; ++j) {
+            for (int i = -n; i <= n; ++i) {
+                // Corona euclidea: dentro de ESTA banda y fuera de la anterior. El corte exterior
+                // es lo que quita el cuadrado; el interior evita apilar un prop sobre otro.
+                float d = 0.0f, siteFade = 1.0f;
+                {
+                    const float cx = (float)i * step, cy = (float)j * step;
+                    d = std::sqrt(cx * cx + cy * cy);
+                    if (d >= rad) continue;                  // fuera del alcance de la banda
+                    if (inner > 0.0f && d < innerTo) continue; // ya la sembro (o la solapa) la banda anterior
+                    // ── CROSSFADE: un borde se "apaga" solo si el vecino lo "enciende" ──
+                    // edgeT (exterior) rampa 1→0 sobre los últimos `fadeInM` m; innerT
+                    // (interior de la banda siguiente, que ya solapa ese trecho) rampa
+                    // 0→1 sobre lo mismo. Las dos rampas lineales se compensan → la
+                    // densidad NO cae a cero en el borde (antes caía: aro vacío). Solo el
+                    // borde de la ÚLTIMA banda agota de verdad (ahí el mundo acaba) y las
+                    // bandas que no cambian de nivel cortan en seco (misma rejilla).
+                    if (params.fadeInM > 0.0f) {
+                        const float f = std::max(params.fadeInM, 1.0f);
+                        const float edgeT  = (isLast || nextChng)
+                                           ? std::max(0.0f, std::min(1.0f, (rad - d) / f)) : 1.0f;
+                        const float innerT = change
+                                           ? std::max(0.0f, std::min(1.0f, (d - innerTo) / f)) : 1.0f;
+                        siteFade = edgeT * innerT;
+                    }
+                }
+                // Punto de la rejilla tangente (solo ENUMERA qué zona cubrir).
+                const glm::dvec3 wp = planetC + glm::dvec3(dirCam) * R
+                                    + glm::dvec3(Td) * (double)(i * step)
+                                    + glm::dvec3(Bd) * (double)(j * step);
+                // CELDA DEL PLANETA: (cara, nivel, i, j). La identidad de un prop sale SOLO de eso
+                // y de la semilla — ni de la camara, ni de la banda, ni del paso de enumeracion.
+                Tools::PlanetFace face; double lx = 0.0, ly = 0.0;
+                Terrain::dirToCubeFaceClosed(glm::normalize(wp - planetC), face, lx, ly);
+                const int gi = (int)std::floor((lx * 0.5 + 0.5) * cells);
+                const int gj = (int)std::floor((ly * 0.5 + 0.5) * cells);
+                if (gi < 0 || gj < 0 || gi >= (int)cells || gj >= (int)cells) continue;
+                // ⚠️ La clave lleva el NIVEL, no el indice de banda. Con `bi` dentro, el mismo sitio
+                // del mundo visto desde dos bandas distintas daba dos props apilados; con el nivel,
+                // dos bandas que compartieran nivel comparten celda, que es lo correcto.
+                const uint64_t cellKey = ((uint64_t)face << 60) ^ ((uint64_t)lvl << 54)
+                                       ^ ((uint64_t)(uint32_t)gi << 27) ^ (uint64_t)(uint32_t)gj;
+                if (!seenCells.insert(cellKey).second) continue;
+
+                if (visitCell(face, lvl, cells, gi, gj, cell, d, siteFade, rad, CellMode::Legacy)) return out;
             }
         }
     }

@@ -1,4 +1,19 @@
 #include "RHI/Common/RHITestCommon.h"
+#include "Haruka/World/Terrain/TerrainPads.h"
+
+// `terrain_node.comp` lee las PLATAFORMAS en el binding 3 (`lib/terrain_pads.glsl`). Quien lo despacha a
+// mano tiene que atar algo: en Vulkan un descriptor sin escribir es indefinido. Sin plataformas = la
+// cabecera vacía (0 grupos). Uno por device: el banco corre GL y Vulkan en el mismo proceso.
+static BufferHandle testNoTerrainPads() {
+    static Device* dev = nullptr;
+    static BufferHandle b{};
+    if (dev != g_dev || !valid(b)) {
+        static const float zeros[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        b = g_dev->createBuffer(BufferUsage::Storage, sizeof(zeros), zeros, BufferMemory::Static);
+        dev = g_dev;
+    }
+    return b;
+}
 
 // ================================================================================================
 // F1 del PLAN TERRENO v5 — ¿genera la GPU EL MISMO nodo que la CPU?
@@ -69,7 +84,7 @@ void testTerrainNodeGpuParity()
     if (Context* c = g_dev->beginFrame()) {
         c->bindPipeline(cp);
         c->bindUniformBuffer(0, ubo);
-        c->bindStorageBuffer(1, out);
+        c->bindStorageBuffer(1, out); c->bindStorageBuffer(3, testNoTerrainPads());
         c->dispatch((N + 7) / 8, (N + 7) / 8, 1);
         c->memoryBarrier();
         // ⚠️ Y HAY QUE ESPERAR LA FENCE. El `memoryBarrier` ordena los accesos DENTRO de la GPU; no
@@ -99,7 +114,7 @@ void testTerrainNodeGpuParity()
             g_dev->updateBuffer(ubo, 0, sizeof(sp), &sp);
             FenceHandle f2{};
             if (Context* c = g_dev->beginFrame()) {
-                c->bindPipeline(cp); c->bindUniformBuffer(0, ubo); c->bindStorageBuffer(1, out);
+                c->bindPipeline(cp); c->bindUniformBuffer(0, ubo); c->bindStorageBuffer(1, out); c->bindStorageBuffer(3, testNoTerrainPads());
                 c->dispatch((N + 7) / 8, (N + 7) / 8, 1);
                 c->memoryBarrier(); f2 = c->signalFence();
                 g_dev->endFrame();
@@ -122,7 +137,7 @@ void testTerrainNodeGpuParity()
         g_dev->updateBuffer(ubo, 0, sizeof(sp), &sp);
         FenceHandle f3{};
         if (Context* c = g_dev->beginFrame()) {
-            c->bindPipeline(cp); c->bindUniformBuffer(0, ubo); c->bindStorageBuffer(1, out);
+            c->bindPipeline(cp); c->bindUniformBuffer(0, ubo); c->bindStorageBuffer(1, out); c->bindStorageBuffer(3, testNoTerrainPads());
             c->dispatch((N + 7) / 8, (N + 7) / 8, 1);
             c->memoryBarrier(); f3 = c->signalFence();
             g_dev->endFrame();
@@ -171,7 +186,7 @@ void testTerrainNodeGpuParity()
         // no se reproduce ni a sí misma, cliente y servidor no pueden acordar nada.
         FenceHandle f4{};
         if (Context* c = g_dev->beginFrame()) {
-            c->bindPipeline(cp); c->bindUniformBuffer(0, ubo); c->bindStorageBuffer(1, out);
+            c->bindPipeline(cp); c->bindUniformBuffer(0, ubo); c->bindStorageBuffer(1, out); c->bindStorageBuffer(3, testNoTerrainPads());
             c->dispatch((N + 7) / 8, (N + 7) / 8, 1);
             c->memoryBarrier(); f4 = c->signalFence();
             g_dev->endFrame();
@@ -252,7 +267,7 @@ void testTerrainNodeGpuCost()
         for (int warm = 0; warm < 2; ++warm) {
             if (Context* c = g_dev->beginFrame()) {
                 g_dev->updateBuffer(ubo, 0, sizeof(up), &up);
-                c->bindPipeline(cp); c->bindUniformBuffer(0, ubo); c->bindStorageBuffer(1, out);
+                c->bindPipeline(cp); c->bindUniformBuffer(0, ubo); c->bindStorageBuffer(1, out); c->bindStorageBuffer(3, testNoTerrainPads());
                 c->dispatch((N + 7) / 8, (N + 7) / 8, 1);
                 FenceHandle fw = c->signalFence();
                 g_dev->endFrame();
@@ -264,7 +279,7 @@ void testTerrainNodeGpuCost()
         const auto t0 = std::chrono::high_resolution_clock::now();
         FenceHandle f{};
         if (Context* c = g_dev->beginFrame()) {
-            c->bindPipeline(cp); c->bindUniformBuffer(0, ubo); c->bindStorageBuffer(1, out);
+            c->bindPipeline(cp); c->bindUniformBuffer(0, ubo); c->bindStorageBuffer(1, out); c->bindStorageBuffer(3, testNoTerrainPads());
             for (int k = 0; k < kNodes; ++k) c->dispatch((N + 7) / 8, (N + 7) / 8, 1);
             f = c->signalFence();
             g_dev->endFrame();
@@ -301,7 +316,7 @@ void testTerrainNodeGpuCost()
             for (int warm = 0; warm < 2; ++warm)
                 if (Context* c = g_dev->beginFrame()) {
                     g_dev->updateBuffer(ubo, 0, sizeof(up), &up);
-                    c->bindPipeline(cp); c->bindUniformBuffer(0, ubo); c->bindStorageBuffer(1, out);
+                    c->bindPipeline(cp); c->bindUniformBuffer(0, ubo); c->bindStorageBuffer(1, out); c->bindStorageBuffer(3, testNoTerrainPads());
                     c->dispatch((N + 7) / 8, (N + 7) / 8, 1);
                     FenceHandle fw = c->signalFence();
                     g_dev->endFrame();
@@ -315,7 +330,7 @@ void testTerrainNodeGpuCost()
             for (int rep = 0; rep < 5; ++rep) {
                 const auto t0 = std::chrono::high_resolution_clock::now();
                 if (Context* c = g_dev->beginFrame()) {
-                    c->bindPipeline(cp); c->bindUniformBuffer(0, ubo); c->bindStorageBuffer(1, out);
+                    c->bindPipeline(cp); c->bindUniformBuffer(0, ubo); c->bindStorageBuffer(1, out); c->bindStorageBuffer(3, testNoTerrainPads());
                     for (int k = 0; k < kNodes; ++k) c->dispatch((N + 7) / 8, (N + 7) / 8, 1);
                     FenceHandle f = c->signalFence();
                     g_dev->endFrame();
@@ -910,7 +925,7 @@ void testNodeGpuAdapterBisect()
                                                sentinel.data(), BufferMemory::Readback);
         FenceHandle f{};
         if (Context* c = g_dev->beginFrame()) {
-            c->bindPipeline(cp); c->bindUniformBuffer(0, ubo); c->bindStorageBuffer(1, out);
+            c->bindPipeline(cp); c->bindUniformBuffer(0, ubo); c->bindStorageBuffer(1, out); c->bindStorageBuffer(3, testNoTerrainPads());
             c->dispatch((N + 7) / 8, (N + 7) / 8, 1);
             c->memoryBarrier();
             f = c->signalFence();
@@ -983,4 +998,106 @@ void testNodeGpuAdapterBisect()
     CHECK(wA < 0.05, "el camino DIRECTO casa con la CPU (la tolerancia declarada)");
     CHECK(wB < 0.05, "el camino del ADAPTADOR casa con la CPU");
     CHECK(wAB < 0.05, "los dos caminos producen LO MISMO (si no, el fallo esta en el adaptador)");
+}
+
+
+// ================================================================================================
+// PLATAFORMAS EN EL NODO: ¿allana la GPU lo mismo que la física?
+//
+// `terrain_node.comp` aplica `lib/terrain_pads.glsl` y la CPU `TerrainPads::apply` (el mismo buffer,
+// las mismas cuentas). Se comprueba sobre el nodo entero, a dos niveles, con plataformas que cubren
+// parte del nodo y lo cruzan por el borde; y la REGENERACION: un nodo ya residente generado SIN
+// plataformas, marcado caducado (`markStale`), se rehace en su hueco con ellas.
+// Contraprueba: dentro de la plataforma el nodo sin plataformas NO esta a la cota (el relieve varia).
+// ================================================================================================
+void testTerrainPadsGpuParity()
+{
+    BEGIN("plataformas: el nodo GPU allana igual que la CPU (y se rehace al cambiar)");
+
+    using namespace Haruka::World::Terrain;
+    const double R = 6371000.0;
+    const uint32_t N = TERRAIN_NODE_TEXELS;
+    TerrainNodeGpu gpu;
+    if (!gpu.init(g_dev, (Haruka::Renderer::Shader::baseDir() + "shaders/terrain_node.comp").c_str(), 64)) {
+        CHECK(false, "TerrainNodeGpu::init"); return;
+    }
+    auto generateAll = [&](TerrainNodePool& pool, const NodeId& node) {
+        pool.beginFrame(); pool.request(node);
+        for (int pass = 0; pass < 24; ++pass) {
+            Context* ctx = g_dev->beginFrame();
+            const size_t n = ctx ? gpu.generatePending(ctx, pool, R) : 0;
+            g_dev->endFrame();
+            pumpWindowEvents();
+            if (n == 0) break;
+            pool.beginFrame(); pool.request(node);
+        }
+    };
+    auto readNode = [&](TerrainNodePool& pool, const NodeId& node, std::vector<float>& out) -> bool {
+        int slot = -1;
+        for (size_t k = 0; k < gpu.capacity(); ++k) { NodeId at; if (pool.nodeAtSlot((int)k, at) && at == node) { slot = (int)k; break; } }
+        if (slot < 0) return false;
+        out.assign((size_t)N * N, 0.0f);
+        BufferHandle rb = g_dev->createBuffer(BufferUsage::Storage, out.size() * sizeof(float), nullptr, BufferMemory::Readback);
+        copyThenWait(gpu.heights(), rb, (size_t)slot * TerrainNodeGpu::kBytesPerNode, out.size() * sizeof(float));
+        const float* got = (const float*)g_dev->mappedData(rb);
+        if (got) std::memcpy(out.data(), got, out.size() * sizeof(float));
+        g_dev->destroy(rb);
+        return got != nullptr;
+    };
+
+    for (uint32_t lvl : { 15u, 17u }) {
+        const NodeId node{ Haruka::Tools::PlanetFace::FRONT, lvl, 33600u >> (17 - lvl), 24800u >> (17 - lvl) };
+        const glm::dvec3 c = nodeTexelDir(node, TERRAIN_NODE_CELLS / 2, TERRAIN_NODE_CELLS / 2);
+        const double nodeM = nodeTexelM(node, R) * TERRAIN_NODE_CELLS;
+        glm::dvec3 E, Nn; tangentFrame(c, E, Nn);
+        auto pad = [&](double e, double n, double half, double h, double margin, double turn) {
+            TerrainPad p; p.center = glm::normalize(c + (E * e + Nn * n) / R); tangentFrame(p.center, p.east, p.north);
+            const double a = glm::radians(turn);
+            const glm::dvec2 k[4] = { { -half, -half }, { half, -half }, { half, half }, { -half, half } };
+            for (int i = 0; i < 4; ++i) p.poly[i] = glm::dvec2(k[i].x * std::cos(a) - k[i].y * std::sin(a), k[i].x * std::sin(a) + k[i].y * std::cos(a));
+            p.count = 4; p.heightM = h; p.marginM = margin;
+            return p;
+        };
+        std::vector<float> flat((size_t)N * N);
+        nodeFillHeights(node, R, flat.data());
+        const float ground = flat[(size_t)(N / 2) * N + N / 2];
+        TerrainPads pads; pads.setRadius((double)(float)R);
+
+        // 1) Generado SIN plataformas.
+        TerrainNodePool pool(64, 8);
+        generateAll(pool, node);
+        std::vector<float> before;
+        CHECK(readNode(pool, node, before), "el nodo esta residente");
+
+        // 2) Plataformas: una en el centro (cota del suelo + 3 m), otra cruzando el borde del nodo.
+        pads.addGroup({ pad(0.0, 0.0, nodeM * 0.15, ground + 3.0, nodeM * 0.08, 17.0),
+                        pad(nodeM * 0.5, nodeM * 0.1, nodeM * 0.12, ground - 2.0, nodeM * 0.05, -30.0) });
+        gpu.setPads(pads.packed());
+        const size_t stale = pool.markStale([&](const NodeId&) { return true; });
+        generateAll(pool, node);
+        std::vector<float> after;
+        CHECK(readNode(pool, node, after), "el nodo sigue residente (mismo hueco) tras rehacerlo");
+
+        std::vector<float> ref((size_t)N * N);
+        nodeFillHeights(node, R, ref.data(), nullptr, nullptr, nullptr, &pads);
+        double worst = 0.0, worstIn = 0.0, beforeIn = 0.0; int inside = 0, changed = 0;
+        for (size_t k = 0; k < ref.size(); ++k) {
+            worst = std::max(worst, std::fabs((double)after[k] - (double)ref[k]));
+            if (ref[k] != flat[k]) ++changed;
+            if (std::fabs((double)ref[k] - (ground + 3.0)) < 1e-4) {
+                ++inside;
+                worstIn = std::max(worstIn, std::fabs((double)after[k] - (ground + 3.0)));
+                beforeIn = std::max(beforeIn, std::fabs((double)before[k] - (ground + 3.0)));
+            }
+        }
+        std::printf("    nivel %u (nodo %.0f m): %zu caducados · %d texeles tocados, %d en la cota · "
+                    "|GPU - CPU| peor %.5f m · dentro %.5f m (antes %.2f m)\n",
+                    lvl, nodeM, stale, changed, inside, worst, worstIn, beforeIn);
+        CHECK(changed > 1000 && inside > 100, "CONTRAPRUEBA: las plataformas tocan una parte grande del nodo");
+        CHECK(beforeIn > 0.5, "CONTRAPRUEBA: sin plataformas ese suelo NO estaba a la cota");
+        CHECK(worstIn < 1e-3, "dentro de la plataforma la GPU dibuja la cota exacta (mm)");
+        // La tolerancia del bake GPU↔CPU que ya existe (0,05 m): las plataformas no anaden error propio.
+        CHECK(worst < 0.05, "en todo el nodo la GPU allana como la CPU");
+    }
+    gpu.shutdown();
 }

@@ -229,6 +229,19 @@ private:
     static constexpr float kRingStepM  = 3000.0f;    ///< paso del radio por tick de control (m)
     static constexpr float kRingFadeM  = 300.0f;     ///< crossfade entre bandas (m); las rampas se compensan → sin aro vacío
     static constexpr double kRingPaceS = 1.5;        ///< cada cuanto mueve el radio (s)
+    // ── SCATTER ANIDADO POR PÍXELES (`PropPixelLod`) ──
+    // `HARUKA_PROP_NESTED=0` vuelve a las bandas (A/B). Los px/rad salen de la vista del frame; el
+    // alcance que pesa la GPU (`m_rangeShownM`) avanza SUAVE hacia el del último scatter aplicado:
+    // el radio por carga sube a saltos de 3 km y su borde no debe saltar con él.
+    float m_pixPerRad     = 0.0f;   ///< de la vista del último frame (0 = aún sin dibujar → bandas)
+    float m_launchPixPerRad = 0.0f; ///< con el que se lanzó el scatter en vuelo/aplicado
+    float m_rangeLaunchM  = 0.0f;   ///< alcance del scatter lanzado
+    float m_rangeAppliedM = 0.0f;   ///< alcance del último scatter aplicado
+    float m_rangeShownM   = 0.0f;   ///< alcance que pesa la GPU (sigue a `m_rangeAppliedM`)
+    double m_rangeClock   = -1.0;
+    static constexpr float kRangeEaseMps = 3000.0f;   ///< m/s a los que el borde sigue al alcance
+    static constexpr float kNestedClumpPx = 40.0f, kNestedIndPx = 15.0f, kNestedMarginM = 120.0f;
+    bool nestedOn() const;
     // buckets del pase (reusados entre frames)
     std::vector<std::vector<uint32_t>> m_buckets, m_shadowBuckets;
     std::vector<int> m_aliveCounts, m_drawnCounts;

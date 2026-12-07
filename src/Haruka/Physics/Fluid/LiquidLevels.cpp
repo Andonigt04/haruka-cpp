@@ -1,8 +1,10 @@
 #include "Haruka/Physics/Fluid/LiquidLevels.h"
 
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 
 #include "Haruka/RHI/RHIContext.h"
@@ -288,6 +290,12 @@ void LiquidLevels::shutdown() {
     m_dev = nullptr;
 }
 
+// EL AIRE SOBRE EL REPOSO de una rejilla 3D: `headroomM`, y nunca menos de `kAirCells3D` celdas.
+// ⚠️ 05-12: en metros solos, con celdas gruesas (30 m: 3 m = 0,1 celda; 3,84 m: 0,78) la superficie quedaba en la ÚLTIMA fila, pegada
+// al techo, sin aire encima: el interior del nivel se vaciaba (`LiquidDeepRoot` con hijo de 30,72 m: 60 de 256 columnas mojadas, el
+// anillo del borde) y por eso el parche de abajo integraba todo lo hondo (el agua "sólida" del juego).
+double LiquidLevels::headroom3D(double dx) const { return std::max(m_cfg.headroomM, kAirCells3D * dx); }
+
 bool LiquidLevels::makeLevel(Level& L, int parent, const Rect& r, int depth) {
     const double dx = m_cfg.dxRoot / std::pow(2.0, depth);
     const int nx = std::max(8, (int)std::lround(r.w() / dx)), nz = std::max(8, (int)std::lround(r.h() / dx));
@@ -298,24 +306,22 @@ bool LiquidLevels::makeLevel(Level& L, int parent, const Rect& r, int depth) {
         for (int k = 0; k < nz; k += std::max(1, nz / 16)) for (int i = 0; i < nx; i += std::max(1, nx / 16))
             depths.push_back(m_cfg.restY - m_cfg.bedY(r.x0 + (i + 0.5) * dx, r.z0 + (k + 0.5) * dx));
         std::nth_element(depths.begin(), depths.begin() + (long)depths.size() / 2, depths.end());
-        integrated = !depths.empty() && depths[depths.size() / 2] < ApicFluid::kMin3DCells * dx;
-        // ⚠️ PARCHE (28-11, hasta que las CELDAS ALTAS vuelvan a pasar `ApicFluidTallStrip` — hoy deriva −0,34 m, con burbujas, y con el fondo
-        // 5 km bajo la rejilla el interior se vacía entero, `LiquidDeepRoot`): si el fondo mediano queda BAJO la rejilla 3D de este nivel
-        // (haría falta la celda alta), el nivel nace INTEGRADO. En alta mar los hijos 3D nacían secos: sin agua alrededor del barco, la raíz
-        // vaciada por su retorno y el acorazado hundido. Se pierden los rizos 3D en agua honda; el agua está y es la buena.
-        if (!integrated && !depths.empty()) {
-            const int ny3 = std::clamp((int)std::ceil((m_cfg.headroomM + m_cfg.depthM) / dx), 8, std::max(m_cfg.maxNy, 8));
-            const double gridDepth = ny3 * dx - m_cfg.headroomM;
-            if (depths[depths.size() / 2] > gridDepth) integrated = true;
-        }
+        // LO QUE SE MUEVE: el agua hasta el fondo, pero como mucho la capa de la ola (`depthM`, ~λ/2; debajo, la celda alta). Un 3D que no
+        // la resuelve con `kMin3DCells` celdas no da nada que el integrado no dé (05-12: en alta mar los niveles de 30-245 m pasaban el
+        // criterio del fondo y salían 3D, caros y con la cota sesgada +0,45 m a 30 m, +3,8 m a 123 m — `LiquidDeepRoot`).
+        const double moving = depths.empty() ? 0.0 : std::min(depths[depths.size() / 2], m_cfg.depthM);
+        integrated = depths.empty() || moving < ApicFluid::kMin3DCells * dx;
+        // (28-11 → 05-12: aquí había un PARCHE que integraba todo nivel cuyo fondo quedara bajo la rejilla 3D: los hijos 3D en alta mar
+        // nacían secos. Causas, ya arregladas: el aire sobre el reposo en metros, < 1 celda en celdas gruesas (`headroom3D`), y la cota de
+        // partida a 0 en 3D hasta el primer paso (`ApicFluid::init`) que hacía bajar la rejilla con `followSurface`. `LiquidDeepRoot`.)
     }
     // La rejilla: el aire de encima y el agua que la ola mueve; más abajo, la celda alta (sus partículas solo en la banda).
     // UN NIVEL INTEGRADO no simula su rejilla 3D (solo la dibuja y deja en sus caras el perfil para los hijos): el reposo, en MEDIO de ella.
     // ⚠️ Con la de un 3D (acaba `headroomM` sobre el reposo) y celdas de 30-120 m, la cota quedaba a 3 m del techo de la rejilla y la malla
     // lo cerraba con una lámina plana: la "pared fantasma" sobre la cámara a ras de agua y los triángulos sueltos (21-11, en el juego).
-    const int ny = integrated ? 8 : std::clamp((int)std::ceil((m_cfg.headroomM + m_cfg.depthM) / dx), 8, std::max(m_cfg.maxNy, 8));
+    const int ny = integrated ? 8 : std::clamp((int)std::ceil((headroom3D(dx) + m_cfg.depthM) / dx), 8, std::max(m_cfg.maxNy, 8));
     // (Y a media celda de una fila de nodos: en un nodo la densidad del reposo es justo 0,5 — el umbral — y la malla saltaba arriba y abajo.)
-    const double yb = integrated ? m_cfg.restY - (0.5 * ny - 0.5) * dx : m_cfg.restY + m_cfg.headroomM - ny * dx;
+    const double yb = integrated ? m_cfg.restY - (0.5 * ny - 0.5) * dx : m_cfg.restY + headroom3D(dx) - ny * dx;
     ApicFluid::Config c = m_cfg.base;
     c.nx = nx; c.ny = ny; c.nz = nz; c.dx = (float)dx;
     c.periodicX = false; c.periodicZ = false;   // abiertos: entra y sale agua por los cuatro bordes
@@ -440,6 +446,7 @@ bool LiquidLevels::replan(RHI::Context* ctx, const std::vector<Need>& needs, dou
     // LO QUE CUESTA CADA NIVEL, MEDIDO (`m_nsPerCell`): una celda fina cuesta más que una de la raíz y el modelo uniforme se quedaba
     // corto (preveía 558 k celdas·paso en 690 k y medía 5,4 ms en 5). Sin medida aún, la del más hondo medido (o 1).
     double w[kMaxDepths]; double last = 1.0;
+    double dumpBase[kMaxDepths]{}, dumpSteps[kMaxDepths]{}, dumpDraw[kMaxDepths]{};   // (para `HARUKA_LIQUID_NEEDS_DUMP`: de qué sale cada peso)
     for (int d = 0; d < kMaxDepths; ++d) { if (m_nsPerCell[d] > 0.0) last = m_nsPerCell[d] / kNsPerCellStep; w[d] = last; }
     // LOS NIVELES INTEGRADOS: una celda de un nivel cuesta lo de su fracción efectiva (`effectiveCells`), medida en los
     // niveles de esa profundidad que hay ahora (un nivel nuevo se prevé como los de su profundidad; sin ninguno, todo 3D).
@@ -469,6 +476,7 @@ bool LiquidLevels::replan(RHI::Context* ctx, const std::vector<Need>& needs, dou
         for (int d = 0; d < kMaxDepths; ++d) {
             if (!(steps[d] > 0.0)) steps[d] = d == 0 ? 1.0 : 2.0 * prev;
             prev = steps[d];
+            dumpBase[d] = w[d]; dumpSteps[d] = steps[d];
             w[d] *= steps[d] / std::pow(2.0, (double)d);
         }
         // EL DIBUJO (27-11): cada columna se dibuja cada FRAME (campo + extracción + malla) — en un nivel integrado cuesta más que su paso.
@@ -480,19 +488,23 @@ bool LiquidLevels::replan(RHI::Context* ctx, const std::vector<Need>& needs, dou
         for (int d = 0; d < kMaxDepths; ++d) {
             if (m_nsDrawPerCol[d] > 0.0) lastDraw = m_nsDrawPerCol[d];
             const double nsCol = m_nsDrawPerCol[d] > 0.0 ? m_nsDrawPerCol[d] : lastDraw;
-            w[d] += nsCol * framesPerRoot / ((double)std::max(nyPerLevel, 1) * std::pow(2.0, (double)d)) / kNsPerCellStep;
+            dumpDraw[d] = nsCol * framesPerRoot / ((double)std::max(nyPerLevel, 1) * std::pow(2.0, (double)d)) / kNsPerCellStep;
+            w[d] += dumpDraw[d];
         }
     }
     // Se planifica DENTRO del margen de crecer (`kGrowFrac`): llenando hasta el presupuesto entero, ningún plan con un nivel más cabía en
     // el margen y la disposición quedaba congelada en la primera (22-11, tras exigir que añadir un nivel sea crecer).
     // `HARUKA_LIQUID_NEEDS_DUMP=<fichero>` (diagnóstico 27-11): las necesidades y el presupuesto de UNA replanificación, para medir `plan` fuera del juego.
     if (const char* dump = std::getenv("HARUKA_LIQUID_NEEDS_DUMP")) {
-        static int s_dumped = 0;
-        if (s_dumped++ == 20) if (FILE* fo = std::fopen(dump, "w")) {
+        // (05-12) CADA replanificación, sobrescrita: la última es la del final de la partida (antes solo la 21.ª, que podía ser antes del barco).
+        // Línea 3: por profundidad, el peso medido por celda (ns/27, ×fracción integrada), los pasos por paso de la raíz y lo del dibujo.
+        if (FILE* fo = std::fopen(dump, "w")) {
             std::fprintf(fo, "root %.17g %.17g %.17g %.17g dxRoot %.17g maxLevels %d band %d ny %d max %ld\n", m_levels[0].rect.x0, m_levels[0].rect.z0,
                          m_levels[0].rect.x1, m_levels[0].rect.z1, m_cfg.dxRoot, m_cfg.maxLevels, m_cfg.bandCells, nyPerLevel, (long)(kGrowFrac * (double)budget));
             for (int d = 0; d < kMaxDepths; ++d) std::fprintf(fo, "%.17g ", w[d]);
             std::fprintf(fo, "\n");
+            std::fprintf(fo, "partes budget %ld msGPU %.4f dtRoot %.6g frameDt %.6g\n", budget, lastMs(), m_dtRoot, frameDt);
+            for (int d = 0; d < kMaxDepths; ++d) std::fprintf(fo, "%.6g %.6g %.6g\n", dumpBase[d], dumpSteps[d], dumpDraw[d]);
             for (const Need& n : needs) std::fprintf(fo, "%.17g %.17g %.17g %.17g %d\n", n.center.x, n.center.y, n.radius, n.wantDx, n.priority);
             std::fclose(fo);
         }
@@ -648,8 +660,8 @@ void LiquidLevels::setBodyAccel(const glm::vec3& a) {
     for (Level& L : m_levels) if (L.sim) L.sim->setBodyAccel(a);
 }
 
-void LiquidLevels::setForcing(const glm::vec2& windStress, const std::vector<ApicFluid::Sphere>& spheresSea) {
-    m_windStress = windStress; m_spheresSea = spheresSea;
+void LiquidLevels::setForcing(const glm::vec2& windStress, const std::vector<ApicFluid::Sphere>& spheresSea, const std::vector<HullSea>& hullsSea) {
+    m_windStress = windStress; m_spheresSea = spheresSea; m_hullsSea = hullsSea;
 }
 
 void LiquidLevels::setSources(float rain, float evap, const std::vector<glm::vec4>& sourcesSea) {
@@ -669,12 +681,20 @@ void LiquidLevels::setWeatherMap(const std::vector<glm::vec4>& cells, int n, con
 void LiquidLevels::pollSurfaces(RHI::Context* ctx) {
     for (Level& L : m_levels) {
         if (!L.sim) continue;
-        const size_t n = (size_t)L.sim->config().nx * L.sim->config().nz, bytes = 5 * n * sizeof(float);
+        const size_t n = (size_t)L.sim->config().nx * L.sim->config().nz, cells = n * (size_t)L.sim->config().ny;
+        const size_t bytes = 5 * n * sizeof(float), bytesP = (5 * n + 2 * cells) * sizeof(float);
         for (int s = 0; s < 2; ++s) {
             if (!RHI::valid(L.fence[s]) || !ctx->waitFence(L.fence[s], 0)) continue;
             ctx->deleteFence(L.fence[s]); L.fence[s] = {};
-            if (L.surfStale > 0) { --L.surfStale; continue; }   // copiada antes de un desplazamiento de la rejilla: otra y local
-            if (L.rbBytes == bytes) if (const float* e = (const float*)m_dev->mappedData(L.rb[s])) {
+            if (L.surfStale > 0) { --L.surfStale; L.pres.clear(); L.types.clear(); continue; }   // copiada antes de un desplazamiento de la rejilla: otra y local
+            if (L.rbBytes == bytesP) if (const float* e = (const float*)m_dev->mappedData(L.rb[s])) {
+                const float k = L.sim->pressureScale();
+                L.pres.resize(cells); L.types.resize(cells);
+                for (size_t c = 0; c < cells; ++c) L.pres[c] = e[5 * n + c] * k;
+                std::memcpy(L.types.data(), e + 5 * n + cells, cells * sizeof(uint32_t));
+            }
+            if (L.rbBytes == bytes) { L.pres.clear(); L.types.clear(); }
+            if (L.rbBytes == bytes || L.rbBytes == bytesP) if (const float* e = (const float*)m_dev->mappedData(L.rb[s])) {
                 // [cota | velocidad x | velocidad z | banderas] (ver `step`): la velocidad, intercalada.
                 L.surf.assign(e, e + n);
                 L.vel.resize(2 * n);
@@ -776,13 +796,15 @@ void LiquidLevels::driveLevelLoops(double dt) {
             static const bool s_noFreeze = std::getenv("LVL_NOFREEZE") != nullptr;   // diagnóstico: con integral en el asentamiento
             L.loop.freezeIntegral = young && !s_noFreeze;   // sin cargar el integral con el transitorio del arranque (ver `LevelLoop::freezeIntegral`)
         }
-        if (n) L.loop.drive(*L.sim, mine - (s / n + y0(P)), dt);
+        static const bool s_noLoop = std::getenv("LVL_NOLOOP") != nullptr;   // diagnóstico: los hijos sin lazo de nivel (la fuente sin tapar)
+        if (n && !s_noLoop) L.loop.drive(*L.sim, mine - (s / n + y0(P)), dt);
         else if (std::getenv("LVL_LOOPDIAG")) std::printf("      [lazo L%zu] sin anillo del padre (paso %d)\n", i, L.stepsDone);
         static const bool s_loopDiag = std::getenv("LVL_LOOPDIAG") != nullptr;   // diagnóstico: el lazo de cada hijo cada ~80 pasos
         static std::vector<int> s_lastDiag;
         if (s_lastDiag.size() < m_levels.size()) s_lastDiag.resize(m_levels.size(), -1);
-        const bool diagNow = s_loopDiag && n && L.stepsDone / 80 != s_lastDiag[i];
-        if (diagNow) s_lastDiag[i] = L.stepsDone / 80;
+        static const int s_diagEvery = std::getenv("LVL_LOOPDIAG_N") ? std::max(1, std::atoi(std::getenv("LVL_LOOPDIAG_N"))) : 80;   // (pasos entre trazas)
+        const bool diagNow = s_loopDiag && n && L.stepsDone / s_diagEvery != s_lastDiag[i];
+        if (diagNow) s_lastDiag[i] = L.stepsDone / s_diagEvery;
         if (diagNow)
             std::printf("      [lazo L%zu] t %.1f s: hijo %+.4f, anillo del padre %+.4f (n %d), err %+.4f, massRate %+.5f m/s, integral %+.4f\n", i,
                         (double)L.stepsDone * L.sim->config().dt, mine, s / n + y0(P), n, mine - (s / n + y0(P)), L.loop.massRate, L.loop.massInteg);
@@ -889,11 +911,12 @@ void LiquidLevels::step(RHI::Context* ctx, double frameDt) {
         double s = 0.0; int n = 0;
         for (size_t q = 0; q < L.surf.size(); ++q) if (L.surf[q] > L.sim->config().bed[q]) { s += L.surf[q]; ++n; }
         int shifted = 0;
-        if (n && (shifted = L.sim->followSurface(s / n, std::max(m_cfg.depthM, 4.0 * L.dx), 4, ctx)) != 0) {
+        if (n && (shifted = L.sim->followSurface(s / n, std::max(m_cfg.depthM, 4.0 * L.dx), std::max(m_cfg.followHystRows, 0), ctx)) != 0) {
             static const bool s_diag = std::getenv("LVL_LOOPDIAG") != nullptr;
             if (s_diag) std::printf("      [rejilla L%d] se desplaza %+d filas (superficie media local %.2f, paso %d)\n", L.depth, shifted, s / n, L.stepsDone);
-            // La y local cambió: lo leído y lo que está en vuelo es de antes.
-            L.surf.clear();
+            // La y local cambió: lo leído y lo que está en vuelo es de antes. ⚠️ TAMBIÉN LA COTA DEL DIBUJO (05-12): `LiquidSea::publishOwner` nada
+            // con ella (y la consola `ola` la lee) y con `y0` ya movido daba la cota a filas enteras de la de verdad (+24 m al nacer un 3D).
+            L.surf.clear(); L.drawSurf.clear(); L.pres.clear(); L.types.clear();
             L.surfStale = 2;
         }
     }
@@ -914,7 +937,22 @@ void LiquidLevels::step(RHI::Context* ctx, double frameDt) {
             q.center = glm::vec3((float)(p.x - L.originSea.x), (float)(s.center.y - y0(L)), (float)(p.y - L.originSea.y));
             mine.push_back(q);
         }
-        L.sim->setForcing(m_windStress / (float)L.dx, mine);
+        // LOS CASCOS (05-12): a cada nivel 3D que los resuelve (celda ≤ la suya) y toca su planta — no solo al más fino: el que tenga la
+        // presión más fina la da (`LiquidSea`), y los gordos que también lo resuelven lo ven igual (si no, su agua lo atravesaría).
+        std::vector<ApicFluid::HullSolid> hulls;
+        L.hullIds.clear();
+        if (!L.sim->config().integratedOnly)
+            for (size_t h = 0; h < m_hullsSea.size(); ++h) {
+                const HullSea& hs = m_hullsSea[h];
+                if (L.dx > hs.resolveDx * (1.0 + 1e-6)) continue;
+                if (hs.footMax.x < L.rect.x0 || hs.footMin.x > L.rect.x1 || hs.footMax.y < L.rect.z0 || hs.footMin.y > L.rect.z1) continue;
+                ApicFluid::HullSolid q = hs.solid;
+                q.position = glm::vec3((float)(hs.solid.position.x - L.originSea.x), (float)(hs.solid.position.y - y0(L)),
+                                       (float)(hs.solid.position.z - L.originSea.y));
+                hulls.push_back(q);
+                L.hullIds.push_back((int)h);
+            }
+        L.sim->setForcing(m_windStress / (float)L.dx, mine, hulls);
         {   // EL AGUA DE ARRIBA (27-11): lluvia, evaporación y fuentes, en las coordenadas de este nivel.
             glm::vec4 src[4]; int ns = 0;
             for (const auto& s : m_sourcesSea) {
@@ -989,7 +1027,11 @@ void LiquidLevels::step(RHI::Context* ctx, double frameDt) {
     // Las superficies, a leer sin parar el frame.
     for (Level& L : m_levels) {
         if (!L.sim || L.stepsDone == 0) continue;   // sin ningún paso, su cota no es aún la del agua (ver `Level::stepsDone`)
-        const size_t n = (size_t)L.sim->config().nx * L.sim->config().nz, bytes = 5 * n * sizeof(float);
+        const size_t n = (size_t)L.sim->config().nx * L.sim->config().nz;
+        // + LA PRESIÓN y el tipo de celda si lleva cascos (05-12): el cuerpo flota con ella (`LiquidSea`, `waterPressureAt`).
+        const size_t cells = n * (size_t)L.sim->config().ny;
+        const bool withP = !L.hullIds.empty();
+        const size_t bytes = (5 * n + (withP ? 2 * cells : 0)) * sizeof(float);
         const int s = L.rbNext;
         if (RHI::valid(L.fence[s])) continue;   // aún en vuelo
         if (L.rbBytes != bytes) {
@@ -1003,6 +1045,10 @@ void LiquidLevels::step(RHI::Context* ctx, double frameDt) {
         ctx->copyBuffer(L.sim->surface(), L.rb[s], (size_t)ApicFluid::kPartUx * n * sizeof(float), n * sizeof(float), 2 * n * sizeof(float));
         ctx->copyBuffer(L.sim->surface(), L.rb[s], (size_t)ApicFluid::kPartFlags * n * sizeof(float), 3 * n * sizeof(float), n * sizeof(float));
         ctx->copyBuffer(L.sim->surface(), L.rb[s], (size_t)ApicFluid::kPartDrawEta * n * sizeof(float), 4 * n * sizeof(float), n * sizeof(float));
+        if (withP) {
+            ctx->copyBuffer(L.sim->pressureCells(), L.rb[s], 0, 5 * n * sizeof(float), cells * sizeof(float));
+            ctx->copyBuffer(L.sim->cellTypes(), L.rb[s], cells * sizeof(float), (5 * n + cells) * sizeof(float), cells * sizeof(float));
+        }
         ctx->memoryBarrier();
         L.fence[s] = ctx->signalFence();
         L.rbNext = 1 - s;
@@ -1015,6 +1061,7 @@ LiquidLevels::View LiquidLevels::view(int i) const {
     const Level& L = m_levels[(size_t)i];
     v.sim = L.sim.get(); v.originSea = L.originSea; v.y0 = y0(L); v.dx = L.dx; v.depth = L.depth; v.parent = L.parent; v.rect = L.rect;
     v.surface = &L.surf; v.velocity = &L.vel; v.flags = &L.flags; v.drawSurface = &L.drawSurf;
+    v.pressure = &L.pres; v.cellTypes = &L.types; v.hulls = &L.hullIds;
     v.integrated = L.sim && L.sim->config().integratedOnly;
     v.ready = L.sim && L.stepsDone > 0 && !L.surf.empty();
     // Children as holes, up to where their mesh ends (see below) — not less, or two translucent surfaces

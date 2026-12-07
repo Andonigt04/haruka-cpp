@@ -120,7 +120,7 @@ bool WorldEditPanel::createCaveAt(const glm::dvec3& dir) {
         for (size_t i = 0; i < layers.size(); ++i)
             if (!World::Vox::caveSaveMap16(World::Vox::caveResolveAssetPath(d.layers[i].ceiling), layers[i].ceiling) ||
                 !World::Vox::caveSaveMap16(World::Vox::caveResolveAssetPath(d.layers[i].floor), layers[i].floor)) {
-                HARUKA_LOGW("Mundo", "could not save the layer maps of '%s': it stays a draft", d.name.c_str());
+                HARUKA_LOGW("World", "could not save the layer maps of '%s': it stays a draft", d.name.c_str());
                 d.layers.clear();
                 break;
             }
@@ -150,19 +150,19 @@ bool WorldEditPanel::createIslandAt(const glm::dvec3& dir) {
 // ── El panel ────────────────────────────────────────────────────────────────────────────────────
 
 void WorldEditPanel::onImGuiRender() {
-    if (!ImGui::Begin("Mundo")) { ImGui::End(); return; }
+    if (!ImGui::Begin("World")) { ImGui::End(); return; }
     if (!m_world || !m_world->configured()) {
-        ImGui::TextDisabled("Sin planeta con campo volumetrico (abre una escena con un planeta).");
+        ImGui::TextDisabled("No planet with a volumetric field (open a scene with a planet).");
         ImGui::End();
         return;
     }
-    ImGui::TextDisabled("%zu chunks · %zu con contenido · %.1f MB · %s",
+    ImGui::TextDisabled("%zu chunks · %zu with content · %.1f MB · %s",
                         m_world->loadedCount(), m_world->loadedWithContent(), m_world->voxelBytes() / 1048576.0,
-                        m_designer ? "trazos al MUNDO" : "trazos a la PARTIDA");
-    if (ImGui::BeginTabBar("##mundo")) {
-        if (ImGui::BeginTabItem("Pincel")) { renderBrushTab(); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Colocar")) { renderPlaceTab(); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Mapas")) { renderMapsTab(); ImGui::EndTabItem(); }
+                        m_designer ? "strokes to the WORLD" : "strokes to the GAME");
+    if (ImGui::BeginTabBar("##world")) {
+        if (ImGui::BeginTabItem("Brush")) { renderBrushTab(); ImGui::EndTabItem(); }
+        if (ImGui::BeginTabItem("Place")) { renderPlaceTab(); ImGui::EndTabItem(); }
+        if (ImGui::BeginTabItem("Maps")) { renderMapsTab(); ImGui::EndTabItem(); }
         ImGui::EndTabBar();
     }
     ImGui::End();
@@ -170,91 +170,91 @@ void WorldEditPanel::onImGuiRender() {
 
 void WorldEditPanel::renderBrushTab() {
     bool on = (m_tool == Tool::Brush);
-    if (ImGui::Checkbox("Pincel activo (clic/arrastre en la vista)", &on)) m_tool = on ? Tool::Brush : Tool::None;
+    if (ImGui::Checkbox("Brush active (click/drag in the view)", &on)) m_tool = on ? Tool::Brush : Tool::None;
     // EL TIPO: qué hace el pincel. Quitar/Añadir son la unión de distancias de siempre; los de
     // suelo (allanar, subir, bajar) trabajan con la cota del punto de impacto; suavizar promedia.
-    static const char* kOps[] = { "Quitar (abre aire)", "Añadir (pone roca)", "Allanar (a la cota del clic)", "Subir el suelo", "Bajar el suelo", "Suavizar", "Esculpir (Blender: +/- con caida, huella y patron)" };
+    static const char* kOps[] = { "Remove (opens air)", "Add (puts rock)", "Flatten (to the clicked height)", "Raise the ground", "Lower the ground", "Smooth", "Sculpt (Blender: +/- with falloff, footprint and pattern)" };
     int op = (int)m_brush.op;
     if (m_brush.op == World::Vox::VoxWorld::Brush::Op::Remove || m_brush.op == World::Vox::VoxWorld::Brush::Op::Add) op = m_remove ? 0 : 1;
-    if (ImGui::Combo("Tipo", &op, kOps, 7)) { m_brush.op = (World::Vox::VoxWorld::Brush::Op)op; if (op <= 1) m_remove = (op == 0); }
+    if (ImGui::Combo("Type", &op, kOps, 7)) { m_brush.op = (World::Vox::VoxWorld::Brush::Op)op; if (op <= 1) m_remove = (op == 0); }
     const bool suelo = (m_brush.op == World::Vox::VoxWorld::Brush::Op::Flatten || m_brush.op == World::Vox::VoxWorld::Brush::Op::Raise || m_brush.op == World::Vox::VoxWorld::Brush::Op::Lower);
     if (m_brush.op == World::Vox::VoxWorld::Brush::Op::Sculpt) {
         // ESCULPIR: lo que hace un pincel de Blender. Signo = sube/baja; la caída es la curva del
         // centro al borde; la huella puede ser un polígono; el patrón modula el desplazamiento.
-        ImGui::SliderFloat("Fuerza (m, +sube / -baja)", &m_brush.amountM, -20.0f, 20.0f, "%+.1f");
+        ImGui::SliderFloat("Strength (m, +raise / -lower)", &m_brush.amountM, -20.0f, 20.0f, "%+.1f");
         ImGui::SameLine(); if (ImGui::SmallButton("+/-")) m_brush.amountM = -m_brush.amountM;
-        static const char* kFall[] = { "Suave", "Esfera", "Raiz", "Aguda", "Lineal", "Constante", "Inv. cuadrado" };
-        int fall = (int)m_brush.falloff; if (ImGui::Combo("Caida", &fall, kFall, 7)) m_brush.falloff = (World::Vox::VoxWorld::Brush::Falloff)fall;
-        static const char* kSides[] = { "Circulo", "Triangulo", "Cuadrado", "Pentagono", "Hexagono", "Octogono" };
+        static const char* kFall[] = { "Smooth", "Sphere", "Root", "Sharp", "Linear", "Constant", "Inv. square" };
+        int fall = (int)m_brush.falloff; if (ImGui::Combo("Falloff", &fall, kFall, 7)) m_brush.falloff = (World::Vox::VoxWorld::Brush::Falloff)fall;
+        static const char* kSides[] = { "Circle", "Triangle", "Square", "Pentagon", "Hexagon", "Octagon" };
         static const uint8_t kSidesN[] = { 0, 3, 4, 5, 6, 8 };
         int si = 0; for (int i = 0; i < 6; ++i) if (kSidesN[i] == m_brush.sides) si = i;
-        if (ImGui::Combo("Huella", &si, kSides, 6)) m_brush.sides = kSidesN[si];
-        static const char* kPat[] = { "Ninguno", "Olas", "Anillos", "Hexagonos", "Damero", "Ruido" };
-        int pat = (int)m_brush.pattern; if (ImGui::Combo("Patron", &pat, kPat, 6)) m_brush.pattern = (World::Vox::VoxWorld::Brush::Pattern)pat;
-        if (m_brush.pattern != World::Vox::VoxWorld::Brush::Pattern::PNone) ImGui::SliderFloat("Paso del patron (m)", &m_brush.patternM, 2.0f, 60.0f, "%.0f");
-        ImGui::SliderFloat("Radio (m)##sc", &m_brush.radiusM, 1.0f, 120.0f, "%.1f");
-        ImGui::SliderFloat("Dureza del borde##sc", &m_brush.hardness, 0.0f, 1.0f, "%.2f");
-        ImGui::SliderFloat("Paso del arrastre (x radio)##sc", &m_spacing, 0.1f, 1.0f, "%.2f");
-        ImGui::TextDisabled("El voxel mide ~4 m: patrones de menos de ~8 m de paso salen desdibujados.");
+        if (ImGui::Combo("Footprint", &si, kSides, 6)) m_brush.sides = kSidesN[si];
+        static const char* kPat[] = { "None", "Waves", "Rings", "Hexagons", "Checker", "Noise" };
+        int pat = (int)m_brush.pattern; if (ImGui::Combo("Pattern", &pat, kPat, 6)) m_brush.pattern = (World::Vox::VoxWorld::Brush::Pattern)pat;
+        if (m_brush.pattern != World::Vox::VoxWorld::Brush::Pattern::PNone) ImGui::SliderFloat("Pattern step (m)", &m_brush.patternM, 2.0f, 60.0f, "%.0f");
+        ImGui::SliderFloat("Radius (m)##sc", &m_brush.radiusM, 1.0f, 120.0f, "%.1f");
+        ImGui::SliderFloat("Edge hardness##sc", &m_brush.hardness, 0.0f, 1.0f, "%.2f");
+        ImGui::SliderFloat("Drag spacing (x radius)##sc", &m_spacing, 0.1f, 1.0f, "%.2f");
+        ImGui::TextDisabled("A voxel is ~4 m: patterns with a step under ~8 m come out blurred.");
     } else {
     // LA FORMA: la huella. La cápsula es el túnel: une cada trazo del arrastre con el anterior.
     int shape = (int)m_brush.shape;
-    ImGui::RadioButton("Esfera", &shape, 0); ImGui::SameLine();
-    ImGui::RadioButton("Cilindro", &shape, 1); ImGui::SameLine();
-    ImGui::RadioButton("Caja", &shape, 2); ImGui::SameLine();
-    ImGui::RadioButton("Tunel (capsula al arrastrar)", &shape, 3);
+    ImGui::RadioButton("Sphere", &shape, 0); ImGui::SameLine();
+    ImGui::RadioButton("Cylinder", &shape, 1); ImGui::SameLine();
+    ImGui::RadioButton("Box", &shape, 2); ImGui::SameLine();
+    ImGui::RadioButton("Tunnel (capsule when dragging)", &shape, 3);
     m_brush.shape = (World::Vox::VoxWorld::Brush::Shape)shape;
-    ImGui::SliderFloat(m_brush.shape == World::Vox::VoxWorld::Brush::Shape::Box ? "Medio lado (m)" : "Radio (m)", &m_brush.radiusM, 1.0f, 60.0f, "%.1f");
+    ImGui::SliderFloat(m_brush.shape == World::Vox::VoxWorld::Brush::Shape::Box ? "Half side (m)" : "Radius (m)", &m_brush.radiusM, 1.0f, 60.0f, "%.1f");
     if (m_brush.shape == World::Vox::VoxWorld::Brush::Shape::Cylinder || m_brush.shape == World::Vox::VoxWorld::Brush::Shape::Box)
-        ImGui::SliderFloat("Medio alto (m)", &m_brush.halfM, 1.0f, 60.0f, "%.1f");
+        ImGui::SliderFloat("Half height (m)", &m_brush.halfM, 1.0f, 60.0f, "%.1f");
     if (m_brush.op == World::Vox::VoxWorld::Brush::Op::Raise || m_brush.op == World::Vox::VoxWorld::Brush::Op::Lower)
-        ImGui::SliderFloat("Cuanto (m)", &m_brush.amountM, 0.5f, 40.0f, "%.1f");
+        ImGui::SliderFloat("Amount (m)", &m_brush.amountM, 0.5f, 40.0f, "%.1f");
     if (m_brush.op == World::Vox::VoxWorld::Brush::Op::Smooth)
-        ImGui::SliderFloat("Fuerza", &m_brush.amountM, 0.05f, 1.0f, "%.2f");
+        ImGui::SliderFloat("Strength", &m_brush.amountM, 0.05f, 1.0f, "%.2f");
     if (suelo || m_brush.op == World::Vox::VoxWorld::Brush::Op::Smooth)
-        ImGui::SliderFloat("Dureza del borde", &m_brush.hardness, 0.0f, 1.0f, "%.2f");
-    ImGui::SliderFloat("Paso del arrastre (x radio)", &m_spacing, 0.1f, 1.0f, "%.2f");
-    if (suelo) ImGui::TextDisabled("Allanar/subir/bajar: la huella es la forma vista desde arriba; el alto lo pone el plano.");
-    ImGui::TextDisabled("El voxel mide ~4 m: por debajo de eso la forma es aproximada.");
+        ImGui::SliderFloat("Edge hardness", &m_brush.hardness, 0.0f, 1.0f, "%.2f");
+    ImGui::SliderFloat("Drag spacing (x radius)", &m_spacing, 0.1f, 1.0f, "%.2f");
+    if (suelo) ImGui::TextDisabled("Flatten/raise/lower: the footprint is the shape seen from above; the plane sets the height.");
+    ImGui::TextDisabled("A voxel is ~4 m: below that the shape is approximate.");
     }
     ImGui::Separator();
     ImGui::BeginDisabled(m_world->undoCount() == 0);
-    if (ImGui::Button("Deshacer")) { m_world->undo(); if (m_onChanged) m_onChanged(); }
+    if (ImGui::Button("Undo")) { m_world->undo(); if (m_onChanged) m_onChanged(); }
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(m_world->redoCount() == 0);
-    if (ImGui::Button("Rehacer")) { m_world->redo(); if (m_onChanged) m_onChanged(); }
+    if (ImGui::Button("Redo")) { m_world->redo(); if (m_onChanged) m_onChanged(); }
     ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::TextDisabled("%zu por deshacer · ultimo trazo: %d voxeles", m_world->undoCount(), m_lastChanged);
-    if (ImGui::Button("Guardar trazos")) { m_world->saveEdits(); }
-    ImGui::SameLine(); ImGui::TextDisabled("(tambien al guardar la escena / la partida)");
+    ImGui::TextDisabled("%zu to undo · last stroke: %d voxels", m_world->undoCount(), m_lastChanged);
+    if (ImGui::Button("Save strokes")) { m_world->saveEdits(); }
+    ImGui::SameLine(); ImGui::TextDisabled("(also when saving the scene / the game)");
 }
 
 void WorldEditPanel::renderPlaceTab() {
     int t = (m_tool == Tool::PlaceCave) ? 1 : (m_tool == Tool::PlaceIsland) ? 2 : 0;
-    ImGui::RadioButton("Nada", &t, 0); ImGui::SameLine();
-    ImGui::RadioButton("Cueva nueva al clic", &t, 1); ImGui::SameLine();
-    ImGui::RadioButton("Isla nueva al clic", &t, 2);
+    ImGui::RadioButton("Nothing", &t, 0); ImGui::SameLine();
+    ImGui::RadioButton("New cave on click", &t, 1); ImGui::SameLine();
+    ImGui::RadioButton("New island on click", &t, 2);
     m_tool = (t == 1) ? Tool::PlaceCave : (t == 2) ? Tool::PlaceIsland : (m_tool == Tool::Brush ? Tool::Brush : Tool::None);
 
-    if (ImGui::CollapsingHeader("Cueva nueva", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::SliderFloat("Medio lado (m)##c", &m_nextCave.radiusM, 100.0f, 500.0f, "%.0f");
-        ImGui::SliderFloat("Fondo (m)##c", &m_nextCave.depthM, 40.0f, 300.0f, "%.0f");
-        ImGui::SliderFloat2("Boca (u, v)", &m_nextCave.mouth.x, 0.1f, 0.9f, "%.2f");
-        ImGui::SliderFloat("Boca radio (frac.)", &m_nextCave.mouth.z, 0.02f, 0.12f, "%.3f");
-        ImGui::TextDisabled("Los mapas se hornean como borrador y se guardan en %s", m_assetDir.empty() ? "(sin carpeta: no se guardan)" : m_assetDir.c_str());
+    if (ImGui::CollapsingHeader("New cave", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::SliderFloat("Half side (m)##c", &m_nextCave.radiusM, 100.0f, 500.0f, "%.0f");
+        ImGui::SliderFloat("Depth (m)##c", &m_nextCave.depthM, 40.0f, 300.0f, "%.0f");
+        ImGui::SliderFloat2("Mouth (u, v)", &m_nextCave.mouth.x, 0.1f, 0.9f, "%.2f");
+        ImGui::SliderFloat("Mouth radius (frac.)", &m_nextCave.mouth.z, 0.02f, 0.12f, "%.3f");
+        ImGui::TextDisabled("Maps are baked as a draft and saved in %s", m_assetDir.empty() ? "(no folder: not saved)" : m_assetDir.c_str());
     }
-    if (ImGui::CollapsingHeader("Isla nueva", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::SliderFloat("Medio lado (m)##i", &m_nextIsland.radiusM, 100.0f, 400.0f, "%.0f");
-        ImGui::SliderFloat("Altitud sobre la cota (m)", &m_nextIsland.altitudeM, 50.0f, 500.0f, "%.0f");
-        ImGui::SliderFloat("Cima (m)", &m_nextIsland.topM, 5.0f, 80.0f, "%.0f");
-        ImGui::SliderFloat("Raiz (m)", &m_nextIsland.rootM, 20.0f, 200.0f, "%.0f");
+    if (ImGui::CollapsingHeader("New island", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::SliderFloat("Half side (m)##i", &m_nextIsland.radiusM, 100.0f, 400.0f, "%.0f");
+        ImGui::SliderFloat("Altitude above the level (m)", &m_nextIsland.altitudeM, 50.0f, 500.0f, "%.0f");
+        ImGui::SliderFloat("Top (m)", &m_nextIsland.topM, 5.0f, 80.0f, "%.0f");
+        ImGui::SliderFloat("Root (m)", &m_nextIsland.rootM, 20.0f, 200.0f, "%.0f");
     }
     ImGui::Separator();
     // Lo que hay: listas con quitar. Editar los parametros de una existente va por el objeto de
     // escena (inspector) — la definicion es suya.
-    if (ImGui::CollapsingHeader("Cuevas en el mundo", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (ImGui::CollapsingHeader("Caves in the world", ImGuiTreeNodeFlags_DefaultOpen)) {
         const auto defs = m_world->caveDefs();   // copia: quitar reasigna la lista
         for (size_t i = 0; i < defs.size(); ++i) {
             ImGui::PushID((int)i);
@@ -264,7 +264,7 @@ void WorldEditPanel::renderPlaceTab() {
             ImGui::Text("%s · %.0f x %.0f m · %s", d.name.c_str(), d.radiusM, d.depthM,
                         !d.layers.empty() ? "layers" : (d.planta.empty() ? "draft" : "legacy maps"));
             ImGui::SameLine();
-            if (ImGui::SmallButton("Quitar")) {
+            if (ImGui::SmallButton("Remove")) {
                 const std::string name = d.name;
                 m_world->removeCave(name);
                 m_selectedCave = -1;
@@ -273,18 +273,18 @@ void WorldEditPanel::renderPlaceTab() {
             }
             ImGui::PopID();
         }
-        if (defs.empty()) ImGui::TextDisabled("ninguna");
+        if (defs.empty()) ImGui::TextDisabled("none");
     }
-    if (ImGui::CollapsingHeader("Islas en el mundo", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (ImGui::CollapsingHeader("Islands in the world", ImGuiTreeNodeFlags_DefaultOpen)) {
         const auto defs = m_world->islandDefs();
         for (size_t i = 0; i < defs.size(); ++i) {
             ImGui::PushID(1000 + (int)i);
             const World::Vox::IslandDef& d = defs[i];
             if (ImGui::RadioButton("##seli", m_selectedIsland == (int)i)) { m_selectedIsland = (int)i; m_selectedCave = -1; }
             ImGui::SameLine();
-            ImGui::Text("%s · %.0f m · a %.0f m · %s", d.name.c_str(), d.radiusM, d.altitudeM, d.planta.empty() ? "borrador" : "con mapas");
+            ImGui::Text("%s · %.0f m · at %.0f m · %s", d.name.c_str(), d.radiusM, d.altitudeM, d.planta.empty() ? "draft" : "with maps");
             ImGui::SameLine();
-            if (ImGui::SmallButton("Quitar")) {
+            if (ImGui::SmallButton("Remove")) {
                 const std::string name = d.name;
                 m_world->removeIsland(name);
                 m_selectedIsland = -1;
@@ -293,7 +293,7 @@ void WorldEditPanel::renderPlaceTab() {
             }
             ImGui::PopID();
         }
-        if (defs.empty()) ImGui::TextDisabled("ninguna");
+        if (defs.empty()) ImGui::TextDisabled("none");
     }
 }
 
@@ -418,7 +418,7 @@ bool WorldEditPanel::rebakeSelected() {
             layers[i].ceiling = m_maps[2 * i].map; layers[i].floor = m_maps[2 * i + 1].map;
             if (!World::Vox::caveSaveMap16(World::Vox::caveResolveAssetPath(d.layers[i].ceiling), layers[i].ceiling) ||
                 !World::Vox::caveSaveMap16(World::Vox::caveResolveAssetPath(d.layers[i].floor), layers[i].floor)) {
-                HARUKA_LOGW("Mundo", "could not save the layer maps of '%s'", d.name.c_str());
+                HARUKA_LOGW("World", "could not save the layer maps of '%s'", d.name.c_str());
                 return false;
             }
         }
@@ -444,7 +444,7 @@ bool WorldEditPanel::rebakeSelected() {
         const float texelM = 2.0f * d.radiusM / (float)(planta.w - 1);
         for (size_t i = 0; i < sd.size(); ++i) planta.v[i] = std::clamp(sd[i] * texelM / (2.0f * World::Vox::kIslandRangeM) + 0.5f, 0.0f, 1.0f);
         m_lastStats = glm::ivec3(comps, 1, 0);
-        if (!save(d.planta, planta) || !save(d.cima, m_maps[1].map) || !save(d.raiz, m_maps[2].map)) { HARUKA_LOGW("Mundo", "no se pudieron guardar los mapas de '%s'", d.name.c_str()); return false; }
+        if (!save(d.planta, planta) || !save(d.cima, m_maps[1].map) || !save(d.raiz, m_maps[2].map)) { HARUKA_LOGW("World", "could not save the maps of '%s'", d.name.c_str()); return false; }
         m_world->removeIsland(d.name);
         m_world->placeIsland(d);
         if (m_onIslandRemoved) m_onIslandRemoved(d.name);
@@ -467,7 +467,7 @@ void WorldEditPanel::paintMap(int mapIndex, float u, float t) {
 }
 
 void WorldEditPanel::renderMapsTab() {
-    if (m_selectedCave < 0 && m_selectedIsland < 0) { ImGui::TextDisabled("Selecciona una cueva o isla en la pestaña Colocar."); return; }
+    if (m_selectedCave < 0 && m_selectedIsland < 0) { ImGui::TextDisabled("Select a cave or island in the Place tab."); return; }
     ensureMapsLoaded();
     const bool isCave = m_mapsCave >= 0;
     if (isCave) {
@@ -482,13 +482,13 @@ void WorldEditPanel::renderMapsTab() {
         ImGui::BeginDisabled((int)m_maps.size() / 2 >= World::Vox::kCaveMaxLayers);
         if (ImGui::Button("Add layer")) addCaveLayer();
         ImGui::EndDisabled();
-    } else ImGui::SliderFloat("Valor", &m_paintValue, 0.0f, 1.0f, "%.2f");
-    ImGui::SliderFloat("Radio (texels)", &m_paintRadiusTx, 1.0f, 40.0f, "%.0f");
-    ImGui::SliderFloat("Dureza", &m_paintHardness, 0.0f, 1.0f, "%.2f");
-    ImGui::RadioButton("Pincel", &m_paintMode, 0); ImGui::SameLine();
-    ImGui::RadioButton("Corredor (dos clics)", &m_paintMode, 1);
+    } else ImGui::SliderFloat("Value", &m_paintValue, 0.0f, 1.0f, "%.2f");
+    ImGui::SliderFloat("Radius (texels)", &m_paintRadiusTx, 1.0f, 40.0f, "%.0f");
+    ImGui::SliderFloat("Hardness", &m_paintHardness, 0.0f, 1.0f, "%.2f");
+    ImGui::RadioButton("Brush", &m_paintMode, 0); ImGui::SameLine();
+    ImGui::RadioButton("Corridor (two clicks)", &m_paintMode, 1);
     ImGui::Separator();
-    static const char* kIslandNames[3] = { "Planta (silueta: dentro/fuera)", "Cima (relieve, fraccion de topM)", "Raiz (fraccion de rootM)" };
+    static const char* kIslandNames[3] = { "Footprint (silhouette: inside/outside)", "Top (relief, fraction of topM)", "Root (fraction of rootM)" };
     for (int i = 0; i < (int)m_maps.size(); ++i) {
         MapView& v = m_maps[i];
         if (v.dirty) uploadMap(v);
@@ -516,19 +516,19 @@ void WorldEditPanel::renderMapsTab() {
                     m_corridorHasA = false;
                 }
             }
-            ImGui::SetTooltip("%s (%.2f, %.2f)%s", m_paintMode == 0 ? "pintar" : (m_corridorHasA ? "segundo clic" : "primer clic"), u, t,
-                              v.mask ? " · mascara" : "");
+            ImGui::SetTooltip("%s (%.2f, %.2f)%s", m_paintMode == 0 ? "paint" : (m_corridorHasA ? "second click" : "first click"), u, t,
+                              v.mask ? " · mask" : "");
         }
         ImGui::PopID();
     }
     ImGui::Separator();
     ImGui::BeginDisabled(!m_mapsEdited);
-    if (ImGui::Button("Rehornear (guardar PNG y rehacer)")) rebakeSelected();
+    if (ImGui::Button("Rebake (save PNG and rebuild)")) rebakeSelected();
     ImGui::EndDisabled();
     ImGui::SameLine();
-    if (ImGui::Button("Descartar cambios")) loadMapsFor(m_mapsCave, m_mapsIsland);
+    if (ImGui::Button("Discard changes")) loadMapsFor(m_mapsCave, m_mapsIsland);
     if (isCave) ImGui::TextDisabled("last rebake: %d air piece(s) · %d open layer texels", m_lastStats.y, m_lastStats.z);
-    else         ImGui::TextDisabled("ultimo rehorneado: %d componentes de silueta -> 1", m_lastStats.x);
+    else         ImGui::TextDisabled("last rebake: %d silhouette components -> 1", m_lastStats.x);
 }
 
 } // namespace Haruka::Tools

@@ -276,7 +276,7 @@ void SettingsPanel::tabGraphics() {
     ImGui::SameLine();
     ImGui::TextDisabled("(?)");
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Requiere reiniciar el juego.\nVulkan aún no implementado → cae a OpenGL automáticamente.");
+        ImGui::SetTooltip("Requiere reiniciar el juego.\nVulkan aún no implementado -> cae a OpenGL automáticamente.");
 
     // ── TARJETA GRÁFICA ─────────────────────────────────────────────────────────────────────────
     //

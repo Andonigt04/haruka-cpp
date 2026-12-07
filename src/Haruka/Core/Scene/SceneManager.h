@@ -223,6 +223,9 @@ namespace Haruka::Core::Scene {
 
         void setName(const std::string& name) { m_name = name; }
         const std::string& getName() const { return m_name; }
+        /// Los ASENTAMIENTOS de la escena (carpetas con `settlement.json`; `World::Settlement`).
+        const std::vector<std::string>& settlements() const { return m_settlements; }
+        void setSettlements(std::vector<std::string> s) { m_settlements = std::move(s); }
 
         void setEventManager(Tools::EventManager* eventManager) { m_eventManager = eventManager; }
         Tools::EventManager* getEventManager() const { return m_eventManager; }
@@ -327,6 +330,7 @@ namespace Haruka::Core::Scene {
             m_objects.clear();
             m_registry.clear();
             m_idRegistry.clear();
+            m_settlements.clear();
         }
 
     private:
@@ -334,6 +338,7 @@ namespace Haruka::Core::Scene {
         std::unordered_map<std::string, std::shared_ptr<SceneObject>> m_registry;
         std::unordered_map<uint64_t, std::shared_ptr<SceneObject>> m_idRegistry;
         std::string m_name = "Untitled";
+        std::vector<std::string> m_settlements;   ///< carpetas de asentamientos (`"settlements"` del .scene)
         Tools::EventManager* m_eventManager = nullptr;
         PrefabExpander m_prefabExpander;   ///< ver setPrefabExpander
         

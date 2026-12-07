@@ -95,6 +95,7 @@ public:
         /// fase ±1°). 0 = `bandCells` de la raíz.
         double rootBandM = 0.0;
         int    tallBand = 24;           ///< celdas altas (`ApicFluid::Config::tallCellBand`); 0 = rejilla uniforme hasta el lecho
+        int    followHystRows = 4;      ///< la rejilla de un nivel con celdas altas sigue a su superficie si se aparta más de tantas filas (`ApicFluid::followSurface`)
         int    maxNy = 64;
         double vmax = 3.0;              ///< velocidad del agua para la CFL (m/s)
         double budgetMs = 5.0;          ///< GPU por frame para todo el líquido (la calidad lo escala)
@@ -131,6 +132,11 @@ public:
         const std::vector<float>* flags = nullptr;
         /// La cota del DIBUJO por columna (y local): donde está la superficie que se pinta — la que se nada (`LiquidSea`).
         const std::vector<float>* drawSurface = nullptr;
+        /// (05-12) Con cascos dentro: su PRESIÓN (Pa por celda, la última leída, misma y local que `surface`) y el tipo de celda; vacías si
+        /// no tiene ninguno. `hulls`: qué cascos de `setForcing` lleva este frame (índices).
+        const std::vector<float>*    pressure = nullptr;
+        const std::vector<uint32_t>* cellTypes = nullptr;
+        const std::vector<int>*      hulls = nullptr;
     };
 
     LiquidLevels() = default;
@@ -168,7 +174,11 @@ public:
     /// más fino que la contiene). `windStress` = esfuerzo del viento / ρ del agua (m²/s², xz del mar): cada nivel lo reparte en su
     /// capa de superficie (aceleración = esto / su dx).
     void setBodyAccel(const glm::vec3& a);
-    void setForcing(const glm::vec2& windStress, const std::vector<ApicFluid::Sphere>& spheresSea);
+    /// (05-12) UN CASCO en el marco del mar: su sólido (`position` en x, y común, z del mar; ejes del mar) y la celda MÁS GORDA que lo
+    /// resuelve (`resolveDx`): va como sólido a cada nivel 3D de celda ≤ esa que lo toque; en uno más gordo (o integrado) no está, y el
+    /// cuerpo flota con la cota de ese agua. Su planta (x, z del mar) para saber a qué niveles toca.
+    struct HullSea { ApicFluid::HullSolid solid; double resolveDx = 0.0; glm::dvec2 footMin{ 0.0 }, footMax{ 0.0 }; };
+    void setForcing(const glm::vec2& windStress, const std::vector<ApicFluid::Sphere>& spheresSea, const std::vector<HullSea>& hullsSea = {});
     /// (27-11) EL AGUA DE ARRIBA en todos los niveles (ver `ApicFluid::setSources`): lluvia y evaporación (m/s, en tierra) y fuentes
     /// (x, z en el marco del mar, radio m, ritmo m/s). Cada fuente, a los niveles que la tocan.
     void setSources(float rain, float evap, const std::vector<glm::vec4>& sourcesSea);
@@ -237,6 +247,10 @@ private:
         std::vector<float> surf, vel, flags;   ///< cota · velocidad en la superficie (x, z) · banderas del criterio integrado
         std::vector<float> drawSurf;           ///< la cota del DIBUJO (`ApicFluid::kPartDrawEta`): la que se nada y la que se ve
         int    surfStale = 0;                    ///< lecturas en vuelo de antes de un desplazamiento (se tiran)
+        /// (05-12) Con cascos: la presión (Pa) y el tipo de celda, leídos en la MISMA lectura que la superficie (detrás, ver `step`).
+        std::vector<float> pres;
+        std::vector<uint32_t> types;
+        std::vector<int> hullIds;                ///< los cascos que lleva este frame
         /// Steps taken since birth. ⚠️ With none, a 3D level's height is the buffer's start (0 local, tens of
         /// metres underwater): it is not read.
         int    stepsDone = 0;
@@ -247,6 +261,9 @@ private:
     };
     double y0(const Level& L) const { return L.y0Init + (L.sim ? L.sim->baseY() : 0.0); }
     bool   makeLevel(Level& L, int parent, const Rect& r, int depth);
+    /// Aire sobre el reposo de una rejilla 3D de celda `dx`: `headroomM`, como mínimo `kAirCells3D` celdas (ver el .cpp).
+    double headroom3D(double dx) const;
+    static constexpr double kAirCells3D = 3.0;
     void   wireInflow(int i);
     /// WORK SPREAD OVER FRAMES: a root step and all its children's in order (`Op`), executed across the
     /// frames that step lasts (each frame its share, by cells), not all in the root's frame
@@ -287,6 +304,7 @@ private:
     std::vector<glm::vec4> m_seaPacked; int m_seaCount = 0; double m_seaT = 0.0, m_seaG = 9.81;
     double m_rootSeaT0 = std::numeric_limits<double>::quiet_NaN();   ///< la hora del mar con la raíz en tiempo simulado 0 (ver `Level::seaT0`)
     std::vector<ApicFluid::Sphere> m_spheresSea;
+    std::vector<HullSea> m_hullsSea;
     float m_rain = 0.0f, m_evap = 0.0f;            ///< `setSources`
     std::vector<glm::vec4> m_sourcesSea;           ///< (x, z del marco del mar, radio, ritmo)
     std::vector<glm::vec4> m_vortSea;              ///< `setVortices`

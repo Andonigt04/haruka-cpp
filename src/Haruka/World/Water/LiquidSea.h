@@ -17,10 +17,12 @@
  *   · LA AUTORIDAD en red es el estado del mar (`PlanetarySystem::setWaterAuthoritySeaState`): esto es lo que se VE.
  */
 #include <memory>
+#include <unordered_map>
 #include <vector>
 #include <glm/glm.hpp>
 
 #include "Haruka/Physics/Fluid/LiquidLevels.h"
+#include "Haruka/Physics/Fluid/HullSolid.h"
 #include "Haruka/Physics/Fluid/SubcellSea.h"
 #include "Haruka/Renderer/IsoSurface.h"
 #include "Haruka/World/Water/WaterMaterial.h"
@@ -77,6 +79,11 @@ private:
     void feedRoot(const Frame& f);
     void planLevels(RHI::Context* ctx, const Frame& f);
     void forces(const Frame& f);
+    /// (05-12) LOS CASCOS en el líquido: el mapa de cada cuerpo con casco (se construye una vez por casco) y lo que pidieron este frame
+    /// (su celda, para `planLevels`). Ver `Physics/Fluid/HullSolid.h`.
+    struct HullCache { std::shared_ptr<Physics::Fluid::HullSolidMap> map; size_t segments = 0; bool seen = false; };
+    std::unordered_map<const void*, HullCache> m_hullMaps;
+    std::vector<Physics::Fluid::LiquidLevels::Need> m_hullNeeds;
     struct WorldSource { glm::dvec3 pos; double radius, rate; };
     std::vector<WorldSource> m_sources;
     double m_dynamicM3 = 0.0;

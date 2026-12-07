@@ -80,6 +80,14 @@ layout(binding = 15) uniform sampler2DArray uBaseField;
 // discrepando de los OTROS DOS, que si coinciden entre si.
 layout(binding = 16) uniform sampler2D uHeightTex;
 
+// Las PLATAFORMAS (`World/Terrain/TerrainPads.h`): el suelo allanado bajo lo construido, encima de
+// bake + detalle. Siempre atado (sin plataformas, un relleno de 4 palabras con 0 grupos): en Vulkan
+// un descriptor sin escribir es indefinido. ⚠️ El radio es `double(uMisc.x)` —el float—, igual que
+// `TerrestrialPlanet::sampleHeight` (`m_baseRadius`, float) y `nodeFillHeights`: el mismo número.
+layout(std430, binding = 3) readonly buffer TerrainPadsBuf { float uPads[]; };
+#include "lib/terrain_pads.glsl"
+
+
 #include "lib/base_field.glsl"   // harukaSampleBaseField — la MISMA que leen clipmap y vertice
 
 void main() {
@@ -157,10 +165,11 @@ void main() {
         // ciegas deja el nodo PLANO — que es lo que paso y lo cazaron los tests del hash golden.
         // Con bake, la atenuacion y el recorte son los del clipmap; sin el, el nodo es detalle puro
         // sobre R, que es lo que era antes de que existiera el bake.
+        // The bake is read with the texel coordinate in DOUBLE: in float it moved in 2-5 m steps and drew
+        // the ground as terraces. See docs/history/2026-12-05-terrain-equirect-float-steps.md.
         if (uMisc.z > 0.5) {
             const float  baseH = (uMisc.w > 0.5)
-                               ? harukaSampleHeightField(uHeightTex, textureSize(uHeightTex, 0),
-                                                         harukaEquirectUV(vec3(dir)))
+                               ? harukaSampleHeightFieldD(uHeightTex, textureSize(uHeightTex, 0), dir)
                                : harukaSampleBaseField(uBaseField, vec3(dir)).x;
             const double baseR = double(uMisc.x) + double(baseH);
             float h = harukaTerrainDetail(dir, baseR, uMisc.y) * harukaSeaLevelAttenuation(baseH);
@@ -169,6 +178,7 @@ void main() {
         } else {
             outv = harukaTerrainDetail(dir, double(uMisc.x), uMisc.y);
         }
+        outv = harukaTerrainPads(dir, double(uMisc.x), outv);
     }
 
     // ── DOS ALTURAS POR TEXEL: LA PROPIA Y LA DEL PADRE ─────────────────────────────────────────

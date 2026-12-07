@@ -28,7 +28,8 @@ layout(location = 11) in float aPart;      // parte del esqueleto de ESTE vérti
 #include "lib/aerial.glsl"        // el aire, por vértice
 
 #include "lib/prop_params.glsl"   // PropParams (binding 6)
-#include "lib/prop_sway.glsl"     // harukaPropSway: el viento, el mismo que la capa masiva
+#include "lib/prop_sway.glsl"
+#include "lib/instance_lod.glsl"  // harukaInstanceLodFade: fade by scatter level     // harukaPropSway: el viento, el mismo que la capa masiva
 
 layout(location = 0) out vec3 Normal;
 layout(location = 1) out vec3 FragPos;
@@ -49,7 +50,9 @@ void main() {
     // las bandas negras del terreno (ver terrain.tesc). Colapsando los tres vértices al MISMO punto
     // el triángulo tiene área cero y no produce ni un fragmento — y vale porque ningún triángulo
     // cruza dos partes (cada cono emite los suyos; lo fija el test `prop_collider`).
-    if (harukaInstancePartBroken(aPart)) {
+    // Weight of the instance at THIS frame's distance (nested scatter): it grows from its base, 0 = gone.
+    const float lodFade = harukaInstanceLodFade(length(iPos + u_originRel.xyz), u_lodA, u_lodB);
+    if (harukaInstancePartBroken(aPart) || lodFade <= 0.0) {
         gl_Position = projection * view * vec4(iPos + u_originRel.xyz, 1.0);
         Normal = vec3(0.0, 1.0, 0.0); FragPos = iPos + u_originRel.xyz; Color = vec3(0.0); TexCoord = vec2(0.0);
         AerialT = vec3(1.0); AerialS = vec3(0.0);
@@ -63,6 +66,7 @@ void main() {
     float h    = clamp(aPos.y, 0.0, 4.0);
     float ph   = iPos.x * 0.15 + iPos.z * 0.15;
     pos += leaf * harukaPropSway(u_wind, u_time, ph, h);
+    pos *= lodFade;
 
     const vec4 q = harukaInstanceQuat();
     vec3 camRel = harukaInstancePoint(q, pos) + u_originRel.xyz;   // prototipo → origen → cámara

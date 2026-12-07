@@ -69,6 +69,8 @@ layout(location = 0) out vec4 fragColor;
 // suave (3 m) en el mapa y umbral a 0,5: un escalón por téxel dejaría un filo dentado.
 // `uVoxCutSpace` lleva una posición RELATIVA AL OJO (como `vFragPos`) a [0,1]² de la ventana;
 // `uVoxCutInfo.x` = 1 si la ventana vale (0 = no hay campo cargado: no se recorta nada).
+layout(std430, binding = 3) readonly buffer TerrainPadsBuf { float uPads[]; };   // solo las vistas 11/14
+#include "lib/terrain_pads.glsl"
 layout(binding = 17) uniform sampler2D uVoxCut;
 layout(std140, binding = 3) uniform VoxCut {
     mat4 uVoxCutSpace;
@@ -186,6 +188,8 @@ void main() {
             if (baseH > 0.0 && href < -double(baseH)) href = -double(baseH);
             href += double(baseH);
         }
+        // + las plataformas, como el nodo y la física (`TerrainPads`), sobre la cota en float.
+        href = double(harukaTerrainPads(dir, double(uMisc.x), float(href)));
         const double err  = r - (double(uMisc.x) + href);      // + = se DIBUJA por encima de lo que se pisa
         if (dbg == 14) {
             const double fs = 64.0LF;

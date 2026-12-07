@@ -916,8 +916,7 @@ void test_dgs_ground_matches_engine() {
     // La referencia: el MISMO muestreo que hace el motor, calculado aqui a mano con las mismas
     // funciones puras. Si el modulo se separa de esto, el suelo del servidor no es el del cliente.
     auto engineHeight = [&](const glm::dvec3& d) {
-        const glm::vec2 uv = Haruka::World::Terrain::equirectUV(glm::vec3(d));
-        const float baseH = Haruka::World::Terrain::sampleHeightField(uv, W, H, field.data());
+        const float baseH = Haruka::World::Terrain::sampleHeightField(d, W, H, field.data());
         const float baseR = (float)Re + baseH;
         float det = Haruka::World::Terrain::terrainDetail(glm::vec3(d), baseR, Haruka::World::Terrain::terrainTriM(0.0))
                   * Haruka::World::Terrain::seaLevelAttenuation(baseH);

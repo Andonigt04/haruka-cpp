@@ -2,7 +2,9 @@
 #include <glm/gtc/packing.hpp>
 #include "Haruka/World/Props/MassBurst.h"   // MassBurstGpu: el brote del test de hierba
 #include "Haruka/World/Props/PropGpu.h"     // PropVertex / PropParams
-#include <cstring>   // el vértice empaquetado del prop (ver propLitPixel)
+#include <cstring>
+#include <filesystem>
+#include <fstream>   // el vértice empaquetado del prop (ver propLitPixel)
 #include "Haruka/Renderer/ScenePass.h"     // testScenePassObjects: el pase de escena REAL
 #include "Haruka/Renderer/SceneUBO.h"
 #include "Haruka/Core/Camera.h"
@@ -234,6 +236,131 @@ void testScenePassObjects()
     pass.shutdown();
     // Las primitivas del motor (la esfera) se cachean en globales con buffers del device que las
     // creo: sin soltarlas aqui, la pasada de Vulkan dibujaba con los buffers de GL y no salia nada.
+    Haruka::Core::AppInternal::cleanupGLStatics();
+    g_dev->destroy(rt);
+    g_dev->destroy(frameUbo);
+}
+
+// ================================================================================================
+// LOTES DE OTROS SISTEMAS (`ScenePass::ModelBatch`, los asentamientos): con el pase REAL.
+//
+// Un glTF sin textura cuyo material es solo `baseColorFactor` VERDE: antes el color se perdia (la malla
+// salia del gris/blanco de la instancia). El lote dibuja cada malla con SU material (`Mesh::albedoTexture`,
+// el 1x1 del color). Y un lote de CUBO primitivo con el tinte de la instancia (los zocalos).
+// Contraprueba: la misma escena SIN lotes no tiene ni verde a la izquierda ni el cubo a la derecha.
+// ================================================================================================
+static std::string writeGreenQuadGltf() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "haruka_batch_test";
+    fs::create_directories(dir);
+    // Un cuadrado de 2x2 en z = 0, por las DOS caras (el test no depende del sentido de giro).
+    const float pos[4][3] = { { -1, -1, 0 }, { 1, -1, 0 }, { 1, 1, 0 }, { -1, 1, 0 } };
+    const float nrm[4][3] = { { 0, 0, 1 }, { 0, 0, 1 }, { 0, 0, 1 }, { 0, 0, 1 } };
+    const uint16_t idx[12] = { 0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2 };
+    {
+        std::ofstream b(dir / "q.bin", std::ios::binary);
+        b.write((const char*)pos, sizeof(pos)); b.write((const char*)nrm, sizeof(nrm)); b.write((const char*)idx, sizeof(idx));
+    }
+    std::ofstream g(dir / "q.gltf");
+    g << R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+ "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1},"indices":2,"material":0}]}],
+ "materials":[{"pbrMetallicRoughness":{"baseColorFactor":[0.05,0.9,0.05,1.0],"metallicFactor":0.0,"roughnessFactor":0.9}}],
+ "buffers":[{"uri":"q.bin","byteLength":120}],
+ "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":48},{"buffer":0,"byteOffset":48,"byteLength":48},{"buffer":0,"byteOffset":96,"byteLength":24}],
+ "accessors":[{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-1,-1,0],"max":[1,1,0]},
+  {"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"},
+  {"bufferView":2,"componentType":5123,"count":12,"type":"SCALAR"}]})";
+    return (dir / "q.gltf").string();
+}
+
+void testScenePassModelBatch()
+{
+    BEGIN("pase de escena: lotes de modelo (material por malla) y de primitiva");
+    using namespace Haruka::Core::Scene;
+    const std::string gltf = writeGreenQuadGltf();
+
+    const int W = 256, H = 256;
+    Haruka::Core::Camera cam(Haruka::Tools::WorldPos(glm::dvec3(0.0)));   // mira a -Z
+    Haruka::Renderer::PerFrameUBOData fd{};
+    fd.view = glm::mat4(glm::mat3(cam.getViewMatrix()));
+    fd.projection = cam.getProjectionMatrix((float)W / (float)H);
+    fd.sunDirection = glm::normalize(glm::vec3(0.2f, 0.4f, 1.0f)); fd.sunLightColor = glm::vec3(1.0f);
+    BufferHandle frameUbo = g_dev->createBuffer(BufferUsage::Uniform, sizeof(fd), &fd, BufferMemory::Dynamic);
+    RenderTargetDesc rd{};
+    rd.width = W; rd.height = H;
+    rd.colorFormats = { Format::RGBA8 };
+    rd.hasDepth = true; rd.depthFormat = Format::D32F;
+    RenderPassHandle rt = g_dev->createRenderTarget(rd);
+    CHECK(valid(rt), "target de escena D32F creado");
+    if (!valid(rt)) { g_dev->destroy(frameUbo); return; }
+
+    std::vector<Haruka::Renderer::ScenePass::ModelBatch> batches(2);
+    batches[0].modelPath = gltf;
+    batches[0].instances.push_back(Haruka::Renderer::InstanceDataFloat::make(
+        glm::vec3(-3.0f, 0.0f, -10.0f), glm::quat(1, 0, 0, 0), glm::vec3(2.0f), glm::vec3(1.0f)));
+    batches[1].primitive = (int)Haruka::Tools::PrimitiveType::CUBE;
+    batches[1].instances.push_back(Haruka::Renderer::InstanceDataFloat::make(
+        glm::vec3(3.0f, 0.0f, -10.0f), glm::quat(1, 0, 0, 0), glm::vec3(3.0f), glm::vec3(1.0f, 0.1f, 0.1f)));
+
+    const bool isVk = (g_dev->backend() == Backend::Vulkan);
+    auto render = [&](bool withBatches, int& draws) {
+        Haruka::Renderer::ScenePass pass;
+        Haruka::Renderer::ScenePass::Frame sf;
+        sf.camera = &cam; sf.perFrameUBO = frameUbo; sf.width = W; sf.height = H;
+        sf.sceneTargetPass = rt;
+        sf.batches = withBatches ? &batches : nullptr;
+        Haruka::Renderer::ScenePass::DrawStats st;
+        std::vector<RenderCommand> queue;
+        std::vector<uint8_t> px((size_t)W * H * 4, 0x00);
+        if (Context* c = g_dev->beginFrame()) {
+            ClearValues cv;
+            cv.clearColor = true; cv.color[0] = cv.color[1] = cv.color[2] = 0.0f; cv.color[3] = 1.0f;
+            cv.clearDepth = true; cv.depth = 0.0f;
+            c->beginRenderPass(rt, cv);
+            c->setViewport(0, 0, W, H);
+            c->endRenderPass();
+            pass.begin(c, sf, true);
+            c->setViewport(0, 0, W, H);
+            pass.drawObjects(c, sf, queue, st);
+            c->endRenderPass();
+            ClearValues bb; bb.clearColor = true; bb.clearDepth = true; bb.depth = 0.0f;
+            c->beginRenderPass({}, bb);
+            c->endRenderPass();
+            c->blitColor(rt, {}, W, H);
+            if (!isVk) g_dev->readPixels(0, 0, W, H, Format::RGBA8, px.data());
+            g_dev->endFrame();
+            pumpWindowEvents();
+            if (isVk)  g_dev->readPixels(0, 0, W, H, Format::RGBA8, px.data());
+        }
+        draws = st.renderedDrawCalls;
+        pass.shutdown();
+        return px;
+    };
+    auto count = [&](const std::vector<uint8_t>& px, long& green, long& cube, long& lit) {
+        green = cube = lit = 0;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                const uint8_t* p = &px[((size_t)y * W + x) * 4];
+                const bool any = p[0] > 20 || p[1] > 20 || p[2] > 20;
+                if (x < W / 2 && any) ++lit;
+                if (x < W / 2 && p[1] > 60 && p[1] > p[0] + 40 && p[1] > p[2] + 40) ++green;
+                // Rojo o azul (Vulkan copia cruda RGBA -> BGRA): lo que se mide es que el cubo ESTE con su tinte.
+                if (x >= W / 2 && std::max(p[0], p[2]) > 60 && std::abs((int)p[0] - (int)p[2]) > 30 && p[1] < std::max(p[0], p[2])) ++cube;
+            }
+    };
+    int d0 = 0, d1 = 0;
+    const auto none = render(false, d0);
+    const auto with = render(true, d1);
+    long g0, c0, l0, g1, c1, l1;
+    count(none, g0, c0, l0);
+    count(with, g1, c1, l1);
+    std::printf("    %s: sin lotes  draws %d · verde %ld · cubo %ld\n", isVk ? "VULKAN" : "OpenGL", d0, g0, c0);
+    std::printf("    %s: con lotes  draws %d · verde %ld (de %ld px con algo) · cubo %ld\n", isVk ? "VULKAN" : "OpenGL", d1, g1, l1, c1);
+    CHECK(g0 == 0 && c0 == 0, "CONTRAPRUEBA: sin lotes no hay nada");
+    CHECK(d1 >= 2, "los dos lotes se dibujan (modelo + primitiva)");
+    CHECK(g1 > 200, "el modelo sale con el color de SU material (baseColorFactor verde, sin textura)");
+    CHECK(c1 > 200, "el cubo del lote de primitiva sale con el tinte de la instancia");
+
     Haruka::Core::AppInternal::cleanupGLStatics();
     g_dev->destroy(rt);
     g_dev->destroy(frameUbo);

@@ -9,6 +9,7 @@
  *        lineas) y el arranque en `passSceneSetup`.
  */
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "Haruka/Core/Scene/SceneRenderPolicy.h"   // RenderCommand
@@ -24,6 +25,14 @@ namespace Haruka::Renderer {
 
 class ScenePass {
 public:
+    /// Un LOTE de instancias de un modelo que aporta un sistema (asentamientos…), ya recortado por la
+    /// vista (`World::ViewCull`) y con su LOD elegido: entra en el pase instanciado de la escena. Cada
+    /// malla del modelo se dibuja con SU material (`Mesh::albedoTexture`). Instancias cámara-relativas.
+    struct ModelBatch {
+        std::string modelPath;
+        int primitive = -1;   ///< o una PRIMITIVA (`Tools::PrimitiveType`, lado 1 centrada), con el color de la instancia
+        std::vector<InstanceDataFloat> instances;
+    };
     struct Frame {
         Core::Camera*         camera  = nullptr;
         World::Planet::PlanetarySystem*      planets = nullptr;    ///< la vertical del planeta para los personajes
@@ -31,6 +40,7 @@ public:
         RHI::RenderPassHandle sceneTargetPass{};    ///< invalido = backbuffer
         uint32_t width = 1, height = 1;
         World::ViewCull view;                       ///< LA vista del frame (`Application::frameView()`)
+        const std::vector<ModelBatch>* batches = nullptr;   ///< lotes de otros sistemas (ver `ModelBatch`)
     };
     /// Lo que mide menos que esto en pantalla no se dibuja (subpíxel).
     static constexpr double kMinPx = 1.0;

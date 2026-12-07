@@ -2,7 +2,7 @@
  * @file prop_params.glsl
  * @brief El UBO de los pases de malla instanciada (binding 6), compartido por
  *        `prop_inst.vert/.frag`, `prop_burst.vert` y `mesh_inst.vert`. Gemelo de `PropParams` en
- *        PropGpu.h (std140, 96 B): un campo de más o de menos no da error de compilación, desplaza
+ *        PropGpu.h (std140, 128 B): un campo de más o de menos no da error de compilación, desplaza
  *        todo lo que viene detrás.
  */
 #ifndef HARUKA_PROP_PARAMS_GLSL
@@ -22,6 +22,10 @@ layout(std140, binding = 6) uniform PropParams {
     // y = ganancia del rim · z = ganancia del especular (1 = vegetación/objetos; obra: 0,35 y 0) ·
     // w = frame del ajuste al suelo de los brotes (`prop_burst.vert`; 0 = ninguno).
     vec4  u_flags;
+    // Fade by scatter LEVEL (`lib/instance_lod.glsl`): lodA = (k, ind0, ind1, range) · lodB = (lTop, lMax, -, -).
+    // All zero = no fade (passes without a nested scatter).
+    vec4  u_lodA;
+    vec4  u_lodB;
 };
 
 #endif // HARUKA_PROP_PARAMS_GLSL

@@ -78,7 +78,7 @@ void test_planet_swell() {
 
     // EL OCÉANO: el lecho del juego bajo el mar en la celda (9 muestras: una celda de 5° con media costa es MAR si
     // la mayoría lo es; la tierra absorbe lo que le llega).
-    auto bed = [&](const glm::dvec3& d) { return T::sampleHeightField(T::equirectUV(glm::vec3(d)), hw, hh, height.data()); };
+    auto bed = [&](const glm::dvec3& d) { return T::sampleHeightField(glm::dvec3(d), hw, hh, height.data()); };
     const PlanetSwell::OceanFn ocean = PlanetSwell::oceanFromBed([&](const glm::dvec3& d) { return (double)bed(d); });   // la regla del juego
 
     PlanetSwell sw;

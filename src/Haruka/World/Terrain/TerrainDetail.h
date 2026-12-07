@@ -313,20 +313,16 @@ inline glm::vec2 equirectUV(const glm::vec3& dir) {
  * operaciones es el MISMO que `harukaSampleHeightField` del .glsl: la física muestrea este campo con
  * la misma cuenta que el render, o el suelo que se pisa y el que se ve divergirían en centímetros.
  */
-inline float sampleHeightField(const glm::vec2& uv, int w, int h, const float* field) {
-    // ⚠️ Una uv NO FINITA (de un cuerpo que la física ha roto) daba un índice basura y leía fuera del
-    // campo: el proceso entero caía, por tres caminos distintos (suelo de Jolt, agua, la piel de una
-    // criatura). Para uv finitas no cambia nada, así que la paridad con el GLSL sigue intacta.
-    if (!std::isfinite(uv.x) || !std::isfinite(uv.y)) return 0.0f;
-    const glm::vec2  fxy = uv * glm::vec2((float)w, (float)h) - 0.5f;
-    const glm::ivec2 i0  = glm::ivec2(glm::floor(fxy));
+/// Bilinear core shared by both overloads: `i0` = texel below-left, `t` = fraction inside it.
+/// Wraps longitude (±π edge) and clamps latitude (the pole row repeats). Same order as the GLSL twin.
+inline float sampleHeightFieldTexel(const glm::ivec2& i0, const glm::vec2& t, int w, int h,
+                                    const float* field) {
     // Sin `%`: mismo ajuste por lado que el gemelo GLSL (que evita la división entera por drivers).
     // Para uv ∈ [0,1] el resultado es idéntico al módulo.
     int x0 = i0.x; if (x0 < 0) x0 += w; if (x0 >= w) x0 -= w;
     int y0 = i0.y; y0 = glm::clamp(y0, 0, h - 1);
     int x1 = x0 + 1; if (x1 >= w) x1 = 0;
     int y1 = y0 + 1; if (y1 >= h) y1 = y0;
-    const glm::vec2 t = fxy - glm::vec2(i0);
     const float h00 = field[(size_t)y0 * (size_t)w + (size_t)x0];
     const float h10 = field[(size_t)y0 * (size_t)w + (size_t)x1];
     const float h01 = field[(size_t)y1 * (size_t)w + (size_t)x0];
@@ -334,6 +330,43 @@ inline float sampleHeightField(const glm::vec2& uv, int w, int h, const float* f
     const float a = h00 + (h10 - h00) * t.x;
     const float b = h01 + (h11 - h01) * t.x;
     return a + (b - a) * t.y;
+}
+
+/// Float-uv overload: for coarse lookups only. ⚠️ Its texel coordinate moves in 2-5 m steps on Earth
+/// (8192 texels), so the GROUND must use the `dvec3` overload below. See
+/// docs/history/2026-12-05-terrain-equirect-float-steps.md.
+inline float sampleHeightField(const glm::vec2& uv, int w, int h, const float* field) {
+    // A non-finite uv (from a body physics has broken) gave a garbage index and read outside the field.
+    if (!std::isfinite(uv.x) || !std::isfinite(uv.y)) return 0.0f;
+    const glm::vec2  fxy = uv * glm::vec2((float)w, (float)h) - 0.5f;
+    const glm::ivec2 i0  = glm::ivec2(glm::floor(fxy));
+    return sampleHeightFieldTexel(i0, fxy - glm::vec2(i0), w, h, field);
+}
+
+/**
+ * @brief Texel coordinate (`uv·size − 0.5`) of `dir` on an equirect map, in DOUBLE.
+ *
+ * Same convention as `equirectUV` (lon = atan2(z, x), north up, texel centres), but with the exact
+ * 1/2π and 1/π the bakes use. Twin of `harukaEquirectTexelD` in lib/terrain_detail.glsl, which gets the
+ * same value with a double atan series (agree to ~µm).
+ */
+inline glm::dvec2 equirectTexelD(const glm::dvec3& d, int w, int h) {
+    const double rho = std::sqrt(d.x * d.x + d.z * d.z);
+    const double lon = std::atan2(d.z, d.x);
+    const double lat = std::atan2(d.y, rho);
+    return glm::dvec2((0.5 + lon * 0.15915494309189535) * (double)w - 0.5,
+                      (0.5 - lat * 0.3183098861837907)  * (double)h - 0.5);
+}
+
+/**
+ * @brief The baked height under `dir`, with the texel coordinate in DOUBLE. This is the one for the
+ *        ground (physics, render twins): smooth at any scale.
+ */
+inline float sampleHeightField(const glm::dvec3& dir, int w, int h, const float* field) {
+    if (!std::isfinite(dir.x) || !std::isfinite(dir.y) || !std::isfinite(dir.z)) return 0.0f;
+    const glm::dvec2 fxy = equirectTexelD(dir, w, h);
+    const glm::dvec2 fl  = glm::floor(fxy);
+    return sampleHeightFieldTexel(glm::ivec2(fl), glm::vec2(fxy - fl), w, h, field);
 }
 
 } // namespace Haruka::World::Terrain

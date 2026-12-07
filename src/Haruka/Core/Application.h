@@ -80,6 +80,7 @@
 #include "Haruka/Renderer/PointShadow.h"
 #include "Haruka/Renderer/PrecipitationRenderer.h"  // lluvia/nieve EN EL MUNDO (con depth)
 #include "Haruka/World/Lightning.h"                 // los rayos: canal, descargas, trueno
+#include "Haruka/World/Settlement/SettlementSystem.h"   // asentamientos (planos del editor) en el mundo
 #include "Haruka/World/GroundLayer.h"                // la capa granular en sí (GL-free)
 #include "Haruka/Renderer/RenderTarget.h"
 #include "Haruka/Renderer/SimpleMesh.h"
@@ -705,6 +706,22 @@ private:
     /// Las paredes del campo volumétrico → cuerpos de Jolt. Por frame, sólo lo que cambió de revisión.
     /// Las paredes del campo volumetrico → Jolt, y el anillo del suelo cercano: World/Vox/VoxSystem.h.
     World::Vox::VoxSystem m_vox;
+    /// Los ASENTAMIENTOS de la escena (`"settlements"`): suelo, dibujo instanciado y colisión cercana.
+    World::Settlement::SettlementSystem m_settlements;
+    std::vector<Haruka::Renderer::ScenePass::ModelBatch> m_settlementBatches;   ///< reutilizado por frame
+    void syncSettlements() {
+        if (!_camera) return;
+        static const std::vector<std::string> kNone;
+        const std::vector<std::string>& want = _currentScene ? _currentScene->settlements() : kNone;
+#ifdef HARUKA_MOD_PHYSICS
+        m_settlements.sync(want, _planetarySystem.get(), getPhysicsEngineOrNull(), glm::dvec3(_camera->position));
+#else
+        m_settlements.sync(want, _planetarySystem.get(), nullptr, glm::dvec3(_camera->position));
+#endif
+    }
+public:
+    const World::Settlement::SettlementSystem& settlements() const { return m_settlements; }
+private:
     void syncVoxColliders() { World::Vox::VoxSystem::Frame vf; vf.camera = _camera.get(); vf.planets = _planetarySystem.get(); vf.physics = getPhysicsEngineOrNull(); m_vox.syncColliders(vf); }
     std::string m_worldEditsDir;
     /** @brief The lamp shader instance. */

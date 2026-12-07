@@ -296,6 +296,16 @@ public:
     double sampleHeight(const glm::dvec3& dir) const;
 
     /**
+     * @brief Las PLATAFORMAS del planeta: el suelo allanado bajo lo construido (asentamientos,
+     *  `levelTerrain`). Lo leen `sampleHeight` (física, props) y el pase de nodos (render) desde el
+     *  MISMO buffer. Añadir o quitar un grupo rehace solo los nodos que toca.
+     */
+    /// ¿Hay ya bake de altura? Sin él `sampleHeight` devuelve el nivel del mar (esfera lisa).
+    bool heightBakeReady() const { return !m_heightCPU.empty() && m_heightW > 0 && m_heightH > 0; }
+    Terrain::TerrainPads& terrainPads() { m_pads.setRadius((double)(float)m_config.radius); return m_pads; }
+    const Terrain::TerrainPads& terrainPads() const { return m_pads; }
+
+    /**
      * @brief Ídem, pero con el `minFeatureM` que EXIGE el render en ese punto (§9 Fase 3).
      *
      * La paridad de la física no se negocia: `terrainMesh` (búsqueda de colisión) muestrea cada
@@ -714,6 +724,7 @@ private:
     /// activo SUSTITUYE a la malla base y al clipmap — no se suma a ellos, porque tres superficies
     /// coplanares es justo el bug que el v5 viene a quitar. Ver `docs/archivo/PLAN_TERRENO_V5.md`.
     Terrain::TerrainNodeRenderer m_nodeRenderer;
+    Terrain::TerrainPads         m_pads;   ///< ver `terrainPads()`
 
     // ── EL CAMPO VOLUMÉTRICO: cuevas sembradas y todo lo que el jugador pique o rellene ──────────
     // Una sola forma de tocar el mundo (ver `VoxWorld.h`). El planeta lo streamea alrededor de la
@@ -811,7 +822,7 @@ private:
      * @brief Altura (m) BASE del terreno en una dirección — la misma regla que usa `build`.
      *
      * Con mapa de elevación manda el autor (bilineal); sin él, la geología menos el nivel del mar.
-     * Si hay mapa de zonas, el signo lo recorta el material (submerged → mar, el resto → tierra).
+     * El mapa de zonas NO la toca (solo pone materiales): el mapa de altura decide siempre la forma.
      * Es lo que guarda `m_baseHeightFn` y lo que `rebuild` recalcula al regenerar la geología.
      */
     float baseHeight(const glm::dvec3& dir) const;

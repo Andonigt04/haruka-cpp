@@ -13,6 +13,8 @@
 #ifndef HARUKA_TERRAIN_DETAIL_GLSL
 #define HARUKA_TERRAIN_DETAIL_GLSL
 
+#include "lib/cube_face.glsl"   // harukaSqrtD (double sqrt without the driver's sqrt)
+
 // Hash de una CELDA con aritmética ENTERA. Ver la nota larga del .h: la versión con `fract` sobre
 // la coordenada en float NO puede funcionar a escala planetaria — en la octava fina la coordenada
 // vale ~57 000 y `fract` conserva dos o tres dígitos, así que un ulp de diferencia daba un hash
@@ -250,9 +252,8 @@ vec2 harukaEquirectUV(vec3 dir) {
 // Envuelve la longitud (borde ±π) y abraza los polos (la fila del polo se repite). texelFetch +
 // aritmética en el MISMO orden que C++, o el suelo que se pisa y el que se ve dejarían de coincidir
 // en centímetros: el bilineal del hardware usa pesos de precisión limitada (8 bits en varias GPU).
-float harukaSampleHeightField(sampler2D tex, ivec2 size, vec2 uv) {
-    vec2  fxy = uv * vec2(size) - 0.5;
-    ivec2 i0  = ivec2(floor(fxy));
+// Bilinear core shared by both samplers: `i0` = texel below-left, `t` = fraction inside it.
+float harukaSampleHeightFieldTexel(sampler2D tex, ivec2 size, ivec2 i0, vec2 t) {
     // Sin `%`: el módulo entero de una variable se compila en algunos drivers como división entera
     // (lenta). Aquí solo hace falta un ajuste por lado, y con ramas (que el GPU ejecuta en paralelo
     // sin coste de divergencia a nivel de warp) se va igual que el `%` para uv ∈ [0,1].
@@ -260,7 +261,6 @@ float harukaSampleHeightField(sampler2D tex, ivec2 size, vec2 uv) {
     int y0 = i0.y; y0 = clamp(y0, 0, size.y - 1);
     int x1 = x0 + 1; if (x1 >= size.x) x1 = 0;
     int y1 = y0 + 1; if (y1 >= size.y) y1 = y0;
-    vec2  t   = fxy - vec2(i0);
     float h00 = texelFetch(tex, ivec2(x0, y0), 0).r;
     float h10 = texelFetch(tex, ivec2(x1, y0), 0).r;
     float h01 = texelFetch(tex, ivec2(x0, y1), 0).r;
@@ -268,6 +268,64 @@ float harukaSampleHeightField(sampler2D tex, ivec2 size, vec2 uv) {
     float a = h00 + (h10 - h00) * t.x;
     float b = h01 + (h11 - h01) * t.x;
     return a + (b - a) * t.y;
+}
+
+/// Float-uv sampler: for coarse lookups only. ⚠️ Its texel coordinate moves in 2-5 m steps on Earth
+/// (8192 texels), so the GROUND uses `harukaSampleHeightFieldD`. See
+/// docs/history/2026-12-05-terrain-equirect-float-steps.md.
+float harukaSampleHeightField(sampler2D tex, ivec2 size, vec2 uv) {
+    vec2  fxy = uv * vec2(size) - 0.5;
+    ivec2 i0  = ivec2(floor(fxy));
+    return harukaSampleHeightFieldTexel(tex, size, i0, fxy - vec2(i0));
+}
+
+// ── EQUIRECT IN DOUBLE (GLSL has no double trig) ──────────────────────────────────────────────
+// atan for t in [0,1]: reduced to |u| <= tan 15° with atan(t) = 30° + atan((√3·t − 1)/(√3 + t)),
+// then the series to u^17 (next term < 1e-12 rad, ~4 µm on Earth). Only + and * in double: the two
+// quotients use `harukaRcpD` (float seed + Newton), because a double division is itself an iteration
+// and fp64 runs at 1/64 on some GPUs (see `harukaSqrtD` in lib/cube_face.glsl).
+const double HARUKA_ATAN_C[9] = double[9](1.0LF, -0.33333333333333331LF, 0.20000000000000001LF, -0.14285714285714285LF, 0.1111111111111111LF, -0.090909090909090912LF, 0.076923076923076927LF, -0.066666666666666666LF, 0.058823529411764705LF);
+// 1/x in double, x > 0 and not tiny: float seed (~7 digits), two Newton steps (14 → 28).
+double harukaRcpD(double x) {
+    double r = double(1.0 / float(x));
+    r = r * (2.0LF - x * r);
+    r = r * (2.0LF - x * r);
+    return r;
+}
+double harukaAtan01D(double t) {
+    double off = 0.0LF;
+    if (t > 0.2679491924311227LF) {
+        t   = (t * 1.7320508075688772LF - 1.0LF) * harukaRcpD(1.7320508075688772LF + t);
+        off = 0.5235987755982988LF;
+    }
+    const double t2 = t * t;
+    double s = HARUKA_ATAN_C[8];
+    for (int k = 7; k >= 0; --k) s = s * t2 + HARUKA_ATAN_C[k];
+    return off + t * s;
+}
+double harukaAtan2D(double y, double x) {
+    const double ax = abs(x), ay = abs(y);
+    const double mx = max(ax, ay);
+    if (mx <= 0.0LF) return 0.0LF;
+    double a = harukaAtan01D(min(ax, ay) * harukaRcpD(mx));
+    if (ay > ax) a = 1.5707963267948966LF - a;
+    if (x < 0.0LF) a = 3.141592653589793LF - a;
+    return (y < 0.0LF) ? -a : a;
+}
+/// Texel coordinate (`uv·size − 0.5`) of `dir` on an equirect map, in DOUBLE. Twin of
+/// `Terrain::equirectTexelD` (TerrainDetail.h).
+dvec2 harukaEquirectTexelD(dvec3 d, ivec2 size) {
+    const double lon = harukaAtan2D(d.z, d.x);
+    const double lat = harukaAtan2D(d.y, harukaSqrtD(d.x * d.x + d.z * d.z));
+    return dvec2((0.5LF + lon * 0.15915494309189535LF) * double(size.x) - 0.5LF,
+                 (0.5LF - lat * 0.3183098861837907LF)  * double(size.y) - 0.5LF);
+}
+/// The baked height under `dir` with the texel coordinate in DOUBLE: the one for the GROUND.
+/// Twin of `Terrain::sampleHeightField(dvec3, …)`.
+float harukaSampleHeightFieldD(sampler2D tex, ivec2 size, dvec3 dir) {
+    const dvec2 fxy = harukaEquirectTexelD(dir, size);
+    const dvec2 fl  = floor(fxy);
+    return harukaSampleHeightFieldTexel(tex, size, ivec2(fl), vec2(fxy - fl));
 }
 
 #endif // HARUKA_TERRAIN_DETAIL_GLSL

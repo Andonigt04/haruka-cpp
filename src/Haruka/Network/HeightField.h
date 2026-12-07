@@ -29,6 +29,7 @@
 // ================================================================================================
 
 #include "Haruka/World/Terrain/TerrainDetail.h"   // equirectUV · sampleHeightField · terrainDetail (gemelos)
+#include "Haruka/World/Terrain/TerrainPads.h"     // plataformas (suelo allanado), gemelo del motor
 #include "Haruka/World/Terrain/TerrainLOD.h"      // terrainTriM: el corte de octavas, NO un literal
 
 #include <glm/glm.hpp>
@@ -50,6 +51,10 @@ struct HeightField
     int   w = 0, h = 0;
     float baseRadiusM = 0.0f;      ///< `m_baseRadius`: el radio al que se evalua el detalle
     std::vector<float> data;
+    /// Las PLATAFORMAS (`World/Terrain/TerrainPads.h`, `packed()`): el suelo allanado bajo lo
+    /// construido. No van en el fichero del bake: las pone quien carga los asentamientos, igual que el
+    /// cliente (`TerrestrialPlanet::terrainPads`). Vacío = sin plataformas.
+    std::vector<float> pads;
 
     bool valid() const {
         return w > 0 && h > 0 && data.size() == (size_t)w * (size_t)h && baseRadiusM > 0.0f;
@@ -65,14 +70,16 @@ struct HeightField
     double heightAt(const glm::dvec3& dirIn, float minFeatureM) const {
         if (!valid()) return 0.0;
         const glm::dvec3 dir = glm::normalize(dirIn);
-        const glm::vec2  uv  = World::Terrain::equirectUV(glm::vec3(dir));
-        const float baseH = World::Terrain::sampleHeightField(uv, w, h, data.data());
+        const float baseH = World::Terrain::sampleHeightField(dir, w, h, data.data());
         const float baseR = baseRadiusM + baseH;
         float det = World::Terrain::terrainDetail(glm::vec3(dir), baseR, minFeatureM)
                   * World::Terrain::seaLevelAttenuation(baseH);
         // Misma paridad con los eval de teselado que en el motor: en TIERRA la funcion no baja del
         // nivel del mar, o el oceano (esfera en R) la taparia.
         if (baseH > 0.0f) det = glm::max(det, -baseH);
+        if (pads.size() >= 4)   // como el motor: sobre la suma en float, radio en float
+            return (double)World::Terrain::TerrainPads::apply(pads.data(), pads.size(), dir,
+                                                                (double)baseRadiusM, baseH + det);
         return (double)baseH + (double)det;
     }
 

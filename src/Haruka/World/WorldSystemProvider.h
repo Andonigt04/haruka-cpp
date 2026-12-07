@@ -119,6 +119,12 @@ public:
         return m_planetary->sampleWaterVelocity(worldPos);
     }
 
+    /** @brief (05-12) La presión del líquido sobre la piel de un cuerpo que él resuelve. Ver `IWorldProvider::waterPressureAt`. */
+    bool waterPressureAt(const glm::dvec3* p, const glm::dvec3* n, size_t count, double* outPa) const override {
+        if (!m_planetary || !hasActivePlanet()) return false;
+        return m_planetary->sampleWaterPressure(p, n, count, outPa);
+    }
+
     /** @brief Espuma en la superficie (0..1). Ver `oceanFoam`. */
     float waterFoamAt(const glm::dvec3& worldPos) const override {
         if (!m_planetary || !hasActivePlanet()) return 0.0f;
@@ -316,7 +322,9 @@ public:
         // Los cráteres no cambian la versión del campo (no tocan la malla): se suman aparte. Las dos
         // sólo crecen, así que la suma cambia siempre que cambie cualquiera.
         // + the fine bricks: one that starts (or stops) replacing the ground changes the ring too.
-        return tp ? tp->vox().version() + tp->vox().craterVersion() + tp->voxRenderer().fineBricks().version() : 0;
+        // + the PADS (flattened ground under settlements, `TerrainPads`): adding or removing a group moves the ground.
+        return tp ? tp->vox().version() + tp->vox().craterVersion() + tp->voxRenderer().fineBricks().version()
+                      + tp->terrainPads().revision() : 0;
     }
 
     float ringSample(const Planet::PlanetarySystem::TerrainSampler& src,

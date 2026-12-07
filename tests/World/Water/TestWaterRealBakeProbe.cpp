@@ -55,8 +55,7 @@ void test_water_real_bake_probe() {
     const float triM = T::terrainTriM(0.0);
     auto ground = [&](double lo, double la) -> float {   // `TerrestrialPlanet::updateLakeWindow`'s `terreno`
         const glm::dvec3 d = dirOf(lo, la);
-        const glm::vec2 uv = T::equirectUV(glm::vec3(d));
-        const float baseH = T::sampleHeightField(uv, hw, hh, height.data());
+        const float baseH = T::sampleHeightField(d, hw, hh, height.data());
         float det = T::terrainDetail(glm::vec3(d), baseR + baseH, triM) * T::seaLevelAttenuation(baseH);
         if (baseH > 0.0f) det = glm::max(det, -baseH);
         return baseH + det;

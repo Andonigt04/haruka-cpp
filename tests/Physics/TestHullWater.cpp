@@ -36,6 +36,14 @@ struct SeaWorld : Haruka::Physics::IWorldProvider {
     const std::vector<Haruka::Physics::GravBody>& gravBodies() const override { return grav; }
     double     terrainHeightAt(const glm::dvec3&) const override { return -200.0; }
     double     waterSurfaceAt(const glm::dvec3&) const override { return 0.0; }
+    /// (05-12) Con `pressure`, el mar da también su PRESIÓN sobre la piel (la hidrostática de un mar llano: ρ·g·profundidad): el casco flota
+    /// por −p·n·A sumado en sus paneles (el camino del líquido que resuelve el cuerpo), no por segmentos con la cota.
+    bool pressure = false;
+    bool waterPressureAt(const glm::dvec3* p, const glm::dvec3*, size_t count, double* out) const override {
+        if (!pressure) return false;
+        for (size_t i = 0; i < count; ++i) out[i] = Haruka::Physics::PhysicsEngine::kWaterDensity * 9.81 * std::max(0.0, -(glm::length(p[i] - center) - R));
+        return true;
+    }
 };
 
 struct Barge {
@@ -81,7 +89,8 @@ struct Sim {
     Haruka::Physics::PhysicsEngine eng;
     std::shared_ptr<RigidBody> b;
     Haruka::Physics::HullStats st;
-    Sim(const Barge& bg, double mass, double cell, double y0) {
+    Sim(const Barge& bg, double mass, double cell, double y0, bool pressure = false) {
+        w.pressure = pressure;
         eng.setWorldProvider(&w);
         b = std::make_shared<RigidBody>();
         b->shape = RigidBody::Shape::Compound;
@@ -134,11 +143,10 @@ void test_hull_voxel_volumes() {
     (void)a;
 }
 
-void test_hull_draft() {
-    beginTest("hull_draft");
+static void hullDraft(bool pressure) {
     Barge bg;
     const double mass = 40000.0;
-    Sim s(bg, mass, 0.1, -0.5);
+    Sim s(bg, mass, 0.1, -0.5, pressure);
     const auto t0 = std::chrono::steady_clock::now();
     s.run(30.0);
     // Promedio de 10 s: sin el amortiguamiento de fábrica de Jolt la barcaza sigue meciéndose un poco
@@ -151,10 +159,12 @@ void test_hull_draft() {
                 T, theory, 100.0 * (T - theory) / theory, s.heelDeg(), s.st.segments, msFrame);
     CHECK(std::abs(T - theory) / theory < 0.03, "calado de Arquimedes (3 %)");
     CHECK(s.heelDeg() < 0.5, "y flota adrizada");
+    CHECK(s.b->waterByPressure == pressure, pressure ? "empujada por la PRESION sobre la piel" : "empujada por segmentos con la cota");
 }
+void test_hull_draft() { beginTest("hull_draft"); hullDraft(false); }
+void test_hull_pressure_draft() { beginTest("hull_pressure_draft"); hullDraft(true); }
 
-void test_hull_heel_gm() {
-    beginTest("hull_heel_gm");
+static void hullHeelGm(bool pressure) {
     Barge bg;
     const double mass = 40000.0, g = 9.81, rho = Haruka::Physics::PhysicsEngine::kWaterDensity;
     glm::dvec3 com; double Ixx;
@@ -164,7 +174,7 @@ void test_hull_heel_gm() {
     // Par escorante de 3°: debe dejarla quieta a 3°.
     const double phi0 = 3.0 * kPi / 180.0;
     const double M = mass * g * GM * std::sin(phi0);
-    Sim s(bg, mass, 0.1, -T);
+    Sim s(bg, mass, 0.1, -T, pressure);
     s.run(10.0);
     s.b->externalTorque = s.b->orientation * glm::dvec3(M, 0, 0);
     double acc = 0.0; int n = 0;
@@ -194,21 +204,44 @@ void test_hull_heel_gm() {
                 Tm, Tth, Tth > 0 ? 100.0 * (Tm - Tth) / Tth : 0.0, ups.size());
     CHECK(ups.size() >= 3 && std::abs(Tm - Tth) / Tth < 0.10, "periodo de balanceo 2π·√(I/(Δ·g·GM)) (10 %)");
 }
+void test_hull_heel_gm() { beginTest("hull_heel_gm"); hullHeelGm(false); }
+void test_hull_pressure_heel_gm() { beginTest("hull_pressure_heel_gm"); hullHeelGm(true); }
 
-void test_hull_hole_sinks() {
-    beginTest("hull_hole_sinks");
+static void hullHoleSinks(bool pressure) {
     // CONTRAPRUEBA: el mismo casco con un boquete en el fondo. Sin cambiar nada más, se hunde.
     Barge ok, holed; holed.hole = true;
-    Sim a(ok, 40000.0, 0.1, -1.0), b(holed, 40000.0, 0.1, -1.0);
+    Sim a(ok, 40000.0, 0.1, -1.0, pressure), b(holed, 40000.0, 0.1, -1.0, pressure);
     a.run(20.0); b.run(20.0);
     std::printf("    sin boquete: fondo a %.2f m · con boquete: fondo a %.2f m\n", a.height(), b.height());
     CHECK(a.height() > -1.2, "entera, flota");
     CHECK(b.height() < -2.5, "con un boquete en el fondo, se hunde (la cubierta bajo el agua)");
 }
+void test_hull_hole_sinks() { beginTest("hull_hole_sinks"); hullHoleSinks(false); }
+void test_hull_pressure_hole_sinks() { beginTest("hull_pressure_hole_sinks"); hullHoleSinks(true); }
+
+// (05-12) Un bote ABIERTO que embarca agua por la borda: con la presión, la piel empuja la envolvente y el agua que entra PESA dentro
+// (los segmentos inundados). Cargado hasta que la borda queda bajo el agua, se hunde igual que por el camino de la cota.
+static void hullSwamps(bool pressure) {
+    Barge bg;   // 10 x 4 x 2 m abierta: envolvente 80 m³ = 82 t
+    Sim s(bg, 90000.0, 0.1, -1.0, pressure);
+    for (int k = 0; k < 20; ++k) {
+        s.run(1.0);
+        if (std::getenv("HULL_TRACE")) std::printf("      t %2d s: fondo %.2f m · escora %.1f°\n", k + 1, s.height(), s.heelDeg());
+    }
+    std::printf("    90 t en una barcaza abierta de 82 t de envolvente: fondo a %.2f m · escora %.1f°\n", s.height(), s.heelDeg());
+    CHECK(s.height() < -2.5, "pasada la borda, se llena y se hunde");
+}
+void test_hull_swamps() { beginTest("hull_swamps"); hullSwamps(false); }
+void test_hull_pressure_swamps() { beginTest("hull_pressure_swamps"); hullSwamps(true); }
 
 HARUKA_REGISTER_TESTS(
     { "hull_voxel_volumes", test_hull_voxel_volumes },
     { "hull_draft", test_hull_draft },
     { "hull_heel_gm", test_hull_heel_gm },
     { "hull_hole_sinks", test_hull_hole_sinks },
+    { "hull_pressure_draft", test_hull_pressure_draft },
+    { "hull_pressure_heel_gm", test_hull_pressure_heel_gm },
+    { "hull_pressure_hole_sinks", test_hull_pressure_hole_sinks },
+    { "hull_swamps", test_hull_swamps },
+    { "hull_pressure_swamps", test_hull_pressure_swamps },
 );

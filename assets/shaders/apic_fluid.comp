@@ -370,14 +370,71 @@ bool ghostLiquid(ivec3 c, out float pGhost) {
     return true;
 }
 
-/// ¿Está `p` dentro de una esfera sólida (con holgura `pad`)? Devuelve su índice o −1.
+// ── LOS SÓLIDOS QUE SE MUEVEN: esferas (0..15) y CASCOS (05-12, `ApicFluid::HullSolid`, índice kHullId + h) ───────────────────────────────
+// Un casco: un mapa por columna de su planta (en su marco) con la cota de abajo y la de arriba de lo que desplaza, y movimiento de sólido
+// rígido. Cabecera de 6 vec4 en `uSolid` tras las esferas: (posición, texel) · cuaternión · (v, nx) · (ω, nz) · (origen del mapa, desplazamiento).
+const int kSphereSlots = 32, kHullHdr = 6, kMaxHullsS = 4, kHullId = 100;
+int hullCount() { return int(uSolid[kSphereSlots].x); }
+int hullBase(int h) { return kSphereSlots + 1 + h * kHullHdr; }
+vec3 qRot(vec4 q, vec3 v) { const vec3 t = 2.0 * cross(q.xyz, v); return v + q.w * t + cross(q.xyz, t); }
+vec3 qRotInv(vec4 q, vec3 v) { return qRot(vec4(-q.xyz, q.w), v); }
+/// `p` (local del líquido) en el marco del casco `h`.
+vec3 hullLocal(int h, vec3 p) { const int b = hullBase(h); return qRotInv(uSolid[b + 1], p - uSolid[b].xyz); }
+/// El texel del mapa bajo (lx, lz) del casco; false fuera del mapa o vacío.
+bool hullTexel(int h, float lx, float lz, out vec4 t) {
+    const int b = hullBase(h);
+    const float cell = uSolid[b].w;
+    const int nxh = int(uSolid[b + 2].w), nzh = int(uSolid[b + 3].w);
+    const ivec2 g = ivec2(floor((vec2(lx, lz) - uSolid[b + 4].xy) / cell));
+    t = vec4(1.0, 0.0, 0.0, 0.0);
+    if (g.x < 0 || g.y < 0 || g.x >= nxh || g.y >= nzh) return false;
+    t = uSolid[kSphereSlots + 1 + kMaxHullsS * kHullHdr + int(uSolid[b + 4].z) + g.y * nxh + g.x];
+    return t.x <= t.y;
+}
+/// ¿`p` dentro del casco `h`, con holgura `pad` (también en planta: los 4 vecinos a `pad`)?
+bool inHull(int h, vec3 p, float pad) {
+    const vec3 l = hullLocal(h, p);
+    vec4 t;
+    if (hullTexel(h, l.x, l.z, t) && l.y > t.x - pad && l.y < t.y + pad) return true;
+    if (pad <= 0.0) return false;
+    const vec2 o[4] = vec2[4](vec2(pad, 0.0), vec2(-pad, 0.0), vec2(0.0, pad), vec2(0.0, -pad));
+    for (int q = 0; q < 4; ++q)
+        if (hullTexel(h, l.x + o[q].x, l.z + o[q].y, t) && l.y > t.x - pad && l.y < t.y + pad) return true;
+    return false;
+}
+
+/// ¿Está `p` dentro de un sólido (con holgura `pad`)? Devuelve su índice (esfera s, casco kHullId + h) o −1.
 int solidAt(vec3 p, float pad) {
     const int n = int(uSponge.z);
     for (int s = 0; s < n; ++s) {
         const vec4 c = uSolid[2 * s];
         if (distance(p, c.xyz) < c.w + pad) return s;
     }
+    const int nh = hullCount();
+    for (int h = 0; h < nh; ++h) if (inHull(h, p, pad)) return kHullId + h;
     return -1;
+}
+/// La velocidad del sólido `s` en el punto `p`: la de la esfera, o la de sólido rígido del casco (v + ω × r).
+vec3 solidVelAt(int s, vec3 p) {
+    if (s < kHullId) return uSolid[2 * s + 1].xyz;
+    const int b = hullBase(s - kHullId);
+    return uSolid[b + 2].xyz + cross(uSolid[b + 3].xyz, p - uSolid[b].xyz);
+}
+/// Saca `x` del casco `h` por la cara más cercana (abajo, arriba o el costado de su planta: el texel guarda la distancia al borde y su
+/// dirección). Devuelve la normal de salida (ejes del líquido).
+vec3 hullPushOut(int h, inout vec3 x, float eps) {
+    const int b = hullBase(h);
+    const vec4 q = uSolid[b + 1];
+    vec3 l = hullLocal(h, x);
+    vec4 t;
+    if (!hullTexel(h, l.x, l.z, t)) return vec3(0.0, 1.0, 0.0);
+    const float dDown = l.y - t.x, dUp = t.y - l.y, dSide = t.z;
+    vec3 n;
+    if (dDown <= dUp && dDown <= dSide) { l.y = t.x - eps; n = vec3(0.0, -1.0, 0.0); }
+    else if (dUp <= dSide) { l.y = t.y + eps; n = vec3(0.0, 1.0, 0.0); }
+    else { const vec2 d = vec2(cos(t.w), sin(t.w)); l.xz += d * (dSide + eps); n = vec3(d.x, 0.0, d.y); }
+    x = uSolid[b].xyz + qRot(q, l);
+    return qRot(q, n);
 }
 
 /// Velocidad del sólido en una cara: una esfera que la toca la arrastra con la suya; la pared móvil
@@ -400,7 +457,7 @@ float solidVelocity(ivec4 f) {
         if (edgeX || edgeZ) return (inflowVelocity(p) + valveSpeed() * inwardNormal(p))[f.x];
     }
     const int s = solidAt(p, 0.5 * dx());
-    if (s >= 0) return uSolid[2 * s + 1][f.x];
+    if (s >= 0) return solidVelAt(s, p)[f.x];
     if (f.x != 0) return 0.0;
     const float t = uState.x;
     return (float(f.y) - 0.5) * dx() < wallX(t) ? wallU(t) : 0.0;
@@ -993,7 +1050,12 @@ float openEdgeFill(int i, int j, int k) {
     const int ci = clamp(i, 0, nx() - 1), ck = clamp(k, 0, nz() - 1);
     const float yN = float(j) * dx();
     const float seaY = inflowSurfaceAt(vec2(i, k) * dx()), bed = uBed[column(ci, ck)];
-    return outside * max(bsplineCdf((seaY - yN) / dx()) - bsplineCdf((bed - yN) / dx()), 0.0);
+    // ⚠️ SIN CONTAR DOS VECES lo de debajo del suelo de la banda (05-12): `deepFill` ya pone el agua sin partículas del lecho a ese suelo
+    // con TODO el núcleo en horizontal, también su parte de fuera del borde. Contada aquí otra vez, los nodos del borde en las filas solo
+    // rejilla leían 1,29 (y 1,14 la fila del suelo): la compresión (`P_DIV`) los veía apretados un 28 %, los expandía en cada paso y el
+    // agua subía — la cúpula al nacer cada nivel 3D sobre fondo hondo, más deprisa cuantos más pasos (`LiquidDeepRoot`, `LDR_RHO=1`).
+    const float lo = max(bed, float(max(bandFloor(ci, ck), 0)) * dx());
+    return outside * max(bsplineCdf((seaY - yN) / dx()) - bsplineCdf((lo - yN) / dx()), 0.0);
 }
 /// LA FRACCIÓN DE DOMINIO del nodo: la parte de su B-spline donde PUEDE haber agua — por encima del lecho de su columna y dentro de
 /// las paredes cerradas (x, z sin periodo ni borde abierto). Lo del borde abierto y lo de debajo de la banda (celdas altas) sí es dominio: allí
@@ -1055,10 +1117,16 @@ float densityStepInv(float rho) {
     return clamp(d, -2.0, 2.0);
 }
 /// ¿La densidad de la celda NO ve ningún borde? (su media de 8 nodos llega a ±2 celdas): en las 9 columnas de alrededor, la superficie
-/// al menos 2 celdas por encima de la celda, y el lecho y el suelo de la banda (celdas altas) al menos 2 por debajo. O(1) con la cota por
-/// columna (`uSurf`, la del paso anterior); ignora salientes y burbujas (cheap: not per-cell type reads).
+/// al menos 2 celdas por encima de la celda. O(1) con la cota por columna (`uSurf`, la del paso anterior); ignora salientes y burbujas
+/// (cheap: not per-cell type reads).
 /// (Bed, walls and open border do NOT count: `nodeRho` divides by the domain fraction and adds outside
 /// water, so next to them density is real.)
+/// NI EL SUELO DE LA BANDA (celdas altas, 05-12): `deepFill` pone en el nodo el agua solo rejilla de debajo con el mismo núcleo que las
+/// partículas, así que junto al suelo la densidad también es la de verdad (`LiquidDeepRoot`, `LDR_RHO=1`: 1,00 en sus filas). Contado como
+/// borde, la compresión solo EXPANDÍA ahí (`P_DIV`: junto a un borde, `max(excess, 0)`) — la fila del suelo, que el relleno con crédito deja
+/// a veces por encima de 1 y a veces por debajo, era un TRINQUETE: lo de más se expandía, lo de menos nunca se contraía. Cada paso subía el
+/// agua un poco: la cúpula al nacer cada nivel 3D sobre fondo hondo, más deprisa cuantos más pasos (hijo de 3,84 m bajo un padre integrado
+/// de 5 km: pasos de 0,02 s, +0,19 m en 12 s; con 0,154 s, nada).
 bool kernelClear(int i, int j, int k) {
     for (int dk = -1; dk <= 1; ++dk) for (int di = -1; di <= 1; ++di) {
         int ci = i + di, ck = k + dk;
@@ -1066,7 +1134,6 @@ bool kernelClear(int i, int j, int k) {
         ck = periodic() ? wrapZ(ck) : clamp(ck, 0, nz() - 1);
         const int col = column(ci, ck);
         if (uSurf[col] < float(j + 3) * dx()) return false;                 // superficie: 2 celdas enteras por encima
-        if (tallBand() > 0 && bandFloor(ci, ck) > j - 2) return false;      // el suelo de la banda (debajo, solo rejilla)
     }
     return j + 3 <= ny();
 }
@@ -1311,6 +1378,12 @@ void main() {
         const bool edge = (!periodicX() && (i == 0 || i == nx() - 1)) || (!periodic() && (k == 0 || k == nz() - 1));
         if (edge && uCellU[numCells() + (id)] == LIQUID) atomicAdd(uDeep.z, 1);   // el área mojada del borde (la válvula)
         if (!edge || uCellU[numCells() + (id)] == SOLID) return;
+        // ⚠️ NI LAS CELDAS SOLO REJILLA (celdas altas, debajo del suelo de la banda; 05-12): ya son agua sin partículas (`deepFill`). Las llenaba
+        // en CADA paso (nunca tienen partículas: `have` 0) y `P_G2P` las quitaba como perdidas — `LiquidDeepRoot` 7,68/37 m: ~700 partículas
+        // por paso creadas y destruidas (35 000/s) —, y entre medias contaban DOS VECES en el campo de densidad de `P_DIV` (sus partículas
+        // más `deepFill`): la compresión expandía junto al borde en cada paso y el nivel 3D subía, más deprisa cuantos más pasos (la cúpula al
+        // nacer sobre fondo hondo). La traza de densidad no lo veía: se lee al final del paso, ya sin ellas.
+        if (gridOnly(i, j, k)) return;
         const vec3 c0 = vec3(i, j, k) * dx();
         const float seaY = inflowSurfaceAt(c0.xz + 0.5 * dx());
         // Modo 8 (el borde en los dos sentidos, ver `P_G2P`): SUB-CELDA — la celda que corta la superficie del mar se llena hasta
@@ -1713,6 +1786,10 @@ void main() {
             uSurf[id] -= float(sh) * dx();
             uSurf[3 * N + id] -= float(sh) * dx();
             uSurf[S_ETAAVG * N + id] -= float(sh) * dx();   // la cota media del criterio integrado, en la y local nueva
+            // Y LA DEL DIBUJO (05-12): la lee `iso_mesh.vert` (los vértices "suaves" van a ella) y el borde de los hijos, y hasta el siguiente
+            // paso del nivel (con el reparto por presupuesto, frames después) quedaba en la y local de ANTES: vértices a filas enteras de su
+            // sitio — "muchos vértices", picos, al moverse la rejilla de un nivel recién nacido.
+            uSurf[S_DRAWETA * N + id] -= float(sh) * dx();
             const int fl = bandFloor(i, k);
             if (fl > 0) uSurf[2 * N + id] = float(max(fl - sh, 0));
             const int nOld = tallRows(i, k), nNew = int(round((tallH(i, k) + float(sh) * dx()) / dx()));
@@ -2527,12 +2604,31 @@ void main() {
         // relief that does not exist.
         const int i = id % nx(), k = id / nx();
         float eta = uBed[k * nx() + i];
-        for (int j = ny() - 1; j >= 1; --j) {
+        // ⚠️ LLENA HASTA EL TECHO (05-12): sin aire encima, el paso de aire a agua no está en la rejilla y la columna se leía SECA (la cota
+        // del lecho): fuera de la media de `followSurface`, que así no veía subir el agua y la rejilla no la seguía (`LiquidDeepRoot`, marea
+        // de 20 m). El agua llega al menos al techo: esa es su cota.
+        if (uCellF[2 * numCells() + cellIndex(i, ny() - 1, k)] < 0.0) eta = float(ny()) * dx();
+        else for (int j = ny() - 1; j >= 1; --j) {
             const float above = uCellF[2 * numCells() + (cellIndex(i, j, k))];
             const float below = uCellF[2 * numCells() + (cellIndex(i, j - 1, k))];
             if (above >= 0.0 && below < 0.0) {
                 eta = (float(j - 1) + 0.5 + below / (below - above)) * dx();
                 break;
+            }
+        }
+        // UNDER A LID (05-12, a hull or any moving solid sitting on the water: `LiquidLevelsHull` +0.33 m): the column has NO free surface —
+        // the crossing found is the keel. Its height is the PRESSURE HEAD of the water under the lid (the level it would reach without it:
+        // in equilibrium, the water around). Otherwise the level loop, the grid that follows the surface and the return to the parent saw a
+        // hole the size of the hull and filled it (+0.33 m around a 12 × 6 m hull in a 32 m level). Stored pressure = p·dt/ρ: head = it / (g·dt).
+        bool lid = false;
+        if (eta < float(ny() - 1) * dx() && solidAt(vec3((float(i) + 0.5) * dx(), eta + 0.5 * dx(), (float(k) + 0.5) * dx()), 0.5 * dx()) >= 0) {
+            // The first WATER cell under the lid: the density kernel reaches into the solid's lowest cell, so the crossing found is often
+            // one cell inside the hull (measured: −2.0 m under a −3.3 m keel) — walk down through the solid to the water.
+            int jc = clamp(int(floor(eta / dx() - 0.5)), 0, ny() - 1);
+            while (jc > 0 && uCellU[numCells() + cellIndex(i, jc, k)] == SOLID) --jc;
+            if (uCellU[numCells() + cellIndex(i, jc, k)] == LIQUID) {
+                eta = max(eta, (float(jc) + 0.5) * dx() + uCellF[cellIndex(i, jc, k)] / (uGrid.z * dt()));
+                lid = true;
             }
         }
         // THE OPEN-BORDER COLUMN BELONGS TO THE SOURCE: the border is held to the outside height (`P_EMIT` fills
@@ -2555,7 +2651,7 @@ void main() {
                 if (j < ny() && r >= 0.5 && above < 0.5) { de = (float(j) + (r - 0.5) / max(r - above, 1e-6)) * dx(); break; }
                 above = r;
             }
-            if (edgeCol) de = eta;   // la del borde abierto, la de fuera (ver arriba)
+            if (edgeCol || lid) de = eta;   // la del borde abierto, la de fuera (ver arriba); bajo una tapa, la de su presión
             uSurf[S_DRAWETA * nx() * nz() + id] = de;
             // Y SU MÁSCARA: donde el agua es SUAVE (la cota del dibujo de las 4 vecinas a menos de media celda: sin rompiente, labio ni
             // salpicón) la superficie se dibuja a esa cota exacta (`iso_mesh.vert`): lo que se ve es lo que nada el nadador y lo que
@@ -2566,7 +2662,8 @@ void main() {
             float dmax = 0.0;
             dmax = max(dmax, abs(uSurf[S_DRAWETA * N2 + column(ip, k)] - de)); dmax = max(dmax, abs(uSurf[S_DRAWETA * N2 + column(im, k)] - de));
             dmax = max(dmax, abs(uSurf[S_DRAWETA * N2 + column(i, kp)] - de)); dmax = max(dmax, abs(uSurf[S_DRAWETA * N2 + column(i, km)] - de));
-            uSurf[S_DRAWMASK * N2 + id] = (dmax < 0.5 * dx() && de > uBed[id] + 0.25 * dx()) ? 1.0 : 0.0;
+            // (bajo una tapa, nunca: la malla del campo se queda en la quilla — si no, el agua se dibujaría dentro del casco)
+            uSurf[S_DRAWMASK * N2 + id] = (!lid && dmax < 0.5 * dx() && de > uBed[id] + 0.25 * dx()) ? 1.0 : 0.0;
         }
         // LAS CELDAS ALTAS se mueven (ver `floorTarget`): la superficie lenta y, si el objetivo queda 2 filas por encima del suelo,
         // el suelo SUBE una fila (las partículas que quedan debajo las quita `P_G2P`, sin crédito: no bajaron ellas). Bajar lo
@@ -2809,14 +2906,19 @@ void main() {
                                  densityExcessAt(x + vec3(0, 0, h)) - densityExcessAt(x - vec3(0, 0, h))) / (2.0 * h);
             x -= uDensityPos * dx() * dx() * ex;
         }
-        // Las esferas sólidas: fuera, y sin velocidad relativa hacia dentro.
+        // Los sólidos (esferas, cascos): fuera, y sin velocidad relativa hacia dentro.
         const int sp = solidAt(x, 0.0);
-        if (sp >= 0) {
+        if (sp >= 0 && sp < kHullId) {
             const vec4 c = uSolid[2 * sp];
             const vec3 vs = uSolid[2 * sp + 1].xyz;
             const vec3 d = x - c.xyz;
             const vec3 n = length(d) > 1e-6 ? normalize(d) : vec3(0.0, 1.0, 0.0);
             x = c.xyz + n * (c.w + eps);
+            const float vn = dot(v - vs, n);
+            if (vn < 0.0) v -= vn * n;
+        } else if (sp >= kHullId) {
+            const vec3 n = hullPushOut(sp - kHullId, x, eps);
+            const vec3 vs = solidVelAt(sp, x);
             const float vn = dot(v - vs, n);
             if (vn < 0.0) v -= vn * n;
         }

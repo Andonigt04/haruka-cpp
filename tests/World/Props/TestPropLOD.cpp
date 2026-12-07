@@ -27,6 +27,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include "Haruka/World/Props/InstancedObject.h"
@@ -953,6 +954,180 @@ void test_prop_scatter_cost() {
     CHECK(msFull < 400.0, "el scatter de la tabla del juego baja de 400 ms (era ~121 ms con 2 capas)");
 }
 
+// ================================================================================================
+// CÚMULOS DE LEJANÍA EN LADERA ("semicírculos" y escalones en la costa, 05-12).
+//
+// La masa de lejanía es un disco de 40-120 m (pedregal, bosque…). Puesta en la VERTICAL del planeta
+// sobre una ladera de θ, su borde de arriba queda enterrado y el de abajo flota r·tan θ: lo que asoma
+// es medio disco, uno por celda de la rejilla. Apoyada en la NORMAL del suelo (medida a su escala),
+// el borde entero va pegado al suelo. Se mide el hueco borde↔suelo con el reparto REAL del motor y la
+// MISMA base que usan render y colliders (`propInstanceBasis`); contraprueba: con la vertical, el
+// hueco es el de la ladera. Ver docs/history/2026-12-05-far-clumps-on-slopes.md
+// ================================================================================================
+namespace {
+/// Ladera plana de 15° hacia `t` alrededor del jugador (cota > 0 en todo el alcance).
+class SlopeField : public Haruka::World::Props::IPropSphereField {
+public:
+    glm::dvec3 t{1, 0, 0};
+    double R = 6371000.0, k = std::tan(15.0 * 3.14159265358979 / 180.0);
+    Haruka::World::Planet::FieldSample sampleAt(const glm::vec3&) const override { return {}; }
+    double heightD(const glm::dvec3& d) const { return 2000.0 + k * R * glm::dot(glm::normalize(d), t); }
+    float heightAt(const glm::vec3& d) const override { return (float)heightD(glm::dvec3(d)); }
+};
+}  // namespace
+
+void test_prop_clump_slope() {
+    beginTest("prop_clump_slope");
+    using namespace Haruka::World::Props;
+    const double R = 6371000.0;
+    const glm::dvec3 up = glm::normalize(glm::dvec3(0.31, 0.62, 0.72));
+    SlopeField field;
+    field.R = R;
+    field.t = glm::normalize(glm::cross(up, glm::dvec3(0, 0, 1)));
+    const glm::dvec3 cam = up * (R + 2002.0);
+
+    PropScatterParams params; params.radius = R; params.seed = 7u;
+    PropLayerTable table;
+    PropLayer L;
+    L.mesh = "rock"; L.density = 1.0f; L.claimRadius = 2.0f;
+    L.humMin = -1e3f; L.humMax = 1e3f; L.tempMin = -1e3f; L.tempMax = 1e3f;
+    L.slopeMin = 0.0f; L.slopeMax = 1.5f;
+    table.layers.push_back(L);
+    const std::vector<ScatteredProp> props = scatterPropsNear(field, cam, glm::dvec3(0.0), params, table);
+
+    // Hueco máximo borde↔suelo / radio de la masa, con la normal guardada y con la vertical.
+    auto rimGap = [&](const ScatteredProp& p, const glm::vec3& n) {
+        const double r = 0.5 * (double)p.scale * Haruka::Tools::ProcGraph::kClumpFootprintM;
+        // `dir` normalizado en DOBLE: un vec3 float tiene longitud 1 ± 6e-8, ±0,4 m de radio a 6371 km
+        // (igual para todo prop, no depende de la ladera; aquí taparía lo que se mide).
+        const glm::dvec3 P = glm::normalize(glm::dvec3(p.dir)) * (R + (double)p.heightM);
+        const glm::dmat3 B = propInstanceBasis(p.dir, 0.0f, n);
+        double worst = 0.0;
+        for (int a = 0; a < 16; ++a) {
+            const double ang = a * 6.283185307179586 / 16.0;
+            const glm::dvec3 Q = P + B * glm::dvec3(r * std::cos(ang), 0.0, r * std::sin(ang));
+            // Suelo en DOBLE: una dirección float a R = 6371 km son ~0,4 m de paso; mediría eso, no la masa.
+            const double above = glm::length(Q) - R - field.heightD(Q);
+            worst = std::max(worst, std::abs(above));
+        }
+        return worst / r;
+    };
+    size_t nClump = 0, nLoose = 0, looseWithUp = 0;
+    double worstUp = 0.0, bestRadial = 1e9;
+    for (const ScatteredProp& p : props) {
+        if (p.mesh.rfind("clump#", 0) != 0) { ++nLoose; if (glm::dot(p.up, p.up) > 0.0f) ++looseWithUp; continue; }
+        ++nClump;
+        worstUp    = std::max(worstUp, rimGap(p, p.up));
+        bestRadial = std::min(bestRadial, rimGap(p, glm::vec3(0.0f)));
+    }
+    std::printf("    %zu cúmulos, %zu sueltos · hueco borde/radio: normal del suelo %.4f · vertical %.3f (tan15° = %.3f)\n",
+                nClump, nLoose, worstUp, bestRadial, field.k);
+    CHECK(nClump > 50, "el scatter coloca cúmulos de lejanía (si no, el test no mide nada)");
+    CHECK(worstUp < 0.01, "apoyado en la normal, el borde de la masa queda pegado a la ladera (<1 % del radio)");
+    CHECK(bestRadial > 0.2, "contraprueba: en la vertical, el borde se entierra/flota ~tan15° del radio (el semicírculo)");
+    CHECK(looseWithUp == 0, "los props sueltos siguen en la vertical (no se tumban árboles)");
+}
+
+// ================================================================================================
+// SCATTER ANIDADO POR PÍXELES: moverse no hace aparecer/desaparecer nada de golpe (05-12).
+//
+// Con bandas, cada re-siembra (~30 m) desplazaba los anillos con la cámara: en sus bordes las celdas
+// cambiaban de sueltos a masa de golpe (arcos alrededor del jugador, "semicírculos", árboles que
+// aparecen). Anidado: la CPU emite un SUPERCONJUNTO y la GPU pesa con la distancia del frame
+// (`propNestedWeight` = `lib/instance_lod.glsl`). Se mide, con la cámara movida 30 m:
+//   1. al CAMBIAR de scatter (A → B), lo que pesa en B ya estaba en A en el mismo sitio, y lo que
+//      pesaba en A sigue en B: el cambio de scatter no se ve;
+//   2. el peso de cada instancia cambia poco con 30 m (se funde, no salta);
+//   3. contraprueba: con bandas, ese mismo paso cambia props visibles de golpe.
+// Ver docs/history/2026-12-05-props-nested-pixel-lod.md
+// ================================================================================================
+void test_prop_nested_stability() {
+    beginTest("prop_nested_stability");
+    using namespace Haruka::World::Props;
+    const double R = 6371000.0;
+    const glm::dvec3 up = glm::normalize(glm::dvec3(0.31, 0.62, 0.72));
+    const glm::dvec3 t  = glm::normalize(glm::cross(up, glm::dvec3(0, 0, 1)));
+    const glm::dvec3 camA = up * (R + 2.0);
+    const glm::dvec3 camB = glm::normalize(up + t * (30.0 / R)) * (R + 2.0);
+
+    PropLayerTable table;
+    PropLayer L;
+    L.mesh = "tree"; L.density = 0.6f; L.claimRadius = 2.0f;
+    L.humMin = -1e3f; L.humMax = 1e3f; L.tempMin = -1e3f; L.tempMax = 1e3f;
+    L.slopeMin = 0.0f; L.slopeMax = 1.5f;
+    table.layers.push_back(L);
+    FlatField field;
+
+    PropScatterParams nested; nested.radius = R; nested.seed = 7u;
+    nested.pixelLod.pixPerRad = 935.0f;   // 1080 px de alto, 60° de campo vertical
+    nested.pixelLod.rangeM    = 6000.0f;
+    const PropNestedLod nl = propNestedLod(nested.pixelLod, R, nested.lods[0].cellM);
+    const auto A = scatterPropsNear(field, camA, glm::dvec3(0.0), nested, table);
+    const auto B = scatterPropsNear(field, camB, glm::dvec3(0.0), nested, table);
+
+    auto key = [](const ScatteredProp& p) {
+        return ((uint64_t)p.cellSeed << 8) ^ ((uint64_t)p.lodKind << 5) ^ (uint64_t)p.lodLevel;
+    };
+    auto pos = [&](const ScatteredProp& p) { return glm::normalize(glm::dvec3(p.dir)) * (R + (double)p.heightM); };
+    auto w = [&](const ScatteredProp& p, const glm::dvec3& cam) {
+        return propNestedWeight(nl, p.lodKind, p.lodLevel, glm::length(pos(p) - cam));
+    };
+    std::unordered_map<uint64_t, const ScatteredProp*> inA, inB;
+    for (const auto& p : A) inA[key(p)] = &p;
+    for (const auto& p : B) inB[key(p)] = &p;
+
+    // 1. El cambio de scatter, visto desde B.
+    size_t visB = 0, missInA = 0, lostFromA = 0, moved = 0;
+    for (const auto& p : B) {
+        if (w(p, camB) <= 1e-3f) continue;
+        ++visB;
+        auto it = inA.find(key(p));
+        if (it == inA.end()) ++missInA;
+        else if (glm::length(pos(*it->second) - pos(p)) > 1e-3) ++moved;
+    }
+    for (const auto& p : A)
+        if (w(p, camB) > 1e-3f && inB.find(key(p)) == inB.end()) ++lostFromA;
+    // 2. Cuánto cambia el peso con 30 m.
+    float maxDw = 0.0f;
+    for (const auto& p : A) maxDw = std::max(maxDw, std::abs(w(p, camA) - w(p, camB)));
+    size_t nInd = 0, nClump = 0;
+    for (const auto& p : A) (p.lodKind == 1 ? nInd : nClump)++;
+
+    // 3. Contraprueba con bandas: props de A (dentro del alcance) que B ya no trae, o al revés.
+    PropScatterParams bands; bands.radius = R; bands.seed = 7u; bands.fadeInM = 300.0f;
+    auto ms = [](auto&& fn) { const auto t0 = std::chrono::steady_clock::now(); fn();
+                              return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+    double msNested = 1e9, msBands = 1e9;
+    for (int rep = 0; rep < 3; ++rep) {
+        msNested = std::min(msNested, ms([&] { (void)scatterPropsNear(field, camA, glm::dvec3(0.0), nested, table); }));
+        msBands  = std::min(msBands,  ms([&] { (void)scatterPropsNear(field, camA, glm::dvec3(0.0), bands, table); }));
+    }
+    std::printf("    scatter: anidado %.1f ms · bandas %.1f ms\n", msNested, msBands);
+    CHECK(msNested < msBands * 1.3, "el anidado no cuesta más de 1,3x el tiempo de scatter de las bandas");
+    const auto LA = scatterPropsNear(field, camA, glm::dvec3(0.0), bands, table);
+    const auto LB = scatterPropsNear(field, camB, glm::dvec3(0.0), bands, table);
+    std::unordered_set<uint64_t> lb;
+    for (const auto& p : LB) lb.insert(((uint64_t)p.cellSeed << 32) ^ std::hash<std::string>()(p.mesh));
+    size_t bandPop = 0;
+    for (const auto& p : LA) {
+        const double d = glm::length(pos(p) - camB);
+        if (d < 5500.0 && !lb.count(((uint64_t)p.cellSeed << 32) ^ std::hash<std::string>()(p.mesh))) ++bandPop;
+    }
+
+    std::printf("    anidado: %zu instancias (%zu sueltos, %zu masas; niveles masa %d..%d, sueltos %d) · bandas: %zu\n",
+                A.size(), nInd, nClump, nl.lTop, nl.lMax, nl.lFine, LA.size());
+    std::printf("    sueltos enteros hasta %.0f m, fuera a %.0f m · visibles desde B: %zu · faltan en A: %zu · "
+                "movidos: %zu · perdidos de A: %zu · peso max cambia %.3f en 30 m · bandas: %zu props de golpe\n",
+                nl.ind0, nl.ind1, visB, missInA, moved, lostFromA, maxDw, bandPop);
+    CHECK(nInd > 1000 && nClump > 1000, "el anidado coloca sueltos y masas (si no, no mide nada)");
+    CHECK(missInA == 0, "lo que pesa desde B ya estaba en el scatter de A (el cambio de scatter no hace aparecer nada)");
+    CHECK(lostFromA == 0, "lo que pesaba en A sigue en B (el cambio de scatter no hace desaparecer nada)");
+    CHECK(moved == 0, "y en el mismo sitio (la identidad es la celda, no la cámara)");
+    CHECK(maxDw < 0.2f, "moverse 30 m cambia el peso de cualquier instancia menos de 0,2 (se funde, no salta)");
+    CHECK(bandPop > 50, "contraprueba: con bandas, el mismo paso cambia props de golpe");
+    CHECK(A.size() < LA.size() * 13 / 10, "el anidado no cuesta más de 1,3x las instancias de las bandas");
+}
+
 // Registro: el grupo sale de la carpeta de este archivo (ver Common/TestCommon.h).
 HARUKA_REGISTER_TESTS(
     { "prop_lod_mesh", test_prop_lod_mesh },
@@ -963,4 +1138,6 @@ HARUKA_REGISTER_TESTS(
     { "prop_variants", test_prop_variants },
     { "prop_density", test_prop_density },
     { "prop_map_biome", test_prop_map_biome },
-    { "prop_scatter_cost", test_prop_scatter_cost });
+    { "prop_scatter_cost", test_prop_scatter_cost },
+    { "prop_clump_slope", test_prop_clump_slope },
+    { "prop_nested_stability", test_prop_nested_stability });
