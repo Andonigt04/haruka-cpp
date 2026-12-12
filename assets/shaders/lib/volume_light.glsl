@@ -85,6 +85,7 @@ vec3 harukaVolumeLight(HarukaVolume v, vec3 p, vec3 N, vec3 V, vec3 L, HarukaVol
     // no negra: la ilumina el cielo de los lados y el suelo de abajo).
     const float sky = harukaVolumeTransmit(harukaVolumePath(v, p, v.up), prm);
     E += harukaSkyAmbient(normalize(mix(v.up, N, prm.shape)), v.up) * mix(0.45, 1.0, sky);
+    E += harukaLamp(N, p);   // `p` relativa al ojo (prop_vol: FragPos)
 
     // EL RIBETE: con el Sol detrás, el borde fino del racimo (poco cuerpo a lo largo de la vista)
     // deja pasar la luz hacia delante. Fino = el tramo de la VISTA por la envolvente, no la normal

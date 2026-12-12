@@ -85,7 +85,7 @@ void SkyPass::draw(const Frame& f) {
             const glm::dvec3 camD = glm::dvec3(f.camera->position);
             glm::dvec3 up = camD - pc; double ul = glm::length(up);
             up = (ul > 1e-9) ? up / ul : glm::dvec3(0, 1, 0);
-            glm::vec3 sunDir  = f.world->getDominantLightDirection(camD);
+            glm::vec3 sunDir  = f.world->renderSunDirection(camD);
             glm::vec3 sunCol  = f.world->getDominantLightColor(camD);
             float     sunElev = (float)glm::dot(glm::dvec3(sunDir), up);
             float     alt     = (float)(ul - pr);

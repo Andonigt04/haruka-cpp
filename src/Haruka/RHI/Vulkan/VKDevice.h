@@ -214,6 +214,10 @@ namespace Haruka::RHI::Vulkan
             uint32_t findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags props);
             bool     createStagingBuffer(VkBuffer& buffer, VkDeviceMemory& memory, size_t bytes, const void* data);
             bool     submitOneShot(const std::function<void(VkCommandBuffer)>& record);
+            /// Upload WITHOUT waiting on the CPU: queued before the frame being recorded (same queue,
+            /// barriers at both ends); `release` (the staging) runs via deferDestroy when that frame ends.
+            /// Falls back to submitOneShot + release when there is no frame in flight yet.
+            void     submitUpload(const std::function<void(VkCommandBuffer)>& record, std::function<void()> release);
             void     uploadViaStaging(const VKBuffer& dst, size_t dstOffset, size_t bytes, const void* data);
 
             // Render pass CARHEADO por firma de attachments (reutiliza passes entre targets con
@@ -286,6 +290,7 @@ namespace Haruka::RHI::Vulkan
                 std::vector<std::function<void()>> pending;     ///< destrucciones aplazadas
             };
             FrameSlot m_slots[kMaxFrames];
+            std::vector<std::function<void()>> m_pendingNextFrame;   ///< aplazado FUERA de un frame: va al slot del siguiente
             std::vector<uint32_t> m_versionedIds;  ///< buffers versionados (ids de m_buffers)
             void waitSlot(uint32_t slot);          ///< espera el frame del hueco y suelta lo suyo
             void waitFrameDone(uint64_t frame);    ///< espera hasta que el frame (índice + 1) acabe
@@ -335,6 +340,12 @@ namespace Haruka::RHI::Vulkan
             VkCommandPool              m_transferPool = VK_NULL_HANDLE;
             VkCommandBuffer            m_transferCmd = VK_NULL_HANDLE;
             VkFence                    m_transferFence = VK_NULL_HANDLE;
+            // Ring for submitUpload: each slot reused only once its fence has signalled.
+            static constexpr uint32_t  kUploadSlots = 32;
+            VkCommandBuffer            m_uploadCmd[kUploadSlots] = {};
+            VkFence                    m_uploadFence[kUploadSlots] = {};
+            bool                       m_uploadBusy[kUploadSlots] = {};
+            uint32_t                   m_uploadNext = 0;
 
             // Fase 5: pool/cmd BUFFER de UN frame + semáfor/fen de presentación (ver ensureFrameSync).
             // m_backbufferUsed: el renderer puede no llegar a dibujar a la pantalla (id==0) en un

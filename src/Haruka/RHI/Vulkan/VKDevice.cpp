@@ -399,6 +399,11 @@ namespace Haruka::RHI::Vulkan
 
         VkFenceCreateInfo fi{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
         if (!vkSuccess(vkCreateFence(m_device, &fi, nullptr, &m_transferFence), "create transfer fence")) return;
+
+        ai.commandBufferCount = kUploadSlots;
+        if (!vkSuccess(vkAllocateCommandBuffers(m_device, &ai, m_uploadCmd), "alloc upload cmds")) return;
+        for (uint32_t i = 0; i < kUploadSlots; ++i)
+            if (!vkSuccess(vkCreateFence(m_device, &fi, nullptr, &m_uploadFence[i]), "create upload fence")) return;
     }
 
     uint32_t VKDevice::findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags props)
@@ -481,19 +486,69 @@ namespace Haruka::RHI::Vulkan
         return r == VK_SUCCESS;
     }
 
+    // ⚠️ UPLOADS DO NOT WAIT ON THE CPU. submitOneShot waits for its fence, and on a queue with frames in
+    // flight that means waiting for the WHOLE queue ahead of it: a model (2 buffers per mesh + its textures)
+    // cost 3-30 ms of render thread just waiting, even for a 1-mesh door (measured 12-12, settlements).
+    // Here the copy is queued and the CPU goes on. Ordering is by the queue: a full barrier first (after
+    // everything already sent, as in submitOneShot) and one at the end (before everything sent later,
+    // the frame that uses it). The staging is released with the frame being recorded, which is sent
+    // after this copy, so when it ends the copy has ended too.
+    void VKDevice::submitUpload(const std::function<void(VkCommandBuffer)>& record, std::function<void()> release)
+    {
+        if (m_framesInFlight <= 1 || m_frameIndex == 0 || !m_uploadCmd[0]) {
+            submitOneShot(record);
+            if (release) release();
+            return;
+        }
+        const uint32_t i = m_uploadNext;
+        m_uploadNext = (m_uploadNext + 1) % kUploadSlots;
+        if (m_uploadBusy[i]) {   // normally signalled long ago (32 uploads back)
+            vkWaitForFences(m_device, 1, &m_uploadFence[i], VK_TRUE, UINT64_MAX);
+            m_uploadBusy[i] = false;
+        }
+        VkCommandBuffer cmd = m_uploadCmd[i];
+        vkResetCommandBuffer(cmd, 0);
+        VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) { submitOneShot(record); if (release) release(); return; }
+        VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+        record(cmd);
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+        VkResult r = vkEndCommandBuffer(cmd);
+        if (r == VK_SUCCESS) {
+            vkResetFences(m_device, 1, &m_uploadFence[i]);
+            VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cmd;
+            r = vkQueueSubmit(m_graphicsQueue, 1, &si, m_uploadFence[i]);
+        }
+        if (r != VK_SUCCESS) {
+            HARUKA_LOGE("RHI/VK", "submitUpload: %d, falling back to a waited submit", (int)r);
+            submitOneShot(record);
+            if (release) release();
+            return;
+        }
+        m_uploadBusy[i] = true;
+        if (release) deferDestroy(std::move(release));
+    }
+
     void VKDevice::uploadViaStaging(const VKBuffer& dst, size_t dstOffset, size_t bytes, const void* data)
     {
         VkBuffer staging = VK_NULL_HANDLE;
         VkDeviceMemory mem = VK_NULL_HANDLE;
         if (!createStagingBuffer(staging, mem, bytes, data)) return;
 
-        submitOneShot([&](VkCommandBuffer c) {
+        const VkBuffer dstBuf = dst.buffer;
+        VkDevice dev = m_device;
+        submitUpload([=](VkCommandBuffer c) {
             VkBufferCopy r{ 0, (VkDeviceSize)dstOffset, bytes };
-            vkCmdCopyBuffer(c, staging, dst.buffer, 1, &r);
-        });
-
-        vkDestroyBuffer(m_device, staging, nullptr);
-        vkFreeMemory(m_device, mem, nullptr);
+            vkCmdCopyBuffer(c, staging, dstBuf, 1, &r);
+        }, [dev, staging, mem]() { vkDestroyBuffer(dev, staging, nullptr); vkFreeMemory(dev, mem, nullptr); });
     }
 
     // ------------------------------------------------------------------ render pass del backbuffer
@@ -1130,7 +1185,8 @@ namespace Haruka::RHI::Vulkan
                 VkDeviceMemory mem = VK_NULL_HANDLE;
                 if (createStagingBuffer(staging, mem, total, d.initialData))
                 {
-                    submitOneShot([&](VkCommandBuffer c) {
+                    VkDevice dev = m_device;
+                    submitUpload([&](VkCommandBuffer c) {
                         VkImageMemoryBarrier b0{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
                         b0.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
                         b0.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -1227,9 +1283,7 @@ namespace Haruka::RHI::Vulkan
                         vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                              0, 0, nullptr, 0, nullptr, 1, &b1);
                         }
-                    });
-                    vkDestroyBuffer(m_device, staging, nullptr);
-                    vkFreeMemory(m_device, mem, nullptr);
+                    }, [dev, staging, mem]() { vkDestroyBuffer(dev, staging, nullptr); vkFreeMemory(dev, mem, nullptr); });
                 }
             }
         }
@@ -1910,11 +1964,16 @@ namespace Haruka::RHI::Vulkan
         // Un recurso que se destruye puede estar en el frame que se GRABA (se envía después) o en
         // cualquiera ya enviado: se suelta cuando acabe el último frame que haya empezado.
         if (m_framesInFlight <= 1 || m_frameIndex == 0) { fn(); return; }
+        // ⚠️ BETWEEN FRAMES `m_slot` is still the frame ALREADY SENT: hanging it there frees it when that
+        // frame ends, and something sent after it (a submitUpload between frames) may still be running.
+        // It goes to the next frame, which is sent after everything done now.
+        if (!m_frameActive) { m_pendingNextFrame.push_back(std::move(fn)); return; }
         m_slots[m_slot].pending.push_back(std::move(fn));
     }
 
     void VKDevice::flushAllPending()
     {
+        { std::vector<std::function<void()>> run; run.swap(m_pendingNextFrame); for (auto& fn : run) fn(); }
         for (FrameSlot& sl : m_slots)
         {
             std::vector<std::function<void()>> run;
@@ -2063,6 +2122,8 @@ namespace Haruka::RHI::Vulkan
             const uint32_t slot = (uint32_t)(m_frameIndex % m_framesInFlight);
             waitSlot(slot);
             m_slot = slot;
+            for (auto& fn : m_pendingNextFrame) m_slots[slot].pending.push_back(std::move(fn));
+            m_pendingNextFrame.clear();
             syncVersioned(slot);
             FrameSlot& sl = m_slots[slot];
             m_frameCmd     = sl.cmd;
@@ -2588,6 +2649,8 @@ if (m_swapchain && m_swapchain->valid())
         for (auto& rt : m_targets) { if (rt.framebuffer) vkDestroyFramebuffer(m_device, rt.framebuffer, nullptr); }
         for (auto& f : m_fences) { if (f) vkDestroyFence(m_device, f, nullptr); }
 
+        for (uint32_t i = 0; i < kUploadSlots; ++i) if (m_uploadFence[i]) vkDestroyFence(m_device, m_uploadFence[i], nullptr);
+        if (m_uploadCmd[0]) vkFreeCommandBuffers(m_device, m_transferPool, kUploadSlots, m_uploadCmd);
         if (m_transferFence) vkDestroyFence(m_device, m_transferFence, nullptr);
         if (m_transferCmd) vkFreeCommandBuffers(m_device, m_transferPool, 1, &m_transferCmd);
         if (m_transferPool) vkDestroyCommandPool(m_device, m_transferPool, nullptr);

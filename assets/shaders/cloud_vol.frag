@@ -48,6 +48,7 @@ layout(std140, binding = 5) uniform CloudParams {
     vec4  u_aerial;         // perspectiva aérea (lib/aerial.glsl): x = 1/L · y = día
     vec4  u_blend;          // x = peso del horneado NUEVO (bindings 1/2) frente al ANTERIOR (3/4)
     vec4  u_vortexEmit[4];   // rgb = color que EMITE · w = 1 del JUEGO (hechizo: metros, sin tormenta, sin oscurecer)
+    vec4  u_drift;          // xyz = DERIVA del campo con el viento: UN vector 3D para todos los puntos (ver CloudPass.cpp)
 };
 
 layout(binding = 0) uniform sampler2D u_sceneDepth;
@@ -143,7 +144,7 @@ vec4 harukaStormImprint(vec4 sky, vec3 p) {
 //
 // Las globales evitan una funcion con quince parametros; se fijan una vez en `main`.
 vec3  g_ro, g_dir;
-vec2  g_wind;
+vec3  g_wind;
 float g_sunUp, g_jit, g_sceneT;
 float g_tsum = 0.0;   // Σ distancia·densidad: la distancia MEDIA de la nube, para el aire de en medio
 vec3  g_rad  = vec3(0.0);   // RADIANCIA integrada a lo largo del rayo (premultiplicada por la opacidad)
@@ -204,6 +205,7 @@ float harukaMultiScatterSun(float tau, float cosTh) {
 float harukaDiffuseT(float tau) {
     return 1.0 / (1.0 + 0.75 * (1.0 - HARUKA_CLOUD_HG_G) * max(tau, 0.0));
 }
+vec2  g_dbgCorr = vec2(1.0, 0.0);   // (dbg & 8192): P_hueco y 1 − e^{−τ_in} de la marcha principal
 float g_exhaust = 0.0; // 1 si alguna marcha agoto el presupuesto antes de salir de la losa (diagnostico)
 
 /// La deriva del viento, EN EL MARCO DEL PUNTO y no en el de la cámara.
@@ -216,7 +218,7 @@ float g_exhaust = 0.0; // 1 si alguna marcha agoto el presupuesto antes de salir
 vec3 harukaWindAt(vec3 dn) {
     const vec3 ref  = abs(dn.y) < 0.99 ? vec3(0, 1, 0) : vec3(1, 0, 0);
     const vec3 east = normalize(cross(ref, dn));
-    return east * g_wind.x + cross(dn, east) * g_wind.y;
+    return g_wind;   // UN vector para todos (CloudPass.cpp): por este/norte de cada punto estiraba la nube
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
@@ -239,7 +241,7 @@ vec3 harukaWindAt(vec3 dn) {
 /// tanto se "sortea" nube nueva. 1 = celdas independientes (cierra el horizonte con un 20 % de
 /// cobertura: 0,8^32 = 0,001 en la banda de 0,5-3 grados). El campo es un fbm con warp y su
 /// correlacion es mayor que una celda; ver la medida en `rhi_test_main` (6-H).
-const float HARUKA_CLOUD_CORR_CELLS = 3.0;
+const float HARUKA_CLOUD_CORR_CELLS = 0.5;
 /// Transmitancia de la marcha con cobertura CORRELADA, en forma CONTINUA:
 ///     T = 1 − (1 − P_hueco)·(1 − e^{−τ_in}),   log P_hueco = Σ log(1 − cᵢ)·(sorteosᵢ)
 /// donde cada paso aporta `sorteos = ds_h/L + ds_v/H` (una celda horizontal L o el espesor de la
@@ -326,7 +328,7 @@ void harukaMarchColumn(float baseA, float topA, float fscale, int steps,
     // El SEGMENTO de cobertura correlada (ver "COBERTURA Y DENSIDAD" abajo): τ dentro de la nube,
     // fraccion de nube y camino HORIZONTAL recorrido desde que se abrio.
     float logClear = 0.0, tauIn = 0.0;   // ver `harukaCorrT`
-    bool  drewConv = false, drewAloft = false;   // ENTRAR en una capa es un sorteo (uno por capa)
+    float fracMaxC = 0.0, fracMaxA = 0.0;  // the widest fraction seen in each layer (nested vertical draws)
     float opticalOld = 0.0;              // (dbg & 1024): el modelo viejo por paso, como contraprueba
     int i = 0;
     for (; i < budget && t < tExit; ++i) {
@@ -450,11 +452,24 @@ void harukaMarchColumn(float baseA, float topA, float fscale, int steps,
             // umbral). Medido y descartado: el manchurron lejano no se arregla por aqui.
             const float sSub = HARUKA_CLOUD_SIGMA_CUMULO * harukaCloudLodSigmaFrac(fp0U * 1.3 * HARUKA_CLOUD_HORIZ_SCALE, fpU * 1.3 * HARUKA_CLOUD_HORIZ_SCALE, 4);
             wFund = 1.0 - smoothstep(0.10, 0.50, sSub / HARUKA_CLOUD_SIGMA_CUMULO);
+            float towerEx = fieldC - lo;   // what raises THIS cloud's top (see harukaCloudTowerMul)
             if (wFund >= 1.0) { sN = sNraw; sNd = sNraw; }
             else {
-                const vec2 lf = harukaCloudLocalFraction(fieldC, lo, sSub);
-                sN  = mix(lf.x, sNraw, wFund);
-                sNd = mix(harukaCloudStrengthCumulo(lf.y, lo), sNraw, wFund);
+                // The fraction AT THIS HEIGHT: the cells under the footprint tall enough to reach it (towers
+                // above, the whole cover at the base), and their mean strength (see harukaCloudFieldToReach).
+                const float fH  = (alt - lBase) / max(lThick, 1.0);
+                // Only as much as the footprint has LOST the fundamental: near, the towers are still in the field
+                // itself and raising the threshold again made them twice (grain at 25°: 39 → 60 %).
+                // The FRACTION counts only the solid cells (the weak rims are translucent); the STRENGTH it is drawn
+                // with is that of every cell reaching this height (the solid floor there made near clouds denser).
+                const float minTopH = HARUKA_CLOUD_MIN_THICK_M / lThick;
+                const float loS = mix(harukaCloudFieldToReach(fH, lo, minTopH, HARUKA_CLOUD_SOLID_STRENGTH), lo, wFund);
+                const float loR = mix(harukaCloudFieldToReach(fH, lo, minTopH, 0.0), lo, wFund);
+                const float lfS = harukaCloudLocalFraction(fieldC, loS, sSub).x;
+                const float lfR = harukaCloudLocalFraction(fieldC, loR, sSub).y;
+                sN  = mix(lfS, sNraw, wFund);
+                sNd = mix(harukaCloudStrengthCumulo(lfR, lo), sNraw, wFund);
+                towerEx = mix(lfR - lo, fieldC - lo, wFund);
             }
             if ((dbg & 1024) != 0) {   // el modelo viejo (contraprueba): la cobertura MEDIA del texel
                 const float wOld = 1.0 - smoothstep(HARUKA_CLOUD_LOD0_LO, HARUKA_CLOUD_LOD0_HI, fp0U * 1.3);
@@ -463,7 +478,7 @@ void harukaMarchColumn(float baseA, float topA, float fscale, int steps,
             if (sN <= 0.0) { fineK = min(fineK * 1.6, 1.0); continue; }
             const float f = (alt - lBase) / max(lThick, 1.0);
             // Bultos (coliflor) por la TORRE del nucleo (ver harukaCloudTowerMul): la nube grande sube.
-            const float bumps = harukaCloudTopBumps(pfC) * harukaCloudTowerMul(fieldC - lo);
+            const float bumps = harukaCloudTopBumps(pfC) * harukaCloudTowerMul(towerEx);
             dens = harukaCloudDensity(sNd, f, pf * 11.4, HARUKA_CLOUD_MIN_THICK_M / lThick, 1.0 / (fscale * 11.4), fpM, bumps);
             // (el AO por bultos y el sombreado por pendiente hacia el Sol se fueron: la cara al Sol y
             // la panza salen ahora de la transmitancia MARCHADA hacia el Sol, ver `g_rad`)
@@ -534,12 +549,17 @@ void harukaMarchColumn(float baseA, float topA, float fscale, int steps,
         const float inner = dens / max(((dbg & 1024) != 0) ? frac : mix(1.0, frac, wFund), 1.0e-3);
         // Lo que esta muestra AÑADE a la opacidad: la transmitancia correlada antes y despues.
         const float Tb = harukaCorrT(logClear, tauIn);
-        // Sorteos: uno al ENTRAR en cada capa (una columna se ve entera de arriba abajo: al nadir
-        // es UN sorteo, no uno por paso) y luego uno por cada L de avance horizontal.
-        float draws = stepH / (HARUKA_CLOUD_CORR_CELLS / fscale);
-        if (convective && !drewConv)  { draws += 1.0; drewConv  = true; }
-        if (!convective && !drewAloft) { draws += 1.0; drewAloft = true; }
-        logClear += log(max(1.0 - frac, 1.0e-4)) * draws;
+        // Sorteos: uno por cada L de avance horizontal, y en VERTICAL las columnas van ANIDADAS (las torres
+        // dentro de las bases): bajando o subiendo por la capa solo se sortea lo que la fraccion CRECE sobre la
+        // mayor ya vista. Con la fraccion constante es UN sorteo al entrar (al nadir T = 1 − c·(1 − e^{−τ})).
+        const float logOpen = log(max(1.0 - frac, 1.0e-4));
+        logClear += logOpen * (stepH / (HARUKA_CLOUD_CORR_CELLS / fscale));
+        float fracMax = convective ? fracMaxC : fracMaxA;
+        if (frac > fracMax) {
+            logClear += logOpen - log(max(1.0 - fracMax, 1.0e-4));
+            fracMax = frac;
+            if (convective) fracMaxC = fracMax; else fracMaxA = fracMax;
+        }
         tauIn    += inner * stepNow * ext;
         float Ta = harukaCorrT(logClear, tauIn);
         // (dbg & 1024): EL MODELO VIEJO, como contraprueba del banco — cada paso su propia nube.
@@ -625,7 +645,13 @@ void harukaMarchColumn(float baseA, float topA, float fscale, int steps,
         // paleta: de noche no hay, al atardecer es naranja.
         const float tauTop = max(localTopM - alt, 0.0) * ext * inner;
         const float fH     = convective ? clamp((alt - lBase) / max(lThick, 1.0), 0.0, 1.0) : 0.5;
-        const vec3  skyZ   = uSkyZenith.rgb + uSkyMoonGround.rgb, skyH = uSkyHorizon.rgb;
+        // El cielo EN ESTA MUESTRA (su Sol local, su altura), no el del ojo: ver `harukaSkyAt`.
+        const float hS     = max(alt, 0.0);
+        const vec2  fS     = harukaSkyCoords(upS);   // el Sol y la Luna sobre el horizonte de la muestra, una vez
+        const vec3  skyZ   = harukaSkyAtF(1, fS, hS) + uSkyFlash.rgb   // la Luna directa entra por arriba, como antes
+                           + harukaSkyLutF(3, fS.y, hS) * uSkyMoonE.rgb * max(dot(upS, uSkyMoonDir.xyz), 0.0);
+        const vec3  skyH   = harukaSkyAtF(2, fS, hS);
+        const vec3  groundS = 0.2 * (harukaSkyDirectUpAtF(upS, fS, 0.0) + harukaSkyAtF(0, fS, 0.0));   // el suelo bajo ella
         // Cielo por arriba a traves de la nube que queda hasta la cima (difusa), horizonte por los
         // lados (a traves de media anchura de nube) y suelo por abajo (albedo ~0,2, a traves de la
         // nube que queda hasta la base).
@@ -633,7 +659,7 @@ void harukaMarchColumn(float baseA, float topA, float fscale, int steps,
         const float tauSide = 0.5 * widthM * ext * inner * 0.5;
         const vec3  amb    = skyZ * 0.5 * harukaDiffuseT(tauTop)
                            + skyH * 0.5 * harukaDiffuseT(tauSide)
-                           + uSkyAmbientDown.rgb * harukaDiffuseT(tauBot);
+                           + groundS * harukaDiffuseT(tauBot);
         const float dark   = mix(1.0, 0.55, clamp(sky.w, 0.0, 1.0));   // la tormenta: mas agua = mas extincion, menos luz
         // (dbg & 2048): sin AMBIENTE, solo el Sol · (dbg & 4096): sin Sol, solo el ambiente — para ver
         // de cuál de los dos sale el brillo de una nube (a contraluz salía entera en crema).
@@ -646,6 +672,7 @@ void harukaMarchColumn(float baseA, float topA, float fscale, int steps,
         if (optical > 4.0) return;
     }
     if (i >= budget && t < tExit) g_exhaust = 1.0;
+    g_dbgCorr = vec2(exp(logClear), 1.0 - exp(-tauIn));
 }
 
 /// ── EL EMBUDO ──────────────────────────────────────────────────────────────────────────────────
@@ -858,7 +885,7 @@ void main()
     g_ro = ro; g_dir = dir;
     // No camera tangent frame: the field is indexed by POSITION (a frame from the camera would make the sky
     // travel with the player). See `lib/cloud_volume.glsl`.
-    g_wind  = u_wind.xy;
+    g_wind  = u_drift.xyz;
     g_sunUp = max(dot(up0, u_sun.xyz), 0.10);
     g_sceneT = sceneT;
 
@@ -971,6 +998,12 @@ void main()
     }
     col = harukaDisplay(col);
     // (dbg & 128): SONDA — `light` en gris, `wsum` en alfa, para bisecar un negro opaco.
+    // (dbg & 8192): SONDA de la transmitancia correlada — R = P_hueco (los sorteos), G = 1 − e^{−τ_in} (lo que
+    // tapa la nube donde la hay), B = óptica/8. Separa "pocos sorteos" de "nube floja".
+    if ((((u_vortexN.w > 0.5) ? int(u_vortexN.w) : 0) & 8192) != 0) {
+        FragColor = vec4(g_dbgCorr, min(optical, 8.0) / 8.0, 1.0);
+        return;
+    }
     if ((((u_vortexN.w > 0.5) ? int(u_vortexN.w) : 0) & 128) != 0) {
         FragColor = vec4(lit / 10.0, wsum / 10.0, min(optical, 8.0) / 8.0, 1.0);
         if (isinf(wsum)) FragColor.a = 0.0;

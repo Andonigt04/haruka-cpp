@@ -32,7 +32,12 @@ namespace Haruka::World::Planet {
 /// Espesor de la capa de aire que se integra (m). Por encima de 100 km la densidad es < 1e-5.
 inline constexpr double kAtmoTopM      = 100000.0;
 /// Rayleigh: dispersion a nivel del mar y escala de altura.
-inline const glm::dvec3 kAtmoBetaR      { 5.802e-6, 13.558e-6, 33.100e-6 };
+/// ⚠️ COEFICIENTES EFECTIVOS POR CANAL, no los de 680/550/440 nm sueltos (Hillaire: 5,802 / 13,558 / 33,100). Un canal
+/// de pantalla es una BANDA: la ley λ⁻⁴ pesada con el Sol (cuerpo negro 5772 K) y las curvas CIE 1931 llevadas a sRGB da
+/// 7,19 / 13,76 / 32,52 (estable en el rojo de τ 0,1 a 4: 7,2-8,0). Con 680 nm el rojo casi no se extinguía y, en un
+/// camino largo, la nube blanca llegaba "demasiado roja" bajo el azul del aire: LAVANDA hacia el limbo desde órbita
+/// (banco `CloudColorFromOrbit`, 11-12; Andoni: "las nubes salen rosas"). Gemelo: `lib/atmosphere.glsl`.
+inline const glm::dvec3 kAtmoBetaR      { 7.190e-6, 13.764e-6, 32.521e-6 };
 inline constexpr double kAtmoHR         = 8000.0;
 /// Mie (aerosoles de un dia claro): dispersion, absorcion, escala de altura y asimetria.
 inline constexpr double kAtmoBetaMs     = 3.996e-6;

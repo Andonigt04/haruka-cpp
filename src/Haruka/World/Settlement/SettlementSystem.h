@@ -93,6 +93,7 @@ private:
     // Colisión
     struct ShapeKey { std::string path; int shapeId; };
     std::vector<ShapeKey> m_shapes;         ///< forma por fichero de malla de colisión
+    std::vector<std::string> m_shapesPending; ///< collision meshes still loading (rebuild when one is ready)
     std::vector<std::vector<int>> m_plinthShapes;   ///< por entrada, por zócalo (−1 = sin registrar)
     glm::dvec3 m_lastCollisionAt{ 1e300 };
     bool m_collisionDirty = true;
@@ -106,6 +107,8 @@ private:
     void removeJoint(Physics::PhysicsEngine* phys, size_t i);
     void removeAllJoints(Physics::PhysicsEngine* phys);
 
+    /// Shape id, -1 = none, kShapePending = its model is still loading on a worker.
+    static constexpr int kShapePending = -2;
     int shapeFor(const std::string& path, Physics::PhysicsEngine* phys);
     void rebuildCollision(Planet::PlanetarySystem* planets, Physics::PhysicsEngine* phys, const glm::dvec3& playerPos);
 };

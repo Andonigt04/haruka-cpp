@@ -15,6 +15,7 @@
 #include <glm/gtc/quaternion.hpp>
 #include <algorithm>
 #include <chrono>
+#include <array>
 #include <unordered_map>
 
 namespace Haruka::World::Settlement {
@@ -94,6 +95,8 @@ void SettlementSystem::sync(const std::vector<std::string>& dirs, Planet::Planet
         }
     }
     if (m_entries.empty()) return;
+    for (const std::string& p : m_shapesPending)   // looks only (never starts a load); budgeted upload
+        if (Core::AppInternal::getModelIfReady(p, false)) { m_collisionDirty = true; break; }
     if (m_collisionDirty || glm::length(playerPos - m_lastCollisionAt) > kCollisionStepM)
         rebuildCollision(planets, phys, playerPos);
     glm::dvec3 pc; double pr = 0.0;
@@ -212,7 +215,16 @@ int SettlementSystem::shapeFor(const std::string& path, Physics::PhysicsEngine* 
     int id = -1;
 #ifdef HARUKA_MOD_PHYSICS
     if (phys) {
-        if (Renderer::Model* m = Core::AppInternal::getOrLoadModelCached(path)) {
+        // ⚠️ NOT getOrLoadModelCached: loading it here stalled the frame (74 ms at the capital, 12-12).
+        // The model loads on a worker; until then the placement has no collision and the rebuild repeats.
+        Renderer::Model* m = Core::AppInternal::getModelIfReady(path);
+        if (!m) {
+            if (std::find(m_shapesPending.begin(), m_shapesPending.end(), path) == m_shapesPending.end())
+                m_shapesPending.push_back(path);
+            return kShapePending;
+        }
+        m_shapesPending.erase(std::remove(m_shapesPending.begin(), m_shapesPending.end(), path), m_shapesPending.end());
+        {
             std::vector<float> v; std::vector<uint32_t> idx;
             for (const Renderer::Mesh& mesh : m->getMeshes()) {
                 const uint32_t base = (uint32_t)(v.size() / 3);
@@ -295,6 +307,20 @@ void SettlementSystem::collect(const ViewCull& view, const glm::dvec3& camPos, P
         }
         return out[it->second].instances;
     };
+    // The level to draw: the one wanted if it is loaded, else the nearest loaded one (coarser first) — never a stall.
+    // The wanted one is asked for (loaded on a worker, Model::loadCpu); per model and level once per frame.
+    std::vector<std::vector<std::array<int8_t, 3>>> pick(m_entries.size());
+    auto readyLod = [&](size_t ei, size_t model, size_t want, const std::vector<std::string>& files) -> int {
+        auto& pe = pick[ei];
+        if (pe.empty()) pe.assign(m_entries[ei].data.models.size(), { -2, -2, -2 });
+        int8_t& c = pe[model][std::min<size_t>(want, 2)];
+        if (c != -2) return c;
+        c = -1;
+        if (Core::AppInternal::getModelIfReady(files[want])) return c = (int8_t)want;
+        for (size_t k = want + 1; k < files.size(); ++k) if (Core::AppInternal::getModelIfReady(files[k], false)) return c = (int8_t)k;
+        for (size_t k = want; k-- > 0;) if (Core::AppInternal::getModelIfReady(files[k], false)) return c = (int8_t)k;
+        return c;
+    };
     for (size_t ei = 0; ei < m_entries.size(); ++ei) {
         const Entry& e = m_entries[ei];
         for (size_t pi = 0; pi < e.layout.placed.size(); ++pi) {
@@ -317,7 +343,10 @@ void SettlementSystem::collect(const ViewCull& view, const glm::dvec3& camPos, P
             if (view.sphereBelowHorizon(w, r, pc, occluderR)) continue;
             if (view.sphereOccluded(w, r)) continue;
             const size_t nl = m.lodFiles.size();
-            const size_t lod = std::min(nl - 1, (size_t)(px >= kLod0Px ? 0 : px >= kLod1Px ? 1 : 2));
+            const size_t want = std::min(nl - 1, (size_t)(px >= kLod0Px ? 0 : px >= kLod1Px ? 1 : 2));
+            const int lodPick = readyLod(ei, (size_t)q.model, want, m.lodFiles);
+            if (lodPick < 0) continue;   // no level of it loaded yet (the one wanted is on its way)
+            const size_t lod = (size_t)lodPick;
             const glm::quat rq = pose ? glm::quat(pose->rot) : glm::quat_cast(glm::mat3(q.rot));
             batchFor(m.lodFiles[lod]).push_back(Renderer::InstanceDataFloat::make(
                 glm::vec3(w - camPos), rq, glm::vec3((float)q.scale), glm::vec3(1.0f)));

@@ -48,6 +48,7 @@ layout(std140, binding = 5) uniform CloudParams {   // ⚠️ el MISMO bloque qu
     vec4  u_aerial;
     vec4  u_blend;
     vec4  u_vortexEmit[4];
+    vec4  u_drift;          // xyz = DERIVA del campo con el viento: UN vector 3D para todos los puntos (ver CloudPass.cpp)
 };
 
 /// La dirección del CENTRO de la pantalla (hacia dónde mira la cámara), con la misma inversa.
@@ -72,9 +73,7 @@ bool cloudAnchor(out vec3 pm, out vec3 pc, out vec3 upv, out float mpp) {
     if (t <= 0.0) return false;
     const vec3 p = rd * t - C;
     upv = normalize(p);
-    const vec3 ref = abs(upv.y) < 0.99 ? vec3(0, 1, 0) : vec3(1, 0, 0);
-    const vec3 east = normalize(cross(ref, upv));
-    const vec3 wv = east * u_wind.x + cross(upv, east) * u_wind.y;   // `harukaWindAt` de la marcha
+    const vec3 wv = u_drift.xyz;   // `harukaWindAt` de la marcha: UN vector para todos
     const float fs = max(u_misc.z, 1.0e-7);
     pm = p + wv / (fs * 1.3);                                          // metros, fijos al campo
     pc = rd * t + wv / (fs * 1.3);                                     // lo mismo, relativo a la CÁMARA (números pequeños)

@@ -81,9 +81,11 @@ void main() {
     const vec3 nS = fromBelow ? n : n;                     // (la de la interfaz en los dos casos: hacia el aire)
     const vec3 nL = fromBelow ? -n : n;                    // la que mira al ojo, para la luz difusa que llega
     const vec3 L = normalize(uSkySunDir.xyz);
-    const vec3 ambE = harukaSkyAmbient(nL, up) + uSkyMoonGround.rgb * max(dot(nL, uSkyMoonDir.xyz), 0.0);
+    const vec2 fUp = harukaSkyCoords(up);   // el Sol y la Luna sobre el horizonte de ESTE punto, una vez
+    const vec3 ambE = harukaSkyAmbientAtF(nL, up, fUp, 0.0) + harukaMoonAtF(fUp, 0.0) * max(dot(nL, uSkyMoonDir.xyz), 0.0)
+                    + harukaLamp(nL, vFragPos);
     const vec3 Rv = reflect(normalize(vFragPos), nL);
-    vec4 c = harukaOceanShade(wp, vFragPos, nS, nS, L, uSkySunGround.rgb, ambE, harukaSkyRadiance(Rv, up),
+    vec4 c = harukaOceanShade(wp, vFragPos, nS, nS, L, harukaSunAtF(fUp, 0.0), ambE, harukaSkyRadiance(Rv, up),
                               depthHere, clamp(vAttr, 0.0, 1.0), 0.0, fromBelow);
     c.rgb = harukaAerialSkyLinear(c.rgb, vFragPos);
     fragColor = vec4(harukaDisplay(c.rgb), c.a);

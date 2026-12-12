@@ -1,3 +1,4 @@
+#include <array>
 // Las nubes desde ORBITA: la vista desde arriba, la configuracion exacta de la partida y la vista
 // orbital con el clima de verdad.
 #include "World/CloudPassBench.h"
@@ -625,6 +626,291 @@ void CloudPassBench::orbitView() {
     }
 }
 
+// ── LA MISMA CAPA DESDE CUALQUIER ALTURA. Andoni (11-12): "si subes demasiado las nubes no ocupan lo que tienen que
+// ocupar". Una capa al 50 % tapa lo mismo la mires desde donde la mires: al nadir, la transmitancia media tiene que
+// salir igual a 15 km que a 1000 km; y en OBLICUO (el rayo cruza la capa a 60° del nadir, lo que se ve hacia el
+// limbo) tampoco puede depender de la altura del ojo. Sonda dbg 128: B = óptica/8.
+void CloudPassBench::coverByAltitude() {
+    BEGIN("nubes: la misma capa tapa lo mismo desde cualquier altura");
+    const int modosAntes = modosCur;
+    modosCur = 7 | 128;
+    // Lo que se VE: cuánta nube sale DÉBIL (residual, opacidad 5-50 %) y cuánta SÓLIDA (> 80 %), por píxel.
+    // Andoni (11-12): "desde lejos hay tantas nubes como residuales y las buenas desaparecen".
+    double hRes = 0.0, hSol = 0.0;
+    auto transmit = [&](float alt, double offNadirDeg, float cover) {
+        hRes = hSol = 0.0;
+        ojoA = alt;
+        // Un rayo a `offNadirDeg` del nadir DEL OJO cruza la capa (a ~2 km) con otro ángulo si el ojo está alto:
+        // se elige la dirección del ojo para que el ángulo LOCAL en la capa sea `offNadirDeg` (ley de senos).
+        const double Rd = (double)R, rc = Rd + 0.5 * (slabBase + slabTop);
+        const double sinEye = std::sin(glm::radians(offNadirDeg)) * rc / (Rd + alt);
+        const double a = std::asin(std::min(sinEye, 1.0));
+        mira = glm::normalize(-up0 * std::cos(a) + fwd * std::sin(a));
+        // Desde abajo la ventana ve UNA celda: se promedia sobre 12 sitios del campo (desplazado, como el viento).
+        const float ox0 = windOffX, oy0 = windOffY;
+        double sumT = 0.0, sumP = 0.0, sumG = 0.0; size_t nT = 0;
+        const bool probe = (modosCur & 8192) != 0;
+        std::vector<uint8_t> pxT;
+        for (int s = 0; s < 12; ++s) {
+            windOffX = ox0 + 37000.0f * (float)s; windOffY = oy0 + 23000.0f * (float)((s * 7) % 12);
+            render(cover, pxT);
+            // solo el centro de la imagen (±8 % del ancho): ahí el ángulo local es el pedido
+            for (int y = h / 2 - h / 12; y < h / 2 + h / 12; ++y)
+                for (int x = w / 2 - w / 12; x < w / 2 + w / 12; ++x) {
+                    const size_t k = ((size_t)y * w + x) * 4;
+                    if (pxT[k] == 0xAA && pxT[k+1] == 0xAA && pxT[k+2] == 0xAA) continue;
+                    const double tp = std::exp(-(double)pxT[k+2] / 255.0 * 8.0);
+                    sumT += tp; ++nT;
+                    if (1.0 - tp > 0.05 && 1.0 - tp < 0.5) hRes += 1.0;
+                    if (1.0 - tp > 0.8) hSol += 1.0;
+                    if (probe) { sumP += pxT[k] / 255.0; sumG += pxT[k+1] / 255.0; }
+                }
+        }
+        windOffX = ox0; windOffY = oy0;
+        if (nT) { hRes /= (double)nT; hSol /= (double)nT; }
+        if (probe && nT) std::printf("        [sonda %.0f km %.0f°] P_hueco %.3f · 1−e^-τin %.3f\n", alt / 1000.0f, offNadirDeg, sumP / nT, sumG / nT);
+        return nT ? sumT / (double)nT : -1.0;
+    };
+    // LA REFERENCIA: el mismo rayo con el LOD a un píxel de 2e-5 rad (el shader ignora < 1e-5) (el campo entero, la nube resuelta). Promediada
+    // sobre muchos píxeles y sitios es la transmitancia media verdadera de lo que el píxel grueso abarca.
+    const float alts[] = { 15000.0f, 250000.0f, 1000000.0f };
+    const double angs[] = { 0.0, 60.0, 80.0 };
+    double T[3][3], Tref[3][3], R_[3][3], S_[3][3], Rr[3][3], Sr[3][3];
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
+        pixRadLod = 0.0f;    T[i][j]    = transmit(alts[i], angs[j], 0.5f); R_[i][j] = hRes; S_[i][j] = hSol;
+        pixRadLod = 2.0e-5f; Tref[i][j] = transmit(alts[i], angs[j], 0.5f); Rr[i][j] = hRes; Sr[i][j] = hSol;
+    }
+    std::printf("    píxeles DÉBILES (5-50 %%) / SÓLIDOS (> 80 %%), con LOD [resuelta], nadir / 60° / 80°:\n");
+    for (int i = 0; i < 3; ++i)
+        std::printf("      ojo a %6.0f km: %.2f/%.2f [%.2f/%.2f] · %.2f/%.2f [%.2f/%.2f] · %.2f/%.2f [%.2f/%.2f]\n", alts[i] / 1000.0f,
+                    R_[i][0], S_[i][0], Rr[i][0], Sr[i][0], R_[i][1], S_[i][1], Rr[i][1], Sr[i][1], R_[i][2], S_[i][2], Rr[i][2], Sr[i][2]);
+    pixRadLod = 0.0f;
+    std::printf("    capa al 50 %%, transmitancia media con LOD (resuelta), nadir / 60° / 80° locales:\n");
+    for (int i = 0; i < 3; ++i)
+        std::printf("      ojo a %6.0f km: %.3f (%.3f) / %.3f (%.3f) / %.3f (%.3f)\n", alts[i] / 1000.0f,
+                    T[i][0], Tref[i][0], T[i][1], Tref[i][1], T[i][2], Tref[i][2]);
+    // Y EL HORIZONTE desde el suelo (la banda de 0,5-3°, la del test 6-H), con y sin LOD.
+    auto band = [&](float cover, double e0 = 0.5, double e1 = 3.0, double pitch = 0.0) {
+        hRes = hSol = 0.0;
+        ojoA = 2.0f; mira = glm::normalize(fwd * std::cos(glm::radians(pitch)) + up0 * std::sin(glm::radians(pitch)));
+        const float ox0 = windOffX;
+        double sumT = 0.0; size_t n = 0;
+        std::vector<uint8_t> px;
+        const double tanHalf = std::tan(fovY * 0.5);
+        for (int s = 0; s < 6; ++s) {
+            windOffX = ox0 + 53000.0f * (float)s;
+            render(cover, px);
+            for (int y = 0; y < h; ++y) {
+                const double e = pitch + std::atan(((h * 0.5 - (y + 0.5)) / (h * 0.5)) * tanHalf) * 180.0 / 3.14159265358979;
+                if (std::abs(e) < e0 || std::abs(e) > e1) continue;
+                for (int x = 0; x < w; ++x) {
+                    const size_t k = ((size_t)y * w + x) * 4;
+                    if (px[k] == 0xAA && px[k+1] == 0xAA && px[k+2] == 0xAA) continue;
+                    const double tp = std::exp(-(double)px[k+2] / 255.0 * 8.0);
+                    sumT += tp; ++n;
+                    if (1.0 - tp > 0.05 && 1.0 - tp < 0.5) hRes += 1.0;
+                    if (1.0 - tp > 0.8) hSol += 1.0;
+                }
+            }
+        }
+        windOffX = ox0;
+        if (n) { hRes /= (double)n; hSol /= (double)n; }
+        return n ? sumT / (double)n : -1.0;
+    };
+    // ── LA VERDAD POR PÍXEL: la nube RESUELTA promediada dentro de cada píxel (4×4 subpíxeles) contra el LOD con un
+    //    píxel 4 veces mayor, promediado igual (los dos a 64×64). La referencia de arriba es UN punto por píxel (con
+    //    alias): no dice cuánto contraste debe quedar. Andoni (11-12): "desde lejos hay tantas nubes como residuales
+    //    y las buenas desaparecen". Se compara la DESVIACIÓN de la opacidad entre píxeles y cuántos son débiles/sólidos.
+    // ⚠️ Los subpíxeles tienen que ser MUCHO menores que la celda (1,8 km): con el campo de visión de 60° a 256 px son
+    // de 1 km a 250 km y la media de 16 ya es ruido de muestreo (desviación ~0,1 aunque la nube no tuviera contraste).
+    // Se estrecha la vista 8× (subpíxel 0,5 mrad = 125 m a 250 km) y el píxel "de juego" es un bloque de 32×32 (16 mrad,
+    // el del target de nubes a 1/4 de 1080p). LOD y verdad miran EXACTAMENTE la misma zona: se comparan bloque a bloque.
+    struct PixStats { double mean = 0, sd = 0, weak = 0, solid = 0, corr = 0; };
+    auto pixStats = [&](float alt, double offNadirDeg, std::vector<double>* boxesIn, std::vector<double>* boxesOut, float pixLod) {
+        ojoA = alt;
+        const double Rd = (double)R, rc = Rd + 0.5 * (slabBase + slabTop);
+        const double a = std::asin(std::min(std::sin(glm::radians(offNadirDeg)) * rc / (Rd + alt), 1.0));
+        mira = glm::normalize(-up0 * std::cos(a) + fwd * std::sin(a));
+        const double fov0 = fovY; const glm::mat4 proj0 = proj;
+        fovY = fov0 / 8.0;
+        const float fc = 1.0f / std::tan((float)fovY * 0.5f);
+        proj[0][0] = fc / aspect; proj[1][1] = fc;
+        pixRadLod = pixLod;
+        const float ox0 = windOffX, oy0 = windOffY;
+        std::vector<double> boxes;
+        std::vector<uint8_t> px;
+        for (int site = 0; site < 12; ++site) {
+            windOffX = ox0 + 3700.0f * (float)site; windOffY = oy0 + 2300.0f * (float)((site * 7) % 12);
+            render(0.5f, px);
+            for (int by = 0; by + 32 <= h; by += 32)
+                for (int bx = 0; bx + 32 <= w; bx += 32) {
+                    double T = 0; int m = 0;
+                    for (int y = by; y < by + 32; ++y) for (int x = bx; x < bx + 32; ++x) {
+                        const size_t k = ((size_t)y * w + x) * 4;
+                        if (px[k] == 0xAA && px[k+1] == 0xAA && px[k+2] == 0xAA) continue;
+                        T += std::exp(-(double)px[k+2] / 255.0 * 8.0); ++m;
+                    }
+                    boxes.push_back(m == 32 * 32 ? 1.0 - T / (double)m : -1.0);
+                }
+        }
+        windOffX = ox0; windOffY = oy0; pixRadLod = 0.0f; fovY = fov0; proj = proj0;
+        PixStats r; double s1 = 0, s2 = 0, nw = 0, ns = 0, n = 0;
+        for (double o : boxes) { if (o < 0) continue; s1 += o; s2 += o * o; ++n; if (o > 0.05 && o < 0.5) ++nw; if (o > 0.8) ++ns; }
+        if (n > 0) { r.mean = s1 / n; r.sd = std::sqrt(std::max(s2 / n - r.mean * r.mean, 0.0)); r.weak = nw / n; r.solid = ns / n; }
+        if (boxesOut) *boxesOut = boxes;
+        if (boxesIn && boxesIn->size() == boxes.size()) {   // correlación bloque a bloque con la otra
+            double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0, k = 0;
+            for (size_t i = 0; i < boxes.size(); ++i) {
+                const double x = boxes[i], y = (*boxesIn)[i]; if (x < 0 || y < 0) continue;
+                sa += x; sb += y; saa += x * x; sbb += y * y; sab += x * y; ++k;
+            }
+            if (k > 1) { const double cv = sab / k - sa / k * sb / k, va = saa / k - sa * sa / (k * k), vb = sbb / k - sb * sb / (k * k);
+                         r.corr = cv / std::sqrt(std::max(va * vb, 1e-12)); }
+        }
+        return r;
+    };
+    const float pixGame = 32.0f * (float)(fovY / 8.0) / (float)h;
+    double worstSd = 1.0, worstMean = 0.0;
+    std::printf("    POR PÍXEL de %.1f mrad (opacidad): LOD [verdad = resuelta, media de 32×32 subpíxeles] — media · desviación · débiles · sólidos · correlación\n", pixGame * 1000.0f);
+    for (float alt : { 15000.0f, 60000.0f, 250000.0f, 1000000.0f })
+        for (double ang : { 0.0, 60.0 }) {
+            std::vector<double> truth;
+            const PixStats V = pixStats(alt, ang, nullptr, &truth, 2.0e-5f);
+            const PixStats L = pixStats(alt, ang, &truth, nullptr, pixGame);
+            std::printf("      %6.0f km %2.0f°: %.2f [%.2f] · %.3f [%.3f] · %.2f [%.2f] · %.2f [%.2f] · r %.2f\n", alt / 1000.0f, ang,
+                        L.mean, V.mean, L.sd, V.sd, L.weak, V.weak, L.solid, V.solid, L.corr);
+            if (V.sd > 0.03) worstSd = std::min(worstSd, L.sd / V.sd);
+            worstMean = std::max(worstMean, std::abs(L.mean - V.mean));
+        }
+    std::printf("      peor: contraste LOD/verdad %.2f · error de la media %.2f\n", worstSd, worstMean);
+    // DESDE EL SUELO, POR DISTANCIA: la capa (~2 km) a 1-3° está a 40-100 km; a 3-8° a 15-40 km; a 8-20° a 6-15 km.
+    std::printf("    desde 2 m, capa al 50 %%: débiles/sólidos con LOD [resuelta] por elevación:\n");
+    for (auto bnd : { std::array<double, 3>{ 1.0, 3.0, 2.0 }, std::array<double, 3>{ 3.0, 8.0, 5.0 }, std::array<double, 3>{ 8.0, 20.0, 14.0 } }) {
+        pixRadLod = 0.0f;    const double tL = band(0.5f, bnd[0], bnd[1], bnd[2]); const double rL = hRes, sL = hSol;
+        pixRadLod = 2.0e-5f; const double tR = band(0.5f, bnd[0], bnd[1], bnd[2]); const double rR = hRes, sR = hSol;
+        pixRadLod = 0.0f;
+        std::printf("      %4.0f-%2.0f°: T %.3f [%.3f] · débiles %.2f [%.2f] · sólidos %.2f [%.2f]\n", bnd[0], bnd[1], tL, tR, rL, rR, sL, sR);
+    }
+    const double hz20 = band(0.20f), hz50 = band(0.50f);
+    pixRadLod = 2.0e-5f;
+    const double hz20r = band(0.20f), hz50r = band(0.50f);
+    pixRadLod = 0.0f;
+    std::printf("      HORIZONTE desde 2 m (0,5-3°): cobertura 0,2 -> %.3f (%.3f) · 0,5 -> %.3f (%.3f)\n", hz20, hz20r, hz50, hz50r);
+    modosCur = modosAntes; ojoA = eyeA; mira = fwd;
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j)
+        CHECK(std::abs(T[i][j] - Tref[i][j]) < 0.10, "con LOD la capa tapa lo que tapa resuelta (mismo rayo), a cualquier altura y ángulo");
+    CHECK(std::abs(hz20 - hz20r) < 0.10 && std::abs(hz50 - hz50r) < 0.10, "y el horizonte desde el suelo también");
+}
+
+// ── EL COLOR DE LA NUBE DESDE ÓRBITA. Andoni (11-12): el ROSA. Desde 375 km, con el Sol a 55° sobre el ojo, la nube
+// hacia el limbo sale lavanda-rosa (R > G con B > G: magenta) en el juego; la física (Atmosphere.h, 4000 pasos)
+// da una nube blanca que se azula hacia el limbo y NUNCA con el verde por debajo del rojo. Se mide el color medio
+// de la nube por franjas de distancia al nadir, y con el Sol solo (dbg 2048 quita el ambiente) / el ambiente solo.
+void CloudPassBench::colorFromOrbit() {
+    BEGIN("nubes: el color desde orbita no vira a magenta");
+    const int modosAntes = modosCur;
+    ojoA = 375000.0f;
+    // el Sol a 55° sobre el horizonte del ojo, del lado +fwd: se mira de lado (como la captura)
+    const glm::dvec3 side = glm::normalize(glm::cross(fwd, up0));
+    sunCur = glm::vec3(glm::normalize(up0 * std::sin(glm::radians(55.0)) + fwd * std::cos(glm::radians(55.0))));
+    auto measure = [&](int modos, double offNadirDeg, glm::dvec3& rgb) {
+        modosCur = modos;
+        mira = glm::normalize(-up0 * std::cos(glm::radians(offNadirDeg)) + side * std::sin(glm::radians(offNadirDeg)));
+        std::vector<uint8_t> px; render(0.5f, px);
+        glm::dvec3 acc(0.0); size_t n = 0;
+        for (int y = h / 2 - h / 12; y < h / 2 + h / 12; ++y)
+            for (int x = w / 2 - w / 12; x < w / 2 + w / 12; ++x) {
+                const size_t k = ((size_t)y * w + x) * 4;
+                if (px[k] == 0xAA && px[k+1] == 0xAA && px[k+2] == 0xAA) continue;
+                const int mx = std::max<int>(px[k], std::max<int>(px[k+1], px[k+2]));
+                if (mx < 40) continue;   // solo lo que es nube clara
+                acc += glm::dvec3(px[k], px[k+1], px[k+2]); ++n;
+            }
+        rgb = n ? acc / (double)n : glm::dvec3(-1.0);
+        return n;
+    };
+    int worst = 0; double worstRG = -1e9;
+    for (double off : { 0.0, 40.0, 55.0, 62.0, 66.0 }) {
+        glm::dvec3 all, sun, amb;
+        const size_t n = measure(7, off, all); measure(7 | 2048, off, sun); measure(7 | 4096, off, amb);
+        std::printf("    a %2.0f° del nadir: %zu px · todo (%.0f, %.0f, %.0f) R-G %+.0f B-G %+.0f · solo Sol (%.0f, %.0f, %.0f) · solo ambiente (%.0f, %.0f, %.0f)\n",
+                    off, n, all.x, all.y, all.z, all.x - all.y, all.z - all.y, sun.x, sun.y, sun.z, amb.x, amb.y, amb.z);
+        // Hasta 55° del nadir: más allá, una nube blanca tras > 1000 km de aire sale cálida de verdad (cálculo
+        // ESPECTRAL, 81 longitudes de onda: R−G +0,034 a 66°, +0,075 a 70°), así que ahí no se exige nada.
+        if (n > 0 && off <= 55.0 && all.x - all.y > worstRG) { worstRG = all.x - all.y; worst = (int)off; }
+    }
+    // ── EL TERMINADOR: la luz del cielo es la DE CADA NUBE, no la del ojo. Andoni (11-12): desde órbita la noche salía
+    //    GRIS (la luz de cielo del punto bajo el ojo, de día, aplicada a todo). Sol a 5° sobre el ojo; a 66° del nadir
+    //    hacia el Sol la nube tiene día; en contra (~10° de arco) su Sol local está bajo el horizonte.
+    sunCur = glm::vec3(glm::normalize(up0 * std::sin(glm::radians(5.0)) + side * std::cos(glm::radians(5.0))));
+    glm::dvec3 ambDay, ambNight;
+    {
+        const glm::dvec3 sideSave = side;
+        measure(7 | 4096, 66.0, ambDay);                      // mira hacia +side (el Sol)
+        mira = glm::normalize(-up0 * std::cos(glm::radians(66.0)) - sideSave * std::sin(glm::radians(66.0)));
+        modosCur = 7 | 4096;
+        std::vector<uint8_t> px; render(0.5f, px);
+        glm::dvec3 acc(0.0); size_t n = 0;
+        for (int y = h / 2 - h / 12; y < h / 2 + h / 12; ++y)
+            for (int x = w / 2 - w / 12; x < w / 2 + w / 12; ++x) {
+                const size_t k = ((size_t)y * w + x) * 4;
+                if (px[k] == 0xAA && px[k+1] == 0xAA && px[k+2] == 0xAA) continue;
+                acc += glm::dvec3(px[k], px[k+1], px[k+2]); ++n;
+            }
+        ambNight = n ? acc / (double)n : glm::dvec3(-1.0);
+    }
+    std::printf("    TERMINADOR (Sol a 5° sobre el ojo), solo luz de cielo a 66°: hacia el Sol (%.0f, %.0f, %.0f) · en contra, de noche (%.0f, %.0f, %.0f)\n",
+                ambDay.x, ambDay.y, ambDay.z, ambNight.x, ambNight.y, ambNight.z);
+    CHECK(ambNight.x + ambNight.y + ambNight.z < 0.3 * (ambDay.x + ambDay.y + ambDay.z),   // medido: 0,18 por punto · 0,48 con la del ojo
+          "la nube del lado de NOCHE no recibe la luz de cielo del día (es la de su sitio)");
+    modosCur = modosAntes; ojoA = eyeA; mira = fwd; sunCur = glm::normalize(glm::vec3(0.4f, 0.7f, 0.2f));
+    std::printf("    peor R-G hasta 55° del nadir: %+.0f a %d°\n", worstRG, worst);
+    CHECK(worstRG <= 2.0, "desde orbita, hasta 55° del nadir, la nube no tiene el verde por debajo del rojo (magenta)");
+}
+
 // Un test por caso, cada uno con su banco.
 void testCloudPassOrbit() { CloudPassBench b; if (b.ok) b.orbit(); }
 void testCloudOrbitView() { CloudPassBench b; if (b.ok) b.orbitView(); }
+void testCloudCoverByAltitude() { CloudPassBench b; if (b.ok) b.coverByAltitude(); }
+void testCloudDriftKeepsShape() { CloudPassBench b; if (b.ok) b.driftKeepsShape(); }
+
+// ── EL VIENTO NO ESTIRA LA NUBE. Andoni (11-12): "como que se estira la nube", "en los tests veo como están estiradas y
+// finas, en algunos no en todos". La deriva (viento × tiempo, unidades del campo) se sumaba en el ESTE/NORTE DE CADA
+// PUNTO: sobre la esfera esas direcciones giran de un sitio a otro, puntos vecinos se desplazaban distinto y la nube se
+// cizallaba más cuanto más tiempo de mundo llevaba (≈ 1/3500 por unidad: ~45 % por día de viento de 10 m/s).
+// Se mide la ANISOTROPÍA de la opacidad vista desde arriba (tensor de estructura: √(λmax/λmin), 1 = redonda).
+void CloudPassBench::driftKeepsShape() {
+    BEGIN("nubes: la deriva del viento no estira la nube");
+    const int modosAntes = modosCur;
+    modosCur = 7 | 128;
+    ojoA = 15000.0f; mira = -glm::vec3(up0);
+    const float ox0 = windOffX, oy0 = windOffY;
+    auto aniso = [&](float off) {
+        windOffX = ox0 + off; windOffY = oy0 + 0.6f * off;
+        std::vector<uint8_t> px; render(0.5f, px);
+        auto o = [&](int x, int y) { return 1.0 - std::exp(-(double)px[((size_t)y * w + x) * 4 + 2] / 255.0 * 8.0); };
+        double jxx = 0.0, jyy = 0.0, jxy = 0.0;
+        for (int y = 1; y < h - 1; ++y)
+            for (int x = 1; x < w - 1; ++x) {
+                const double gx = 0.5 * (o(x + 1, y) - o(x - 1, y)), gy = 0.5 * (o(x, y + 1) - o(x, y - 1));
+                jxx += gx * gx; jyy += gy * gy; jxy += gx * gy;
+            }
+        const double tr = jxx + jyy, det = jxx * jyy - jxy * jxy, d = std::sqrt(std::max(0.25 * tr * tr - det, 0.0));
+        const double l1 = 0.5 * tr + d, l2 = std::max(0.5 * tr - d, 1e-12);
+        return std::sqrt(l1 / l2);
+    };
+    const float offs[] = { 0.0f, 300.0f, 1500.0f, 6000.0f, 37000.0f };
+    double a[5], base = 0.0;
+    for (int i = 0; i < 5; ++i) a[i] = aniso(offs[i]);
+    // la referencia: sin deriva, en varios sitios (lo que da el campo solo)
+    for (int i = 0; i < 5; ++i) base = std::max(base, a[0]);
+    std::printf("    anisotropía desde 15 km (1 = sin dirección): deriva 0 → %.2f · 300 → %.2f · 1500 → %.2f · 6000 → %.2f · 37000 → %.2f u\n",
+                a[0], a[1], a[2], a[3], a[4]);
+    windOffX = ox0; windOffY = oy0;
+    modosCur = modosAntes; ojoA = eyeA; mira = fwd;
+    double worst = 0.0;
+    for (int i = 1; i < 5; ++i) worst = std::max(worst, a[i]);
+    CHECK(worst < std::max(1.35, a[0] * 1.15), "con cualquier deriva la nube es tan redonda como sin ella");
+}
+void testCloudColorFromOrbit() { CloudPassBench b; if (b.ok) b.colorFromOrbit(); }
+

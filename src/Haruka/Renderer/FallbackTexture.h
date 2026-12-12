@@ -21,7 +21,7 @@ namespace Haruka::Renderer {
 
 enum class FallbackTex { White = 0, Normal, Metallic, Count };
 
-/// Perezosa y cacheada por proceso (viven mientras viva el device).
+/// Perezosa y cacheada por device (viven mientras viva el device).
 Haruka::RHI::TextureHandle fallbackTexture(FallbackTex kind);
 
 } // namespace Haruka::Renderer

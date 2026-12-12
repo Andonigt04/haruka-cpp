@@ -14,6 +14,9 @@
 #include <glm/gtx/quaternion.hpp>   // glm::rotation (eje→cuaternion) para el personaje de pie
 
 #include "Haruka/Renderer/Model.h"
+#include "Haruka/Core/Jobs/JobSystem.h"   // getModelIfReady: the CPU half of a model on a worker
+#include <chrono>
+#include <future>
 #include "Haruka/Renderer/SimpleMesh.h"
 #include "Haruka/Renderer/PrimitiveShapes.h"
 #include "Haruka/Core/Scene/SceneManager.h"   // Haruka::Core::Scene::SceneObject
@@ -35,6 +38,8 @@ namespace {
 // before the GL context is destroyed. Function-local statics would destruct
 // at program exit (after main() returns), which is after the context is gone.
 std::unordered_map<std::string, std::shared_ptr<Haruka::Renderer::Model>> g_modelCache;
+// Models whose CPU half (Assimp, piece bake, PNG decoding) is being built on a worker (getModelIfReady).
+std::unordered_map<std::string, std::future<std::unique_ptr<Haruka::Renderer::ModelCpu>>> g_modelPending;
 std::unique_ptr<Renderer::Mesh> g_sphereMesh;
 std::unique_ptr<Renderer::Mesh> g_cubeMesh;
 std::unique_ptr<Renderer::Mesh> g_capsuleMesh;
@@ -56,6 +61,7 @@ void cleanupGLStatics() {
     }
     g_materialTexCache.clear();
     g_modelCache.clear();
+    g_modelPending.clear();   // a job still running finishes into a future nobody reads (it holds no GPU resource)
     g_sphereMesh.reset();
     g_cubeMesh.reset();
     g_capsuleMesh.reset();
@@ -101,8 +107,46 @@ Haruka::Renderer::Model* getOrLoadModelCached(const std::string& path) {
     if (it != g_modelCache.end()) {
         return it->second.get();
     }
+    // Already being built on a worker: wait for that one rather than loading it twice.
+    if (auto pit = g_modelPending.find(path); pit != g_modelPending.end()) {
+        std::unique_ptr<Haruka::Renderer::ModelCpu> cpu = pit->second.get();
+        g_modelPending.erase(pit);
+        auto model = std::make_shared<Haruka::Renderer::Model>(std::move(*cpu));
+        Haruka::Renderer::Model* modelPtr = model.get();
+        g_modelCache.emplace(path, std::move(model));
+        return modelPtr;
+    }
 
     auto model = std::make_shared<Haruka::Renderer::Model>(path);
+    Haruka::Renderer::Model* modelPtr = model.get();
+    g_modelCache.emplace(path, std::move(model));
+    return modelPtr;
+}
+
+// ⚠️ THE UPLOAD IS BUDGETED BY TIME: models baked on workers finish in bursts (a street comes into view and
+// eight buildings are ready in the same frame); uploading them all at once was 25-90 ms in one frame
+// (measured 12-12, capital). The rest wait for the next frames, still drawn with a coarser ready level.
+namespace { constexpr double kModelUploadBudgetMs = 2.0; double g_modelUploadMs = 0.0; int g_modelUploads = 0; }
+void beginModelUploadFrame() { g_modelUploadMs = 0.0; g_modelUploads = 0; }
+
+Haruka::Renderer::Model* getModelIfReady(const std::string& path, bool request) {
+    if (path.empty()) return nullptr;
+    if (auto it = g_modelCache.find(path); it != g_modelCache.end()) return it->second.get();
+    auto pit = g_modelPending.find(path);
+    if (pit == g_modelPending.end()) {
+        if (!request) return nullptr;
+        g_modelPending.emplace(path, Haruka::Core::Jobs::jobs().submit(Haruka::Core::Jobs::Priority::Streaming,
+                                                                         [path] { return Haruka::Renderer::Model::loadCpu(path); }));
+        return nullptr;
+    }
+    if (g_modelUploads > 0 && g_modelUploadMs >= kModelUploadBudgetMs) return nullptr;
+    if (pit->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::unique_ptr<Haruka::Renderer::ModelCpu> cpu = pit->second.get();
+    g_modelPending.erase(pit);
+    auto model = std::make_shared<Haruka::Renderer::Model>(std::move(*cpu));   // the GPU half, here
+    g_modelUploadMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ++g_modelUploads;
     Haruka::Renderer::Model* modelPtr = model.get();
     g_modelCache.emplace(path, std::move(model));
     return modelPtr;

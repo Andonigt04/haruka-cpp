@@ -192,10 +192,22 @@ const float HARUKA_CLOUD_LOD_HI = 1.0 / 3.0;
 /// grandes, no moteado) y es lo que se pierde a 77 km con la banda conservadora. Se lleva a Nyquist.
 const float HARUKA_CLOUD_LOD0_LO = 1.0 / 4.0;
 const float HARUKA_CLOUD_LOD0_HI = 1.0 / 2.0;
-float harukaCloudFbm3LOD(vec3 p, int octaves, float fp0, float fp) {
+/// Lo que conserva la FUNDAMENTAL una huella `fp0` (unidades de su retícula): la desviación del ruido de valor PROMEDIADO
+/// en una caja de ese ancho (medido en CPU con la misma interpolación: 0,94 a 0,5 · 0,67 a 1 · 0,50 a 2 · 0,30 a 4), con
+/// una cola a cero de 3 a 6 (ahí ya no hay forma que ver y no se evalúa).
+/// ⚠️ ERA `1 − smoothstep(0,25, 0,5)`: el Nyquist del ruido LINEAL. Pero la nube es el ruido UMBRALIZADO, con mucha más
+/// baja frecuencia: a 60 km (píxel 0,54) la nube resuelta promediada por píxel tiene desviación 0,31 y el LOD daba 0,005
+/// (un velo uniforme, correlación 0 con la verdad). Andoni (11-12): "desde lejos hay tantas nubes como residuales y las
+/// buenas desaparecen" / "dos círculos, uno con muchas nubes y otro más afuera con menos". Banco `CloudCoverByAltitude`.
+float harukaCloudLod0Weight(float fp0) {
+    return inversesqrt(1.0 + fp0 * fp0 * 0.59) * (1.0 - smoothstep(3.0, 6.0, fp0));
+}
+/// `shape`: la fundamental es la FORMA (se conserva como la promedia el píxel, `harukaCloudLod0Weight`); en el ruido de
+/// DETALLE (la erosión) no hay forma que conservar y quedarse con ella es alias: grano al horizonte 50 → 68 % (medido).
+float harukaCloudFbm3LOD(vec3 p, int octaves, float fp0, float fp, bool shape) {
     float v = 0.0, a = 0.5, wl = 1.0;
     for (int i = 0; i < octaves; ++i) {
-        const float w = (i == 0) ? (1.0 - smoothstep(wl * HARUKA_CLOUD_LOD0_LO, wl * HARUKA_CLOUD_LOD0_HI, fp0))
+        const float w = (i == 0) ? (shape ? harukaCloudLod0Weight(fp0) : 1.0 - smoothstep(HARUKA_CLOUD_LOD0_LO, HARUKA_CLOUD_LOD0_HI, fp0))
                                  : (1.0 - smoothstep(wl * HARUKA_CLOUD_LOD_LO,  wl * HARUKA_CLOUD_LOD_HI,  fp));
         // Una octava que el LOD descarta del todo no se evalua: es lo que hace asequible la marcha
         // hacia el Sol (huella gruesa, 1-2 octavas) y las muestras lejanas.
@@ -204,6 +216,7 @@ float harukaCloudFbm3LOD(vec3 p, int octaves, float fp0, float fp) {
     }
     return v;
 }
+float harukaCloudFbm3LOD(vec3 p, int octaves, float fp0, float fp) { return harukaCloudFbm3LOD(p, octaves, fp0, fp, true); }
 
 /** @brief `harukaCloudField3` con LOD (ver `harukaCloudFbm3LOD`). `fp` = huella de la muestra en
  *  unidades de `p` (metros × fscale): el mayor entre el paso de la marcha y el píxel. */
@@ -216,7 +229,7 @@ float harukaCloudField3LOD(vec3 p, vec3 wind, float fp0, float fp) {
                      harukaCloudFbm3LOD(p * 0.6 + 5.2 - wind * 0.5,  2, fp0 * 0.6, fp * 0.6),
                      harukaCloudFbm3LOD(p * 0.6 + 11.7 + wind * 0.3, 2, fp0 * 0.6, fp * 0.6));
     float d = harukaCloudFbm3LOD(p * 1.3 + warp * 1.4 + wind, 4, fp0 * 1.3, fp * 1.3);
-    d -= 0.20 * harukaCloudFbm3LOD(p * 4.0 - wind * 2.0, 4, fp * 4.0, fp * 4.0);   // esta es detalle entera
+    d -= 0.20 * harukaCloudFbm3LOD(p * 4.0 - wind * 2.0, 4, fp * 4.0, fp * 4.0, false);   // esta es detalle entera
     return d;
 }
 
@@ -245,7 +258,7 @@ const mat3 HARUKA_CLOUD_ROT_B = mat3( 0.36,  0.48,  0.80,
 float harukaCloudFbm3LODRot(vec3 p, int octaves, float fp0, float fp) {
     float v = 0.0, a = 0.5, wl = 1.0;
     for (int i = 0; i < octaves; ++i) {
-        const float w = (i == 0) ? (1.0 - smoothstep(wl * HARUKA_CLOUD_LOD0_LO, wl * HARUKA_CLOUD_LOD0_HI, fp0))
+        const float w = (i == 0) ? harukaCloudLod0Weight(fp0)
                                  : (1.0 - smoothstep(wl * HARUKA_CLOUD_LOD_LO,  wl * HARUKA_CLOUD_LOD_HI,  fp));
         v += (w > 0.0) ? a * mix(0.5, harukaCloudVNoise3(p), w) : a * 0.5;
         p = ((i & 1) == 0 ? HARUKA_CLOUD_ROT_A : HARUKA_CLOUD_ROT_B) * p * 2.0 + 17.3;
@@ -385,7 +398,7 @@ const float HARUKA_CLOUD_SIGMA_CAPA   = 0.103;
 float harukaCloudLodSigmaFrac(float fp0, float fp, int octaves) {
     float lost = 0.0, total = 0.0, a = 0.5, wl = 1.0;
     for (int i = 0; i < octaves; ++i) {
-        const float w = (i == 0) ? (1.0 - smoothstep(wl * HARUKA_CLOUD_LOD0_LO, wl * HARUKA_CLOUD_LOD0_HI, fp0))
+        const float w = (i == 0) ? harukaCloudLod0Weight(fp0)
                                  : (1.0 - smoothstep(wl * HARUKA_CLOUD_LOD_LO,  wl * HARUKA_CLOUD_LOD_HI,  fp));
         lost += (1.0 - w * w) * a * a; total += a * a;
         a *= 0.5; wl *= 0.5;
@@ -418,6 +431,36 @@ vec2 harukaCloudLocalFraction(float f, float lo, float sSub) {
     const float phi = exp(-0.5 * z * z) * 0.3989423;
     const float fIn = f + sSub * phi / max(P, 1.0e-3);
     return vec2(P, fIn);
+}
+
+/**
+ * @brief The field a sub-footprint cell needs to REACH height `f` of the slab: the inverse of the dome in
+ *        `harukaCloudDensity` (strength > 0.92·(f/topMax)^1.4, with the top rising with the cell's tower).
+ *
+ * ⚠️ WHY. Past the footprint the cloud's height came from the MEAN strength of the cells under the pixel: every
+ * cloud the height of the average one, the towers gone. At the nadir it does not matter (one draw), but a slanted
+ * ray crosses the SIDES of the towers, and without them, from high up, the layer seen toward the limb covered half
+ * of what it covers resolved (bench `CloudCoverByAltitude`, 11-12: T 0.49 at 60° from 250 km vs 0.27 from 5 km).
+ * With this, the fraction AT EACH HEIGHT is P(field > what that height needs): wide at the base, the towers above.
+ * And only the cells SOLID enough to cover (`HARUKA_CLOUD_SOLID_STRENGTH`): the weak ones are translucent rims and
+ * counting them as opaque made the nadir from orbit too covered (T 0.51 vs 0.63 resolved).
+ * Never below `lo`. Unreachable (above the tallest tower): 1e3.
+ */
+/// The strength from which a cell's column TAPA (τ ~ 1): below it the cloud is a thin translucent rim
+/// (`smoothstep(0.1, 0.55, strength)` in the density). The coarse fraction counts only these.
+const float HARUKA_CLOUD_SOLID_STRENGTH = 0.35;
+float harukaCloudFieldToReach(float f, float lo, float minTop, float minStrength) {
+    const float tmin = max(HARUKA_CLOUD_MINTOP, minTop);
+    const float t0 = lo - 0.25 * HARUKA_CLOUD_SOFT_CUMULO;     // `harukaCloudStrengthCumulo`
+    float x = lo;
+    for (int k = 0; k < 4; ++k) {   // the top depends on the cell's own excess: damped fixed point
+        const float topMax = tmin + (1.0 - tmin) * (1.0 - exp(-0.55 * harukaCloudTowerMul(x - lo)));
+        const float need = (f >= topMax) ? 1.0 : max(0.92 * pow(clamp(f / topMax, 0.0, 1.0), 1.4), minStrength);
+        // inverse of smoothstep: x = 1/2 − sin(asin(1 − 2y)/3)
+        const float xs = (need >= 1.0) ? 1.0e3 : t0 + HARUKA_CLOUD_SOFT_CUMULO * (0.5 - sin(asin(clamp(1.0 - 2.0 * need, -1.0, 1.0)) / 3.0));
+        x = (k == 0) ? xs : 0.5 * (x + xs);
+    }
+    return max(x, lo);
 }
 
 float harukaCloudInFieldAbove(float cover, float sigma) {

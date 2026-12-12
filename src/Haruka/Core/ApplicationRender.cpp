@@ -163,6 +163,7 @@ constexpr double kUploadBudgetMs = 4.0;
 
 void Application::renderFrameContent() {
     HARUKA_PROFILE("renderFrameContent");
+    AppInternal::beginModelUploadFrame();
     // LOS ANILLOS DE INSTANCIAS EMPIEZAN DE CERO CADA FRAME *AQUÍ*, no en `renderFrame()`: el bucle
     // del juego (`Application::run`) llama a `renderFrameContent()` directo y a `renderFrame()` nunca
     // (es la ruta del editor). Hubo el mismo bug con `EntitySync`: el ring de props/scene se
@@ -516,7 +517,13 @@ void Application::passSky(RenderFrame& f) {
         if (_planetarySystem && _planetarySystem->getActivePlanet(pc, pr)) { li.planetCenter = pc; li.planetRadius = pr; }
         if (_worldSystem) {
             for (const auto& b : _worldSystem->getBodies())
-                if (b.type == Tools::ObjectType::STAR) { li.hasSun = true; li.sunPos = b.worldPos; li.sunRadius = b.radius; break; }
+                if (b.type == Tools::ObjectType::STAR) {
+                    li.hasSun = true; li.sunPos = b.worldPos; li.sunRadius = b.radius;
+                    // `luz dia`: el Sol de render (a su misma distancia, en otra dirección); la simulación no se entera.
+                    if (_worldSystem->localDaylight())
+                        li.sunPos = li.eye + glm::dvec3(_worldSystem->renderSunDirection(li.eye)) * glm::length(b.worldPos - li.eye);
+                    break;
+                }
         }
         if (_currentScene)
             if (auto moon = _currentScene->getObject("Moon")) {
@@ -526,6 +533,8 @@ void Application::passSky(RenderFrame& f) {
         static const double s_fixedExp = std::getenv("HARUKA_EXPOSURE") ? std::atof(std::getenv("HARUKA_EXPOSURE")) : -1.0;
         m_skyLight.setFixedExposure(s_fixedExp);
         if (_planetarySystem) li.flashWm2 = _planetarySystem->lightningFlashAt(li.eye);   // (27-11) los rayos
+        li.lampOn = m_localLamp;
+        li.lampDir = glm::dvec3(_camera->getFront());
         m_skyLight.update(li);
         if (RHI::Device* dev = RHI::device()) m_skyLight.bind(dev->beginFrame());
     }

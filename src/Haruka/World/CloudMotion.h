@@ -16,9 +16,11 @@ namespace Haruka::World {
 //  `test_cloud_motion` mide las dos: frame a frame, cuanto salta lo que llega al shader.
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 
-/// La deriva del campo de nubes, integrada en doble. Unidades del campo (1 = ~1,4 km).
-struct CloudDrift {
-    glm::dvec2 offset{0.0};
+/// La deriva del campo de nubes, integrada en doble. Unidades del campo (1 = ~1,4 km). `V` es el vector: el pase de
+/// nubes la lleva en 3D (`CloudDrift3`, ver CloudPass.cpp: una deriva por ESTE/NORTE de cada punto estiraba la nube).
+template <class V>
+struct CloudDriftOf {
+    V          offset{0.0};
     double     lastSimT = 0.0;
     bool       init     = false;
     /// Tope al dt de un frame: un salto del reloj (carga, pausa, reloj del cluster) NO es viento.
@@ -26,16 +28,18 @@ struct CloudDrift {
 
     /// `windEN`: viento a nivel de nube en unidades del campo por segundo (este, norte).
     /// Devuelve cuanto se movio el campo en este frame (para medirlo).
-    glm::dvec2 advance(const glm::dvec2& windEN, double simT) {
+    V advance(const V& windEN, double simT) {
         if (!init) {   // arranca en viento × simT para que el cielo no empiece en el origen del campo
-            offset = windEN * simT; lastSimT = simT; init = true; return glm::dvec2(0.0);
+            offset = windEN * simT; lastSimT = simT; init = true; return V(0.0);
         }
         const double dts = std::clamp(simT - lastSimT, 0.0, kMaxStepS);
-        const glm::dvec2 d = windEN * dts;
+        const V d = windEN * dts;
         offset += d; lastSimT = simT;
         return d;
     }
 };
+using CloudDrift  = CloudDriftOf<glm::dvec2>;
+using CloudDrift3 = CloudDriftOf<glm::dvec3>;
 
 /// EL GIRO DE LA RETÍCULA DE RACIMOS (`World/ShellClumps.h`) CON EL VIENTO. Los cúmulos de malla no
 /// son un campo de ruido que se desplaza: son sitios de una retícula de la esfera. Que el viento los

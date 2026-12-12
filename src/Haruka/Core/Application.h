@@ -165,6 +165,9 @@ public:
     }
     /** @brief Fuerza la lluvia (0..1) para pruebas; <0 vuelve al modo AUTO (según el clima). */
     void setRainOverride(float r) { m_rainOverride = r; }
+    /// LINTERNA en la cámara (consola `luz linterna`): solo se pinta en este cliente.
+    void setLocalLamp(bool on) { m_localLamp = on; }
+    bool localLamp() const { return m_localLamp; }
     /**
      * @brief VISTA DE EDICIÓN DEL TERRENO (IDE). Para ver la ROCA mientras se esculpe:
      *   · `weather = false`: sin nubes, sin lluvia ni nieve, cielo despejado y aire limpio.
@@ -685,6 +688,7 @@ private:
     /// LA LUZ DEL FRAME POR FISICA (Sol, Luna, aire, exposicion): Renderer/SkyLight.h, binding 31.
     Haruka::Renderer::SkyLight  m_skyLight;
     EditView                    m_editView;   ///< ver setEditView
+    bool                        m_localLamp = false;
     float                       m_rainOverride = [] {
         const char* e = std::getenv("HARUKA_RAIN");
         return (e && e[0]) ? std::max(-1.0f, std::min(1.0f, (float)std::atof(e))) : -1.0f;

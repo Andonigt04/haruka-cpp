@@ -8,6 +8,8 @@
 
 #include <cmath>
 #include <algorithm>
+#include <chrono>
+#include "Haruka/Core/Jobs/JobSystem.h"
 #include <cstdlib>
 #include <vector>
 
@@ -41,6 +43,39 @@ glm::dvec3 skyIrradianceUp(const glm::dvec3& eye, const glm::dvec3& up, double R
     }
     return E / P::kAtmoPi;
 }
+/// La luz del cielo en un punto por (coseno del Sol local, altura), por unidad de irradiancia: ver `SkyLightUBO::lut`.
+std::vector<glm::vec4> buildSkyLut(double R, const P::AtmoMsLut& ms) {
+    std::vector<glm::vec4> lut((size_t)4 * 2 * kSkyLutN, glm::vec4(0.0f));
+    const glm::dvec3 up(0, 1, 0), one(1.0), none(0.0);
+    const auto t0 = std::chrono::steady_clock::now();
+    // Las 2·N entradas son independientes: repartidas en el pool (una sola vez por planeta, bloquea el primer frame).
+    Core::Jobs::jobs().parallelFor(0, (size_t)2 * kSkyLutN, [&](size_t k) {
+        const int j = (int)(k / kSkyLutN), i = (int)(k % kSkyLutN);
+        const glm::dvec3 p(0.0, R + (j == 0 ? 1.0 : kSkyLutH1), 0.0);
+        {
+            const double mu = skyLutMu(i);
+            const glm::dvec3 s(std::sqrt(std::max(1.0 - mu * mu, 0.0)), mu, 0.0);
+            const glm::dvec3 Eup = skyIrradianceUp(p, up, R, s, one, -up, none, ms);
+            const glm::dvec3 zen = P::atmoInscatter(p, up, -1.0, R, s, one, -up, none, nullptr, &ms);
+            glm::dvec3 hor(0.0);
+            const double el = 3.0 * P::kAtmoPi / 180.0;
+            for (int k = 0; k < 8; ++k) {
+                const double ph = k * P::kAtmoPi / 4.0;
+                const glm::dvec3 d(std::cos(ph) * std::cos(el), std::sin(el), std::sin(ph) * std::cos(el));
+                hor += P::atmoInscatter(p, d, -1.0, R, s, one, -up, none, nullptr, &ms) / 8.0;
+            }
+            const glm::dvec3 T = P::atmoTransmittanceToSpace(p, s, R);
+            const glm::dvec3 v[4] = { Eup, zen, hor, T };
+            // En LOGARITMO: en el crepúsculo la luz cae exponencial con el ángulo y la interpolación lineal se pasaba
+            // (22 % a −3° con 32 entradas). El shader interpola el log y hace UN exp.
+            for (int t = 0; t < 4; ++t)
+                lut[(size_t)((t * 2 + j) * kSkyLutN + i)] = glm::vec4(glm::vec3(glm::log(glm::max(v[t], glm::dvec3(1e-30)))), 0.0f);
+        }
+    });
+    HARUKA_LOGI("SkyLight", "tabla de la luz del cielo por punto (%d x 2 alturas) en %.0f ms", kSkyLutN,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    return lut;
+}
 } // namespace
 
 void SkyLight::update(const Input& in) {
@@ -51,6 +86,13 @@ void SkyLight::update(const Input& in) {
     const double     R = in.planetRadius;
     const double     alt = (R > 0.0) ? dist - R : 1e9;
     const glm::dvec3 eyeC = (R > 0.0) ? rel : glm::dvec3(0.0, 1e12, 0.0);   // sin planeta: lejos de todo
+    // ⚠️ LA LUZ QUE RECIBEN LAS SUPERFICIES SE MIDE DONDE ESTÁN, no en el ojo. El Sol tras el aire, el cielo de arriba,
+    // cenit, horizonte y el rebote del suelo iluminan el suelo y las nubes (≤ `kLitMaxAltM`); medidos en el ojo, desde
+    // órbita valían CERO (el ojo está en el espacio): las caras en sombra de nubes y terreno salían negras vistas desde
+    // arriba (banco `CloudColorFromOrbit`, 11-12). Hasta esa altura del ojo no cambia nada.
+    constexpr double kLitMaxAltM = 2000.0;
+    const double     litAlt = std::min(alt, kLitMaxAltM);
+    const glm::dvec3 litC = (R > 0.0) ? up * (R + litAlt) : eyeC;
 
     // ── EL SOL: color de cuerpo negro, irradiancia por luminosidad y distancia ─────────────────────
     glm::dvec3 sunDir = up, sunE(0.0);
@@ -88,23 +130,24 @@ void SkyLight::update(const Input& in) {
     glm::dvec3 sunGround = sunE, moonGround = moonE;
     if (R > 0.0 && std::abs(m_ms.R - R) > 1.0) {   // la tabla de dispersion multiple, una vez por planeta
         m_ms = P::atmoBuildMsLut(R);
+        m_skyLut = buildSkyLut(R, m_ms);
         m_msDirty = true;
         m_cacheAlt = -1e9;                          // el cielo integrado cambia con ella
     }
     if (R > 0.0) {
-        sunGround  = sunE  * P::atmoTransmittanceToSpace(eyeC, sunDir,  R);
-        const glm::dvec3 moonT = P::atmoTransmittanceToSpace(eyeC, moonDir, R);
-        moonGround = moonE * moonT;
+        sunGround  = sunE  * P::atmoTransmittanceToSpace(litC, sunDir,  R);
+        const glm::dvec3 moonT = P::atmoTransmittanceToSpace(eyeC, moonDir, R);   // la Luna que SE VE: desde el ojo
+        moonGround = moonE * P::atmoTransmittanceToSpace(litC, moonDir, R);
         sunAtMoon *= moonT;   // la cara iluminada se VE a traves del mismo aire
         const double sunEl = glm::dot(sunDir, up), moonEl = glm::dot(moonDir, up);
         const double moonLum = P::luminance(moonE);
         if (std::abs(sunEl - m_cacheSunEl) > 0.003 || std::abs(moonEl - m_cacheMoonEl) > 0.01 ||
             std::abs(moonLum - m_cacheMoonE) > 0.05 * std::max(m_cacheMoonE, 1e-12) ||
-            std::abs(alt - m_cacheAlt) > 200.0) {
-            m_cacheSunEl = sunEl; m_cacheMoonEl = moonEl; m_cacheMoonE = moonLum; m_cacheAlt = alt;
-            m_skyUp = skyIrradianceUp(eyeC, up, R, sunDir, sunE, moonDir, moonE, m_ms);
+            std::abs(litAlt - m_cacheAlt) > 200.0) {
+            m_cacheSunEl = sunEl; m_cacheMoonEl = moonEl; m_cacheMoonE = moonLum; m_cacheAlt = litAlt;
+            m_skyUp = skyIrradianceUp(litC, up, R, sunDir, sunE, moonDir, moonE, m_ms);
             // Cenit y horizonte (media en 8 acimuts a 3°): los reflejos (agua) y el ambiente de las nubes.
-            m_skyZen = P::atmoInscatter(eyeC, up, -1.0, R, sunDir, sunE, moonDir, moonE, nullptr, &m_ms);
+            m_skyZen = P::atmoInscatter(litC, up, -1.0, R, sunDir, sunE, moonDir, moonE, nullptr, &m_ms);
             const glm::dvec3 e1 = glm::normalize(glm::cross(up, std::abs(up.y) < 0.9 ? glm::dvec3(0, 1, 0) : glm::dvec3(1, 0, 0)));
             const glm::dvec3 e2 = glm::cross(up, e1);
             m_skyHor = glm::dvec3(0.0);
@@ -112,7 +155,7 @@ void SkyLight::update(const Input& in) {
             for (int j = 0; j < 8; ++j) {
                 const double ph = j * P::kAtmoPi / 4.0;
                 const glm::dvec3 d = up * std::sin(el) + (e1 * std::cos(ph) + e2 * std::sin(ph)) * std::cos(el);
-                m_skyHor += P::atmoInscatter(eyeC, d, -1.0, R, sunDir, sunE, moonDir, moonE, nullptr, &m_ms) / 8.0;
+                m_skyHor += P::atmoInscatter(litC, d, -1.0, R, sunDir, sunE, moonDir, moonE, nullptr, &m_ms) / 8.0;
             }
         }
     } else {
@@ -120,13 +163,17 @@ void SkyLight::update(const Input& in) {
     }
     const glm::dvec3 direct = sunGround * std::max(glm::dot(sunDir, up), 0.0)
                             + moonGround * std::max(glm::dot(moonDir, up), 0.0);
-    const glm::dvec3 groundUp = (R > 0.0 && alt < 20000.0) ? kGroundAlbedo * (direct + m_skyUp) : glm::dvec3(0.0);
+    const glm::dvec3 groundUp = (R > 0.0) ? kGroundAlbedo * (direct + m_skyUp) : glm::dvec3(0.0);
 
     // ── LA EXPOSICION: cuanto abre la camara para la luz que hay ────────────────────────────────
     // ⚠️ FOTOMETRO DE LUZ INCIDENTE APUNTADO A LA FUENTE, no la luz sobre el suelo horizontal. Con el
     // Sol a 20° la cara horizontal recibe un tercio, pero lo que MIRA al Sol (nubes, laderas) la
     // recibe entera: medir en horizontal abria x2,6 y quemaba todo lo iluminado (captura 17-10).
-    const double horizontalE = P::luminance(sunGround + moonGround + m_skyUp);
+    // La LINTERNA (`luz linterna`) unidades del motor: 1 = constante solar ≈ 128 000 lux. El fotómetro la cuenta como
+    // lo que da a 4 m (lo que se mira con ella): de noche la cámara abre para la linterna y no la quema.
+    constexpr double kUnitsPerLux = 1.0 / 128000.0;
+    const double lampE1m = in.lampOn ? in.lampCd * kUnitsPerLux : 0.0;
+    const double horizontalE = P::luminance(sunGround + moonGround + m_skyUp) + lampE1m / 16.0;
     const double target = (m_fixedExposure > 0.0) ? m_fixedExposure : P::exposureTarget(horizontalE);
     m_exposure = (m_fixedExposure > 0.0) ? m_fixedExposure : P::exposureAdapt(m_exposure, target, in.dtS);
     const double k = m_exposure;
@@ -167,12 +214,21 @@ void SkyLight::update(const Input& in) {
     u.skyHorizon  = glm::vec4(glm::vec3(m_skyHor * kw), 0.0f);
     // EL DESTELLO (27-11): blanco azulado (el canal a ~30 000 K, tras el aire), difuso: de arriba entero, del suelo lo que devuelve, el
     // cielo encendido desde dentro de las nubes. Después de la exposición: no la mueve.
+    if (m_skyLut.size() == (size_t)4 * 2 * kSkyLutN) std::copy(m_skyLut.begin(), m_skyLut.end(), u.lut);
     if (in.flashWm2 > 0.0) {
         const glm::dvec3 fl = in.flashWm2 * glm::dvec3(0.85, 0.90, 1.0) * kw;
+        u.flash = glm::vec4(glm::vec3(fl), 0.0f);
         u.ambientUp   += glm::vec4(glm::vec3(fl), 0.0f);
         u.ambientDown += glm::vec4(glm::vec3(0.3 * fl), 0.0f);
         u.skyZenith   += glm::vec4(glm::vec3(fl), 0.0f);
         u.skyHorizon  += glm::vec4(glm::vec3(0.6 * fl), 0.0f);
+    }
+    // LA LINTERNA: un foco de I candelas en el ojo. E = I/d² lux en el eje (a 1 m: `lampE1m`, ya en unidades del motor).
+    if (in.lampOn) {
+        const glm::dvec3 L = lampE1m * glm::dvec3(1.0, 0.95, 0.86) * kw;   // ~4500 K
+        u.lamp    = glm::vec4(glm::vec3(L), (float)std::cos(glm::radians(16.0)));
+        const glm::dvec3 d = glm::length(in.lampDir) > 1e-9 ? glm::normalize(in.lampDir) : glm::dvec3(0, 0, -1);
+        u.lampDir = glm::vec4(glm::vec3(d), (float)std::cos(glm::radians(8.0)));
     }
     m_ubo = u;
 }

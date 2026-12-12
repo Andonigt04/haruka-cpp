@@ -293,9 +293,12 @@ void main() {
     // suelo brillaba igual a mediodia que a medianoche. Ahora: el Sol que llega tras el aire por la
     // banda low-poly de siempre, la Luna, y el cielo y el suelo como ambiente; todo expuesto.
     const vec3 upN = normalize(vUp);
-    const vec3 E = uSkySunGround.rgb * d
-                 + uSkyMoonGround.rgb * max(dot(nLit, uSkyMoonDir.xyz), 0.0)
-                 + harukaSkyAmbient(nLit, upN);
+    const float hM = max(vClimate.x * 1000.0, 0.0);   // la luz de ESTE sitio (lib/sky_light.glsl: harukaSunAt)
+    const vec2  fS = harukaSkyCoords(upN);             // el Sol y la Luna sobre su horizonte, una vez
+    const vec3 E = harukaSunAtF(fS, hM) * d
+                 + harukaMoonAtF(fS, hM) * max(dot(nLit, uSkyMoonDir.xyz), 0.0)
+                 + harukaSkyAmbientAtF(nLit, upN, fS, hM)
+                 + harukaLamp(nLit, vFragPos);
     vec3 lit = harukaLit(col, E);
     // ── 15 = COTA SOBRE EL NIVEL DEL MAR (vista de edición del IDE): ver lib/sea_tint.glsl. La cota
     // es `r − R` en DOUBLE, como las vistas 11/14.

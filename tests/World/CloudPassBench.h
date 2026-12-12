@@ -24,6 +24,7 @@ struct CloudPassBench {
     // El "horneado anterior" (bindings 3/4) y el fundido: por defecto el mismo y peso 1 (sin fundir).
     TextureHandle coverPrevBound{}, hiPrevBound{};
     float blendCur = 1.0f;
+    float pixRadLod = 0.0f;                    // >0: el ángulo de píxel que ve el LOD (la REFERENCIA resuelta: mismo rayo, campo entero)
     float windOffX = 0.0f, windOffY = 0.0f;   // la deriva del campo (unidades), para el caso MOVIMIENTO
     float aerialLm = 60000.0f;                // perspectiva aerea (m): aire limpio; SILUETAS la acorta
     struct CloudUBO {
@@ -37,8 +38,9 @@ struct CloudPassBench {
         float aerial[4];
         float blend[4];    // x = 1: el banco solo tiene UN horneado (bindings 3/4 = el mismo)
         float vortexEmit[4][4];   // embudos del JUEGO (hechizos): ninguno en el banco (a cero)
+        float drift[4];           // la deriva 3D (un vector para todos)
     };
-    static_assert(sizeof(CloudUBO) == 400, "CloudUBO del banco desincronizado de CloudParams");
+    static_assert(sizeof(CloudUBO) == 416, "CloudUBO del banco desincronizado de CloudParams");
     BufferHandle ubo{};
     const glm::dvec3 up0{0.0, 1.0, 0.0};
     glm::dvec3 pcRel{0.0}, fwd{1.0, 0.0, 0.0};
@@ -169,12 +171,14 @@ struct CloudPassBench {
             // La luz del frame (Sol, aire) en ESTE escenario: la nube la lee de ahi, no de `sunColor`.
             setTestSkyLightInFrame(pcR, sinAire ? 0.0 : R, glm::dvec3(sun));
             u.sunColor[0] = u.sunColor[1] = u.sunColor[2] = 1.0f; u.sunColor[3] = 1.0f;
-            u.wind[0] = windOffX; u.wind[1] = windOffY; u.wind[2] = 7.0f; u.wind[3] = ojoA;
+            u.wind[0] = 0.0f; u.wind[1] = 0.0f; u.wind[2] = 7.0f; u.wind[3] = ojoA;
+            // La deriva (este, norte) del banco en el marco de SU cámara (vertical +Y: este = +Z, norte = +X), como 3D.
+            u.drift[0] = windOffY; u.drift[1] = 0.0f; u.drift[2] = windOffX; u.drift[3] = 0.0f;
             u.misc[0] = 1.0f;                       // atmosfera: dentro
             u.misc[1] = pasos;                      // pasos, el mismo `kCloudSteps` del motor
             u.misc[2] = Haruka::World::WeatherSystem::kFieldScale;
             u.misc[3] = 0.008f;                     // extincion por metro, gemela de kCloudExtinction
-            u.vortexN[2] = (float)fovY / (float)hCur; // angulo de un pixel del target que se dibuja
+            u.vortexN[2] = pixRadLod > 0.0f ? pixRadLod : (float)fovY / (float)hCur; // angulo de un pixel del target que se dibuja
             u.aerial[0] = 1.0f / aerialLm; u.aerial[1] = 1.0f;
             u.aerial[2] = ojoA; u.aerial[3] = 4000.0f;   // altitud del ojo y escala de altura del aire, como el motor
             u.blend[0] = blendCur;
@@ -257,4 +261,7 @@ struct CloudPassBench {
     void cost();
     void coverageByDir();
     void orbitView();
+    void coverByAltitude();
+    void driftKeepsShape();
+    void colorFromOrbit();
 };

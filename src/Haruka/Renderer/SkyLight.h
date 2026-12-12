@@ -38,8 +38,33 @@ struct alignas(16) SkyLightUBO {
     glm::vec4 sunAtMoon;    ///< rgb irradiancia del Sol EN la Luna, vista a traves del aire hasta el ojo, expuesta
     glm::vec4 skyZenith;    ///< rgb radiancia del cielo al CENIT (π·L), expuesta: lo que refleja una cara al cielo
     glm::vec4 skyHorizon;   ///< rgb idem en el HORIZONTE (media en acimut, a 3°)
+    glm::vec4 lamp;         ///< LINTERNA (consola `luz linterna`, solo este cliente): rgb irradiancia a 1 m en el eje, expuesta · w = cos del borde del haz (0 = apagada)
+    glm::vec4 lampDir;      ///< xyz hacia donde apunta (mundo; desde el ojo) · w = cos del centro pleno del haz
+    glm::vec4 flash;        ///< rgb el DESTELLO del rayo (difuso, de arriba), expuesto: se suma a la luz del cielo LOCAL
+    /// LA LUZ DEL CIELO EN CADA PUNTO (su LOGARITMO natural), por unidad de irradiancia solar (ni expuesta ni coloreada: el shader la multiplica
+    /// por `sunE`/`moonE`): `[(tabla·2 + altura)·N + i]`, tabla 0 cielo sobre cara horizontal · 1 cenit · 2 horizonte ·
+    /// 3 transmitancia al Sol; altura 0 m / `kSkyLutH1`; i uniforme en ±√(elevación del Sol local en grados), de −20,5° a 90°
+    /// (denso en el crepúsculo, donde la luz cambia deprisa: `skyLutCoord`). ⚠️ Ver
+    /// `SkyLight::update`: un valor ÚNICO para todo el cuadro iluminaba la noche con el cielo del día visto desde órbita.
+    glm::vec4 lut[4 * 2 * 64];
 };
-static_assert(sizeof(SkyLightUBO) == 208, "SkyLightUBO std140 size mismatch");
+inline constexpr int    kSkyLutN   = 64;
+inline constexpr double kSkyLutMu0 = -0.35;     ///< el Sol a −20,5°: por debajo no queda cielo
+inline constexpr double kSkyLutH1  = 3000.0;    ///< la 2ª altura (m): suelo y nubes viven entre las dos
+static_assert(sizeof(SkyLightUBO) == 256 + 4 * 2 * 64 * 16, "SkyLightUBO std140 size mismatch");
+/// Coordenada continua [0, N−1] del coseno del Sol local `mu` en la tabla (gemela de `harukaSkyLutCoord`).
+inline double skyLutCoord(double mu) {
+    const double e  = std::asin(std::clamp(mu, -1.0, 1.0)) * 57.29577951308232;
+    const double s  = (e < 0.0 ? -1.0 : 1.0) * std::sqrt(std::abs(e));
+    const double s0 = -std::sqrt(std::asin(-kSkyLutMu0) * 57.29577951308232), s1 = std::sqrt(90.0);
+    return std::clamp((s - s0) / (s1 - s0), 0.0, 1.0) * (kSkyLutN - 1);
+}
+/// La inversa: el coseno del Sol de la entrada `i`.
+inline double skyLutMu(int i) {
+    const double s0 = -std::sqrt(std::asin(-kSkyLutMu0) * 57.29577951308232), s1 = std::sqrt(90.0);
+    const double s = s0 + (s1 - s0) * i / (kSkyLutN - 1);
+    return std::sin((s < 0.0 ? -s * s : s * s) / 57.29577951308232);
+}
 
 /**
  * @brief Gemelo CPU de `harukaDisplay` (lib/sky_light.glsl): radiancia lineal expuesta -> pantalla.
@@ -75,6 +100,10 @@ public:
         /// (27-11) EL DESTELLO DE LOS RAYOS: irradiancia (W/m², sin exponer) que llega al ojo ahora (`PlanetarySystem::lightningFlashAt`).
         /// Luz difusa (la reparten las nubes) en el ambiente y en el cielo; NO entra en la exposición (de noche deslumbra, de día no se nota).
         double     flashWm2 = 0.0;
+        /// LINTERNA en el ojo (solo render, este cliente): un foco de `lampCd` candelas hacia `lampDir`.
+        bool       lampOn = false;
+        glm::dvec3 lampDir{ 0.0, 0.0, -1.0 };
+        double     lampCd = 300.0;      ///< una linterna de mano buena (~1000 lm en un haz de ~25°)
     };
 
     /// Evalua la luz para el ojo de este frame (CPU) y deja el bloque listo en `data()`.
@@ -99,6 +128,7 @@ private:
     World::Planet::AtmoMsLut m_ms;          ///< por radio de planeta: se rehace si cambia
     RHI::TextureHandle m_msTex{};
     bool               m_msDirty = false;
+    std::vector<glm::vec4> m_skyLut;        ///< `SkyLightUBO::lut`, por radio de planeta (con la tabla de dispersión)
     double            m_exposure = 0.0;
     double            m_fixedExposure = -1.0;
     // Irradiancia del cielo SIN exponer: integrarla cuesta unos cientos de rayos, asi que se rehace

@@ -6,6 +6,7 @@
  *  to `TerrestrialPlanet`; `PlanetarySystem` only orchestrates.
  */
 #include "Haruka/World/Planet/Planet.h"
+#include "Haruka/World/Terrain/PolarFilter.h"
 #include "Haruka/Core/Jobs/JobSystem.h"
 
 #include "Haruka/World/Terrain/CubeSphere.h"
@@ -2271,6 +2272,10 @@ bool TerrestrialPlanet::build(const TerrestrialPlanetConfig& cfg) {
         if (ep16) {
             m_elevCPU.assign(ep16, ep16 + (size_t)ew * eh * 4); m_elevW = ew; m_elevH = eh;
             stbi_image_free(ep16);
+            // ⚠️ LOS POLOS: el mapa es un rectángulo; cerca del polo sus filas tienen detalle este-oeste de metros y
+            // norte-sur de km (púas hacia el polo, un salto en el polo). Isótropo allí (Terrain/PolarFilter.h).
+            const int rows = Terrain::polarIsotropicFilter(m_elevCPU.data(), ew, eh, 4);
+            HARUKA_LOGI("SimplePlanet", "'%s': mapa de elevación isótropo en los polos (%d filas filtradas)", cfg.name.c_str(), rows);
             HARUKA_LOGI("SimplePlanet", "'%s': mapa de elevación %dx%d, rango %.0f..%.0f m",
                         cfg.name.c_str(), ew, eh,
                         cfg.surface.elevationRange.x, cfg.surface.elevationRange.y);

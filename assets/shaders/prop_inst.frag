@@ -52,7 +52,7 @@ void main() {
     vec3 mra = harukaMatMRA(u_matPBR, TexCoord);
 
     vec3 color = harukaOutputTonemap(harukaToonShade(baseColor, N, smoothN, L, V,
-                                                     mra.x, mra.y, mra.z, tp));
+                                                     mra.x, mra.y, mra.z, tp, FragPos));
 
     // El mismo aire que el terreno y las nubes, por física, integrado POR VÉRTICE (ver `harukaAerialTS`).
     color = harukaAerialApply(color, AerialT, AerialS);

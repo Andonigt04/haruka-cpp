@@ -87,13 +87,15 @@ void main() {
 
     // LA LUZ DEL FRAME (lib/sky_light.glsl): el Sol tras el aire, el cielo y el suelo como ambiente y
     // la Luna. Aquí había `vec3(1.0)` y `(0,10, 0,13, 0,18)` fijos.
-    const vec3 ambE = harukaSkyAmbient(nSmooth, up)
-                    + uSkyMoonGround.rgb * max(dot(nSmooth, uSkyMoonDir.xyz), 0.0);
+    const vec2 fUp = harukaSkyCoords(up);   // el Sol y la Luna sobre el horizonte de ESTE punto, una vez
+    const vec3 ambE = harukaSkyAmbientAtF(nSmooth, up, fUp, 0.0)
+                    + harukaMoonAtF(fUp, 0.0) * max(dot(nSmooth, uSkyMoonDir.xyz), 0.0)
+                    + harukaLamp(nSmooth, vFragPos);
     // El cielo que REFLEJA esta faceta: el de la direccion reflejada (horizonte claro, cenit oscuro).
     const vec3 Rv = reflect(normalize(vFragPos), nSmooth);
     // La espuma, de la FÍSICA: la aireación de las columnas donde su frente rompe. Sin facetas (Andoni 18-10, "anime, liso").
     vec4 c = harukaOceanShade(wp, vFragPos, nSmooth, nSmooth, normalize(uLightDir.xyz),
-                              uSkySunGround.rgb, ambE, harukaSkyRadiance(Rv, up), depthShade, clamp(vFoam, 0.0, 1.0), 0.0,
+                              harukaSunAtF(fUp, 0.0), ambE, harukaSkyRadiance(Rv, up), depthShade, clamp(vFoam, 0.0, 1.0), 0.0,
                               // Eye under water? `uWaterDraw.y`: 1 yes, 0 no (the CPU knows), −1 unknown:
                               // decided per fragment.
                               uWaterDraw.y < -0.5 ? dot(normalize(-vFragPos), up) < 0.0 : uWaterDraw.y > 0.5);

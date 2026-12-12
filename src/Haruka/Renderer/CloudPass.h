@@ -112,7 +112,7 @@ private:
     std::vector<float>   m_lastMid, m_lastHigh;   ///< sus capas en altura (diagnóstico: qué pone el clima)
     int                  m_lastSkyW = 0, m_lastSkyH = 0;
     double               m_lastWeatherT = -1.0;
-    World::CloudDrift   m_cloudDrift;    ///< deriva del campo, INTEGRADA (core/cloud_motion.h)
+    World::CloudDrift3  m_cloudDrift;    ///< deriva del campo, INTEGRADA, UN vector 3D para todo el planeta (World/CloudMotion.h)
     World::CloudSpin    m_cloudSpin;     ///< giro de la retícula de cúmulos de malla con el viento
     World::Props::ShellScatter m_clumps;
     /// LAS CAPAS EN ALTURA, sembradas igual que el cúmulo. Ninguna se enciende ni se apaga aquí: hay

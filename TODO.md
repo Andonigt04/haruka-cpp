@@ -136,9 +136,26 @@ Lo que se cierre se mueve a docs/history/ y desaparece de aquí.
   - Que el festón y las manchas no parpadeen.
   - Que las nubes no "naden" al girar.
   - Volar dentro, donde no hay niebla propia.
-  - Verlas desde muy alto o desde la órbita.
+  - Verlas desde muy alto o desde la órbita: la cobertura ya cuadra (banco `CloudCoverByAltitude`, 11-12) y el
+    ambiente ya llega desde órbita; falta verlo de día en el juego.
   - Amanecer y atardecer.
   - Oclusión: una montaña delante tapa la nube.
+- [ ] **Rosa/lavanda hacia el limbo desde órbita** (11-12): hasta 55° del nadir ya no hay (banco
+  `CloudColorFromOrbit`); más allá es en buena parte FÍSICO (el cálculo espectral también da R > G: nube blanca tras
+  > 1000 km de aire). Coeficientes de Rayleigh ya efectivos por canal (más cerca del espectral). Ver en el juego si
+  aún molesta.
+- [x] **Noche gris desde órbita** (11-12, captura de Andoni): la luz del cielo era UN valor del ojo para todo el cuadro.
+  Ahora es por punto (`SkyLightUBO::lut`, 64 × 2 alturas, en log, 9 ms una vez por planeta): nubes, terreno, agua,
+  props. Tests `sky_light_lut` y el TERMINADOR de `CloudColorFromOrbit` (la contraprueba con la del ojo falla).
+- [x] **"Se estira la nube"** (11-12): la deriva del viento se sumaba en el este/norte DE CADA PUNTO (cizalla que crecía
+  con el tiempo de mundo: 2× con 6000 u). Ahora UN vector 3D (`CloudDrift3`, `u_drift`). Banco `CloudDriftKeepsShape`.
+- [ ] **"Desde lejos residuales, las buenas desaparecen" / "dos círculos"** (11-12): la fundamental se apagaba en el
+  Nyquist del ruido lineal; ahora conserva lo que deja el promedio del píxel (`harukaCloudLod0Weight`). Verdad por
+  píxel (32×32 subpíxeles) en `CloudCoverByAltitude`: correlación LOD/verdad 60 km 0 → 0,88, 250 km 0,03 → 0,91.
+  ABIERTO: (1) de lado desde alto tapa de más (opacidad 0,6-0,67 contra 0,4 a 60° desde 60-1000 km; el ajuste de
+  `harukaCloudFieldToReach`/`CORR_CELLS 0,5` se hizo contra el campo CIZALLADO) → 4 fallos del banco; (2) desde
+  1000 km sigue velo uniforme; (3) grano a 25° 50 → 67 % (64 por la deriva sin cizalla —el campo estirado era más
+  liso—, +3 por el LOD): el límite de 60 % se calibró con el campo deformado. Coste +0,1 ms (7,75 → 7,9).
 - [ ] **Escalera del horizonte** (19-09, con capturas):
   - La silueta del terreno sale en rectángulos del ancho de un nodo.
   - La nube se recorta en rectas paralelas al horizonte.

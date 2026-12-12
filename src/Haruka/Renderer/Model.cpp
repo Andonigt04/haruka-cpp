@@ -8,6 +8,10 @@
 #include "Haruka/RHI/RHIDevice.h"
 #include "Haruka/RHI/RHIContext.h"
 #include "Haruka/Renderer/GPUInstancing.h"
+#include "Haruka/Game/Construction/PieceFile.h"
+#include "Haruka/Core/Logger.h"
+#include <filesystem>
+#include <chrono>
 
 namespace Haruka { namespace Renderer {
 
@@ -55,82 +59,73 @@ void Model::drawInstancedRHI(Haruka::RHI::Context& ctx, Haruka::Renderer::GPUIns
     }
 }
 
-void Model::loadModel(std::string const &path) {
-    this->scene = importer.ReadFile(path, aiProcess_Triangulate | aiProcess_GenSmoothNormals | aiProcess_CalcTangentSpace);
-
-    if(!this->scene || this->scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE || !this->scene->mRootNode) {
-        HARUKA_RENDERER_ERROR(Tools::ErrorCode::MODEL_LOAD_FAILED,
-            std::string("Assimp error: ") + importer.GetErrorString());
-        return;
-    }
-    directory = path.substr(0, path.find_last_of('/'));
-
-    m_min = glm::vec3( 1e30f);
-    m_max = glm::vec3(-1e30f);
-    m_hasBounds = false;
-
-    processNode(this->scene->mRootNode, this->scene, glm::mat4(1.0f));
+Model::Model(const std::string& path) {
+    std::unique_ptr<ModelCpu> cpu = loadCpu(path);
+    upload(std::move(*cpu));
 }
 
-void Model::processNode(aiNode *node, const aiScene *scene, const glm::mat4& parentTransform) {
-    glm::mat4 nodeTransform = parentTransform * aiToGlm(node->mTransformation);
-    for(unsigned int i = 0; i < node->mNumMeshes; i++) {
-        aiMesh* mesh = scene->mMeshes[node->mMeshes[i]];
-        this->meshes.push_back(processMesh(mesh, scene, nodeTransform));
-    }
-    for(unsigned int i = 0; i < node->mNumChildren; i++) {
-        processNode(node->mChildren[i], scene, nodeTransform);
-    }
-}
+Model::Model(ModelCpu&& cpu) { upload(std::move(cpu)); }
 
-Mesh Model::processMesh(aiMesh *mesh, const aiScene *scene, const glm::mat4& transform) {
-    const glm::mat3 normalMat = glm::transpose(glm::inverse(glm::mat3(transform)));
-    std::vector<Vertex> vertices;
-    std::vector<unsigned int> indices;
-    std::vector<MeshTexture> textures;
+namespace {
 
-    for(unsigned int i = 0; i < mesh->mNumVertices; i++) {
-        Vertex vertex;
-        vertex.Position = glm::vec3(transform * glm::vec4(mesh->mVertices[i].x, mesh->mVertices[i].y, mesh->mVertices[i].z, 1.0f));
-        m_min = glm::min(m_min, vertex.Position);
-        m_max = glm::max(m_max, vertex.Position);
-        m_hasBounds = true;
-
-        if (mesh->HasNormals()) {
-            vertex.Normal = glm::normalize(normalMat * glm::vec3(mesh->mNormals[i].x, mesh->mNormals[i].y, mesh->mNormals[i].z));
-        }
-        if(mesh->mTextureCoords[0]) {
-            vertex.TexCoords = glm::vec2(mesh->mTextureCoords[0][i].x, mesh->mTextureCoords[0][i].y);
+// One image decoded to pixels (no GPU): embedded in the file (`*N`) or next to it (then `assets/textures/`).
+// Embedded compressed images are flipped vertically as before; stb's flip flag is per thread here.
+bool decodeImage(const std::string& name, const std::string& directory, const aiScene* scene, ModelCpu::Image& out,
+                 std::string& error) {
+    int w = 0, h = 0, n = 0;
+    unsigned char* data = nullptr;
+    if (!name.empty() && name[0] == '*') {
+        const int index = std::atoi(name.c_str() + 1);
+        if (!scene || index < 0 || (unsigned)index >= scene->mNumTextures) { error = "Texture index out of range: " + name; return false; }
+        const aiTexture* tex = scene->mTextures[index];
+        if (tex->mHeight == 0) {
+            stbi_set_flip_vertically_on_load_thread(1);
+            data = stbi_load_from_memory(reinterpret_cast<const unsigned char*>(tex->pcData), (int)tex->mWidth, &w, &h, &n, 0);
+            stbi_set_flip_vertically_on_load_thread(0);
         } else {
-            vertex.TexCoords = glm::vec2(0.0f, 0.0f);
+            const unsigned char* raw = reinterpret_cast<const unsigned char*>(tex->pcData);
+            out.w = (int)tex->mWidth; out.h = (int)tex->mHeight; out.comp = 4;
+            out.px.assign(raw, raw + (size_t)out.w * out.h * 4);
+            return true;
         }
-        if (mesh->mTangents) {
-            vertex.Tangent   = glm::normalize(glm::mat3(transform) * glm::vec3(mesh->mTangents[i].x, mesh->mTangents[i].y, mesh->mTangents[i].z));
-            vertex.Bitangent = glm::normalize(glm::mat3(transform) * glm::vec3(mesh->mBitangents[i].x, mesh->mBitangents[i].y, mesh->mBitangents[i].z));
-        }
-        vertices.push_back(vertex);
+    } else {
+        stbi_set_flip_vertically_on_load_thread(0);
+        data = stbi_load((directory + "/" + name).c_str(), &w, &h, &n, 0);
+        if (!data) data = stbi_load(("assets/textures/" + name).c_str(), &w, &h, &n, 0);
     }
+    if (!data) { error = "Failed to load texture: " + name; return false; }
+    out.w = w; out.h = h; out.comp = n;
+    out.px.assign(data, data + (size_t)w * h * n);
+    stbi_image_free(data);
+    return true;
+}
 
-    for(unsigned int i = 0; i < mesh->mNumFaces; i++) {
-        aiFace face = mesh->mFaces[i];
-        for(unsigned int j = 0; j < face.mNumIndices; j++)
-            indices.push_back(face.mIndices[j]);
-    }
-
-    aiMaterial* material = scene->mMaterials[mesh->mMaterialIndex];
-
-    auto tryLoadTexture = [&](const std::vector<aiTextureType>& types, const std::string& uniformName) {
-        for (auto type : types) {
-            auto loaded = loadMaterialTextures(material, type, uniformName);
-            if (!loaded.empty()) {
-                textures.insert(textures.end(), loaded.begin(), loaded.end());
-                return true;
+// The textures of one material, as keys into `cpu.images` (decoding each image once): the first texture type of each
+// kind that loads, like before; no colour texture → a 1×1 of the material's colour (glTF `baseColorFactor`).
+std::vector<ModelCpu::Tex> materialTextures(aiMaterial* material, const aiScene* scene, const std::string& directory, ModelCpu& cpu) {
+    std::vector<ModelCpu::Tex> out;
+    auto tryLoad = [&](const std::vector<aiTextureType>& types, const char* uniformName) {
+        for (aiTextureType type : types) {
+            bool any = false;
+            for (unsigned i = 0; i < material->GetTextureCount(type); ++i) {
+                aiString str;
+                material->GetTexture(type, i, &str);
+                const std::string key = str.C_Str();
+                auto it = cpu.images.find(key);
+                if (it == cpu.images.end()) {
+                    ModelCpu::Image img;
+                    std::string err;
+                    if (!decodeImage(key, directory, scene, img, err)) { cpu.errors.push_back(err); continue; }
+                    it = cpu.images.emplace(key, std::move(img)).first;
+                }
+                out.push_back({ uniformName, key });
+                any = true;
             }
+            if (any) return true;
         }
         return false;
     };
-
-    if (!tryLoadTexture({aiTextureType_BASE_COLOR, aiTextureType_DIFFUSE}, "texture_diffuse")) {
+    if (!tryLoad({ aiTextureType_BASE_COLOR, aiTextureType_DIFFUSE }, "texture_diffuse")) {
         // ⚠️ SIN TEXTURA, EL COLOR DEL MATERIAL (glTF `baseColorFactor`). Se perdía: la malla salía con
         // el gris del objeto. Una textura 1×1 de ese color hace que quien ata la albedo de la malla
         // (el pase instanciado por malla) la vea sin un camino aparte. Blanco = como si no hubiera.
@@ -143,68 +138,159 @@ Mesh Model::processMesh(aiMesh *mesh, const aiScene *scene, const glm::mat4& tra
                                     (uint8_t)std::lround(col.b * 255.0f), 255 };
             char key[32];
             std::snprintf(key, sizeof(key), "color:%02x%02x%02x", px[0], px[1], px[2]);
-            const MeshTexture* found = nullptr;
-            for (const MeshTexture& t : textures_loaded) if (t.path == key) { found = &t; break; }
-            if (found) textures.push_back(*found);
-            else if (RHI::Device* dev = RHI::device()) {
-                RHI::TextureDesc td;
-                td.width = td.height = 1; td.format = RHI::Format::RGBA8;
-                td.filter = RHI::Filter::Nearest; td.wrap = RHI::Wrap::Repeat;
-                td.initialData = px;
-                MeshTexture t;
-                t.rhiHandle = dev->createTexture(td);
-                t.id = dev->nativeTexture(t.rhiHandle);
-                t.type = "texture_diffuse"; t.path = key;
-                if (RHI::valid(t.rhiHandle)) { textures.push_back(t); textures_loaded.push_back(t); }
+            if (!cpu.images.count(key)) {
+                ModelCpu::Image img;
+                img.w = img.h = 1; img.comp = 4; img.nearest = true; img.mips = false;
+                img.px.assign(px, px + 4);
+                cpu.images.emplace(key, std::move(img));
             }
+            out.push_back({ "texture_diffuse", key });
         }
     }
-    tryLoadTexture({aiTextureType_NORMALS, aiTextureType_HEIGHT}, "texture_normal");
-    tryLoadTexture({aiTextureType_SPECULAR}, "texture_specular");
-    tryLoadTexture({aiTextureType_UNKNOWN}, "texture_metallic_roughness");
-    tryLoadTexture({aiTextureType_METALNESS}, "texture_metallic");
-    tryLoadTexture({aiTextureType_DIFFUSE_ROUGHNESS, aiTextureType_SHININESS}, "texture_roughness");
-    tryLoadTexture({aiTextureType_AMBIENT_OCCLUSION, aiTextureType_LIGHTMAP, aiTextureType_AMBIENT}, "texture_ao");
-    tryLoadTexture({aiTextureType_EMISSIVE, aiTextureType_EMISSION_COLOR}, "texture_emissive");
-
-    return Mesh(vertices, indices, textures);
+    tryLoad({ aiTextureType_NORMALS, aiTextureType_HEIGHT }, "texture_normal");
+    tryLoad({ aiTextureType_SPECULAR }, "texture_specular");
+    tryLoad({ aiTextureType_UNKNOWN }, "texture_metallic_roughness");
+    tryLoad({ aiTextureType_METALNESS }, "texture_metallic");
+    tryLoad({ aiTextureType_DIFFUSE_ROUGHNESS, aiTextureType_SHININESS }, "texture_roughness");
+    tryLoad({ aiTextureType_AMBIENT_OCCLUSION, aiTextureType_LIGHTMAP, aiTextureType_AMBIENT }, "texture_ao");
+    tryLoad({ aiTextureType_EMISSIVE, aiTextureType_EMISSION_COLOR }, "texture_emissive");
+    return out;
 }
 
-std::vector<MeshTexture> Model::loadMaterialTextures(aiMaterial *mat, aiTextureType type, std::string typeName)
-{
-    std::vector<MeshTexture> textures;
-    for(unsigned int i = 0; i < mat->GetTextureCount(type); i++)
-    {
-        aiString str;
-        mat->GetTexture(type, i, &str);
+void addPart(ModelCpu& cpu, std::vector<Vertex>&& v, std::vector<unsigned int>&& idx, std::vector<ModelCpu::Tex>&& tex) {
+    for (const Vertex& x : v) { cpu.min = glm::min(cpu.min, x.Position); cpu.max = glm::max(cpu.max, x.Position); cpu.hasBounds = true; }
+    cpu.parts.push_back({ std::move(v), std::move(idx), std::move(tex) });
+}
 
-        bool skip = false;
-        for(unsigned int j = 0; j < textures_loaded.size(); j++)
-        {
-            if(std::strcmp(textures_loaded[j].path.data(), str.C_Str()) == 0)
-            {
-                textures.push_back(textures_loaded[j]);
-                skip = true;
-                break;
+void processNode(aiNode* node, const aiScene* scene, const glm::mat4& parentTransform, const std::string& directory,
+                 std::map<unsigned, std::vector<ModelCpu::Tex>>& matTex, ModelCpu& cpu) {
+    const glm::mat4 nodeTransform = parentTransform * aiToGlm(node->mTransformation);
+    const glm::mat3 normalMat = glm::transpose(glm::inverse(glm::mat3(nodeTransform)));
+    for (unsigned n = 0; n < node->mNumMeshes; ++n) {
+        const aiMesh* mesh = scene->mMeshes[node->mMeshes[n]];
+        std::vector<Vertex> vertices(mesh->mNumVertices);
+        for (unsigned i = 0; i < mesh->mNumVertices; ++i) {
+            Vertex& vertex = vertices[i];
+            vertex = Vertex{};
+            vertex.Position = glm::vec3(nodeTransform * glm::vec4(mesh->mVertices[i].x, mesh->mVertices[i].y, mesh->mVertices[i].z, 1.0f));
+            if (mesh->HasNormals())
+                vertex.Normal = glm::normalize(normalMat * glm::vec3(mesh->mNormals[i].x, mesh->mNormals[i].y, mesh->mNormals[i].z));
+            vertex.TexCoords = mesh->mTextureCoords[0] ? glm::vec2(mesh->mTextureCoords[0][i].x, mesh->mTextureCoords[0][i].y)
+                                                       : glm::vec2(0.0f);
+            if (mesh->mTangents) {
+                vertex.Tangent   = glm::normalize(glm::mat3(nodeTransform) * glm::vec3(mesh->mTangents[i].x, mesh->mTangents[i].y, mesh->mTangents[i].z));
+                vertex.Bitangent = glm::normalize(glm::mat3(nodeTransform) * glm::vec3(mesh->mBitangents[i].x, mesh->mBitangents[i].y, mesh->mBitangents[i].z));
             }
         }
-        if(!skip)
-        {
-            RHI::TextureHandle texHandle;
-            unsigned int textureID = TextureFromFile(str.C_Str(), this->directory, this->scene, &texHandle);
+        std::vector<unsigned int> indices;
+        indices.reserve((size_t)mesh->mNumFaces * 3);
+        for (unsigned i = 0; i < mesh->mNumFaces; ++i)
+            for (unsigned j = 0; j < mesh->mFaces[i].mNumIndices; ++j) indices.push_back(mesh->mFaces[i].mIndices[j]);
+        auto it = matTex.find(mesh->mMaterialIndex);
+        if (it == matTex.end())
+            it = matTex.emplace(mesh->mMaterialIndex, materialTextures(scene->mMaterials[mesh->mMaterialIndex], scene, directory, cpu)).first;
+        std::vector<ModelCpu::Tex> tex = it->second;
+        addPart(cpu, std::move(vertices), std::move(indices), std::move(tex));
+    }
+    for (unsigned i = 0; i < node->mNumChildren; ++i) processNode(node->mChildren[i], scene, nodeTransform, directory, matTex, cpu);
+}
 
-            if (textureID != 0) {
-                MeshTexture texture;
-                texture.id = textureID;
-                texture.rhiHandle = texHandle;
-                texture.type = typeName;
-                texture.path = str.C_Str();
-                textures.push_back(texture);
-                textures_loaded.push_back(texture);
+} // namespace
+
+std::unique_ptr<ModelCpu> Model::loadCpu(const std::string& path) {
+    auto cpu = std::make_unique<ModelCpu>();
+    cpu->path = path;
+    Assimp::Importer importer;
+    const aiScene* scene = importer.ReadFile(path, aiProcess_Triangulate | aiProcess_GenSmoothNormals | aiProcess_CalcTangentSpace);
+    if (!scene || scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE || !scene->mRootNode) {
+        cpu->errors.push_back(std::string("Assimp error: ") + importer.GetErrorString());
+        return cpu;
+    }
+    const std::string directory = path.substr(0, path.find_last_of('/'));
+    std::map<unsigned, std::vector<ModelCpu::Tex>> matTex;   // a material's textures, decoded once
+    processNode(scene->mRootNode, scene, glm::mat4(1.0f), directory, matTex, *cpu);
+
+    // ── PIECES next to the model (`<path>.pieces`, Game/Construction/PieceFile.h) ─────────────────────────────
+    // A build kept as its pieces (bricks, ashlar, mortar, plaster): baked here without the faces nobody can see,
+    // one mesh per material of the model's own `.glb`. Planar UVs in metres ÷ the material's tile.
+    namespace GC = Haruka::Game::Construction;
+    const std::string piecesPath = path + ".pieces";
+    if (std::filesystem::exists(piecesPath)) {
+        GC::PieceFile pf;
+        std::string err;
+        if (!GC::readPieceFile(piecesPath, pf, err)) cpu->errors.push_back(piecesPath + ": " + err);
+        else {
+            GC::PieceBakeStats st;
+            for (GC::BakedPart& part : GC::bakePieceFile(pf, glm::dvec3(0.0, 1.0, 0.0), &st)) {   // glTF: +Y up
+                std::vector<Vertex> vs(part.positions.size());
+                for (size_t i = 0; i < vs.size(); ++i) {
+                    Vertex& v = vs[i];
+                    v.Position = part.positions[i];
+                    v.Normal = part.normals[i];
+                    v.TexCoords = part.uv[i];
+                    v.Tangent = part.tangents[i];
+                    v.Bitangent = glm::cross(v.Normal, v.Tangent);
+                }
+                std::vector<ModelCpu::Tex> tex;
+                if (part.gltfMaterial >= 0 && (unsigned)part.gltfMaterial < scene->mNumMaterials) {
+                    auto it = matTex.find((unsigned)part.gltfMaterial);
+                    if (it == matTex.end())
+                        it = matTex.emplace((unsigned)part.gltfMaterial,
+                                            materialTextures(scene->mMaterials[part.gltfMaterial], scene, directory, *cpu)).first;
+                    tex = it->second;
+                }
+                addPart(*cpu, std::move(vs), std::vector<unsigned int>(part.indices.begin(), part.indices.end()), std::move(tex));
             }
+            HARUKA_LOGI("Model", "%s: %d pieces, %d of %d faces seen, %d triangles, %.1f ms",
+                        piecesPath.c_str(), st.pieces, st.facesVisible, st.facesTotal, st.triangles, st.ms);
         }
     }
-    return textures;
+    cpu->ok = true;
+    return cpu;
+}
+
+void Model::upload(ModelCpu&& cpu) {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (const std::string& e : cpu.errors)
+        HARUKA_RENDERER_ERROR(Tools::ErrorCode::MODEL_LOAD_FAILED, cpu.path + ": " + e);
+    m_min = cpu.min; m_max = cpu.max; m_hasBounds = cpu.hasBounds;
+    RHI::Device* dev = RHI::device();
+    std::map<std::string, MeshTexture> made;
+    for (auto& [key, img] : cpu.images) {
+        if (!dev || img.px.empty()) continue;
+        RHI::TextureDesc td;
+        td.width = (uint32_t)img.w; td.height = (uint32_t)img.h;
+        td.format = (img.comp == 1) ? RHI::Format::R8 : (img.comp == 4) ? RHI::Format::RGBA8 : RHI::Format::RGB8;
+        td.filter = img.nearest ? RHI::Filter::Nearest : RHI::Filter::Linear;
+        td.wrap = RHI::Wrap::Repeat;
+        td.mipmaps = img.mips;
+        td.initialData = img.px.data();
+        MeshTexture t;
+        t.rhiHandle = dev->createTexture(td);
+        // El handle RHI decide, no el id nativo: en Vulkan `nativeTexture` es SIEMPRE 0 y por un
+        // `textureID != 0` toda textura de modelo (archivo o embebida en el .glb) se tiraba — las
+        // mallas salían con el blanco de reserva (test ScenePassModelBatch, el damero).
+        if (!RHI::valid(t.rhiHandle)) { HARUKA_RENDERER_ERROR(Tools::ErrorCode::TEXTURE_LOAD_FAILED, cpu.path + ": " + key); continue; }
+        t.id = dev->nativeTexture(t.rhiHandle);
+        t.path = key;
+        made.emplace(key, t);
+        textures_loaded.push_back(t);
+    }
+    meshes.reserve(cpu.parts.size());
+    for (ModelCpu::Part& p : cpu.parts) {
+        std::vector<MeshTexture> tex;
+        for (const ModelCpu::Tex& k : p.tex) {
+            auto it = made.find(k.key);
+            if (it == made.end()) continue;
+            MeshTexture t = it->second;
+            t.type = k.type;
+            tex.push_back(t);
+        }
+        meshes.push_back(Mesh(std::move(p.v), std::move(p.idx), std::move(tex)));
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (ms > 2.0)
+        HARUKA_LOGI("Model", "%s: uploaded %zu meshes, %zu textures in %.1f ms", cpu.path.c_str(), meshes.size(), textures_loaded.size(), ms);
 }
 
 unsigned int TextureFromFile(const char *path, const std::string &directory, const aiScene *scene,

@@ -32,6 +32,14 @@ glm::mat4 getCharacterTransform(const Haruka::Core::Scene::SceneObject& obj, con
 
 // Lazily-loaded, cached model by path (nullptr for empty path / load failure).
 Haruka::Renderer::Model* getOrLoadModelCached(const std::string& path);
+/// The same cache WITHOUT stalling: the first call starts loading `path` on a worker (Model::loadCpu) and returns
+/// nullptr until it is ready; the call that finds it ready uploads it (this thread) and returns it.
+/// `request` = false only looks (a fallback level of detail): it never starts a load.
+/// Ready models wait their turn when the frame's upload budget is spent (see beginModelUploadFrame).
+Haruka::Renderer::Model* getModelIfReady(const std::string& path, bool request = true);
+/// Starts the frame's upload budget for getModelIfReady (called once per frame, at the start of the render).
+/// Uploads stop for the frame once they pass `kModelUploadBudgetMs`; one always goes through.
+void beginModelUploadFrame();
 
 // Lazily-built shared primitive mesh for a primitive kind (nullptr if unknown).
 Renderer::Mesh* getPrimitiveMesh(Haruka::Tools::PrimitiveType primitive);

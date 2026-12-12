@@ -15,7 +15,7 @@
 #define HARUKA_ATMOSPHERE_GLSL
 
 const float HARUKA_ATMO_TOP_M   = 100000.0;
-const vec3  HARUKA_ATMO_BETA_R  = vec3(5.802e-6, 13.558e-6, 33.100e-6);
+const vec3  HARUKA_ATMO_BETA_R  = vec3(7.190e-6, 13.764e-6, 32.521e-6);   // efectivos por canal: ver Atmosphere.h
 const float HARUKA_ATMO_HR      = 8000.0;
 const float HARUKA_ATMO_BETA_MS = 3.996e-6;
 const float HARUKA_ATMO_BETA_MA = 4.400e-6;

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>   // el vértice empaquetado del prop (ver propLitPixel)
+#include "Haruka/IO/ImageWriter.h"        // testScenePassModelBatch: el PNG del damero embebido
 #include "Haruka/Renderer/ScenePass.h"     // testScenePassObjects: el pase de escena REAL
 #include "Haruka/Renderer/SceneUBO.h"
 #include "Haruka/Core/Camera.h"
@@ -273,6 +274,55 @@ static std::string writeGreenQuadGltf() {
     return (dir / "q.gltf").string();
 }
 
+// Un cuadrado con una textura de DAMERO EMBEBIDA en el .glb (PNG en un bufferView), como los modelos que
+// exporta el editor de planos (plan_gltf): Assimp la nombra `*0` y el motor la sube con mips.
+static std::string writeCheckerQuadGlb() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "haruka_batch_test";
+    fs::create_directories(dir);
+    const int T = 64;
+    std::vector<unsigned char> img((size_t)T * T * 4);
+    for (int y = 0; y < T; ++y)
+        for (int x = 0; x < T; ++x) {
+            const unsigned char v = (((x / 8) + (y / 8)) & 1) ? 240 : 40;
+            unsigned char* p = &img[((size_t)y * T + x) * 4];
+            p[0] = p[1] = p[2] = v; p[3] = 255;
+        }
+    const fs::path pngPath = dir / "checker.png";
+    Haruka::IO::writePNG(pngPath.string(), T, T, 4, img.data());
+    std::ifstream pf(pngPath, std::ios::binary);
+    const std::vector<char> png((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+    const float pos[4][3] = { { -1, -1, 0 }, { 1, -1, 0 }, { 1, 1, 0 }, { -1, 1, 0 } };
+    const float nrm[4][3] = { { 0, 0, 1 }, { 0, 0, 1 }, { 0, 0, 1 }, { 0, 0, 1 } };
+    const float uv[4][2]  = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
+    const uint16_t idx[12] = { 0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2 };
+    std::vector<char> bin;
+    auto add = [&](const void* d, size_t n) { bin.insert(bin.end(), (const char*)d, (const char*)d + n); while (bin.size() % 4) bin.push_back(0); };
+    add(pos, sizeof(pos)); add(nrm, sizeof(nrm)); add(uv, sizeof(uv)); add(idx, sizeof(idx));
+    const size_t pngOff = bin.size();
+    add(png.data(), png.size());
+    std::string js = std::string(R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],)") +
+        R"("meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0}]}],)" +
+        R"("materials":[{"pbrMetallicRoughness":{"baseColorFactor":[1,1,1,1],"baseColorTexture":{"index":0},"metallicFactor":0.0,"roughnessFactor":0.9}}],)" +
+        R"("samplers":[{"wrapS":10497,"wrapT":10497}],"textures":[{"sampler":0,"source":0}],)" +
+        R"("images":[{"bufferView":4,"mimeType":"image/png"}],)" +
+        R"("buffers":[{"byteLength":)" + std::to_string(bin.size()) + "}]," +
+        R"("bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":48},{"buffer":0,"byteOffset":48,"byteLength":48},)" +
+        R"({"buffer":0,"byteOffset":96,"byteLength":32},{"buffer":0,"byteOffset":128,"byteLength":24},)" +
+        R"({"buffer":0,"byteOffset":)" + std::to_string(pngOff) + R"(,"byteLength":)" + std::to_string(png.size()) + "}]," +
+        R"("accessors":[{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-1,-1,0],"max":[1,1,0]},)" +
+        R"({"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"},{"bufferView":2,"componentType":5126,"count":4,"type":"VEC2"},)" +
+        R"({"bufferView":3,"componentType":5123,"count":12,"type":"SCALAR"}]})";
+    while (js.size() % 4) js.push_back(' ');
+    auto u32 = [](std::ofstream& o, uint32_t v) { o.write((const char*)&v, 4); };
+    const fs::path out = dir / "checker.glb";
+    std::ofstream o(out, std::ios::binary);
+    o.write("glTF", 4); u32(o, 2); u32(o, (uint32_t)(12 + 8 + js.size() + 8 + bin.size()));
+    u32(o, (uint32_t)js.size()); o.write("JSON", 4); o.write(js.data(), (std::streamsize)js.size());
+    u32(o, (uint32_t)bin.size()); o.write("BIN\0", 4); o.write(bin.data(), (std::streamsize)bin.size());
+    return out.string();
+}
+
 void testScenePassModelBatch()
 {
     BEGIN("pase de escena: lotes de modelo (material por malla) y de primitiva");
@@ -360,6 +410,35 @@ void testScenePassModelBatch()
     CHECK(d1 >= 2, "los dos lotes se dibujan (modelo + primitiva)");
     CHECK(g1 > 200, "el modelo sale con el color de SU material (baseColorFactor verde, sin textura)");
     CHECK(c1 > 200, "el cubo del lote de primitiva sale con el tinte de la instancia");
+
+    // TEXTURA EMBEBIDA (los asentamientos en Vulkan salían de un color liso: la piedra rúnica sin runas ni
+    // despiece, en GL sí). El damero 240/40 tiene que verse: claros Y oscuros dentro del cuadrado.
+    batches.resize(1);
+    batches[0].modelPath = writeCheckerQuadGlb();
+    batches[0].instances[0] = Haruka::Renderer::InstanceDataFloat::make(
+        glm::vec3(0.0f, 0.0f, -6.0f), glm::quat(1, 0, 0, 0), glm::vec3(2.0f), glm::vec3(1.0f));
+    int d2 = 0;
+    const auto tex = render(true, d2);
+    long on = 0, bright = 0, dark = 0;
+    double lo = 1e9, hi = 0;
+    for (int i = 0; i < W * H; ++i) {
+        const uint8_t* p = &tex[(size_t)i * 4];
+        const int l = std::max(p[0], std::max(p[1], p[2]));
+        if (l <= 4) continue;                  // fondo
+        ++on; lo = std::min(lo, (double)l); hi = std::max(hi, (double)l);
+    }
+    const double mid = 0.5 * (lo + hi);
+    for (int i = 0; i < W * H; ++i) {
+        const uint8_t* p = &tex[(size_t)i * 4];
+        const int l = std::max(p[0], std::max(p[1], p[2]));
+        if (l <= 4) continue;
+        if (l > mid + 0.2 * (hi - lo)) ++bright; else if (l < mid - 0.2 * (hi - lo)) ++dark;
+    }
+    std::printf("    %s: damero  draws %d · %ld px · luz %.0f..%.0f · claros %ld · oscuros %ld\n",
+                isVk ? "VULKAN" : "OpenGL", d2, on, lo, hi, bright, dark);
+    CHECK(on > 1000, "el cuadrado texturizado se dibuja");
+    CHECK(hi > 2.5 * lo && bright > on / 5 && dark > on / 5,
+          "la textura EMBEBIDA del .glb se ve (damero: claros y oscuros, no un color liso)");
 
     Haruka::Core::AppInternal::cleanupGLStatics();
     g_dev->destroy(rt);

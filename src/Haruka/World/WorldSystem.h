@@ -136,6 +136,13 @@ namespace Haruka::World {
         /** @brief Elevación solar: dot(arriba_local, dirección_al_Sol). 1=mediodía,
          *  0=horizonte, <0=noche. 1.0 si no hay planeta. */
         float getSunElevation(const glm::dvec3& observer) const;
+        /** @brief LUZ DE DÍA LOCAL (consola `luz dia`, admin): el Sol con el que se PINTA, solo en este cliente.
+         *  La simulación (marea, clima, hora, lo que ven los demás) sigue con el Sol de verdad
+         *  (`getDominantLightDirection`); los pases de render leen `renderSunDirection`. */
+        void setLocalDaylight(bool on) { m_localDaylight = on; }
+        bool localDaylight() const { return m_localDaylight; }
+        /// El Sol de render: el de verdad, o con `luz dia` a 55° sobre el horizonte del observador (al sureste).
+        glm::vec3 renderSunDirection(const glm::dvec3& observer) const;
         /** @brief Color de cielo/clear por elevación solar y altitud (azul de día →
          *  cálido al amanecer/atardecer → oscuro de noche → negro en el espacio). */
         glm::vec3 getSkyColor(const glm::dvec3& observer) const;
@@ -144,6 +151,7 @@ namespace Haruka::World {
         glm::vec3 getWind(const glm::dvec3& worldPos) const;
 
     private:
+        bool m_localDaylight = false;
         // Avanza el ciclo día/noche (orbita el Sol alrededor del planeta).
         void updateDayNight(double dt);
         // Orbita la Luna (objeto de escena "Moon") alrededor del planeta.

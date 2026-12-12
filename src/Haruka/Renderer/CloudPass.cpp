@@ -48,8 +48,9 @@ struct CloudParams {
     glm::vec4 aerial;         // 304..320  perspectiva aérea (lib/aerial.glsl): x = 1/L · y = día
     glm::vec4 blend;          // 320..336  x = peso del horneado NUEVO frente al anterior (bindings 3/4)
     glm::vec4 vortexEmit[4];  // 336..400  rgb = color que EMITE el embudo · w = 1 del JUEGO (hechizo) / 0 del clima
+    glm::vec4 drift;          // 400..416  xyz = DERIVA del campo con el viento (unidades del campo, mundo): UN vector para todos
 };
-static_assert(sizeof(CloudParams) == 400, "CloudParams std140 size mismatch");
+static_assert(sizeof(CloudParams) == 416, "CloudParams std140 size mismatch");
 /** @brief Techo de embudos que el shader dibuja a la vez. Cuatro en pantalla ya es el fin del mundo. */
 constexpr int kCloudMaxVortices = 4;
 
@@ -745,7 +746,7 @@ void CloudPass::draw(const Frame& f) {
                                ? glm::vec4(wx.cloudBaseM, wx.cloudTopM, coverMax, precC)
                                : glm::vec4(m_cloudBaseMin, m_cloudTopMax, coverMax, precC);
 
-                    const glm::vec3 sunDir = f.world->getDominantLightDirection(camD);
+                    const glm::vec3 sunDir = f.world->renderSunDirection(camD);
                     const glm::vec3 sunCol = f.world->getDominantLightColor(camD);
                     const float sunElev = (float)glm::dot(glm::dvec3(sunDir), upD);
                     cp.sun      = glm::vec4(sunDir, sunElev);
@@ -771,8 +772,13 @@ void CloudPass::draw(const Frame& f) {
                     {
                         const glm::dvec3 wcl = glm::dvec3(f.windVec) * (double)World::WeatherSystem::kCloudLevelWindMul
                                              * (double)World::WeatherSystem::kFieldScale;
+                        // ⚠️ EN 3D, UN SOLO VECTOR (11-12). Iba como (este, norte) y el shader lo sumaba en el este/norte
+                        // DE CADA PUNTO: sobre la esfera esos ejes giran de un sitio a otro, puntos vecinos se desplazaban
+                        // distinto y la nube se ESTIRABA con el tiempo de mundo (~45 % por día de 10 m/s; banco
+                        // `CloudDriftKeepsShape`: 2× con 6000 u). Trasladar el ruido 3D entero y cortarlo con la esfera no
+                        // deforma: cerca de la cámara va con su viento; lejos la nube evoluciona en sitio.
+                        const glm::dvec3 dAdv = m_cloudDrift.advance(wcl, simT);   // World/CloudMotion.h
                         const glm::dvec2 wEN(glm::dot(wcl, glm::dvec3(eastC)), glm::dot(wcl, glm::dvec3(northC)));
-                        const glm::dvec2 dAdv = m_cloudDrift.advance(wEN, simT);   // core/cloud_motion.h
                         // HARUKA_DIAG: cuanto habria SALTADO el campo con la formula vieja (viento x simT)
                         // frente a lo que avanza integrando. En unidades del campo (1 = ~1,4 km).
                         static const bool s_diag = std::getenv("HARUKA_DIAG") != nullptr;
@@ -786,7 +792,8 @@ void CloudPass::draw(const Frame& f) {
                                             s_maxOld, s_maxNew, (double)glm::length(f.windVec)), s_maxOld = s_maxNew = 0.0;
                         }
                     }
-                    cp.wind = glm::vec4((float)m_cloudDrift.offset.x, (float)m_cloudDrift.offset.y, ct, altEye);
+                    cp.wind  = glm::vec4(0.0f, 0.0f, ct, altEye);
+                    cp.drift = glm::vec4(glm::vec3(m_cloudDrift.offset), 0.0f);
 
                     // No altitude fade: from outside the layer clouds are not crossed but they are SEEN, and `sky.frag`
                     // paints space there. The pass handles viewing from ABOVE the layer (`cloud_vol.frag`, case

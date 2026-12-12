@@ -19,7 +19,7 @@ void FrameLights::fill(PerFrameUBOData& fd, const Frame& f) {
         f.world->syncFromScene(*f.scene);
 
     if (f.world && !f.world->getBodies().empty())
-        fd.sunDirection  = f.world->getDominantLightDirection(glm::dvec3(f.cameraOrigin));
+        fd.sunDirection  = f.world->renderSunDirection(glm::dvec3(f.cameraOrigin));
     else
         fd.sunDirection  = glm::vec3(-0.55f, 0.69f, -0.41f); // reasonable fallback
 

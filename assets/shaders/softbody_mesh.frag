@@ -36,6 +36,6 @@ void main() {
     HarukaToonParams tp = harukaToonDefaults();
     vec3 N = harukaLightingNormal(smoothN, FragPos, V, tp.facet);
     // Sin material PBR: dieléctrico de rugosidad media (el brillo de 48 que tenía) y sin oclusión.
-    vec3 color = harukaToonShade(albedo, N, smoothN, L, V, 0.0, 0.55, 1.0, tp);
+    vec3 color = harukaToonShade(albedo, N, smoothN, L, V, 0.0, 0.55, 1.0, tp, FragPos);
     FragColor = vec4(harukaOutputTonemap(color), 1.0);
 }

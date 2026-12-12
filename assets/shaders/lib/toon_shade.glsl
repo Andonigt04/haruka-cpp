@@ -47,9 +47,10 @@ HarukaToonParams harukaToonDefaults() { return HarukaToonParams(1.0, 1.0, 1.0, 0
  *
  * @param N        normal de ILUMINACIÓN (de `harukaLightingNormal`, con normal map si lo hay).
  * @param smoothN  normal interpolada, para el rim y el ambiente.
+ * @param fromEye  posición relativa al ojo (la linterna, `harukaLamp`).
  */
 vec3 harukaToonShade(vec3 baseColor, vec3 N, vec3 smoothN, vec3 L, vec3 V,
-                     float metallic, float roughness, float ao, HarukaToonParams p) {
+                     float metallic, float roughness, float ao, HarukaToonParams p, vec3 fromEye) {
     float ndl  = dot(N, L);
     float band = harukaFacetBand(harukaToonBand(ndl), ndl, p.facet);
 
@@ -57,7 +58,8 @@ vec3 harukaToonShade(vec3 baseColor, vec3 N, vec3 smoothN, vec3 L, vec3 V,
     const vec3 amb = harukaSkyAmbient(smoothN, up) * ao;
     vec3 E = uSkySunGround.rgb * band
            + uSkyMoonGround.rgb * smoothstep(0.0, 0.6, dot(N, uSkyMoonDir.xyz))
-           + amb;
+           + amb
+           + harukaLamp(N, fromEye);
     // CONTRALUZ: lo que pasa del Sol por un borde fino hacia el ojo. Es dispersión hacia delante (el
     // lóbulo de las gotas, `dot(-V, L)` cerca de 1) por un camino corto (la silueta: N ⟂ V). Se suma
     // a la LUZ, no al color: con el Sol de frente o un objeto grueso no aporta nada.

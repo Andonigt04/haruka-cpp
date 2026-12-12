@@ -258,6 +258,19 @@ static constexpr double kMoonDistanceM = 3.844e8;
         return glm::vec3(glm::normalize(sum));
     }
 
+    glm::vec3 WorldSystem::renderSunDirection(const glm::dvec3& observer) const {
+        if (!m_localDaylight || !m_hasActivePlanet) return getDominantLightDirection(observer);
+        const glm::dvec3 rel = observer - m_planetCenter;
+        if (glm::dot(rel, rel) < 1e-12) return getDominantLightDirection(observer);
+        const glm::dvec3 up = glm::normalize(rel);
+        glm::dvec3 north = glm::dvec3(0, 1, 0) - up * up.y;   // hacia el polo (+Y), en el plano del horizonte
+        north = glm::dot(north, north) > 1e-12 ? glm::normalize(north) : glm::dvec3(1, 0, 0);
+        const glm::dvec3 east = glm::cross(north, up);
+        const double el = glm::radians(55.0);
+        const glm::dvec3 flat = glm::normalize(east - north);  // sureste: sombras que se leen, no a plomo
+        return glm::vec3(glm::normalize(up * std::sin(el) + flat * std::cos(el)));
+    }
+
     bool WorldSystem::getMoonLight(const glm::dvec3& observer, glm::vec3& outDir, float& outIntensity) const {
         std::shared_ptr<Core::Scene::SceneObject> moon = m_scene ? m_scene->getObject("Moon") : nullptr;
         if (!moon) return false;

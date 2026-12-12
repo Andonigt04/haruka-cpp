@@ -32,7 +32,7 @@ void main() {
     HarukaToonParams tp = harukaToonDefaults();
     vec3 N = harukaLightingNormal(smoothN, FragPos, V, tp.facet);
     // Gelatina/tela: algo más de brillo que la piel de autor (tenía 0,25 frente a 0,15).
-    vec3 color = harukaToonShade(u_color, N, smoothN, L, V, 0.0, 0.40, 1.0, tp);
+    vec3 color = harukaToonShade(u_color, N, smoothN, L, V, 0.0, 0.40, 1.0, tp, FragPos);
 
     float a = (u_alphaMode > 0.5) ? Alpha : 1.0;
     FragColor = vec4(harukaOutputTonemap(color), a);

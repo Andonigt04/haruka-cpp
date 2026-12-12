@@ -193,7 +193,82 @@ void test_sky_light_camera() {
     CHECK(P::luminance(s60) > 0.7 && P::luminance(s60) < 1.3, "a mediodia la luz del Sol queda en la escala de referencia (~1)");
 }
 
+// LA LINTERNA (consola `luz linterna`): apagada no existe; encendida, de noche manda a 5 m y de día casi no se nota
+// (la misma exposición que todo: una linterna real al sol tampoco ilumina nada).
+void test_sky_light_lamp() {
+    beginTest("sky_light_lamp");
+    auto at = [&](double elevDeg, bool lamp) {
+        Haruka::Renderer::SkyLight sl;
+        Haruka::Renderer::SkyLight::Input in;
+        in.eye = glm::dvec3(0.0); in.planetCenter = glm::dvec3(0.0, -(kR + 2.0), 0.0); in.planetRadius = kR;
+        in.hasSun = true; in.sunPos = dirAt(elevDeg) * P::kAstronomicalUnitM;
+        in.dtS = 100.0;
+        in.lampOn = lamp; in.lampDir = glm::dvec3(0.0, 0.0, -1.0);
+        sl.update(in);
+        return sl.data();
+    };
+    CHECK(at(-30.0, false).lamp.w == 0.0f, "apagada: el foco no está (w = 0)");
+    const auto night = at(-30.0, true), noon = at(60.0, true);
+    const double lampAt5Night = P::luminance(glm::dvec3(night.lamp)) / 25.0, ambNight = P::luminance(glm::dvec3(night.ambientUp));
+    const double lampAt5Noon = P::luminance(glm::dvec3(noon.lamp)) / 25.0, sunNoon = P::luminance(glm::dvec3(noon.sunGround));
+    std::printf("    a 5 m: de noche linterna %.3g vs cielo %.3g · de día linterna %.3g vs Sol %.3g\n", lampAt5Night, ambNight, lampAt5Noon, sunNoon);
+    CHECK(night.lamp.w > 0.0f && night.lampDir.w > night.lamp.w && std::abs(night.lampDir.z + 1.0f) < 1e-6f, "encendida: haz hacia donde mira, centro más estrecho que el borde");
+    CHECK(lampAt5Night > 10.0 * ambNight, "de noche, a 5 m, la linterna manda (más de 10 veces el cielo)");
+    CHECK(lampAt5Noon < 0.01 * sunNoon, "de día, a 5 m, apenas se nota (menos del 1 % del Sol)");
+    const double at2 = P::luminance(glm::dvec3(night.lamp)) / 4.0;
+    CHECK(at2 > 0.2 && at2 < 2.0, "de noche la cámara abre para la linterna: a 2 m se ve, sin quemarse");
+}
+
+// LA LUZ DEL CIELO POR PUNTO (`SkyLightUBO::lut`): en el punto del ojo tiene que dar lo MISMO que la integral que se
+// hacía allí (cielo arriba, cenit, horizonte) con el Sol a cualquier altura; y con el Sol 20° bajo el horizonte, nada.
+// Sin esto, desde órbita la noche salía gris con el cielo del día (captura de Andoni, 11-12).
+void test_sky_light_lut() {
+    beginTest("sky_light_lut");
+    using Haruka::Renderer::kSkyLutN; using Haruka::Renderer::kSkyLutMu0;
+    auto lutAt = [](const Haruka::Renderer::SkyLightUBO& u, int table, double mu) {   // gemela de harukaSkyLut, h = 0
+        const double f = Haruka::Renderer::skyLutCoord(mu);
+        const int i0 = std::min((int)f, kSkyLutN - 2); const double a = f - i0;
+        const int b = table * 2 * kSkyLutN + i0;
+        return glm::exp(glm::mix(glm::dvec3(u.lut[b]), glm::dvec3(u.lut[b + 1]), a));   // la tabla guarda el log
+    };
+    double worst = 0.0;
+    for (double elev : { 60.0, 20.0, 5.0, -3.0 }) {
+        Haruka::Renderer::SkyLight sl;
+        Haruka::Renderer::SkyLight::Input in;
+        in.eye = glm::dvec3(0.0); in.planetCenter = glm::dvec3(0.0, -(kR + 1.0), 0.0); in.planetRadius = kR;
+        in.hasSun = true; in.sunPos = dirAt(elev) * P::kAstronomicalUnitM;
+        in.dtS = 100.0;
+        sl.update(in);
+        const auto& u = sl.data();
+        const double mu = std::sin(glm::radians(elev));
+        const glm::dvec3 sunE(u.sunE);
+        const glm::dvec3 up = lutAt(u, 0, mu) * sunE, zen = lutAt(u, 1, mu) * sunE, hor = lutAt(u, 2, mu) * sunE;
+        auto rel = [](const glm::dvec3& a, const glm::dvec3& b) {
+            return std::max({ std::abs(a.x - b.x), std::abs(a.y - b.y), std::abs(a.z - b.z) }) / std::max(P::luminance(b), 1e-12); };
+        // El SOL DIRECTO por punto (tabla 3 = transmitancia hacia el Sol): lo que lee el terreno y el agua de CADA sitio
+        // (`harukaSunAt`). Desde órbita un único `sunGround` del ojo dejaba negro todo el disco cuando el ojo estaba de noche.
+        const glm::dvec3 sunPt = lutAt(u, 3, mu) * sunE;
+        const double eSun = rel(sunPt, glm::dvec3(u.sunGround));
+        std::printf("    Sol a %5.1f°: Sol directo de la tabla vs el del ojo %.2f %%\n", elev, 100.0 * eSun);
+        const double e = std::max({ rel(up, glm::dvec3(u.ambientUp)), rel(zen, glm::dvec3(u.skyZenith)), rel(hor, glm::dvec3(u.skyHorizon)), eSun });
+        std::printf("    Sol a %5.1f°: tabla vs integral en el ojo: cielo arriba %.2f %% · cenit %.2f %% · horizonte %.2f %%\n", elev,
+                    100.0 * rel(up, glm::dvec3(u.ambientUp)), 100.0 * rel(zen, glm::dvec3(u.skyZenith)), 100.0 * rel(hor, glm::dvec3(u.skyHorizon)));
+        worst = std::max(worst, e);
+    }
+    CHECK(worst < 0.04, "en el punto del ojo la tabla da la misma luz de cielo y el mismo Sol directo que la integral (< 4 %)");
+    Haruka::Renderer::SkyLight sl;
+    Haruka::Renderer::SkyLight::Input in;
+    in.eye = glm::dvec3(0.0); in.planetCenter = glm::dvec3(0.0, -(kR + 1.0), 0.0); in.planetRadius = kR;
+    in.hasSun = true; in.sunPos = dirAt(60.0) * P::kAstronomicalUnitM; in.dtS = 100.0;
+    sl.update(in);
+    const double day = P::luminance(lutAt(sl.data(), 0, 0.866)), night = P::luminance(lutAt(sl.data(), 0, kSkyLutMu0));
+    std::printf("    cielo por unidad de Sol: a 60° %.4g · a −20° %.4g\n", day, night);
+    CHECK(night < 0.003 * day, "con el Sol 20° bajo el horizonte no queda cielo (< 0,3 % del de día)");
+}
+
 HARUKA_REGISTER_TESTS(
+    { "sky_light_lut", test_sky_light_lut },
+    { "sky_light_lamp", test_sky_light_lamp },
     { "sky_light_camera", test_sky_light_camera },
     { "sky_atmo_blue_sky", test_sky_atmo_blue_sky },
     { "sky_atmo_sunset", test_sky_atmo_sunset },
