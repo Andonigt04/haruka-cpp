@@ -80,7 +80,10 @@ private:
     std::vector<Hinge> m_hinges;
     const Core::Scene::SceneManager* m_indexedScene = nullptr;
     size_t m_indexedCount = (size_t)-1;
+    const Core::Scene::SceneObject* m_indexedLast = nullptr;   ///< the last object indexed (to tell an append)
     void reindex(Core::Scene::SceneManager& scene, Physics::PhysicsEngine* phys);
+    /// Indexes the objects from `first` on (appended: the earlier entries keep their indices). True if a collider came.
+    bool indexFrom(const Core::Scene::SceneManager& scene, size_t first);
 
     // Collision
     struct ShapeKey { std::string path; int shapeId; };

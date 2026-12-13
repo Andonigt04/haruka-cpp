@@ -60,6 +60,7 @@ void SceneBodies::clear(Physics::PhysicsEngine* phys) {
     m_hinges.clear();
     m_indexedScene = nullptr;
     m_indexedCount = (size_t)-1;
+    m_indexedLast = nullptr;
     m_collisionDirty = true;
     m_stats = Stats{};
 }
@@ -70,7 +71,15 @@ void SceneBodies::reindex(Core::Scene::SceneManager& scene, Physics::PhysicsEngi
     m_entries.clear();
     m_hinges.clear();
     m_stats.colliders = m_stats.hinges = 0;
-    for (const auto& sp : scene.getAllObjects()) {
+    indexFrom(scene, 0);
+    m_collisionDirty = true;
+}
+
+bool SceneBodies::indexFrom(const Core::Scene::SceneManager& scene, size_t first) {
+    const auto& all = scene.getAllObjects();
+    bool collider = false;
+    for (size_t k = first; k < all.size(); ++k) {
+        const auto& sp = all[k];
         if (!sp || !sp->components.is_object()) continue;
         const Core::Scene::SceneObject& o = *sp;
         Entry e;
@@ -87,17 +96,27 @@ void SceneBodies::reindex(Core::Scene::SceneManager& scene, Physics::PhysicsEngi
             e.at = o.position;
             e.radius = (o.lodSettings ? o.lodSettings->radius : 0.0) * scaleOf(o);
             ++m_stats.colliders;
+            collider = true;
         } else continue;
         m_entries.push_back(std::move(e));
     }
     m_indexedScene = &scene;
-    m_indexedCount = scene.getAllObjects().size();
-    m_collisionDirty = true;
+    m_indexedCount = all.size();
+    m_indexedLast = all.empty() ? nullptr : all.back().get();
+    return collider;
 }
 
 void SceneBodies::sync(Core::Scene::SceneManager* scene, Physics::PhysicsEngine* phys, const glm::dvec3& playerPos) {
     if (!scene) { if (!m_entries.empty()) clear(phys); return; }
-    if (scene != m_indexedScene || scene->getAllObjects().size() != m_indexedCount) reindex(*scene, phys);
+    // 13-12: objects only APPENDED (a road's chunk coming near, a streamed prop) are indexed alone — the whole reindex
+    // walked the capital's ~30 000 objects and tore down every hinge body each time one was added (the hitches when
+    // flying over the streets). Anything else (removed, reordered, another scene) reindexes all of it.
+    const auto& all = scene->getAllObjects();
+    if (scene == m_indexedScene && all.size() > m_indexedCount && m_indexedCount != (size_t)-1 &&
+        (m_indexedCount == 0 ? m_indexedLast == nullptr : all[m_indexedCount - 1].get() == m_indexedLast)) {
+        HARUKA_PROFILE("sceneBodies.append");
+        if (indexFrom(*scene, m_indexedCount)) m_collisionDirty = true;
+    } else if (scene != m_indexedScene || all.size() != m_indexedCount) reindex(*scene, phys);
     if (m_entries.empty()) return;
     for (const std::string& p : m_shapesPending)   // looks only (never starts a load); budgeted upload
         if (Core::AppInternal::getModelIfReady(p, false)) { m_collisionDirty = true; break; }
