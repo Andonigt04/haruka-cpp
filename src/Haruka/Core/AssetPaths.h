@@ -13,6 +13,7 @@
  */
 #pragma once
 #include <string>
+#include "Haruka/Core/Export.h"
 
 namespace Haruka::Core {
 
@@ -94,8 +95,9 @@ public:
     }
 
 private:
-    inline static std::string s_assetsDir;   // vacía = rutas relativas al cwd (el juego hace cd)
-    inline static std::string s_projectRoot; // vacía = sin proyecto abierto (rutas relativas)
+    // Defined in AssetPaths.cpp, not `inline static`: on Windows the game would read its own copy (Export.h).
+    HARUKA_API static std::string s_assetsDir;   // vacía = rutas relativas al cwd (el juego hace cd)
+    HARUKA_API static std::string s_projectRoot; // vacía = sin proyecto abierto (rutas relativas)
 };
 
 } // namespace Haruka::Core

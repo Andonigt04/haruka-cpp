@@ -60,6 +60,7 @@ namespace Haruka::RHI::OpenGL
             case Format::RGB8:    return { GL_RGB8,                GL_RGB,             GL_UNSIGNED_BYTE };
             case Format::R11G11B10F: return { GL_R11F_G11F_B10F,  GL_RGB,             GL_FLOAT };
             case Format::R8:      return { GL_R8,                  GL_RED,             GL_UNSIGNED_BYTE };
+            case Format::RG8:     return { GL_RG8,                 GL_RG,              GL_UNSIGNED_BYTE };
             case Format::RG32UI:  return { GL_RG32UI,             GL_RG_INTEGER,      GL_UNSIGNED_INT };
             case Format::RGBA16UI:return { GL_RGBA16UI,           GL_RGBA_INTEGER,    GL_UNSIGNED_SHORT };
             case Format::R32F:    return { GL_R32F,                GL_RED,             GL_FLOAT };

@@ -193,6 +193,9 @@ static constexpr double kMoonDistanceM = 3.844e8;
             const char* e = std::getenv("HARUKA_DAY_ANGLE");
             return e ? std::atof(e) : -1.0; }();
         m_skyNow = Planet::skyAt(m_sky, t, s_fixed >= 0.0 ? m_sky.spin0 + s_fixed : -1.0);
+        // EL CLIMA VE EL MISMO SOL: la convección (cúmulos de tarde, torres, noches despejadas) sale de él. Su reloj
+        // es el de la simulación (`PlanetarySystem` → `setTime`), el mismo `t`; aquí solo se le da la órbita y el giro.
+        if (m_planetarySystem) m_planetarySystem->weatherMut().setSkyClock(m_sky, s_fixed >= 0.0 ? m_sky.spin0 + s_fixed : -1.0);
 
         m_sunFromPlanet = m_skyNow.sunDir * m_sunDist;
         sun->worldPos = pc + m_sunFromPlanet;

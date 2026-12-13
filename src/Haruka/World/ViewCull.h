@@ -175,6 +175,16 @@ struct ViewCull {
         return false;
     }
 
+    // ── FACING AWAY (a cluster's normal cone, `Renderer/MeshClusters.h`) ─────────────────────────────
+    /// Are ALL the faces of a cluster back-facing from this eye? Cone in world space (apex, unit axis, cutoff from
+    /// meshoptimizer); cutoff ≥ 1 = no usable cone, never. Exact for a perspective eye: no margin needed.
+    bool coneBackfacing(const glm::dvec3& apex, const glm::dvec3& axis, double cutoff) const {
+        if (cutoff >= 1.0) return false;
+        const glm::dvec3 d = apex - camPos;
+        const double l = glm::length(d);
+        return l > 0.0 && glm::dot(d / l, axis) >= cutoff;
+    }
+
     // ── DETRÁS DEL PLANETA (oclusión por el horizonte) ──────────────────────────────────────────────
     /// ¿La esfera (centro, radio) queda ENTERA tapada por un planeta liso de radio `planetR` (sin
     /// relieve: el relieve lo pone quien sepa cuánto sube)? Conservador: su punto más alto (centro +

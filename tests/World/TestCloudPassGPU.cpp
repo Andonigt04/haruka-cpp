@@ -397,6 +397,8 @@ void CloudPassBench::cost() {
                         // este caso sigue midiendo lo que medía. ⚠️ Atarla NO es opcional: en Vulkan
                         // un descriptor sin atar es INDEFINIDO.
                         ctx->bindTexture(1, depthTex);
+                        ctx->bindTexture(2, bajoTex);   // the horizon band: off in the bench (band.w = 0), but bound (Vulkan)
+                        ctx->bindTexture(3, coverBound);   // the weather (the detail put back, cloud_upsample.frag)
                     } else {
                         ctx->bindPipeline(pipe);
                         ctx->bindUniformBuffer(5, ubo);
@@ -458,6 +460,8 @@ void CloudPassBench::cost() {
                         ctx->bindUniformBuffer(5, ubo);
                             ctx->bindTexture(0, bajoTex);
                             ctx->bindTexture(1, guiada ? depEsc : depthTex);   // 1x1 = sin guia
+                            ctx->bindTexture(2, bajoTex);   // the horizon band: off here, but bound (Vulkan)
+                            ctx->bindTexture(3, coverBound);   // the weather (the detail put back, cloud_upsample.frag)
                         } else {
                             ctx->bindPipeline(pipe); ctx->bindUniformBuffer(5, ubo);
                             ctx->bindTexture(0, depEsc); ctx->bindTexture(1, coverBound); ctx->bindTexture(2, hiDummy);

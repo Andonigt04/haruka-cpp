@@ -3,7 +3,7 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <pthread.h>
+#include "Haruka/Core/Platform.h"   // last: <windows.h> on Windows
 
 namespace Haruka::Core::Jobs {
 
@@ -19,7 +19,7 @@ unsigned defaultWorkers() {
 
 void nameThread(const std::string& name) {
     // Linux limita el nombre a 15 caracteres más el nulo; uno más largo hace fallar la llamada.
-    pthread_setname_np(pthread_self(), name.substr(0, 15).c_str());
+    Haruka::Platform::setCurrentThreadName(name);
 }
 } // namespace
 

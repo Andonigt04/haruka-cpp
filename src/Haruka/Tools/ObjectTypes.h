@@ -90,22 +90,12 @@ namespace Haruka::Tools {
     /// Game code calls `registerCustomType("Monster")` at init; the returned
     /// ID can be stored or compared, but dispatch is typically via
     /// `SceneObject::type` string comparison in game callbacks.
-    inline int registerCustomType(const std::string& name) {
-        static std::unordered_map<std::string, int> s_customIds;
-        static int s_nextId = 1000;
-        auto it = s_customIds.find(name);
-        if (it != s_customIds.end()) return it->second;
-        int id = s_nextId++;
-        s_customIds[name] = id;
-        return id;
-    }
+    // In ObjectTypes.cpp. ⚠️ Both used to be inline, each with ITS OWN static map: lookup never saw what
+    // register stored (always 0). Now one registry, and one per process on Windows too (Core/Export.h).
+    int registerCustomType(const std::string& name);
 
     /// Returns 0 if `name` was never registered.
-    inline int lookupCustomType(const std::string& name) {
-        static std::unordered_map<std::string, int> s_customIds;
-        auto it = s_customIds.find(name);
-        return it != s_customIds.end() ? it->second : 0;
-    }
+    int lookupCustomType(const std::string& name);
 
     /// Classifies a freeform type string into the `ObjectType` enum.
     /// Built-in types (planet, model, mesh, …) map to their enum values;

@@ -1048,20 +1048,14 @@ double TerrestrialPlanet::sampleHeight(const glm::dvec3& dirIn, float minFeature
     // con la misma bilineal (mismo orden de operaciones, TerrainDetail.h) que los shaders. Así la
     // física, la malla y el clipmap nacen del mismo dato y no pueden divergir (paridad por
     // construcción, fase 2b).
-    const float     baseH = Terrain::sampleHeightField(dir, m_heightW, m_heightH,
-                                                      m_heightCPU.data());   // double texel coord
-
     // Y el detalle, con la MISMA función que la GPU y el `minFeatureM` que el render usa EN ESTE
     // punto (§9 Fase 3): el clipmap evalúa la rejilla con `max(rad·0.002, 2.0)` y el per-pixel con
     // `max(dist·0.002, 0.5)`; la física de colisión debe usar exactamente el mismo, o el suelo que
     // se pisa y el que se dibuja se separan decímetros en el anillo fino (paridad medida, triM 0.5
-    // es la octava de 4,5 m entera: 0.7 m de amplitud potencial).
-    const float baseR = m_baseRadius + baseH;
-    float det = Terrain::terrainDetail(glm::vec3(dir), baseR, minFeatureM)
-              * Terrain::seaLevelAttenuation(baseH);
-    // Paridad con los eval de teselado: en TIERRA (baseH > 0) se desliza la función del nivel del mar,
-    // o el océano (esfera en R) lo taparía. La tierra queda ≥ R, el agua solo rellena los océanos.
-    if (baseH > 0.0f) det = glm::max(det, -baseH);
+    // es la octava de 4,5 m entera: 0.7 m de amplitud potencial). Bake + detalle: `groundBeforePads`
+    // (TerrainDetail.h), la misma que usan los tests y el relieve de los planos.
+    float baseH, det;
+    Terrain::groundParts(dir, m_heightW, m_heightH, m_heightCPU.data(), m_baseRadius, minFeatureM, baseH, det);
     // Las plataformas, como `terrain_node.comp`: sobre la suma EN FLOAT y con el radio en float.
     if (!m_pads.empty())
         return (double)m_pads.apply(dir, (double)(float)m_config.radius, baseH + det);

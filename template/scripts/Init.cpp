@@ -1,4 +1,5 @@
 #include "Init.h"
+#include "Haruka/Core/Export.h"
 
 #include "Haruka/Game/Character.h"
 #include "Haruka/Core/Camera.h"
@@ -164,8 +165,8 @@ namespace GameLogic {
     };
 }
 
-extern "C" {
-    Haruka::Core::GameInterface* getGameInterface() {
-        return &GameLogic::gameInterface;
-    }
+// HARUKA_EXPORT_C: extern "C" + exported from the game library (dllexport on Windows, where nothing
+// is exported unless asked; visibility default on Linux). The editor finds it by name.
+HARUKA_EXPORT_C Haruka::Core::GameInterface* getGameInterface() {
+    return &GameLogic::gameInterface;
 }

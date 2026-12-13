@@ -134,7 +134,41 @@ Lo que se cierre se mueve a docs/history/ y desaparece de aquí.
 **Nubes** (volumétricas con sombreado suave anime; solo se han visto en capturas estáticas)
 - [ ] **Jugando**:
   - Que el festón y las manchas no parpadeen.
-  - Que las nubes no "naden" al girar.
+  - Que las nubes no "naden" al girar. Arreglado en código el 12-12 y sin ver en el juego. La causa era el festón de
+    la composición, calculado en un plano que miraba hacia donde mira la cámara: ahora es ruido 3D fijo al campo
+    (`CloudPass::billowAnchor`). La rejilla gruesa y su jitter también quedan anclados al mundo (`snapGridOffset`).
+    Banco `CloudHorizonStreaks`: 6,4 → 1,7/255 entre frames a 1,5°/frame (referencia 1,0); mismo coste.
+- [ ] **Desde órbita, un manchurrón difuminado** (12-12, Andoni). Arreglado en código desde 250 km, sin ver en el juego.
+  Causa: la marcha a 1/8 × 1/4 (la subida no emborrona: la marcha completa pasada por ella lo conserva todo). Subir la
+  resolución no se podía pagar (desde órbita, a 1/4 × 1/2, 57 ms frente a 12). Ahora la subida vuelve a evaluar el campo
+  del cúmulo en el punto de la nube, a la huella del píxel y a la del téxel grueso, y reparte el alfa grueso conservando
+  la media (`lib/detail_redistribute.glsl`, genérica; textura del clima en el binding 3 de la subida). Solo actúa donde el
+  téxel ya perdió la forma. Bloque "DESDE ORBITA" de `CloudHorizonStreaks` (GL = VK): desde 250 km, detalle/contraste
+  0,58/0,90 → 0,99/0,97 al nadir y 0,41/0,93 → 0,90/1,01 a 60°, luz media a −3/−8 % de la marcha completa. Coste a 1080p:
+  +1,6 ms desde 250 km (12,0 → 13,6) y +0,1 desde el suelo (ruido). Queda:
+  - **Desde 1000 km** el detalle sube de 0,2 a 0,7, pero la luz media se queda en la mitad. El endurecimiento del borde
+    de la subida (`smoothstep(0,18, 0,55)`) borra el alfa bajo, así que el velo de cúmulos que se ve a esa distancia (la
+    verdad tampoco tiene píxeles sólidos) desaparece. Sin el reparto era peor: 16 de luz frente a 36.
+  - **El vapor en altura** (cirro, altocúmulo) se reparte con el campo del cúmulo; lo correcto sería el de su capa.
+  - **El tirón entre horneados:** la subida lee el horneado actual del clima, sin la mezcla con el anterior que hace la
+    marcha.
+- [ ] **El contraste desde órbita** (12-12). Con `HARUKA_CLOUD_CORR_CELLS_FRAC` = 2 (12-12: desde arriba, a 60°, la capa al
+  50 % tapaba 0,63 por píxel frente a 0,38 resuelta; ahora 0,46) `CloudCoverByAltitude` pasa, pero a 250 km la marcha sigue dando menos contraste por píxel que la verdad (0,076 frente a 0,124) y el nadir
+  tapa algo de más (T 0,66 frente a 0,72). Correr a 16–32 celdas el corte de la fundamental no cambia nada (medido). A
+  1000 km la verdad tampoco tiene píxeles sólidos (cada píxel de 16 km abarca ~120 cúmulos): ahí el velo es real.
+- [ ] **Cúmulos como discos desde arriba** (captura 12-12): con el festón nuevo, desde arriba son cortes de bultos
+  3D de 380/150 m. Ver si sigue leyéndose como "burbujas"; las palomitas regulares son el shader con slab ×2 y meso
+  fijos (ver "Alturas de nube por física").
+- [ ] **Manchas azules de bordes rectos desde órbita** (captura 12-12, Andoni las llama "células"). Arreglado en
+  código, sin ver en el juego. Causa: el horneado del cielo (texels de 156 km) tomaba mar o tierra de UN punto por
+  texel, y la convección trata tierra y mar muy distinto; la costa salía en escalones de texel. Ahora la costa es una
+  fracción (`World/SkySurfaceBake.h`) y `sampleAt` mezcla por área (test `cloud_formation` §8: 138 → 83 km). Medido y
+  DESCARTADO el 12-12: (1) muestrear 4×4 los bordes de frente en `bakeSky`: con clima real solo 42 de 32 768 texels
+  se apartan más de 0,05 de su media de área y el horneado pasa de 144 a 1232 ms; (2) leer el clima con B-spline en
+  vez de bilineal: con un disco promediado por área el contorno mejora de 1,05 a 0,74 px (22 px por texel), poco
+  para un campo que ya es suave a esa escala. Si las manchas siguen en el juego, la causa es otra (el manchurrón de
+  arriba, o el paso entre células abiertas y cerradas de `cloud_meso.glsl`): mirar una captura con
+  HARUKA_CLOUD_MODES=16391 (sin células) antes de tocar nada.
   - Volar dentro, donde no hay niebla propia.
   - Verlas desde muy alto o desde la órbita: la cobertura ya cuadra (banco `CloudCoverByAltitude`, 11-12) y el
     ambiente ya llega desde órbita; falta verlo de día en el juego.
@@ -149,6 +183,47 @@ Lo que se cierre se mueve a docs/history/ y desaparece de aquí.
   props. Tests `sky_light_lut` y el TERMINADOR de `CloudColorFromOrbit` (la contraprueba con la del ojo falla).
 - [x] **"Se estira la nube"** (11-12): la deriva del viento se sumaba en el este/norte DE CADA PUNTO (cizalla que crecía
   con el tiempo de mundo: 2× con 6000 u). Ahora UN vector 3D (`CloudDrift3`, `u_drift`). Banco `CloudDriftKeepsShape`.
+- [ ] **"Siguen estiradas o no se mantienen"** (12-12, solo código, compilado, SIN correr): cada octava llevaba la deriva
+  con su factor (warp ±0,5/+0,3, cuerpo +1, detalle −2) → el warp se cizallaba y el cuerpo iba CONTRA el viento; y la
+  base, sus bultos, la coliflor, la densidad y la celda de temperatura no derivaban. Ahora todo se lee en
+  `coordenada − deriva` (rígido, a favor del viento, a la velocidad del viento de nube); ancla del upsample igual.
+  Falta: verlo en el juego; rehacer `CloudMotionFrames`/`CloudDriftKeepsShape`/nubes GPU (la velocidad cambió).
+- [ ] **"Se va estirando hacia el horizonte"** (12-12, captura). Test `CloudHorizonStreaks` (GL = VK, media de 8 campos,
+  18 px/° como 1080p). Sin franja, a 0,5-1,25°: ×1,43 de anisotropía y 19 % del detalle. HECHO: FRANJA DEL HORIZONTE
+  (`CloudPass::horizonBand`, 2×2 el target grueso, asimétrica, mezcla en el upsample) TEMPORAL: se marcha 1/4 en la
+  mitad derecha de un ATLAS [grueso | franja] (UNA pasada: el pase va por latencia del rayo más largo, en dos pasadas
+  se sumaban) + resolución genérica `temporal_upscale.frag` (reproyección por dirección + clamp de vecindad) → ×1,07 /
+  41 % quieta, ×1,12 / 40 % girando 30°/s. Coste a 1920×1080 en banco: +1,3 ms (+18 %; entera era +3,9 ms).
+  ENCENDIDA POR DEFECTO (12-12; `HARUKA_CLOUD_BAND=0` la apaga, `HARUKA_CLOUD_BAND_TAA=0` = entera). Falta verla en juego.
+- [ ] **Organización mesoescalar + escala del cúmulo** (12-12; "desde órbita puntos aleatorios", "las células hacen
+  rayas"). HECHO: `World/CloudMeso.h` + `lib/cloud_meso.glsl`: células de Bénard HORNEADAS en una textura 3D periódica
+  RG8 128³ con mips (RHI: `TextureDesc::depth`, formato `RG8`, GL+VK), Worley con paredes CURVADAS (test: giro del
+  borde ×2,3 el de las rectas), una lectura por muestra, LOD = mips, horneado en un hilo. Escala del cúmulo por
+  espesor en PARCHES ×1/×2/×4, corte duro, un campo por muestra. La TORRE se mide contra el umbral de la cobertura del
+  CLIMA (`loT`), no la local de las células (las paredes salían en meseta, 61 % → 2 %). Bits: 16384 = sin células,
+  32768 = sin escala (⚠️ 4096/8192 ya eran "sin Sol"/sonda). COSTE 1080p (banco horizonte): 8,3 → 9,4 ms.
+  Pendiente: calles orientadas por el viento, consumidores CPU de `cloudMesoCover`, verlo en juego.
+- [ ] **Alturas de nube por física: lo que queda** (12-12, Andoni: "la completa, con calentamiento solar y
+  tierra/mar"). HECHO en CPU (`convectionAt`, CloudColumn.h; `sampleAt` y `bakeSky`; `cloud_formation` §7, 63/63):
+  - el Sol del reloj del cielo (`WeatherSystem::setSkyClock`), la radiación neta y Priestley-Taylor;
+  - la capa límite: en tierra crece de día (Tennekes) y de noche queda la de Pollard-Rhines-Thompson; en el mar,
+    el equilibrio con la subsidencia;
+  - banquisa por debajo de −1,8 °C y albedo de nieve por temperatura (NO `snowAccum`: es del render, con reloj de
+    pared, y rompería el clima compartido);
+  - techo = flotación neutra de un espectro de 5 plumas MTT sobre un entorno de capa de cúmulos + inversión de
+    subsidencia + adiabática húmeda;
+  - la lluvia sale del espesor (enfriamiento base→cima) y los frentes funden su nube baja con la media
+    (nimbostrato).
+  ABIERTO:
+  (1) `kPlumeEntrain = 0,15` está CALIBRADO; el mar sin perturbación aún hace congestos de 5,8 km (los alisios
+  reales, 2-3 km).
+  (2) Siguen en el shader los números de antes: la losa ×2, el fundido de las medias 3500-6000 m y la capa de las
+  células (espesor + 600 m) → pasar zi/techo al shader.
+  (3) `stepMoisture` usa todavía `sol = 1 − 0,8·cobertura`.
+  (4) En el servidor falta `setSkyClock` (sin él sale la media del día).
+  (5) `airTempC` (6,5 °C/km) lo usa la lluvia y no coincide con el entorno de la parcela.
+  (6) Sin ver en el juego. La cobertura de tierra húmeda en `sky_bake` pasa a 0,56 (lluvia 25 %) y la del mar a
+  0,20: mirar en el juego que el cielo no quede raro.
 - [ ] **"Desde lejos residuales, las buenas desaparecen" / "dos círculos"** (11-12): la fundamental se apagaba en el
   Nyquist del ruido lineal; ahora conserva lo que deja el promedio del píxel (`harukaCloudLod0Weight`). Verdad por
   píxel (32×32 subpíxeles) en `CloudCoverByAltitude`: correlación LOD/verdad 60 km 0 → 0,88, 250 km 0,03 → 0,91.
@@ -189,7 +264,13 @@ Lo que se cierre se mueve a docs/history/ y desaparece de aquí.
   binario viejo. Cambió el coste en dos sitios:
   - La altura de los props ahora sale del FRAMEBUFFER, no de la ventana.
   - La escena dibuja hasta 1 px.
-- [ ] **Oclusión Hi-Z** (lo que hay detrás de una montaña), consultada desde `ViewCull`. Hoy no existe.
+- [ ] **Culling por clusters (paso 1 del plan, 13-12)**: hecho en GPU (`Renderer/ClusterCull`, `ScenePass::prepare` antes
+  del pase; tests `capital_lod0_clusters` y `ClusterCullScene` en verde). Falta:
+  - Medir en el juego los ms de la Unión con y sin (`HARUKA_CLUSTER_CULL=0`), en máquina libre.
+  - Banco `ClusterCullUnionBench`: la Unión pasa de 3,5-4,4 ms a 1,4-2,0 ms (1080p). Los 50 ms del juego vienen de otra cosa: perfilar.
+  - La sombra del sol no dibuja los objetos de escena (los edificios no proyectan sombra; solo props y recursos).
+  - Las mallas propias (`MeshComponent`: barcos, vehículos) aún se dibujan enteras.
+  - Siguen: simplificación estocástica y luego impostores octaédricos.
 - [ ] **Tiempos de GPU por pase en el panel**: el RHI ya tiene timestamps (`RHIGPUScope`), pero falta comprobar
   que el panel los enseña y que no esconde todo en `present.swap`.
 - [ ] **Tope de zancada para los nodos lejanos**: quita triángulos donde no se notan. `VERTPX=8` los quita en todas partes.
@@ -279,17 +360,60 @@ Lo que se cierre se mueve a docs/history/ y desaparece de aquí.
 
 ## 4. Terreno, colisión y props
 
-- [ ] **Asentamientos en el juego (07-12)**: `World/Settlement/` + `"settlements"` en la escena (la capital en
-  `main.scene`). Suite verde, sin ver en el juego. Falta: verlo y medir ms (A/B); los modelos se cargan al primer
-  dibujo (tirón); tirones de 0,5–1,9 s vistos en el juego 07-12 (sin perfilar: ¿carga perezosa? ¿colisión cada
-  50 m rehace TODOS los estáticos?). 07-12: capital movida 9,75 km al E a la costa real (island.plan) sobre una
-  TERRAZA de 6 m (GroundRules::terraceM, 782 casillas) — test settlement_capital_coast con el bake real.
-  07-12: edificios completos (../haruka plan_mesh: huecos, forjados 20 cm, `Plan::roof` flat/gable, sin UI en el
-  panel todavía). Puertas: hoja = colocación hija con `joint` (bisagra 0→100°), cuerpos+raíl a < 40 m del
-  jugador (`SettlementSystem::syncJoints`); test settlement_door_hinge. 24 505 hojas en la capital: medir collect
-  (30 k piezas) y ver en juego. Siguiente (acordado): calles con el sistema de carreteras (llevar Survival
-  Roads.h al motor + superficie). El build del editor (../haruka/build, Debug) ya no configura
-  con el guard de HarukaBuildFlags: reconfigurar RelWithDebInfo.
+- [ ] **Lo exportado = objetos normales del mundo (12-12 noche, Andoni: "que los settlement sean objetos normales")**:
+  `World/Settlement` y la clave `"settlements"` BORRADOS. La escena trae un fichero de objetos con una entrada
+  `{"include": ".../objects.json"}` (`SceneObject::include`, lo traído no se guarda); objetos `TerrainPad` (formas del
+  terreno, `PlanetarySystem::buildFromScene`); modelos con LOD (`lod.assets/thresholds/radius`, pase de escena, carga
+  en worker); `components.collider` / `components.hinge` (`World/SceneBodies`). El editor (`plan_game` exportForGame)
+  hace TODO lo del plano: geo, giros, cota por zonas, suelo de cada edificio; el planeta lo lee de la escena del
+  proyecto. Capital: 30 167 objetos (24 505 puertas) + 3 242 formas, `objects.json` 19,6 MB. Spawn = objeto
+  `SpawnPoint`. **13-12:** el include se lee y construye en el POOL de trabajos (`SceneLoader::buildInclude`; el hilo
+  principal abre la escena en 0,4 ms y añade los 33 574 objetos en 12,6 ms un frame, `SceneManager::pumpIncludes`,
+  `PlanetarySystem::addSceneShapes`); antes 1137 → 300 ms síncronos (el `SettlementSystem` viejo: ~250 ms síncronos).
+  `objects.json` 7,9 MB (plantilla por modelo). Terreno = plano: golfo a −12 m, costas norte/sur a 4 m (el bake ahí es
+  un llano a 0 m y mar hasta −31 m). Casa de la Unión en el aire: `base` 15 m de la referencia + 140 pilares corintios
+  de 8 m (el sótano de 7 m cuelga debajo: ¿quitarlo?). Suelo del servidor: `HARUKA_RULES_SCENE` +
+  `haruka_rules_load_scene_shapes` (formas de la escena, `Terrain/TerrainPadObject.h`, compartido con el motor; test
+  de paridad escrito, sin ejecutar: falta el bake). Calles: líneas con `data.road` → objetos `Road` → el sistema de
+  carreteras del juego (`RoadSystem::syncScene`: un grupo de formas por vía + firme). Falta: verlo en el juego y A/B
+  (frame, colisión) contra el binario viejo (scratchpad frozen_old); las formas de las vías no llegan al servidor; el
+  editor no ve el terreno real (cota fuera de zonas = 0); el IDE no lista lo incluido en la jerarquía.
+  **Coste LOD0** (`capital_lod0_cost`): horneado de piezas 6,6 s en total (una vez por modelo, fuera del frame); Unión
+  2,95 M triángulos, biblioteca 1,14 M, caravasar 0,9 M, casas 26–59 k. Peor: las COLUMNAS lejanas — corintia LOD2
+  10,7 k triángulos (casi = LOD1), toscana 948: ~5 M solo en columnas a lo lejos. Arreglar el LOD de las columnas.
+- [ ] **La capital vista en el juego (12-12, Andoni)**:
+  - **Muros que se solapan y que no se cortan: arreglados en código y datos el 12-12, sin ver en el juego.** Test
+    `testRealPlans` en `../haruka/tests/plans/plan_tests.cpp` (`HARUKA_PLANS_DIR`, `HARUKA_PLANS_VERBOSE`). Mide en 2D
+    las bandas y en 3D las bandas con su altura y planta. Pares solapados: 275 → 1 en 2D, 358 → 5 en 3D; cruces sin
+    cortar: 233 → 0. Funciones genéricas en `plan_geometry` con sus tests: `trimWallJunctions` (T y L, y el editor la
+    llama al poner un muro), `splitWallCrossings` (X), `removeBuriedWalls` y `clipStackedWalls` (muro exterior de
+    8 m más el de la planta alta). Herramienta `haruka_plan_fix`; su modo `--export-game` es la exportación del
+    editor sin ventana, y la capital está reexportada. Quedan, por DISEÑO (hablarlo):
+    - la galería de lectura de la biblioteca es un anillo macizo de 4 m que pisa la rotonda;
+    - en la Casa de la Unión, las filas de asientos, los pasillos y los balcones son muros de altura completa
+      (10,7 m); deberían ser gradas, escaleras y suelos. Los balcones pisan los muros de 20 m.
+  - **Faltan paredes:** tramos de habitación sin muro, 5333 m en total. Mirar caso a caso; muchos pueden ser
+    columnatas o salas abiertas a propósito: Casa de la Unión 2619 m, biblioteca 1147 m, lonja 447 m.
+  - **Faltan muebles:** 133 salas de más de 6 m² sin nada dentro. Ningún plano tiene mesas, sillas, bancos ni el
+    escenario de la Casa de la Unión: solo exportan puertas (~26 000) y columnas.
+  - **Edificios encima de otros en la capital:** 10 pares (el peor, 517 m²; mismo test).
+  - **Plano = terreno (12-12 noche, hecho en código y datos; falta verlo en el juego):** zonas de terreno en el plano
+    (outline con `data.ground`) → plataformas en el juego. Capital en 3 niveles: puerto 2 m, ciudad 20 m, terraza
+    45 m, Unión 60 m. Falta: que el editor muestre el terreno real preguntándole al motor en vivo (sin ficheros).
+    - **La costa no coincide:** la del juego es recta (x ≈ 800 del plano). La ensenada del puerto (x 560–800) es
+      tierra y las orillas norte y sur del plano (x 800–1250) son mar: la Unión queda en un islote y el puerto sin
+      agua en los muelles. Decidir: cavar el golfo y añadir las orillas como zonas, redibujar la costa o mover el plano.
+    - La Casa de la Unión sobre pilares con su pasillo-puente: pendiente. La nota de la Galería dice "40 m más alta"
+      (ahora 15 m).
+    - Calles con rampa entre niveles: con las carreteras (abajo). Taludes de 1:1,5 entre zonas.
+  - **Sin calles:** el SITIO no se dibuja (ver arriba).
+  - **Techos (12-12, hechos; falta verlo en el juego):** las salas a doble altura salían sin techo. La rotonda,
+    la Galería de los Pueblos, la sala y el escenario tienen ahora techo PLANO (vacíos con `roof: closed`). La cúpula de
+    34 m con óculo de la biblioteca y la bóveda de 20 m de la Galería están por modelar. El test de techos desde
+    dentro da 0 salas al cielo y 0 caras al revés.
+  - **Terreno que asomaba por el suelo (12-12, hecho; falta verlo en el juego):** el suelo y el terreno quedaban
+    a la misma cota y parpadeaban. Ahora la plataforma queda 10 cm por debajo (`plan_game.h kFloorAboveGroundM`) y el
+    bajo es una losa con cantos de 30 cm. Test `capital_world_objects` (TestSceneWorldObjects.cpp).
 - [ ] **Plataformas (suelo allanado, 07-12)**: `World/Terrain/TerrainPads.h` + `lib/terrain_pads.glsl`, en nodo (SSBO 3),
   `sampleHeight`, servidor (`HeightField::pads`), lecho del agua y vistas 11/14; `levelTerrain` ya allana por aquí.
   Paridad GPU↔CPU 0,12 mm (GL y VK). Falta: A/B de coste en máquina libre (sin y con la capital); la ventana de lagos

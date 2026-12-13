@@ -1,0 +1,37 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// ================================================================================================
+// LOS TROZOS QUE SE VEN, EN POCOS COMANDOS (pasada 2 de `Renderer/ClusterCull`). Los clusters de una malla están
+// seguidos en su índice (`Renderer/MeshClusters`) y en orden espacial: los visibles vienen en TRAMOS. El hilo que
+// empieza un tramo (visible y el anterior no, o cada kRun) lo recorre y escribe UN comando con todos sus índices, en el
+// sitio que le da el contador del trabajo (compacto: el dibujo lee cuántos hay, `drawIndexedIndirectCount`).
+// Medido en la Unión (test `capital_lod0_clusters`): 144 k clusters → 0,8-2,7 k comandos.
+// ================================================================================================
+layout(local_size_x = 64) in;
+
+#include "lib/cluster_cull.glsl"
+layout(std430, binding = 3) writeonly buffer Commands { uint uCmd[]; };   // 5 palabras por comando
+layout(std430, binding = 4) buffer Stats { uint uStats[]; };             // [0] comandos · [1] triángulos vistos
+layout(std430, binding = 7) buffer Counts { uint uCount[]; };            // comandos escritos, por trabajo
+
+const uint kRun = 256u;   // un tramo más largo lo parten varios hilos (ninguno recorre la malla entera)
+
+void main() {
+    uint inst, c;
+    if (!ccThread(inst, c)) return;
+    const uint base = uJob.w + inst * uJob.x;   // el primer cluster de esta instancia en uVis
+    if (uVis[base + c] == 0u) return;
+    if (c % kRun != 0u && uVis[base + c - 1u] != 0u) return;   // no empieza un tramo
+    const uint first = floatBitsToUint(uCl[c * 2u + 1u].x);
+    uint count = 0u;
+    for (uint k = c; k < uJob.x && k < c + kRun && uVis[base + k] != 0u; ++k)
+        count += floatBitsToUint(uCl[k * 2u + 1u].y);
+    const uint slot = atomicAdd(uCount[uJob2.x], 1u);
+    const uint o = (uJob.w + slot) * 5u;
+    uCmd[o] = count;
+    uCmd[o + 1u] = 1u;
+    uCmd[o + 2u] = first;
+    uCmd[o + 3u] = 0u;
+    uCmd[o + 4u] = uJob.z + inst;
+    if (uPyrShift.w > 0.5) { atomicAdd(uStats[0], 1u); atomicAdd(uStats[1], count / 3u); }
+}

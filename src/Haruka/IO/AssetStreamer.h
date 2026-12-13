@@ -65,10 +65,7 @@ struct StreamRequest {
 
 class AssetStreamer {
 public:
-    static AssetStreamer& getInstance() {
-        static AssetStreamer instance;
-        return instance;
-    }
+    static AssetStreamer& getInstance();   // out of line: ONE instance, in the engine (Core/Export.h)
 
     /**
      * @brief Initializes worker threads and cache limits.
@@ -119,7 +116,7 @@ public:
         assetLoadedCallback = callback;
     }
 
-    /** @brief Stops workers and releases streamer resources. */
+    /** @brief Stops queuing, waits for the loads running on the pool, releases the cache. */
     void shutdown();
 
     /** @brief Returns false if init failed or a worker crashed — caller should use fallback paths. */
@@ -130,8 +127,8 @@ public:
 private:
     AssetStreamer();
 
-    // Async loading worker loop
-    void workerThread();
+    // One queued load, run as a job on the engine's pool (`Core/Jobs`)
+    void loadOne();
 
     // Synchronous loading implementation for one request
     std::unique_ptr<Asset> loadAssetSync(const StreamRequest& request);
@@ -148,7 +145,7 @@ private:
     // Thread safety
     mutable std::mutex cacheMutex;
     mutable std::mutex queueMutex;
-    std::condition_variable cv;
+    std::condition_variable cv;     ///< `shutdown` waits on it for the jobs in flight
 
     // Asset cache
     std::map<std::string, std::unique_ptr<Asset>> assetCache;
@@ -156,8 +153,8 @@ private:
     // Request queue
     std::queue<StreamRequest> loadQueue;
 
-    // Worker threads
-    std::vector<std::thread> workers;
+    // Loads queued on the pool and not finished yet (guarded by queueMutex)
+    size_t inFlight = 0;
     std::atomic<bool> running{false};
     bool healthy = false;
 

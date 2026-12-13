@@ -29,10 +29,7 @@ namespace Haruka::Core {
 using ProgressFn = std::function<void(const char* stage, float frac)>;
 
 /// Referencia al enganche global. Vacío por defecto: sin ventana (tests, herramientas) no hace nada.
-inline ProgressFn& progressHook() {
-    static ProgressFn fn;
-    return fn;
-}
+ProgressFn& progressHook();   // in ProgressHook.cpp: one hook for every module (Core/Export.h)
 
 /// Avisa de que una tarea larga sigue viva. No hace nada si nadie ha instalado el enganche.
 inline void reportProgress(const char* stage, float frac) {
@@ -42,9 +39,6 @@ inline void reportProgress(const char* stage, float frac) {
 
 /// Milisegundos que consumió `PhysicsEngine::advance` en el último frame. Vive aquí, junto al resto
 /// de la instrumentación ligera, para no arrastrar una dependencia por un `double`.
-inline double& physicsFrameMs() {
-    static double ms = 0.0;
-    return ms;
-}
+double& physicsFrameMs();   // in ProgressHook.cpp
 
 } // namespace Haruka::Core

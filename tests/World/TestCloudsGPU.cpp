@@ -1,4 +1,6 @@
 #include "RHI/Common/RHITestCommon.h"
+#include "Haruka/World/CloudMeso.h"
+#include "Haruka/Renderer/CloudPass.h"
 
 // ================================================================================================
 // F3 — ¿HAY TERRENO EN PANTALLA? El test que faltaba, y por eso se escaparon tres bugs.
@@ -180,6 +182,67 @@ void testCloudColumnParity()
         CHECK(worst[0] < 1e-3 && worst[1] < 1e-3 && worst[2] < 1e-3, "la columna de aire da LO MISMO en CPU y en GPU (|dif| < 1e-3)");
     }
     g_dev->destroy(rb); g_dev->destroy(out); g_dev->destroy(inB); g_dev->destroy(cp);
+}
+
+// ── LA ORGANIZACIÓN MESOESCALAR: ¿LA MISMA EN CPU Y EN GPU? ────────────────────────────────────
+// `World/CloudMeso.h` (lo que sabe el clima) contra `lib/cloud_meso.glsl` (lo que dibuja la marcha), en 4 096 puntos
+// del planeta con climas al azar. Los dos usan el hash entero pcg3d y float en el mismo orden.
+void testCloudMesoParity()
+{
+    BEGIN("nubes: FORMACION en GPU (la columna de aire repartida en nubes)");   // paridad CPU/GPU de las células
+    const std::string cs = Haruka::Renderer::Shader::baseDir() + "shaders/tests/cloud_meso_probe.comp";
+    PipelineDesc pd; pd.computePath = cs.c_str();
+    PipelineHandle cp = g_dev->createPipeline(pd);
+    CHECK(valid(cp), "pipeline de cloud_meso_probe.comp creado");
+    if (!valid(cp)) return;
+    const int n = 4096;
+    std::vector<float> in(8 + (size_t)n * 8, 0.0f);
+    uint32_t seed = 20261212u;
+    auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return (float)(seed >> 8) / 16777216.0f; };
+    in[0] = (float)n;
+    for (int i = 0; i < n; ++i) {
+        const size_t b = 8 + (size_t)i * 8;
+        const float z = 2.0f * rnd() - 1.0f, a = 6.2831853f * rnd(), r = std::sqrt(std::max(0.0f, 1.0f - z * z));
+        in[b + 0] = rnd(); in[b + 1] = (rnd() < 0.5f) ? 0.0f : rnd(); in[b + 2] = 300.0f + 7000.0f * rnd();
+        in[b + 3] = r * std::cos(a) * 6371000.0f; in[b + 4] = z * 6371000.0f; in[b + 5] = r * std::sin(a) * 6371000.0f;
+        in[b + 6] = (i % 3 == 0) ? 20000.0f * rnd() : 500.0f;
+    }
+    const size_t bytes = (size_t)n * 2 * sizeof(float);
+    const TextureHandle mesoTex = Haruka::Renderer::CloudPass::createMesoTexture(g_dev);
+    BufferHandle out = g_dev->createBuffer(BufferUsage::Storage, bytes, nullptr, BufferMemory::Static);
+    BufferHandle rb  = g_dev->createBuffer(BufferUsage::Storage, bytes, nullptr, BufferMemory::Readback);
+    BufferHandle inB = g_dev->createBuffer(BufferUsage::Storage, in.size() * sizeof(float), in.data(), BufferMemory::Static);
+    if (Context* ctx = g_dev->beginFrame()) {
+        ctx->bindPipeline(cp);
+        ctx->bindStorageBuffer(0, out);
+        ctx->bindStorageBuffer(1, inB);
+        ctx->bindTexture(0, mesoTex);
+        ctx->dispatch((uint32_t)((n + 63) / 64), 1, 1);
+        ctx->memoryBarrier();
+        g_dev->endFrame();
+    }
+    copyThenWait(out, rb, 0, bytes);
+    const float* v = (const float*)g_dev->mappedData(rb);
+    if (!v) { CHECK(false, "readback de la sonda de organizacion"); }
+    else {
+        double worstC = 0.0, worstS = 0.0; int nOrg = 0, nBad = 0;
+        for (int i = 0; i < n; ++i) {
+            const size_t b = 8 + (size_t)i * 8;
+            const float c = Haruka::World::cloudMesoCover(in[b + 0], in[b + 1], in[b + 2], glm::vec3(in[b + 3], in[b + 4], in[b + 5]), in[b + 6]);
+            const float s = Haruka::World::cumulusScaleLog2(in[b + 2]);
+            const double d = std::fabs(c - v[i * 2 + 0]);
+            worstC = std::max(worstC, d); if (d > 0.02) ++nBad;
+            worstS = std::max(worstS, (double)std::fabs(s - v[i * 2 + 1]));
+            if (std::fabs(c - in[b + 0]) > 0.05f) ++nOrg;
+        }
+        std::printf("    paridad CPU/GPU de las celulas en %d puntos (%d reorganizados): peor |dif| cobertura %.2e (%d > 0,02) · escala %.2e\n",
+                    n, nOrg, worstC, nBad, worstS);
+        CHECK(nOrg > n / 4, "las celulas cambian la cobertura en al menos 1 de cada 4 puntos (si no, la paridad no mide nada)");
+        // La GPU interpola con pesos de 8 bits (1/256 de texel) y la redistribución amplifica hasta ×3 (1/media abierta):
+        // se tolera 0,02 en cobertura.
+        CHECK(nBad == 0 && worstS < 1e-4, "la organizacion da LO MISMO en CPU y en GPU (|dif| < 0,02: la misma textura, el mismo filtro)");
+    }
+    g_dev->destroy(rb); g_dev->destroy(out); g_dev->destroy(inB); g_dev->destroy(cp); g_dev->destroy(mesoTex);
 }
 
 // ── ¿GL Y VULKAN CALCULAN EL MISMO RUIDO? ──────────────────────────────────────────────────────

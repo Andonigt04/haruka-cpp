@@ -27,7 +27,11 @@ set(SHADER_OUT_DIR "${CMAKE_BINARY_DIR}/bin/assets/shaders" CACHE PATH "Engine S
 set(BRANCH_NAME "main" CACHE STRING "Branch/tag del motor a descargar")
 
 set(_default_engine_local "HARUKA_ENGINE_LOCAL_PLACEHOLDER")
-if(_default_engine_local STREQUAL "HARUKA_ENGINE_LOCAL_PLACEHOLDER" OR
+# The marker in two pieces: the editor replaces EVERY whole occurrence, and a whole one here became
+# "path STREQUAL path" (true) and emptied the local engine — a project then fetched the engine from
+# GitHub whenever it was built without the editor passing -DHARUKA_ENGINE_LOCAL (export.bat/.sh).
+string(CONCAT _engine_marker "HARUKA_ENGINE_LOCAL" "_PLACEHOLDER")
+if(_default_engine_local STREQUAL _engine_marker OR
    NOT EXISTS "${_default_engine_local}/CMakeLists.txt")
     set(_default_engine_local "")
 endif()
@@ -52,13 +56,15 @@ endif()
 # o git con DGS_GIT_TAG). Declararla después de FetchContent_MakeAvailable haría que un juego de
 # este template con red activada no tuviera el target `dgs_client`.
 option(HARUKA_NETWORK "Enable DGS network client" OFF)
-if(HARUKA_NETWORK)
-    find_package(OpenSSL REQUIRED)
-endif()
 
 FetchContent_MakeAvailable(haruka_engine)
+# The libraries are the ENGINE's (its cmake/HarukaDependencies.cmake downloads and builds them, the same on every OS).
+if(HARUKA_NETWORK)
+    haruka_dependencies(OPENSSL)
+endif()
 
 set(ENGINE_ROOT          "${haruka_engine_SOURCE_DIR}")
+include("${ENGINE_ROOT}/cmake/HarukaGame.cmake")   # DLLs next to the exe, installer (Linux + Windows)
 # Linka el TARGET del motor: hereda include-dirs (glm, imgui, glad, json, core/renderer)
 # y compile-definitions PUBLIC (GLM_FORCE_DEPTH_ZERO_TO_ONE).
 set(HarukaEngine_LIBRARY HarukaEngine)
@@ -79,41 +85,35 @@ if(NOT GAME_SOURCES)
 endif()
 
 # --- Plugin .so (el editor lo carga vía getGameInterface) ---
-# El editor busca lib<Nombre>.so en build/bin/ (layout del juego moderno).
+# El editor busca lib<Nombre>.so (Linux) / <Nombre>.dll (Windows) en build/bin/.
 add_library(${PROJECT_NAME}Lib SHARED ${GAME_SOURCES})
 target_include_directories(${PROJECT_NAME}Lib PRIVATE scripts)
 target_link_libraries(${PROJECT_NAME}Lib PRIVATE ${HarukaEngine_LIBRARY})
 target_apply_network(${PROJECT_NAME}Lib)
+# $<1:...>: no Release/ subdirectory with Visual Studio; on Windows the DLL is a RUNTIME artifact.
 set_target_properties(${PROJECT_NAME}Lib PROPERTIES
     OUTPUT_NAME              "${PROJECT_NAME}"
-    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/bin>"
+    RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/bin>")
 
 # --- Ejecutable standalone ---
-find_package(SDL3 QUIET)
 add_executable(${PROJECT_NAME}Exe main.cpp ${GAME_SOURCES})
 target_include_directories(${PROJECT_NAME}Exe PRIVATE scripts)
-target_link_libraries(${PROJECT_NAME}Exe PRIVATE ${HarukaEngine_LIBRARY})
-if(SDL3_FOUND)
-    target_link_libraries(${PROJECT_NAME}Exe PRIVATE SDL3::SDL3)
-else()
-    find_library(SDL3_LIB NAMES SDL3)
-    if(SDL3_LIB)
-        target_link_libraries(${PROJECT_NAME}Exe PRIVATE ${SDL3_LIB})
-    endif()
-endif()
+target_link_libraries(${PROJECT_NAME}Exe PRIVATE ${HarukaEngine_LIBRARY} SDL3::SDL3)
 target_apply_network(${PROJECT_NAME}Exe)
 
 set(BIN_DIR "${CMAKE_BINARY_DIR}/bin")
 set_target_properties(${PROJECT_NAME}Exe PROPERTIES
     OUTPUT_NAME              "${PROJECT_NAME}"
-    RUNTIME_OUTPUT_DIRECTORY "${BIN_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY "$<1:${BIN_DIR}>"
     BUILD_RPATH              "${BIN_DIR}:${CMAKE_BINARY_DIR}"
     INSTALL_RPATH            "$ORIGIN")
 
 # Copiar motor + shaders + scenes + assets a bin/ en cada build (layout dev == release).
+haruka_game_runtime(${PROJECT_NAME}Exe)   # Windows: HarukaEngine.dll & co.
 add_custom_command(TARGET ${PROJECT_NAME}Exe POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_BINARY_DIR}/libHarukaEngine.so" "${BIN_DIR}/libHarukaEngine.so"
+        "$<TARGET_FILE:HarukaEngine>" "${BIN_DIR}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${BIN_DIR}/assets/shaders"
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${SHADER_OUT_DIR}" "${BIN_DIR}/assets/shaders"
@@ -125,7 +125,13 @@ add_custom_command(TARGET ${PROJECT_NAME}Exe POST_BUILD
 
 # --- Release layout ---
 install(TARGETS ${PROJECT_NAME}Exe RUNTIME DESTINATION .)
-install(FILES "${CMAKE_BINARY_DIR}/libHarukaEngine.so" DESTINATION .)
+install(FILES "$<TARGET_FILE:HarukaEngine>" DESTINATION .)
+haruka_install_shared_dependencies(.)   # SDL3, OpenAL (built by the engine, not on the user's system)
+if(WIN32)
+    install(TARGETS ${PROJECT_NAME}Lib RUNTIME DESTINATION .)
+    install(DIRECTORY "${BIN_DIR}/" DESTINATION . FILES_MATCHING PATTERN "*.dll"
+            PATTERN "assets" EXCLUDE PATTERN "scenes" EXCLUDE)
+endif()
 install(DIRECTORY "${SHADER_OUT_DIR}/" DESTINATION assets/shaders OPTIONAL
     FILES_MATCHING
     PATTERN "*.spv"
@@ -135,3 +141,7 @@ install(DIRECTORY "${SHADER_OUT_DIR}/" DESTINATION assets/shaders OPTIONAL
     PATTERN "*.comp")
 install(DIRECTORY scenes DESTINATION .)
 install(DIRECTORY assets DESTINATION .)
+
+# --- Installer: `cpack -C Release` -> NSIS setup .exe on Windows, .tar.gz on Linux ---
+haruka_game_installer(TARGET ${PROJECT_NAME}Exe NAME "${PROJECT_NAME}" VERSION "${PROJECT_VERSION}")
+include(CPack)

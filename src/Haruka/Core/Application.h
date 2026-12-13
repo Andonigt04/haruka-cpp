@@ -27,6 +27,7 @@
  */
 
 #include <SDL3/SDL.h>
+#include "Haruka/Core/Export.h"
 #include <cstdint>
 #include <string>
 #include <memory>
@@ -80,7 +81,7 @@
 #include "Haruka/Renderer/PointShadow.h"
 #include "Haruka/Renderer/PrecipitationRenderer.h"  // lluvia/nieve EN EL MUNDO (con depth)
 #include "Haruka/World/Lightning.h"                 // los rayos: canal, descargas, trueno
-#include "Haruka/World/Settlement/SettlementSystem.h"   // asentamientos (planos del editor) en el mundo
+#include "Haruka/World/SceneBodies.h"   // colisión y bisagras de los objetos de la escena que las declaran
 #include "Haruka/World/GroundLayer.h"                // la capa granular en sí (GL-free)
 #include "Haruka/Renderer/RenderTarget.h"
 #include "Haruka/Renderer/SimpleMesh.h"
@@ -710,21 +711,22 @@ private:
     /// Las paredes del campo volumétrico → cuerpos de Jolt. Por frame, sólo lo que cambió de revisión.
     /// Las paredes del campo volumetrico → Jolt, y el anillo del suelo cercano: World/Vox/VoxSystem.h.
     World::Vox::VoxSystem m_vox;
-    /// Los ASENTAMIENTOS de la escena (`"settlements"`): suelo, dibujo instanciado y colisión cercana.
-    World::Settlement::SettlementSystem m_settlements;
-    std::vector<Haruka::Renderer::ScenePass::ModelBatch> m_settlementBatches;   ///< reutilizado por frame
-    void syncSettlements() {
+    /// The physics the scene's objects declare (`components.collider` / `components.hinge`): World/SceneBodies.h.
+    World::SceneBodies m_sceneBodies;
+    void syncSceneBodies() {
         if (!_camera) return;
-        static const std::vector<std::string> kNone;
-        const std::vector<std::string>& want = _currentScene ? _currentScene->settlements() : kNone;
 #ifdef HARUKA_MOD_PHYSICS
-        m_settlements.sync(want, _planetarySystem.get(), getPhysicsEngineOrNull(), glm::dvec3(_camera->position));
+        m_sceneBodies.sync(_currentScene, getPhysicsEngineOrNull(), glm::dvec3(_camera->position));
 #else
-        m_settlements.sync(want, _planetarySystem.get(), nullptr, glm::dvec3(_camera->position));
+        m_sceneBodies.sync(_currentScene, nullptr, glm::dvec3(_camera->position));
 #endif
     }
+    /// What the scene's included files bring (a city: tens of thousands of objects), read and built on the job pool
+    /// while the scene already runs (`SceneLoader::parseIncludes`): added here, on the main thread, once ready, and
+    /// their terrain shapes go to their planet then. Defined in Application.cpp.
+    void syncSceneIncludes();
 public:
-    const World::Settlement::SettlementSystem& settlements() const { return m_settlements; }
+    const World::SceneBodies& sceneBodies() const { return m_sceneBodies; }
 private:
     void syncVoxColliders() { World::Vox::VoxSystem::Frame vf; vf.camera = _camera.get(); vf.planets = _planetarySystem.get(); vf.physics = getPhysicsEngineOrNull(); m_vox.syncColliders(vf); }
     std::string m_worldEditsDir;
@@ -905,21 +907,15 @@ private:
     /** @brief Sets up the screen quad for post-processing. */
 
     /** @brief The render quality preset. */
-    inline static int s_renderQualityPreset = 2; // 0=Low,1=Medium,2=High,3=Ultra
-    inline static bool s_enableHDR = true;
-    inline static bool s_enableBloom = true;
-    inline static bool s_enableSSAO = true;
-    inline static bool s_enableIBL = true;
-    inline static bool s_enableShadows = true;
+    // Defined in Application.cpp, not `inline static` (Windows: one copy, in the engine — Core/Export.h).
+    HARUKA_API static int s_renderQualityPreset; // 0=Low,1=Medium,2=High,3=Ultra (default 2)
+    HARUKA_API static bool s_enableHDR;
+    HARUKA_API static bool s_enableBloom;
+    HARUKA_API static bool s_enableSSAO;
+    HARUKA_API static bool s_enableIBL;
+    HARUKA_API static bool s_enableShadows;
 
-    inline static float s_layerMaxDistance[6] = {
-        0.0f,
-        1.0e9f,  // layer 1: always
-        1200.0f, // layer 2: lowest details
-        3500.0f, // layer 3: medium details / clouds
-        900.0f,  // layer 4: buildings
-        300.0f   // layer 5: small props
-    };
+    HARUKA_API static float s_layerMaxDistance[6];   // per layer, in Application.cpp
 
     /** @brief Statistics for rendered geometry. */
     // Cached static render queue (rebuilt only when the scene object set changes).

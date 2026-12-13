@@ -145,7 +145,7 @@ struct PortSet {
 /** @brief Registro global assetId → PortSet. */
 class PortRegistry {
 public:
-    static PortRegistry& get() { static PortRegistry r; return r; }
+    static PortRegistry& get();   // out of line: ONE instance, in the engine (Core/Export.h)
     void           add(const PortSet& s) { m_sets[s.assetId] = s; }
     const PortSet* find(const std::string& assetId) const {
         auto it = m_sets.find(assetId);

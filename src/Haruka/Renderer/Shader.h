@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Haruka/Core/Export.h"
 #include <glm/glm.hpp>
 #include <string>
 #include <fstream>
@@ -61,7 +62,7 @@ public:
 
 private:
     Haruka::RHI::PipelineHandle m_pipe;
-    inline static std::string s_baseDir = "assets/";
+    HARUKA_API static std::string s_baseDir;   // = "assets/", in Shader.cpp (see Core/Export.h)
 };
 
 }} // namespace Haruka::Renderer

@@ -14,7 +14,9 @@
  *
  * ── LA FORMA ───────────────────────────────────────────────────────────────────────────────────────
  * Un polígono CONVEXO de hasta `kMaxVerts` lados en el plano tangente de su centro (metros: x por
- * `east`, y por `north`). Dentro, el suelo está a `heightM` (sobre el radio base, como `sampleHeight`).
+ * `east`, y por `north`). Dentro, el suelo está a `heightM` (sobre el radio base, como `sampleHeight`)
+ * más `slope · (x, y)`: una forma con pendiente es una RAMPA (`slope` = m de subida por m hacia este y
+ * norte; 0 = plataforma llana). La cota del plano vale también en el borde, fuera.
  * Fuera, se funde con el terreno en `marginM` metros (smoothstep de la distancia al polígono). Varias
  * que se pisan se aplican EN ORDEN (la última manda donde las dos pesan 1).
  *
@@ -50,6 +52,7 @@
 #pragma once
 
 #include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -69,18 +72,45 @@ struct TerrainPad {
     glm::dvec3 north{ 0.0, 0.0, 1.0 };
     glm::dvec2 poly[kMaxVerts]{};         ///< el polígono CONVEXO, antihorario, en metros (x este, y norte)
     int        count = 0;
-    double     heightM = 0.0;             ///< cota del suelo dentro (m sobre el radio base)
+    double     heightM = 0.0;             ///< cota del suelo dentro, en el centro (m sobre el radio base)
+    glm::dvec2 slope{ 0.0, 0.0 };         ///< pendiente (m por m, hacia east y north): una rampa; 0 = llana
     double     marginM = 4.0;             ///< ancho de la fusión con el terreno, fuera (m)
 };
 
 /// El marco tangente de una dirección: `east` = el ESTE DEL MAPA (longitud del juego `atan2(z, x)` DEcreciente:
-/// el mapa se ve espejado, ver `plan_game.h`), `north` hacia el polo +y; east × north = arriba.
+/// el mapa se ve espejado), `north` hacia el polo +y; east × north = arriba.
 inline void tangentFrame(const glm::dvec3& dir, glm::dvec3& east, glm::dvec3& north) {
     const glm::dvec3 up = glm::normalize(dir);
     glm::dvec3 e = glm::cross(glm::dvec3(0.0, 1.0, 0.0), up);
     if (glm::dot(e, e) < 1e-20) e = glm::dvec3(1.0, 0.0, 0.0);
     east = glm::normalize(e);
     north = glm::cross(up, east);
+}
+
+/// A pad given as a WORLD OBJECT (scene type `TerrainPad`): its polygon lies in the object's own horizontal plane
+/// (corner = `position` + `orientation`·(x, 0, z), the object's local x and z) and is seen in the tangent plane of
+/// the planet at the object's point. `planetCenter` = where the planet is. Corners in either turn (made
+/// counter-clockwise here); more than `kMaxVerts` or fewer than 3 give `count` = 0 (an empty pad).
+inline TerrainPad padFromLocalPolygon(const glm::dvec3& position, const glm::dquat& orientation, const glm::dvec3& planetCenter,
+                                      const std::vector<glm::dvec2>& polyXZ, double heightM, double marginM) {
+    TerrainPad pad;
+    pad.center = glm::normalize(position - planetCenter);
+    tangentFrame(pad.center, pad.east, pad.north);
+    pad.heightM = heightM;
+    pad.marginM = marginM;
+    if (polyXZ.size() < 3 || polyXZ.size() > (size_t)TerrainPad::kMaxVerts) return pad;
+    pad.count = (int)polyXZ.size();
+    double area = 0.0;
+    for (size_t k = 0; k < polyXZ.size(); ++k) {
+        const glm::dvec3 d = orientation * glm::dvec3(polyXZ[k].x, 0.0, polyXZ[k].y);
+        pad.poly[k] = { glm::dot(d, pad.east), glm::dot(d, pad.north) };
+    }
+    for (int k = 0; k < pad.count; ++k) {
+        const glm::dvec2& a = pad.poly[k], & b = pad.poly[(k + 1) % pad.count];
+        area += a.x * b.y - b.x * a.y;
+    }
+    if (area < 0.0) std::reverse(pad.poly, pad.poly + pad.count);
+    return pad;
 }
 
 /**
@@ -91,12 +121,13 @@ inline void tangentFrame(const glm::dvec3& dir, glm::dvec3& east, glm::dvec3& no
  *   grupo g en 4 + 20·g: chi.xyz · clo.xyz · east.xyz · north.xyz · x0 · y0 · celda (m) · nx (u) · ny (u) · celdas (u: palabra) · 0 · 0
  *   celdas: por celda 2 u — (palabra de su lista, cuántas)
  *   listas: u — palabra de cada plataforma
- *   plataforma: chi.xyz · clo.xyz · east.xyz · north.xyz · cota · margen² · lados (u) · 0 · 8 × (ax, ay, dx, dy, 1/|d|²)
+ *   plataforma: chi.xyz · clo.xyz · east.xyz · north.xyz · cota · margen² · lados (u) · 0 · pendiente.xy · 8 × (ax, ay, dx, dy, 1/|d|²)
  */
 class TerrainPads {
 public:
     static constexpr int kGroupWords = 20;
-    static constexpr int kPadWords   = 16 + 5 * TerrainPad::kMaxVerts;   // 56
+    static constexpr int kPadWords   = 18 + 5 * TerrainPad::kMaxVerts;   // 58
+    static constexpr int kEdgeWord   = 18;                                // el primer lado
 
     static constexpr double kRetireSeconds = 5.0;
 
@@ -191,7 +222,7 @@ private:
         bool inside = true;
         double d2 = 1e30;
         for (uint32_t i = 0; i < n; ++i) {
-            const float* E = P + 16 + 5 * i;
+            const float* E = P + kEdgeWord + 5 * i;
             const double px = lx - (double)E[0], py = ly - (double)E[1];
             const double dx = (double)E[2], dy = (double)E[3];
             if (dx * py - dy * px < 0.0) inside = false;     // a la derecha del lado (antihorario): fuera
@@ -203,7 +234,8 @@ private:
         if (inside) d2 = 0.0;
         if (d2 >= m2) return h;
         const double s = 1.0 - d2 / m2;
-        return h + ((double)P[12] - h) * (s * s);
+        const double top = (double)P[12] + lx * (double)P[16] + ly * (double)P[17];   // el plano: llano o rampa
+        return h + (top - h) * (s * s);
     }
 
     void rebuild();
@@ -250,6 +282,7 @@ inline void TerrainPads::rebuild() {
             storeD(P, c);
             for (int k = 0; k < 3; ++k) { P[6 + k] = (float)p.east[k]; P[9 + k] = (float)p.north[k]; }
             P[12] = (float)p.heightM;
+            P[16] = (float)p.slope.x; P[17] = (float)p.slope.y;
             const double margin = std::max(p.marginM, 0.01);
             P[13] = (float)(margin * margin);
             const int n = std::clamp(p.count, 0, TerrainPad::kMaxVerts);
@@ -258,7 +291,7 @@ inline void TerrainPads::rebuild() {
             double rx = 0.0;
             for (int i = 0; i < n; ++i) {
                 const glm::dvec2 a = p.poly[i], b = p.poly[(i + 1) % n];
-                float* E = P + 16 + 5 * i;
+                float* E = P + kEdgeWord + 5 * i;
                 E[0] = (float)a.x; E[1] = (float)a.y;
                 E[2] = (float)(b.x - a.x); E[3] = (float)(b.y - a.y);
                 const double L2 = (double)E[2] * (double)E[2] + (double)E[3] * (double)E[3];

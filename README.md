@@ -139,50 +139,119 @@ voice capture is a registered dedicated thread. Not migrated: `IO/AssetStreamer`
 
 ## Building
 
+Linux and Windows use the same CMake commands, and the libraries come from the same place on both: the
+engine's CMake downloads and builds them (`cmake/HarukaDependencies.cmake`, pinned versions). There is no
+package manager to install. ⚠️ The Windows (MSVC) port is coded but its **first build has not been
+run yet**: expect a few compile errors on that pass (see [Windows port notes](#windows-port-notes)).
+
 ### Requirements
 
-| | Version | Notes |
+| | Linux | Windows |
 |---|---|---|
-| Compiler | GCC 16 or newer | C++26. Only GCC 16.2 has been tested; Clang and MSVC have not |
-| CMake | 3.25 or newer | needed for the `cxx_std_26` compile feature |
-| SDL3 | 3.x | not packaged by most distros yet, see below |
-| Vulkan headers | optional | the Vulkan backend is compiled only if `<vulkan/vulkan.h>` is found |
+| Compiler | GCC 16 or newer (C++26; 16.2 is tested) | Visual Studio 2022, workload "Desktop development with C++" (MSVC v143) |
+| CMake | 3.25 or newer | 3.25 or newer (comes with Visual Studio) |
+| Libraries | downloaded and built by CMake: SDL3, assimp, OpenAL Soft, zlib, zstd, glm, glslang (and OpenSSL with `HARUKA_NETWORK`) | the same |
+| System headers | what SDL3 and OpenAL build their window/audio backends against (below) | none: the Windows SDK has them |
+| Perl | only with `HARUKA_NETWORK` (OpenSSL's build): FindBin, IPC::Cmd, Time::Piece | only with `HARUKA_NETWORK`: Strawberry Perl |
+| Vulkan | headers, optional: the Vulkan backend is built only if `<vulkan/vulkan.h>` is found | LunarG Vulkan SDK (headers, loader) |
+| Packaging a game | nothing extra (`.tar.gz`) | NSIS 3 (`setup.exe`) |
+| Shell | any | "x64 Native Tools Command Prompt for VS 2022" |
 
-System libraries (Fedora; this is the list CI installs):
+The first configure downloads the libraries into the build folder's `_deps/` and the first build compiles
+them (a few minutes, assimp the longest). `-DFETCHCONTENT_BASE_DIR=<folder>` shares one download between
+build folders.
 
-```bash
-sudo dnf install cmake ninja-build gcc-c++ pkgconf-pkg-config \
-    glm-devel glslang assimp-devel openal-soft-devel libzstd-devel \
-    openssl-devel postgresql-devel gtk3-devel
-```
+- **Linux** (Fedora; this is the list CI installs): the compiler, and the system headers SDL3 and OpenAL
+  build against (window systems, audio servers):
 
-SDL3, if your distro does not ship it:
+  ```bash
+  sudo dnf install cmake ninja-build gcc-c++ \
+      libX11-devel libXext-devel libXrandr-devel libXcursor-devel libXi-devel libXfixes-devel libXScrnSaver-devel \
+      wayland-devel libxkbcommon-devel libdecor-devel mesa-libGL-devel mesa-libEGL-devel \
+      pipewire-devel pulseaudio-libs-devel alsa-lib-devel
+  sudo dnf install perl-FindBin perl-IPC-Cmd perl-Time-Piece   # only with HARUKA_NETWORK (OpenSSL)
+  ```
 
-```bash
-git clone https://github.com/libsdl-org/SDL /tmp/SDL
-cmake -S /tmp/SDL -B /tmp/SDL/build -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/SDL/build -j"$(nproc)"
-sudo cmake --install /tmp/SDL/build
-```
-
-Submodules (Dear ImGui, nativefiledialog, Jolt Physics):
-
-```bash
-git submodule update --init --recursive
-```
+- **Windows**: nothing beyond Visual Studio (and Strawberry Perl with `HARUKA_NETWORK`).
 
 ### Configure and build
 
 ```bash
+git submodule update --init --recursive     # Dear ImGui, Jolt Physics
 cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
-cmake --build build -j6
+cmake --build build --config RelWithDebInfo --parallel 6
 ```
 
-- **Use a modest `-j`.** Several translation units need around 500 MB each; `-j16` has run the
+The result is `libHarukaEngine.so` on Linux, or `HarukaEngine.dll` with its import library on Windows, next to
+the two libraries that stay shared (`libSDL3` / `SDL3.dll`, `libopenal` / `OpenAL32.dll`), plus the SPIR-V shaders.
+
+- **Use a modest parallelism.** Several translation units need around 500 MB each; `-j16` has run the
   development machine out of memory.
-- **`Debug` is refused** unless you pass `-DHARUKA_ALLOW_DEBUG=ON`. At `-O0` the suite is too slow
-  to be useful, and there is a crash that only exists at `-O0`.
+- **`Debug` is refused** unless you pass `-DHARUKA_ALLOW_DEBUG=ON`. At `-O0` the suite is too slow to be
+  useful, and there is a crash that only exists at `-O0`.
 - **Tests are not built in `Release`.** Ask for them with `-DHARUKA_BUILD_TESTS=ON`.
+
+### Packaging
+
+The engine is **not packaged on its own**. It travels inside what is built on it:
+
+| What | How | Linux | Windows |
+|---|---|---|---|
+| **A game** | from its folder: `export.sh` / `export.bat`, or the editor's *Game Export* panel | a folder ready to run + `<Game>-<ver>-<arch>.tar.gz` | a folder ready to run + `<Game>-<ver>-setup.exe` (NSIS) |
+| **The editor** | `cpack` after a `RELEASE=ON` build (see the editor's [docs/PACKAGING.md](https://github.com/Andonigt04/haruka/blob/main/docs/PACKAGING.md)) | `.rpm` / `.deb` / `.zip` | `setup.exe` (NSIS) / `.zip`, with the engine sources in `engine\` so it can build games |
+
+Exporting a game takes the same steps on both systems; the scripts and the panel only wrap them:
+
+```bash
+cmake -S . -B build-export -DRELEASE=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-export --config Release --parallel
+cmake --install build-export --config Release --prefix export        # the game, ready to run
+cpack --config build-export/CPackConfig.cmake -C Release -B export-installer   # optional: the package
+```
+
+- `build-export` is separate from the dev tree `build`, so exporting does not change the build you play.
+- `RELEASE=ON` turns on the install rules of the games that condition them on it.
+- What goes where is the game's own `install()` rules (see `template/CMakeLists.txt`).
+
+`cmake/HarukaGame.cmake` gives every game the parts that differ between the systems:
+
+| Function | Linux | Windows |
+|---|---|---|
+| `haruka_game_runtime(<exe>)` | nothing: RPATH finds `libHarukaEngine.so` | copies `HarukaEngine.dll`, `SDL3.dll` and `OpenAL32.dll` next to the `.exe` after each build (no RPATH) |
+| `haruka_install_shared_dependencies(<dest>)` | installs `libSDL3` and `libopenal` next to the installed engine | installs `SDL3.dll` and `OpenAL32.dll` next to the `.exe` |
+| `haruka_game_link_dir(<target> <src> <link>)` | dev: a symlink in `bin/` | dev: a directory junction (`mklink /J`), no admin rights needed |
+| `haruka_game_installer(TARGET … NAME … VERSION … [VENDOR] [ICON .ico] [DESCRIPTION] [LICENSE])` | CPack `.tar.gz` | CPack NSIS `setup.exe`: Start-menu and desktop shortcuts, an uninstaller, and the VC++ runtime next to the game (players need no redistributable) |
+
+### Windows port notes
+
+These matter for whoever changes the engine code.
+
+- **Flags** (`cmake/HarukaBuildFlags.cmake`):
+  - `/fp:precise` plays the role of `-ffp-contract=off`; the CPU↔GPU bit-exact paths need it.
+  - `/arch:AVX2`, unless `HARUKA_ARCH=x86-64-v2`.
+  - Also `/utf-8`, `/bigobj`, `/permissive-`, and the defines `NOMINMAX`, `WIN32_LEAN_AND_MEAN`, `_USE_MATH_DEFINES`.
+- **No system packages on either OS.** Every library comes from `cmake/HarukaDependencies.cmake`; the file dialogs are SDL3's.
+- **The engine is `HarukaEngine.dll`**, built with `WINDOWS_EXPORT_ALL_SYMBOLS`. Export-all covers only
+  functions:
+  - Data shared across DLLs needs `HARUKA_API` (`src/Haruka/Core/Export.h`).
+  - The singletons and statics that the game or the editor reach are defined out of line in the engine:
+    - `AssetPaths`, `Shader::s_baseDir` and the `Application::s_*` settings;
+    - `get()` of AssetStreamer, MotorInstance, ErrorReporter, StartupReport and Profiler;
+    - the ProgressHook, ObjectTypes and Item/Port registries.
+  - **Never add an `inline` function-local `static` or an `inline static` member to an engine header that the
+    game or the editor uses.** Each DLL would get its own copy.
+- **Physics, Construction, ImGui and glad are compiled into the engine DLL.**
+  - Physics and Construction are static libraries on Linux. On Windows, two DLLs would each get their own copy of the statics.
+  - ImGui and glad export their data with `IMGUI_API` / `GLAD_GLAPI_EXPORT`.
+  - The engine loads glad on the editor's GL context, because Windows DLLs do not share the table.
+- **Platform helpers** (`src/Haruka/Core/Platform.h`): thread names, `localtime`, env, exe path, RSS, and the
+  dlopen/LoadLibrary wrappers. Include it **last**: it undefines the `windows.h` macros (`near`, `far`, `ERROR`,
+  `CreateWindow`…).
+- **Not on Windows yet**: the creature "mind" child process (`CreatureMind`, fork and pipes). Creatures run without it.
+- **Known risks for the first build:**
+  - LNK1189: export-all has a limit of 65535 symbols per DLL. Remove the `src/Haruka/Tools/*Test*` and benchmark objects from the DLL, or export by `.def`.
+  - LNK2001 "unresolved external symbol ... s_xxx": a data symbol without `HARUKA_API`. Move its definition into an engine `.cpp` and mark it.
+  - GCC-isms that grep misses (VLAs, `__restrict__` in odd places, designated initialisers out of order): mechanical fixes.
 
 ### Modules
 

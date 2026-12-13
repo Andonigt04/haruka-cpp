@@ -53,8 +53,24 @@
 #include "Haruka/Settings/SettingsManager.h"
 #include "Haruka/Core/Jobs/JobSystem.h"
 #include "Haruka/Renderer/ResourceStore.h"
+#include "Haruka/Core/Platform.h"   // last: <windows.h> on Windows
 
 namespace Haruka { namespace Core {
+
+int  Application::s_renderQualityPreset = 2;
+bool Application::s_enableHDR = true;
+bool Application::s_enableBloom = true;
+bool Application::s_enableSSAO = true;
+bool Application::s_enableIBL = true;
+bool Application::s_enableShadows = true;
+float Application::s_layerMaxDistance[6] = {
+    0.0f,
+    1.0e9f,  // layer 1: always
+    1200.0f, // layer 2: lowest details
+    3500.0f, // layer 3: medium details / clouds
+    900.0f,  // layer 4: buildings
+    300.0f   // layer 5: small props
+};
 
 static std::atomic<bool> g_sigintReceived{false};
 static void handleSigint(int) { g_sigintReceived.store(true); }
@@ -141,6 +157,11 @@ void Application::initPlanetarySystem() {
     // Toda la interpretación escena→cuerpos celestes (planetas con terreno + cuerpos
     // con malla procedural como la Luna) vive en PlanetarySystem.
     _planetarySystem->buildFromScene(*_currentScene);
+}
+
+void Application::syncSceneIncludes() {
+    if (!_currentScene) return;
+    if (_currentScene->pumpIncludes() > 0 && _planetarySystem) _planetarySystem->addSceneShapes(*_currentScene);
 }
 
 void Application::applyGraphicsSettings() {
@@ -406,9 +427,8 @@ void Application::run(const std::string& startScenePath, bool headless) {
     // ("lib/terrain_material.glsl") do not resolve. Only if nobody set it already (a game may set its
     // own root BEFORE run()).
     if (Haruka::Renderer::Shader::baseDir().empty()) {
-        std::error_code ec;
-        std::filesystem::path exeDir = std::filesystem::read_symlink("/proc/self/exe", ec).parent_path();
-        if (!ec && !exeDir.empty()) {
+        const std::filesystem::path exeDir = Haruka::Platform::executablePath().parent_path();
+        if (!exeDir.empty()) {
             Haruka::Renderer::Shader::setBaseDir((exeDir / "assets/").string().c_str());
         } else {
             Haruka::Renderer::Shader::setBaseDir("assets/");
@@ -502,16 +522,14 @@ void Application::run(const std::string& startScenePath, bool headless) {
                                || want.find("gtx")     != std::string::npos;
             if (isNvidia) {
                 // Offload PRIME de NVIDIA, tal como lo documenta el propio driver.
-                if (!std::getenv("__NV_PRIME_RENDER_OFFLOAD"))
-                    setenv("__NV_PRIME_RENDER_OFFLOAD", "1", 0);
-                if (!std::getenv("__GLX_VENDOR_LIBRARY_NAME"))
-                    setenv("__GLX_VENDOR_LIBRARY_NAME", "nvidia", 0);
+                Haruka::Platform::setEnvDefault("__NV_PRIME_RENDER_OFFLOAD", "1");
+                Haruka::Platform::setEnvDefault("__GLX_VENDOR_LIBRARY_NAME", "nvidia");
                 HARUKA_LOGI("RHI", "GPU '%s': activado offload PRIME de NVIDIA para el contexto GL",
                             gpus[0].c_str());
             } else if (!std::getenv("DRI_PRIME")) {
                 // Mesa (AMD/Intel): DRI_PRIME=1 pide la NO predeterminada. Es lo único que Mesa
                 // ofrece sin conocer el id PCI, así que solo se pone si NO se pidió una NVIDIA.
-                setenv("DRI_PRIME", "1", 0);
+                Haruka::Platform::setEnvDefault("DRI_PRIME", "1");
                 HARUKA_LOGI("RHI", "GPU '%s': DRI_PRIME=1 para el contexto GL", gpus[0].c_str());
             }
         }
@@ -1003,7 +1021,8 @@ void Application::run(const std::string& startScenePath, bool headless) {
         m_entitySync.sync(m_dgs, _currentScene);
 #endif
         syncVoxColliders();
-        syncSettlements();
+        syncSceneIncludes();
+        syncSceneBodies();
 
         renderFrameContent();
 
@@ -1040,10 +1059,15 @@ void Application::run(const std::string& startScenePath, bool headless) {
         if (RHI::device()) {
             static const int gpuPeriod = [] { const char* pl = getenv("HARUKA_PROF_LOG"); return pl ? std::max(1, atoi(pl)) : 0; }();
             static int gpuFrame = 0;
-            if (gpuPeriod > 0 && ++gpuFrame % gpuPeriod == 0) {
+            // HARUKA_GPU_SPIKE_MS=X (13-12): the tree only of the frames whose GPU passes X ms — the GPU half of
+            // HARUKA_PROF_SPIKE_MS (a frame where the CPU waits in `rhi.beginFrame` is one the GPU took long on).
+            static const double gpuSpikeMs = [] { const char* e = getenv("HARUKA_GPU_SPIKE_MS"); return e ? atof(e) : 0.0; }();
+            ++gpuFrame;
+            double total = 0.0;
+            if (gpuSpikeMs > 0.0 || (gpuPeriod > 0 && gpuFrame % gpuPeriod == 0))
+                for (const auto& sc : RHI::device()->gpuScopes()) if (sc.depth == 0) total += sc.ms;
+            if ((gpuPeriod > 0 && gpuFrame % gpuPeriod == 0) || (gpuSpikeMs > 0.0 && total >= gpuSpikeMs)) {
                 const auto& scopes = RHI::device()->gpuScopes();
-                double total = 0.0;
-                for (const auto& sc : scopes) if (sc.depth == 0) total += sc.ms;
                 fprintf(stderr, "[GpuProf] --- frame %d · GPU %.2f ms en tramos de nivel 0 (%zu tramos) ---\n",
                         gpuFrame, total, scopes.size());
                 for (const auto& sc : scopes)

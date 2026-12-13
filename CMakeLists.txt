@@ -27,155 +27,30 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
-# --- 1/2/3. Dependencias del sistema, header-only y fuentes de terceros ---
+# --- 1/2/3. The dependencies: downloaded and built here, the same on every OS (cmake/HarukaDependencies.cmake) ---
 include(cmake/HarukaDependencies.cmake)
+haruka_dependencies(SDL3 GLM JSON STB ZLIB ZSTD ASSIMP OPENAL GLSLANG MESHOPT)
+find_package(OpenGL REQUIRED)   # the GPU driver's, on every OS
 
 # --- 3b. Modulos (MODULES=1011...) -> HARUKA_MOD_* y src/Haruka/Core/Modules.h ---
 include(cmake/HarukaModules.cmake)
 
-# Collect sources, then drop the ones belonging to OFF modules.
-file(GLOB_RECURSE ENGINE_SOURCES CONFIGURE_DEPENDS "src/*.cpp")
-
-# --- src/main.cpp FUERA de la librería compartida -------------------------------------------
-# Es el `main()` del runtime antiguo (arrancar el motor a pelo desde un project.hrk). El glob lo
-# metía en libHarukaEngine.so, así que la .so EXPORTABA el símbolo `main`:
-#     $ nm -D build/libHarukaEngine.so | grep -w main
-#     00000000001da25e T main
-# No rompía nada —el ejecutable del juego define el suyo y el símbolo fuerte del ejecutable gana—
-# pero un `main` público en una librería compartida es una colisión esperando a pasar. Ningún
-# add_executable lo usa: el punto de entrada vivo es el del juego.
-list(FILTER ENGINE_SOURCES EXCLUDE REGEX "src/main\\.cpp$")
-
-# --- HarukaPhysics: la física en su PROPIA librería, SIN GL ---------------------------------
-# Motivo: pasarla al DGS (servidor autoritativo) y validar el movimiento con el MISMO código en
-# cliente y servidor. La física solo depende de glm + IWorldProvider (ver src/Haruka/Physics/WorldProvider.h);
-# no toca renderer, SDL ni assets. `octree` es su broad-phase (GL-free, solo lo usa la física).
-# El engine EXCLUYE estas fuentes y linka HarukaPhysics.
-list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Octree\\.cpp$")
-list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/PhysicsEngine\\.cpp$")
-set(PHYSICS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Octree.cpp")
-if(HARUKA_MOD_PHYSICS)
-    list(APPEND PHYSICS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/PhysicsEngine.cpp")
+# --- 4. The engine: ONE shared library; each module folder adds its own sources (src/Haruka/<Module>/CMakeLists.txt,
+# helpers in cmake/HarukaSources.cmake). The GL-free libraries the server shares are declared where their sources live:
+# HarukaPhysics (Physics/), HarukaConstruction (Game/), haruka_simbase (World/), haruka_rules (Network/).
+# (src/main.cpp, the old runtime's `main()`, stays OUT of the library: a public `main` in a shared library is a collision
+# waiting to happen —the game's own wins, but still—; no add_executable uses it.)
+set(HARUKA_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src")
+include(cmake/HarukaSources.cmake)
+add_library(HarukaEngine SHARED)   # sources: src/Haruka/<Module>/ and third_party/
+add_subdirectory(src/Haruka)
+add_subdirectory(third_party)   # glad/ImGui into the engine, and Jolt (after src/Haruka: it links HarukaPhysics)
+# The terrain height path without fast-math (cmake/HarukaBuildFlags.cmake), in every folder that makes a target of it.
+if(HARUKA_EXACT_MATH_SOURCES)
+    set_source_files_properties(${HARUKA_EXACT_MATH_SOURCES}
+        DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" "${HARUKA_SRC_DIR}/Haruka/Physics" "${HARUKA_SRC_DIR}/Haruka/World"
+        PROPERTIES COMPILE_OPTIONS "${HARUKA_EXACT_MATH_OPTIONS}")
 endif()
-# El MAR ABIERTO (HOS y su escalera) también: lo lleva el servidor. Usa la esfera de cubo del terreno, que por eso vive aquí
-# (y no en el motor ni en simbase: una sola copia). (El agua en columnas se quitó el 27-11.)
-list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/HosOcean\\.cpp$")
-list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/FineSea\\.cpp$")
-list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/SeaLadder\\.cpp$")
-list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/SpectralWaves\\.cpp$")
-list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/SpectralOcean\\.cpp$")
-list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/SwellForcing\\.cpp$")
-list(FILTER ENGINE_SOURCES EXCLUDE REGEX "World/Terrain/CubeSphere\\.cpp$")
-list(APPEND PHYSICS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/World/Terrain/CubeSphere.cpp")
-if(HARUKA_MOD_FLUIDS)
-    list(APPEND PHYSICS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/HosOcean.cpp"
-                                "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/FineSea.cpp"
-                                "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/SeaLadder.cpp"
-                                "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/SpectralWaves.cpp"
-                                "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/SpectralOcean.cpp"
-                                "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/Fluid/SwellForcing.cpp")
-endif()
-# Las TELAS (XPBD) también son física: misma librería, mismo entorno (`Physics/Environment.h`) que
-# los rígidos, y el servidor puede simularlas sin GL.
-list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/XPBD/.*\\.cpp$")
-if(HARUKA_MOD_SOFTBODY)
-    list(APPEND PHYSICS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/XPBD/XPBDSolver.cpp"
-                                "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Physics/XPBD/Softbody.cpp")
-endif()
-add_library(HarukaPhysics STATIC ${PHYSICS_SOURCES})
-target_include_directories(HarukaPhysics PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/src" "${GLM_INCLUDE_DIR}")
-set_target_properties(HarukaPhysics PROPERTIES POSITION_INDEPENDENT_CODE ON)  # para el .so del DGS
-
-# --- HarukaConstruction: el núcleo del sistema de construcción, GL-free y FUERA de físicas ----
-# El sistema de construcción NO es física: es lógica de VALIDACIÓN determinista de colocación (OBB SAT
-# + terreno vía IWorldProvider). Vive en game/construction, GL-free y PIC, en su PROPIA lib para que
-# el cliente prediga y el DGS valide con el MISMO código. No cuelga de HarukaPhysics (no es física).
-list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Game/Construction/Construction\\.cpp$")
-add_library(HarukaConstruction STATIC "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Game/Construction/Construction.cpp")
-target_include_directories(HarukaConstruction PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/src" "${GLM_INCLUDE_DIR}")
-set_target_properties(HarukaConstruction PROPERTIES POSITION_INDEPENDENT_CODE ON)  # para el .so del DGS
-
-# Per-module source patterns to exclude when the module is OFF.
-if(NOT HARUKA_MOD_SOFTBODY)
-    list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Renderer/SoftbodyRenderer\\.cpp$")
-endif()
-if(NOT HARUKA_MOD_FLUIDS)
-    list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Physics/Fluid/.*\\.cpp$")
-endif()
-if(NOT HARUKA_MOD_AUDIO)
-    list(FILTER ENGINE_SOURCES EXCLUDE REGEX "audio/.*\\.cpp$")
-endif()
-# (PhysicsEngine.cpp / Octree.cpp los gestiona el target HarukaPhysics — ver arriba. El gating de
-#  PHYSICS off ya se aplica allí: sin PHYSICS, HarukaPhysics contiene solo octree.)
-if(NOT HARUKA_MOD_PARTICLES)
-    list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Renderer/ParticleSystem\\.cpp$")
-endif()
-
-# --- Módulo de reglas DGS (ABI dgs_game_module_v1) — se compila como .so APARTE (dlopen) -------
-# El módulo valida el movimiento (velocidad/teleport + terreno) con el MISMO código que usará el
-# cliente para predicción y el host/DGS para validar. Es GL-FREE: solo el ABI + el sampler de terreno
-# CPU (haruka_simbase) + HarukaPhysics. Para el DGS real cargaría con dlopen; en LOCAL, el host de la
-# partida lo usa igual. No lo linka el motor (se excluye de ENGINE_SOURCES).
-list(FILTER ENGINE_SOURCES EXCLUDE REGEX "Network/DefaultRules\\.cpp$")
-
-# haruka_simbase: el sampler de terreno CPU (sin GL) que el módulo necesita para validar contra el
-# suelo. Mismas fuentes que usa el engine, aquí en una lib GL-free reusable por el .so de reglas.
-add_library(haruka_simbase STATIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/World/Planet/PlanetGeology.cpp"
-    # (El cubo↔esfera, que el servidor necesita para hablar de direcciones en la misma retícula que
-    #  el cliente, viene ahora con HarukaPhysics, que simbase enlaza.)
-    #
-    # ⚠️ Aquí estaba también `reference_surface.cpp`, con el argumento de que el servidor debía
-    # evaluar EL MISMO suelo que pisa el cliente. Buen argumento, implementación vacía: su `cornerM`
-    # devolvía 0.0, así que lo que compartían era un cero. Retirada; el problema que describía ese
-    # comentario SIGUE ABIERTO —el DGS valida contra el nivel del mar— y el arreglo real es que el
-    # servidor reproduzca el bake de altura, no una clase que devuelve constantes.
-    # EL CLIMA (frentes deterministas). GL-free y aquí, no solo en el motor, por el mismo motivo
-    # que la superficie de referencia: el servidor tiene que poder ver LA MISMA tormenta que el
-    # cliente para validarla. Es una funcion pura de (seed, tiempo, direccion) → replicarla solo
-    # exige compartir el reloj.
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/World/WeatherSystem.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/World/NoiseGenerator.cpp")
-target_include_directories(haruka_simbase PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/src" "${GLM_INCLUDE_DIR}" "${NLOHMANN_JSON_INCLUDE_DIR}")
-target_link_libraries(haruka_simbase PUBLIC HarukaPhysics HarukaConstruction)
-set_target_properties(haruka_simbase PROPERTIES POSITION_INDEPENDENT_CODE ON)
-
-# haruka_rules.so: el módulo por defecto (dgs_game_module_v1). GL-free.
-#
-# ⚠️ `Logger.cpp` VA AQUÍ, y no es un detalle de compilación: sin él el `.so` queda con
-# `Haruka::diagLogs()` y `Haruka::log(...)` SIN RESOLVER —los usa por `HARUKA_LOGI`/`HARUKA_LOGW`— y
-# `dlopen` FALLA en cualquier proceso que no tenga ya el motor cargado. O sea: en un `validador_node`
-# headless, que es el único sitio donde este módulo tiene sentido. El nodo no se cae; dice
-# "sin modulo de reglas -> fallback generico" y sigue con su regla propia, así que **el anti-cheat del
-# juego no se estaba aplicando en despliegue** y nada lo delataba.
-#
-# No lo veía ningún test: `tests/Network/TestDGS.cpp` hace `dlopen` desde `haruka_tests`, que YA enlaza el
-# motor, así que el símbolo aparecía por la puerta de atrás. Lo destapó `dgs_live_terrain`, que carga
-# el módulo desde el nodo de verdad.
-add_library(haruka_rules SHARED
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Network/DefaultRules.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/Core/Logger.cpp")
-target_include_directories(haruka_rules PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/external/dgs"
-    "${GLM_INCLUDE_DIR}" "${NLOHMANN_JSON_INCLUDE_DIR}")
-target_link_libraries(haruka_rules PRIVATE haruka_simbase HarukaPhysics)
-# Solo se exportan las entradas del ABI (`HARUKA_RULES_API` en DefaultRules.cpp); lo demás —también lo de las libs
-# estáticas, Jolt incluido— queda dentro del módulo: si no, con el motor en el mismo proceso, dos Jolt se mezclaban.
-set_target_properties(haruka_rules PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
-if(NOT MSVC)
-    target_link_options(haruka_rules PRIVATE "LINKER:--exclude-libs,ALL")
-endif()
-
-# --- 4. Main Target ---
-add_library(HarukaEngine SHARED
-    ${ENGINE_SOURCES}
-    ${GLAD_SOURCE}
-    ${IMGUI_SOURCES}
-    ${NFD_SOURCES}
-)
 
 
 add_dependencies(HarukaEngine haruka_version)   # version.h fresco antes de compilar
@@ -191,13 +66,9 @@ add_dependencies(HarukaEngine haruka_check_modules_include)
 target_include_directories(HarukaEngine PUBLIC
     "${CMAKE_CURRENT_BINARY_DIR}/generated"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
-    "${NLOHMANN_JSON_INCLUDE_DIR}"
-    "${GLM_INCLUDE_DIR}"
-    "${STB_INCLUDE_DIR}"
     "${THIRD_PARTY_DIR}/glad/include"
     "${THIRD_PARTY_DIR}/imgui"
     "${THIRD_PARTY_DIR}/imgui/backends"
-    "${THIRD_PARTY_DIR}/nativefiledialog/src/include"
 )
 
 # C++26 va PUBLIC: las cabeceras del motor lo exigen (p. ej. `std::atomic<std::shared_ptr>` en
@@ -205,30 +76,55 @@ target_include_directories(HarukaEngine PUBLIC
 # con el suyo en 17 (el IDE `haruka`) incluía Planet.h en 17 y no compilaba.
 target_compile_features(HarukaEngine PUBLIC cxx_std_26)
 
-# zstd for save/asset compression (codec). System lib via pkg-config, fallback to find_library.
-pkg_check_modules(ZSTD libzstd)
-if(NOT ZSTD_FOUND)
-    find_library(ZSTD_LIB NAMES zstd)
-else()
-    set(ZSTD_LIB ${ZSTD_LIBRARIES})
+# MSVC: what the engine's HEADERS need from whoever includes them (the game, the editor backend), so it
+# goes PUBLIC: UTF-8 sources (/utf-8: Spanish comments and strings), standard C++ (/permissive-,
+# /Zc:__cplusplus, /Zc:preprocessor), no min/max macros, M_PI. The rest of the MSVC flags are in
+# cmake/HarukaBuildFlags.cmake (they apply to the engine's own directory).
+if(MSVC)
+    target_compile_options(HarukaEngine PUBLIC /utf-8 /permissive- /Zc:__cplusplus /Zc:preprocessor /bigobj)
+    target_compile_definitions(HarukaEngine PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
 endif()
+
 
 # REVERSED-Z: glm debe emitir profundidad en [0,1] (como D3D/Vulkan), no en [-1,1]. Va PUBLIC
 # porque el juego también construye matrices con glm y TODAS deben usar la misma convención
 # (el motor llama a glClipControl(GL_ZERO_TO_ONE) al crear el contexto).
 target_compile_definitions(HarukaEngine PUBLIC GLM_FORCE_DEPTH_ZERO_TO_ONE)
 
+# Installed, the engine finds its shared dependencies (SDL3, OpenAL: built here, not the system's) next to itself.
+set_target_properties(HarukaEngine PROPERTIES INSTALL_RPATH "$ORIGIN")
+
+# ⚠️ WINDOWS: a DLL exports only what is marked. WINDOWS_EXPORT_ALL_SYMBOLS exports every function
+# of the engine's OWN objects — but not those of the static libs it links, so the game could not call
+# PhysicsEngine/Construction. There the physics and construction sources go INTO the engine DLL.
+# (Global DATA still needs dllimport on the consumer side: see Haruka/Core/Export.h, HARUKA_API.)
+if(WIN32)
+    set_target_properties(HarukaEngine PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    target_compile_definitions(HarukaEngine PRIVATE HARUKA_ENGINE_BUILD)
+    # ImGui and glad are compiled INTO the engine DLL and the game / editor backend use them from there:
+    # their globals (ImGui's GImGui context, glad's gl* function-pointer table) are DATA and need
+    # dllexport here / dllimport in the consumer. Both libraries have the hook for it.
+    target_compile_definitions(HarukaEngine
+        PRIVATE   "IMGUI_API=__declspec(dllexport)" GLAD_GLAPI_EXPORT GLAD_GLAPI_EXPORT_BUILD
+        INTERFACE "IMGUI_API=__declspec(dllimport)" GLAD_GLAPI_EXPORT)
+    get_property(_physics_sources GLOBAL PROPERTY HARUKA_HARUKAPHYSICS_SOURCES)
+    get_property(_construction_sources GLOBAL PROPERTY HARUKA_HARUKACONSTRUCTION_SOURCES)
+    target_sources(HarukaEngine PRIVATE ${_physics_sources} ${_construction_sources})
+    set(_haruka_engine_static_parts "")
+else()
+    set(_haruka_engine_static_parts HarukaPhysics HarukaConstruction)
+endif()
 target_link_libraries(HarukaEngine PUBLIC
-    HarukaPhysics
-    HarukaConstruction
+    ${_haruka_engine_static_parts}
     SDL3::SDL3
     OpenGL::GL
     assimp::assimp
-    OpenSSL::Crypto
     OpenAL::OpenAL
-    PostgreSQL::PostgreSQL
-    PkgConfig::GTK3
-    ${ZSTD_LIB}
+    glm::glm
+    nlohmann_json::nlohmann_json
+    haruka::stb
+    haruka::zstd     # save/asset compression (codec)
+    meshoptimizer::meshoptimizer   # clusters of any mesh (Renderer/MeshClusters)
     ${CMAKE_DL_LIBS}
 )
 
@@ -251,55 +147,14 @@ endif()
 # --- 5. GLSL -> SPIR-V (target HarukaShaders, del que depende HarukaEngine) ---
 include(cmake/HarukaShaders.cmake)
 
-# --- 6a. mapc: map compiler tool (.scene -> .hmap) ---
-add_executable(mapc tools/Mapc.cpp)
-target_link_libraries(mapc PRIVATE HarukaEngine)
-set_target_properties(mapc PROPERTIES
-    BUILD_RPATH   "$ORIGIN"
-    INSTALL_RPATH "$ORIGIN")
+# --- 6a. The command-line tools (mapc, the debug client, the DGS bandwidth bench): tools/CMakeLists.txt ---
+add_subdirectory(tools)
 
-# --- 6b. haruka_debug_client: el --debug-client sin juego (el clúster DGS como cajas y puntos) ---
-if(HARUKA_NETWORK)
-    add_executable(haruka_debug_client tools/DebugClient.cpp)
-    target_link_libraries(haruka_debug_client PRIVATE HarukaEngine)
-    set_target_properties(haruka_debug_client PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
-endif()
-
-# --- Jolt Physics (PRUEBA de integración): motor de rígidos maduro (SAT, apilado estable,
-# determinista, GL-free). Submódulo git en third_party/JoltPhysics. Solo se compila si el módulo
-# PHYSICS está ACTIVO y el submódulo está presente → con la física apagada, Jolt NO existe. ---
-if(HARUKA_MOD_PHYSICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/JoltPhysics/Build/CMakeLists.txt")
-    set(DOUBLE_PRECISION OFF CACHE BOOL "" FORCE)                 # física en marco LOCAL (floats bastan)
-    set(GENERATE_DEBUG_SYMBOLS OFF CACHE BOOL "" FORCE)
-    set(OVERRIDE_CXX_FLAGS OFF CACHE BOOL "" FORCE)               # no pisar los flags del proyecto padre
-    set(INTERPROCEDURAL_OPTIMIZATION OFF CACHE BOOL "" FORCE)     # build más rápido
-    set(FLOATING_POINT_EXCEPTIONS_ENABLED OFF CACHE BOOL "" FORCE)
-    set(CROSS_PLATFORM_DETERMINISTIC OFF CACHE BOOL "" FORCE)     # ON cuando toque el DGS
-    set(ENABLE_ALL_WARNINGS OFF CACHE BOOL "" FORCE)              # que -Werror de Jolt no rompa el build
-    set(USE_ASSERTS OFF CACHE BOOL "" FORCE)
-    # Apagar el compute GPU/CPU de Jolt (simulación de pelo): compila shaders HLSL→SPV y necesita glslc
-    # de Vulkan, que aquí no está. El núcleo de rígidos NO lo necesita.
-    set(JPH_USE_DX12 OFF CACHE BOOL "" FORCE)
-    set(JPH_USE_VK   OFF CACHE BOOL "" FORCE)
-    set(JPH_USE_MTL  OFF CACHE BOOL "" FORCE)
-    set(JPH_USE_CPU_COMPUTE OFF CACHE BOOL "" FORCE)
-    add_subdirectory(third_party/JoltPhysics/Build "${CMAKE_BINARY_DIR}/jolt" EXCLUDE_FROM_ALL)
-    # HarukaEngine es SHARED → todo lo que enlaza debe ser PIC. Jolt no lo pone por defecto.
-    set_target_properties(Jolt PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    # Optimizar Jolt para TAMAÑO (-Os) y sin símbolos de depuración → objetos/lib mucho más pequeños en
-    # el build (Jolt es grande). No afecta a la corrección; sí acelera y adelgaza.
-    target_compile_options(Jolt PRIVATE -Os -g0)
-
-    # Fase 1: HarukaPhysics ENVUELVE a Jolt (PIMPL) → el juego nunca ve Jolt. PRIVATE = encapsulado;
-    # las include-dirs llegan a PhysicsEngine.cpp y los símbolos se enlazan en el consumidor final.
-    # HARUKA_HAS_JOLT activa el camino Jolt en PhysicsEngine.cpp (si no, cae al solver a mano).
-    target_link_libraries(HarukaPhysics PRIVATE Jolt)
-    target_compile_definitions(HarukaPhysics PRIVATE HARUKA_HAS_JOLT)
-endif()
 
 # --- 6a-bis. Bancos de pruebas (solo con HARUKA_BUILD_TESTS; ver HarukaBuildFlags.cmake) ---
 if(HARUKA_BUILD_TESTS)
-    include(cmake/HarukaTests.cmake)
+    enable_testing()   # at the top: CTest gathers every folder's tests from the root
+    add_subdirectory(tests)
 endif()
 
 # --- 6b. DGS Network Client (optional) ---
@@ -338,6 +193,7 @@ if(HARUKA_NETWORK)
     # hace `include_directories(.)` en su propio CMake. PUBLIC para que el juego lo herede al linkar
     # el motor y el .so de reglas (dlopen) lo use.
     target_include_directories(HarukaEngine PUBLIC "${dgs_SOURCE_DIR}")
+    haruka_dependencies(OPENSSL)
     target_link_libraries(HarukaEngine PRIVATE dgs_client OpenSSL::SSL)
 endif()
 

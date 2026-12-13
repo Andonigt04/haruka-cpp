@@ -2,7 +2,9 @@
 // El banco del pase volumetrico de nubes: la preparacion comun (pipeline, UBO, profundidad, el campo
 // de cobertura) y los mandos que cada caso mueve. Los casos estan en TestCloud{Pass,Orbit,Formation}GPU.cpp;
 // cada test monta su propio banco, asi que el orden de los casos no cambia el resultado.
+#include <cstring>
 #include "RHI/Common/RHITestCommon.h"
+#include "Haruka/Renderer/CloudPass.h"
 
 // ── EL BANCO DEL PASE VOLUMETRICO ──────────────────────────────────────────────────────────────
 // Each case is a test with its OWN freshly built bench: order does not change results and an aborted
@@ -21,6 +23,7 @@ struct CloudPassBench {
     // hace readback (que es un punto de sincronizacion y falsearia el cronometro).
     float pasos = 64.0f; int marcos = 3; bool leer = true;
     TextureHandle coverTex{}, hiDummy{}, coverBound{};
+    TextureHandle mesoTex{};   // `CloudPass::createMesoTexture`: la misma textura que el juego
     // El "horneado anterior" (bindings 3/4) y el fundido: por defecto el mismo y peso 1 (sin fundir).
     TextureHandle coverPrevBound{}, hiPrevBound{};
     float blendCur = 1.0f;
@@ -39,9 +42,16 @@ struct CloudPassBench {
         float blend[4];    // x = 1: el banco solo tiene UN horneado (bindings 3/4 = el mismo)
         float vortexEmit[4][4];   // embudos del JUEGO (hechizos): ninguno en el banco (a cero)
         float drift[4];           // la deriva 3D (un vector para todos)
+        float band[4];            // the horizon band (CloudPass::horizonBand): x role, y centre, z inner, w outer
+        float bandT[4];           // the band marched at a quarter: xy phase (0/1) · z = 1 on
+        float grid[4];            // xy = offset of the coarse grid (NDC), world-anchored (CloudPass::snapGridOffset)
+        float billow[16];         // the scallop anchored to the field (CloudPass::billowAnchor)
     };
-    static_assert(sizeof(CloudUBO) == 416, "CloudUBO del banco desincronizado de CloudParams");
-    BufferHandle ubo{};
+    static_assert(sizeof(CloudUBO) == 528, "CloudUBO del banco desincronizado de CloudParams");
+    BufferHandle ubo{}, uboBand{};             // uboBand: the band pass's own (another role and pixel angle)
+    glm::vec4 bandCur{ 0.0f };                 // the band of `fillUBO` (w = 0: off, as every case but the band's)
+    glm::vec4 bandT{ 0.0f };                   // the band at a quarter (fillUBO writes it; z 0 = off)
+    glm::mat4 lastVPRot{ 1.0f };               // the rotation-only view-projection the last fillUBO wrote
     const glm::dvec3 up0{0.0, 1.0, 0.0};
     glm::dvec3 pcRel{0.0}, fwd{1.0, 0.0, 0.0};
     double fovY = 0.0; float aspect = 1.0f, fCot = 1.0f;
@@ -49,6 +59,7 @@ struct CloudPassBench {
     // Altitud y direccion parametrizables (mirar desde ORBITA, la losa de la partida, el target reducido).
     float ojoA = 0.0f; glm::dvec3 mira{1.0, 0.0, 0.0};
     float slabBase = 0.0f, slabTop = 0.0f; int hCur = 256;
+    bool gridSnap = false; glm::vec2 gridTexel{ 0.0f }; glm::vec4 gridOff{ 0.0f }; glm::dvec2 gridTotal{ 0.0 }; glm::mat4 gridPrevVP{ 1.0f }; bool gridHave = false;
     int modosCur = 0;                          // HARUKA_CLOUD_MODES por caso (0 = el del entorno)
     glm::dvec3 upCur{0.0, 1.0, 0.0}; glm::vec3 sunCur{0.0f, 1.0f, 0.0f};
     bool ok = false;                           // false si el pipeline no se pudo crear
@@ -96,10 +107,13 @@ struct CloudPassBench {
         hiDummy = makeSkyTex(std::vector<float>{0.0f}, 1, 1, 0.0f, 0.0f,
                              Filter::Nearest, Wrap::ClampToEdge);
         coverBound = coverTex;   // intercambiable: el caso (7) mete un campo de verdad
+        mesoTex = Haruka::Renderer::CloudPass::createMesoTexture(g_dev);
 
 
         ubo = g_dev->createBuffer(BufferUsage::Uniform, sizeof(CloudUBO), nullptr,
                                   BufferMemory::Dynamic);
+        uboBand = g_dev->createBuffer(BufferUsage::Uniform, sizeof(CloudUBO), nullptr,
+                                      BufferMemory::Dynamic);
 
         // Marco: la camara en el origen relativo, el planeta debajo. Se mira al HORIZONTE, que es donde
         // esta casi toda el area de cielo y donde el bug del muestreo vivia.
@@ -126,9 +140,11 @@ struct CloudPassBench {
     ~CloudPassBench() {
         if (valid(pipe)) g_dev->destroy(pipe);
         if (valid(ubo)) g_dev->destroy(ubo);
+        if (valid(uboBand)) g_dev->destroy(uboBand);
         if (valid(depthTex)) g_dev->destroy(depthTex);
         if (valid(coverTex)) g_dev->destroy(coverTex);
         if (valid(hiDummy)) g_dev->destroy(hiDummy);   // antes no se liberaba nunca
+        if (valid(mesoTex)) g_dev->destroy(mesoTex);
     }
     CloudPassBench(const CloudPassBench&) = delete;
     CloudPassBench& operator=(const CloudPassBench&) = delete;
@@ -149,7 +165,7 @@ struct CloudPassBench {
     /// Sin atmosfera en la luz (ni aire de en medio ni transmitancia): para los casos que miden OTRA
     /// cosa —la composicion del borde— y a los que la neblina de 60 km de aire les quita el contraste.
     bool sinAire = false;
-    void fillUBO(float cover) {
+    void fillUBO(float cover, BufferHandle dst = {}) {
             const glm::dvec3 pcR = -upCur * (R + (double)ojoA);
             // "Arriba" de la camara = la vertical del OJO. Antes era `cross(mira, +Y)`, que es un vector
             // HORIZONTAL: la camara salia rodada 90 grados y el horizonte (y el canto de cada capa) se
@@ -158,7 +174,8 @@ struct CloudPassBench {
             const glm::mat4 view2 = glm::lookAt(glm::vec3(0.0f), glm::vec3(mira),
                                                 glm::vec3(std::abs(glm::dot(mira, upCur)) > 0.99
                                                           ? glm::dvec3(1, 0, 0) : upCur));
-            const glm::mat4 iVP = glm::inverse(proj * glm::mat4(glm::mat3(view2)));
+            lastVPRot = proj * glm::mat4(glm::mat3(view2));
+            const glm::mat4 iVP = glm::inverse(lastVPRot);
             CloudUBO u{};
             std::memcpy(u.invVP, &iVP[0][0], sizeof(u.invVP));
             u.planetC[0] = (float)pcR.x; u.planetC[1] = (float)pcR.y; u.planetC[2] = (float)pcR.z;
@@ -182,11 +199,26 @@ struct CloudPassBench {
             u.aerial[0] = 1.0f / aerialLm; u.aerial[1] = 1.0f;
             u.aerial[2] = ojoA; u.aerial[3] = 4000.0f;   // altitud del ojo y escala de altura del aire, como el motor
             u.blend[0] = blendCur;
+            u.band[0] = bandCur.x; u.band[1] = bandCur.y; u.band[2] = bandCur.z; u.band[3] = bandCur.w;
+            u.bandT[0] = bandT.x; u.bandT[1] = bandT.y; u.bandT[2] = bandT.z; u.bandT[3] = bandT.w;
+            // The coarse grid anchored to the world, as CloudPass (only the main UBO advances it, once per frame).
+            if (gridSnap && !valid(dst) && gridTexel.x > 0.0f) {
+                if (!gridHave) gridTotal = glm::dvec2(0.0);
+                gridOff = Haruka::Renderer::CloudPass::snapGridOffset(gridTotal, gridHave ? gridPrevVP : lastVPRot, lastVPRot, gridTexel);
+                gridPrevVP = lastVPRot; gridHave = true;
+            }
+            for (int k = 0; k < 2; ++k) {   // the bench's camera at R + eye height over the centre, its drift (east = +Z, north = +X)
+                const glm::dvec3 drift3(windOffY, 0.0, windOffX);
+                const auto an = Haruka::Renderer::CloudPass::billowAnchor(-pcR, drift3, Haruka::World::WeatherSystem::kFieldScale,
+                                                                          Haruka::Renderer::CloudPass::kBillowM[k]);
+                std::memcpy(&u.billow[8 * k], &an.first[0], 12); std::memcpy(&u.billow[8 * k + 4], &an.second[0], 12);
+            }
+            if (gridSnap) { u.grid[0] = gridOff.x; u.grid[1] = gridOff.y; u.grid[2] = gridOff.z; u.grid[3] = gridOff.w; }
             {   // los bits altos (>= 8) del entorno son DIAGNOSTICO del shader y se conservan por caso
                 const int env = std::getenv("HARUKA_CLOUD_MODES") ? std::atoi(std::getenv("HARUKA_CLOUD_MODES")) : 7;
                 u.vortexN[3] = (float)((modosCur > 0) ? (modosCur | (env & ~7)) : env);
             }
-            g_dev->updateBuffer(ubo, 0, sizeof(u), &u);
+            g_dev->updateBuffer(valid(dst) ? dst : ubo, 0, sizeof(u), &u);
         }
 
     void render(float cover, std::vector<uint8_t>& px) {
@@ -216,6 +248,7 @@ struct CloudPassBench {
                 ctx->bindTexture(2, hiDummy);   // sin capas altas: el banco mide el cumulo
                 ctx->bindTexture(3, valid(coverPrevBound) ? coverPrevBound : coverBound);   // "anterior"
                 ctx->bindTexture(4, valid(hiPrevBound) ? hiPrevBound : hiDummy);
+                ctx->bindTexture(5, mesoTex);   // la organización mesoescalar horneada
                 ctx->draw(3, 1);
                 ctx->endRenderPass();
                 const bool ultimo = leer && (f == marcos - 1);
@@ -263,5 +296,6 @@ struct CloudPassBench {
     void orbitView();
     void coverByAltitude();
     void driftKeepsShape();
+    void horizonStreaks();
     void colorFromOrbit();
 };

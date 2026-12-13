@@ -232,7 +232,7 @@ float WeatherSystem::bakeSky(const float* tempC, const float* humidity, int W, i
             const float hSky = skyHumidity(humidity[i], water ? water[i] : 0.0f);
             // La columna entera sale de `sampleAt` (base = nivel de condensacion SOBRE EL SUELO,
             // techo = capa convectiva, vapor en altura = frentes adelantados/atrasados).
-            const WeatherSample s = sampleAt(d, tempC[i], hSky, groundM ? groundM[i] : 0.0f);
+            const WeatherSample s = sampleAt(d, tempC[i], hSky, groundM ? groundM[i] : 0.0f, water ? water[i] : 0.0f);
             outRGBA[i * 4 + 0] = s.cloudCover;
             outRGBA[i * 4 + 1] = s.cloudBaseM;
             outRGBA[i * 4 + 2] = s.cloudTopM;
@@ -263,7 +263,7 @@ float WeatherSystem::cloudDensityAt(const WeatherSample& w, float altM) {
     return cloudFractionAt(w.column, altM);
 }
 
-WeatherSample WeatherSystem::sampleAt(const glm::dvec3& dir, float tempC, float humidity, float groundM) const {
+WeatherSample WeatherSystem::sampleAt(const glm::dvec3& dir, float tempC, float humidity, float groundM, float water) const {
     WeatherSample w;
     w.tempC    = tempC;
     w.humidity = glm::clamp(humidity, 0.0f, 1.0f);
@@ -273,77 +273,94 @@ WeatherSample WeatherSystem::sampleAt(const glm::dvec3& dir, float tempC, float 
     if (!m_configured) return w;
 
     const glm::dvec3 d = glm::normalize(dir);
-    w.cloudCover = cloudCoverAt(d, humidity);
+    const glm::dvec3 wind = windAt(d);
+    const double speed = glm::length(wind);
 
-    // ── LA PRECIPITACIÓN SALE DE LA COBERTURA ───────────────────────────────────────────────────
-    // Esta línea ES el sistema: no hay ningún otro camino por el que `precip` pueda subir. Sin nube
-    // encima (cover < kPrecipCover) el resultado es exactamente 0, y el aire seco no descarga
-    // aunque el cielo esté cerrado (una capa alta sobre el desierto tapa el sol y no moja).
-    const float heavy = glm::smoothstep(kPrecipCover, 0.94f, w.cloudCover);
-    w.precip = glm::clamp(heavy * (0.30f + 0.70f * w.humidity), 0.0f, 1.0f);
-    if (w.precip > 0.01f) w.type = (tempC <= kSnowTempC) ? Precip::Snow : Precip::Rain;
-    else                  { w.precip = 0.0f; w.type = Precip::None; }
-
-    // Base de la nube ≈ nivel de condensación: cuanto más seco el aire, más alto condensa. Es el
-    // TECHO desde el que cae la precipitación (la fase B la dibuja entre esta cota y el suelo), así
-    // que no es decorativo: si está mal, la lluvia nace dentro de la nube o muy por debajo.
-    // ⚠️ EL SUELO SUBIÓ de 200 a 700 m (y el término constante de 320 a 700). Con aire húmedo y
-    // cálido la fórmula daba bases de 200-400 m, y una capa a esa altura se lee como un TECHO
-    // encima de la cabeza — el "la gris está muy cercana" que se reportó. El estratocúmulo real de
-    // un día cubierto vive entre 600 y 2000 m. Sigue siendo el techo de la lluvia, así que subirlo
-    // sube también de dónde nacen las gotas, que es lo coherente.
-    // ⚠️ LA BASE YA NO ES UNA FÓRMULA A OJO: es el nivel de condensación de la columna
-    // (`condensationLevelM`: Espenshade, 125 m por grado de depresión del punto de rocío), SOBRE EL
-    // SUELO. Sigue siendo el techo de la lluvia. La cota mínima de 600 m sobre el suelo conserva lo
-    // que se aprendió con la fórmula vieja: una base a 200-400 m se lee como un techo encima de la
-    // cabeza ("la gris está muy cercana").
-    // La cobertura es convectiva entera: el fondo de buen tiempo ya es solo cúmulo
-    // (`kFairWeatherCover`) y lo que añaden los frentes es un cuerpo, no un velo.
-    w.column.cover = glm::clamp(w.cloudCover, 0.0f, 1.0f);
+    // ── DÓNDE: LOS FRENTES (y el fondo de humedad) ───────────────────────────────────────────────
+    const float frontCover = cloudCoverAt(d, humidity);
+    const float bg = kFairWeatherCover * w.humidity;
+    w.column.cover = glm::clamp(frontCover, 0.0f, 1.0f);
+    // Base de la nube = nivel de condensación de la columna SOBRE EL SUELO (`cloudBaseM`: Espenshade, con la
+    // cota mínima de 600 m que se aprendió con la fórmula vieja). Es el techo desde el que cae la lluvia.
     w.cloudBaseM = cloudBaseM(w.column);
+    const float frontPart = std::max(frontCover - bg, 0.0f);
 
-    // ── TECHO: el DESARROLLO VERTICAL ───────────────────────────────────────────────────────────
-    // Aquí es donde la nube deja de ser una superficie y pasa a ser un cuerpo. El grosor NO es una
-    // constante, y la razón es la misma por la que llueve: una nube descarga porque se ha
-    // desarrollado en vertical. Una capa de buen tiempo son unos cientos de metros de estrato; un
-    // cumulonimbo de tormenta sube kilómetros. Poner un grosor fijo daría el mismo cielo a las dos
-    // y perdería justo lo que hace reconocible una tormenta al verla venir de lejos.
-    //
-    // Dos sumandos, y cada uno responde a algo distinto:
-    //   · la COBERTURA da el cuerpo base (más nube encima = capa más gruesa);
-    //   · la PRECIPITACIÓN dispara la torre (es el término convectivo, el que hace el yunque).
-    // La temperatura tapona: en aire frío la convección no sube igual, así que la tormenta polar es
-    // más baja que la tropical.
-    // ⚠️ This slab is the POSSIBLE TOP: with the shader's height remap (`harukaCloudDensity`) each cloud
-    // fills the bottom fraction its strength gives it, so the slab must leave room for towers.
-    const float convect = glm::smoothstep(-10.0f, 24.0f, tempC);   // 0 = gélido, 1 = tropical
-    const float body    = 500.0f + 1400.0f * w.cloudCover;
-    // ⚠️ LA TORRE VA CON `precip²`, NO LINEAL. Con el termino lineal una lluvia MODERADA (precip 0,44)
-    // levantaba 2,3 km de torre sobre 1,7 km de cuerpo: la losa iba de 700 a 4490 m, casi 4 km de
-    // espesor. Eso es un cumulonimbo, no una lluvia; y con la camara a 3350 m se queda DENTRO de la
-    // nube, que es el blanco total que se reporto. El desarrollo vertical de una nube crece mucho mas
-    // deprisa que la tasa de lluvia — un nimbostrato de lluvia continua tiene 2-3 km en total, y los
-    // 5 km de torre son del temporal. Con el cuadrado, `precip = 1` da lo mismo que antes (la tormenta
-    // sigue haciendo yunque) y la lluvia moderada baja a ~1,0 km.
-    const float tower   = 5200.0f * w.precip * w.precip * (0.35f + 0.65f * convect);
-    const float thick   = glm::clamp(body + tower, 180.0f, 11000.0f);
-    // La capa convectiva llega hasta el techo: base (sobre el suelo) + desarrollo. El techo se
-    // desfleca `kBlTopFadeM` por encima (ver `convectiveFractionAt`).
-    w.column.blDepthM = (w.cloudBaseM - w.column.groundM) + thick;
-    w.cloudTopM = convectiveTopM(w.column);
     // VAPOR EN ALTURA: los frentes ADELANTADOS (cirro, hielo) y ATRASADOS (nivel medio), como ya
     // hacía el horneado; sin el fondo de humedad, que sería otra capa cerrada. Condensan a SU
     // temperatura (−40 / −10 °C), a la cota que toque en esta columna (ver `aloftFractionAt`).
     {
-        const float bg = kFairWeatherCover * w.humidity;
         w.column.vaporHigh = glm::clamp((coverWith(d, w.humidity, m_live[1]) - bg) / std::max(1.0f - bg, 0.05f), 0.0f, 1.0f);
         w.column.vaporMid  = kFrontMidVaporShare * glm::clamp((coverWith(d, w.humidity, m_live[2]) - bg) / std::max(1.0f - bg, 0.05f), 0.0f, 1.0f);
     }
 
-    const glm::dvec3 wind = windAt(d);
+    // ── LA CONVECCIÓN: EL SOL, LA TIERRA Y EL MAR (`convectionAt`, CloudColumn.h) ───────────────
+    // ⚠️ La ALTURA ya no es una fórmula a ojo (`500 + 1400·cobertura + 5200·lluvia²` m, retocada tres veces a mano)
+    // ni la lluvia sale de la cobertura (Andoni, 12-12: "nubes por altura pero sin hardcodear", "la completa, con
+    // calentamiento solar y tierra/mar"). Sin reloj del cielo, la media del día en el equinoccio.
+    const glm::vec3 df(d);
+    const SunGeometry sg = sunGeometry(df, m_hasSun ? m_sunDir : glm::vec3(1.0f, 0.0f, 0.0f));
+    // La troposfera libre: seca fuera de perturbaciones (alisios: cúmulos bajos), húmeda donde un frente la levanta o
+    // trae vapor a nivel medio (ahí, y solo ahí, crecen las torres que llueven).
+    const float disturbance = std::max(frontPart / std::max(1.0f - bg, 0.05f), w.column.vaporMid / kFrontMidVaporShare);
+    // ⚠️ THE COAST IS A FRACTION, not a yes/no. A sky texel is ~156 km; `water` is the share of it that is sea
+    // (`bakeSurfaceFields`). Deciding the whole texel as sea or land drew the coast as TEXEL STEPS: over land by day
+    // cumulus, over sea almost none, and the sky from orbit showed blue patches with straight edges (Andoni 12-12,
+    // test `cloud_formation` §8). On a coast each part convects as what it is and the cover mixes BY AREA.
+    const float seaShare = std::clamp(water, 0.0f, 1.0f);
+    const float rhFree = freeTropRH(w.humidity, disturbance), subs = 1.0f - std::clamp(disturbance, 0.0f, 1.0f);
+    const bool anySea = seaShare > 0.0f, anyLand = seaShare < 1.0f;
+    const Convection cvSea  = anySea  ? convectionAt(w.column, sg, 1.0f, w.humidity, (float)speed, df.y, !m_hasSun, rhFree, subs) : Convection{};
+    const Convection cvLand = anyLand ? convectionAt(w.column, sg, 0.0f, w.humidity, (float)speed, df.y, !m_hasSun, rhFree, subs) : cvSea;
+
+    // CÚMULO DE BUEN TIEMPO: el fondo de humedad (`kFairWeatherCover·H`) es el cielo que tapan los cúmulos CUANDO
+    // HAY TÉRMICAS que condensan. Con el Sol conocido: por la tarde en tierra sí, de noche se deshacen; en el mar,
+    // casi siempre. Sin reloj, el fondo entero (el comportamiento de antes, que es lo que mide `TestTerrain`).
+    struct ColumnOut { float topM, rainI, cuCover; };
+    const float base = w.cloudBaseM;
+    const float frontStrength = glm::smoothstep(kPrecipCover, 0.94f, w.column.cover);
+    const float midTopM = altitudeOfTempM(w.column, kMidCloudC - kMidCloudWidthC);
+    auto columnOf = [&](const Convection& cv) {
+        const float cuShallow = m_hasSun ? bg * cv.cuFrac : bg;
+
+        // ── EL TECHO: la nube más alta que hay en esta columna ─────────────────────────────────────
+        //   · la TORRE: la parcela que deja de flotar (`cv.topM`), si hay térmicas que condensan;
+        //   · el ESTRATOCÚMULO: una capa límite que llega a condensar se queda con nube hasta su cima;
+        //   · el FRENTE: al cerrar el cielo, su nube baja se funde con la de nivel medio que él mismo trae (la banda de
+        //     −10 ± 9 °C, `kMidCloudC`): el nimbostrato llega hasta la cima de esa banda. Cuánto, lo da cuánto cierra.
+        float topM = base;
+        if (cv.cuFrac > 0.02f)                    topM = std::max(topM, cv.topM);
+        if (w.column.groundM + cv.ziM > base)     topM = std::max(topM, w.column.groundM + cv.ziM);
+        topM = std::max(topM, base + frontStrength * std::max(midTopM - base, 0.0f));
+        // ⚠️ Una nube que se dibuja necesita algo de cuerpo: 180 m (la niebla alta / el estrato fino) es lo mínimo que
+        // el campo 3D resuelve. Es del RENDER, no del clima.
+        topM = std::max(topM, base + 180.0f);
+
+        // ── LA LLUVIA SALE DEL ESPESOR ──────────────────────────────────────────────────────────────
+        // La intensidad la da cuánto se enfría el aire de la base a la cima (`convectivePrecip`: choque de gotas o
+        // hielo); DÓNDE, que el cielo esté cerrado ahí. Una torre profunda abre su yunque y cierra su celda: la
+        // cobertura convectiva crece con lo que llueve. Sin nube encima no llueve nunca (el invariante de siempre).
+        const float rainI = convectivePrecip(airTempC(w.column, base), airTempC(w.column, topM), w.humidity);
+        const float cuDeep = (cv.cuFrac > 0.02f && cv.topM >= topM - 1.0f) ? cv.cuFrac * rainI : 0.0f;
+        const float cuCover = cuShallow + (1.0f - cuShallow) * cuDeep;
+        return ColumnOut{ topM, rainI, cuCover };
+    };
+    const ColumnOut cl = anyLand ? columnOf(cvLand) : ColumnOut{}, cs = anySea ? columnOf(cvSea) : cl;
+    // By area: the cover; the top and the rain of the part that brings the cloud (weighted by its cover).
+    const float cuCover = seaShare * cs.cuCover + (1.0f - seaShare) * cl.cuCover;
+    const float wS = seaShare * (cs.cuCover + 1e-3f), wL = (1.0f - seaShare) * (cl.cuCover + 1e-3f);
+    const float topM  = (wS * cs.topM + wL * cl.topM) / (wS + wL);
+    const float rainI = (wS * cs.rainI + wL * cl.rainI) / (wS + wL);
+    w.cloudCover = glm::clamp(1.0f - (1.0f - frontPart) * (1.0f - cuCover), 0.0f, 1.0f);
+    w.column.cover = w.cloudCover;
+    w.precip = glm::clamp(rainI * glm::smoothstep(kPrecipCover, 0.94f, w.cloudCover), 0.0f, 1.0f);
     // La lluvia arrecia con el viento (la borrasca sopla y descarga a la vez): +30 % como techo.
-    const double speed = glm::length(wind);
     w.precip = glm::clamp(w.precip * (float)(1.0 + 0.02 * glm::min(speed, 15.0)), 0.0f, 1.0f);
+    if (w.precip > 0.01f) w.type = (tempC <= kSnowTempC) ? Precip::Snow : Precip::Rain;
+    else                  { w.precip = 0.0f; w.type = Precip::None; }
+
+    // La capa convectiva llega hasta el techo; se desfleca `kBlTopFadeM` por encima (`convectiveFractionAt`).
+    w.column.blDepthM = std::max(topM - w.column.groundM - 0.5f * kBlTopFadeM, base - w.column.groundM);
+    w.cloudTopM = convectiveTopM(w.column);
     w.wind   = glm::vec3(wind);
     return w;
 }
@@ -643,7 +660,7 @@ int WeatherSystem::activeVortices(const glm::dvec3& nearDir, double searchRadius
             // sistema sea «clima adverso generado por las condiciones» y no un temporizador.
             float tC = 15.0f, hu = 0.5f; bool water = false;
             probe(dir, user, tC, hu, water);
-            const WeatherSample w = sampleAt(dir, tC, hu);
+            const WeatherSample w = sampleAt(dir, tC, hu, 0.0f, water ? 1.0f : 0.0f);
             const float pot = vortexPotential(w, water);
             if (pot <= kVortexTrigger) continue;
 
@@ -746,7 +763,7 @@ int WeatherSystem::lightningStrikes(const glm::dvec3& nearDir, double searchRadi
                 if (std::acos(glm::clamp(glm::dot(obs, dir), -1.0, 1.0)) > searchRad) continue;
                 float tC = 15.0f, hu = 0.5f; bool water = false;
                 if (probe) probe(dir, user, tC, hu, water);
-                const float pot = strikePotential(sampleAt(dir, tC, hu));
+                const float pot = strikePotential(sampleAt(dir, tC, hu, 0.0f, water ? 1.0f : 0.0f));
                 if (roll >= pMax * pot) continue;                         // LA CONDICIÓN: la tormenta de este punto
                 Strike& s = out[n++];
                 s.dir = dir; s.timeS = ts; s.id = h;

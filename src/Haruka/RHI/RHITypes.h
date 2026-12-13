@@ -58,6 +58,8 @@ namespace Haruka::RHI
         // de la instancia compacta (`InstanceDataFloat`): 1/32767 de resolución, ~0,3 mm de error a
         // 10 m del pivote. GL: GL_SHORT normalizado · Vulkan: VK_FORMAT_R16G16B16A16_SNORM.
         RGBA16_SNORM,
+
+        RG8,       // dos canales 8-bit normalizados (patrones precalculados: la organización de las nubes)
     };
 
     // Patches = entrada de la TESELACIÓN. No es un modo de dibujo más: con teselación activa el

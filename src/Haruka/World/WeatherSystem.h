@@ -43,6 +43,7 @@
 #include <vector>
 #include <cstdint>
 #include "Haruka/World/CloudColumn.h"
+#include "Haruka/World/Planet/SkyEphemeris.h"
 
 namespace Haruka::World {
 
@@ -175,7 +176,17 @@ public:
 
     /** @brief Reloj del mundo (segundos de simulación; `PlanetarySystem::simulationTime()`).
      *  NO es un `steady_clock`: tiene que ser el mismo número en el cliente y en el servidor. */
-    void setTime(double seconds) { m_time = seconds; refreshLive(); }
+    void setTime(double seconds) { m_time = seconds; refreshSun(); refreshLive(); }
+    /** @brief EL RELOJ DEL CIELO (el mismo de `WorldSystem`): con él el clima sabe dónde está el Sol a su hora `m_time`, y
+     *  la convección (`convectionAt`) sale del calentamiento solar de verdad: cúmulos por la tarde, torres en el trópico,
+     *  noches despejadas en tierra. Sin él, la MEDIA del día en el equinoccio (sin ciclo diario, determinista igual).
+     *  `spinOverride` ≥ 0 congela el giro (`HARUKA_DAY_ANGLE`), como en el cielo. */
+    void setSkyClock(const Planet::SkyClock& c, double spinOverride = -1.0) {
+        m_skyClock = c; m_spinOverride = spinOverride; m_hasSun = true; refreshSun();
+    }
+    bool hasSun() const { return m_hasSun; }
+    /// Dirección planeta → Sol (marco del planeta) a la hora del clima. Sin reloj: (1,0,0) en el ecuador.
+    glm::vec3 sunDir() const { return m_sunDir; }
     double time() const { return m_time; }
     uint32_t seed() const { return m_seed; }
 
@@ -195,7 +206,8 @@ public:
      */
     /// `groundM`: cota del suelo (m sobre el nivel del mar). La base de la nube es un nivel de
     /// condensacion SOBRE EL SUELO; sin esto, sobre una meseta la nube nacia bajo tierra.
-    WeatherSample sampleAt(const glm::dvec3& dir, float tempC, float humidity, float groundM = 0.0f) const;
+    /// `water` = fracción de MAR bajo el punto (1 = océano): el mar no tiene ciclo diario y evapora en vez de calentar.
+    WeatherSample sampleAt(const glm::dvec3& dir, float tempC, float humidity, float groundM = 0.0f, float water = 0.0f) const;
     /// Solo el VIENTO en `dir` (tangente, m/s, ejes del mundo): el de `sampleAt`, sin la columna de aire.
     glm::dvec3 windAt(const glm::dvec3& dir) const;
     /// `windAt` de `n` direcciones de una vez: lo que solo depende del reloj (centro de cada frente, racha) se calcula
@@ -631,6 +643,11 @@ private:
     double   m_time = 0.0;
     double   m_timeScale = 1.0;
     bool     m_configured = false;
+    Planet::SkyClock m_skyClock{};
+    double   m_spinOverride = -1.0;
+    bool     m_hasSun = false;
+    glm::vec3 m_sunDir{1.0f, 0.0f, 0.0f};
+    void refreshSun() { if (m_hasSun) m_sunDir = glm::vec3(Planet::skyAt(m_skyClock, m_time, m_spinOverride).sunDir); }
 
     // El ciclo del agua (ver arriba). Equirect W×H: fila 0 = polo norte, columna 0 = lon −180°.
     int                m_mW = 0, m_mH = 0;

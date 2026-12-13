@@ -40,6 +40,15 @@ public:
     const World::OcclusionMap* latest(RHI::Context* ctx);
     /// La pirámide entera en la GPU (para los que recorten allí): buffer de floats, niveles uno detrás de otro.
     RHI::BufferHandle gpuBuffer() const { return m_pyr; }
+    /// What `gpuBuffer` holds NOW (for a GPU cull at the start of the next frame): the view it was built with and its
+    /// levels (only those built: up to the CPU's). `levels == 0` = nothing yet.
+    struct GpuView {
+        glm::dvec3 camPos{ 0.0 }, viewDir{ 0.0, 0.0, -1.0 }, right{ 1.0, 0.0, 0.0 }, up{ 0.0, 1.0, 0.0 };
+        double tanH = 1.0, tanV = 1.0;
+        int levels = 0;
+        std::array<int, kMaxLevels> w{}, h{}, off{};
+    };
+    const GpuView& gpuView() const { return m_gpuView; }
     bool ready() const { return m_map.valid(); }
 
 private:
@@ -62,6 +71,7 @@ private:
     int m_srcW = 0, m_srcH = 0, m_levels = 0, m_cpuLevel = 0;
     std::array<int, kMaxLevels> m_lw{}, m_lh{}, m_off{};
     World::OcclusionMap m_map;
+    GpuView m_gpuView;
 };
 
 } // namespace Haruka::Renderer

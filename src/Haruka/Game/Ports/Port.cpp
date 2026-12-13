@@ -10,6 +10,8 @@
 
 namespace Haruka::Game::Ports {
 
+PortRegistry& PortRegistry::get() { static PortRegistry r; return r; }
+
 // ── nombres <-> enums ───────────────────────────────────────────────────────────────────────────
 const char* toString(PortClass c) {
     switch (c) {

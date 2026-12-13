@@ -62,6 +62,7 @@ namespace Haruka::RHI::Vulkan
             case Format::RGB8:        return VK_FORMAT_R8G8B8_UNORM;
             case Format::R11G11B10F:  return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
             case Format::R8:          return VK_FORMAT_R8_UNORM;
+            case Format::RG8:         return VK_FORMAT_R8G8_UNORM;
             case Format::RG32UI:      return VK_FORMAT_R32G32_UINT;
             case Format::RGBA16UI:    return VK_FORMAT_R16G16B16A16_UINT;
             case Format::R32F:        return VK_FORMAT_R32_SFLOAT;

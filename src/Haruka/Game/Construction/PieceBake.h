@@ -37,8 +37,8 @@ BakePiece boxPiece(const glm::dvec3& center, const glm::dquat& rot, const glm::d
 
 /// The visible faces, flat-shaded (each face its own vertices), counter-clockwise seen from outside.
 /// UV: PLANAR, in metres, from the absolute position (before `origin`), so the texture runs on across neighbouring pieces
-/// of the same face: a wall face → u along it (horizontal), v up; a floor or ceiling → its two horizontal axes. Divide
-/// by the material's tile. `tangents` is the u direction (for normal maps).
+/// of the same face: a wall face → u along it (horizontal), v up; a floor or ceiling → u along its longest edge (a
+/// board's grain follows the board), v across. Divide by the material's tile. `tangents` is the u direction (for normal maps).
 struct BakedMesh {
     std::vector<glm::vec3> positions, normals;   ///< relative to PieceBakeOptions::origin
     std::vector<glm::vec2> uv;

@@ -28,6 +28,7 @@
  * y el render vean literalmente la misma ola.
  */
 #include "Haruka/World/Planet/PlanetarySystem.h"
+#include "Haruka/World/Terrain/TerrainPadObject.h"
 #include "Haruka/World/Terrain/CubeSphere.h"
 #include "Haruka/World/Terrain/TerrainGrid.h"
 #include "Haruka/World/Terrain/TerrainLOD.h"   // terrainTriM: el piso del campo cercano, no un literal
@@ -52,11 +53,6 @@
 #include <system_error>
 #include "Haruka/Core/Logger.h"
 #include <utility>
-#if defined(_WIN32)
-  #include <windows.h>
-#else
-  #include <unistd.h>
-#endif
 #include <unordered_map>
 #include <unordered_set>
 
@@ -573,6 +569,41 @@ bool sameIslandDef(const Vox::IslandDef& a, const Vox::IslandDef& b) {
            a.rootM == b.rootM && a.altitudeM == b.altitudeM && a.planta == b.planta && a.cima == b.cima && a.raiz == b.raiz && a.draftSeed == b.draftSeed;
 }
 
+// FORMAS DEL TERRENO de la escena: objetos `TerrainPad` (un polígono convexo en su plano, la cota del suelo dentro y el
+// talud fuera; `Terrain::padFromProperties`). Las que aún no tenía, en el ORDEN de la escena (la posterior manda donde las
+// dos pesan 1), un grupo nuevo por planeta: así entran también las que trae un fichero incluido al llegar del pool
+// (`SceneManager::pumpIncludes`), detrás de las de antes. El render y la física allanan desde el mismo buffer.
+size_t PlanetarySystem::addSceneShapes(Core::Scene::SceneManager& scene) {
+    std::vector<std::pair<TerrestrialPlanet*, std::vector<Terrain::TerrainPad>>> padsOf;
+    size_t added = 0;
+    for (const auto& objPtr : scene.getObjectsMutable()) {
+        if (!objPtr || objPtr->type != "TerrainPad" || !objPtr->properties.is_object()) continue;
+        if (!m_shapeUids.insert(objPtr->uid).second) continue;   // ya puesta
+        const auto& obj = *objPtr;
+        TerrestrialPlanet* tp = nullptr;
+        double best = 1e300;
+        for (auto& p : m_simplePlanets) {   // the nearest in radii (as caves and islands)
+            if (!p) continue;
+            const double d = glm::length(obj.position - p->position()) / std::max(p->radius(), 1.0);
+            if (d < best) { best = d; tp = p.get(); }
+        }
+        if (!tp) continue;
+        const glm::dquat q = obj.useOrientation ? obj.orientation : glm::dquat(1.0, 0.0, 0.0, 0.0);
+        // The same decoding a server without the engine uses (`Terrain::padsFromSceneFile`).
+        const Terrain::TerrainPad pad = Terrain::padFromProperties(obj.position, q, tp->position(), obj.properties);
+        if (pad.count < 3) { HARUKA_LOGW("PlanetarySystem", "TerrainPad '%s': 3..%d esquinas en 'polygon'", obj.name.c_str(), Terrain::TerrainPad::kMaxVerts); continue; }
+        auto it = std::find_if(padsOf.begin(), padsOf.end(), [&](const auto& e) { return e.first == tp; });
+        if (it == padsOf.end()) { padsOf.push_back({ tp, {} }); it = padsOf.end() - 1; }
+        it->second.push_back(pad);
+        ++added;
+    }
+    for (auto& [tp, pads] : padsOf) {
+        HARUKA_LOGI("PlanetarySystem", "'%s': %zu formas del terreno de la escena", tp->name().c_str(), pads.size());
+        tp->terrainPads().addGroup(std::move(pads));
+    }
+    return added;
+}
+
 void PlanetarySystem::buildFromScene(Core::Scene::SceneManager& scene) {
     struct OrbitIntent { size_t planetIdx; std::string parent; double period, ecc; };
     std::vector<OrbitIntent> orbitIntents;
@@ -652,6 +683,9 @@ void PlanetarySystem::buildFromScene(Core::Scene::SceneManager& scene) {
             if (obj.type == "Cave") tp->addSceneCave(caveDefFromSceneObject(obj, tp->position()));
             else                    tp->addSceneIsland(islandDefFromSceneObject(obj, tp->position()));
         }
+        // FORMAS DEL TERRENO de la escena (ver `addSceneShapes`): las que ya están; las de los ficheros incluidos llegan después.
+        m_shapeUids.clear();
+        addSceneShapes(scene);
         for (auto& objPtr : scene.getObjectsMutable()) {
             if (!objPtr || !objPtr->surfaceConfig.is_object()) continue;
             std::string edits = objPtr->surfaceConfig.value("voxEdits", std::string());
@@ -859,12 +893,14 @@ WeatherSample PlanetarySystem::weatherAt(const glm::dvec3& worldPos) const {
         m_weatherFieldTempC = ts.tempC;
         m_weatherFieldHumid = ts.humidity;
         m_weatherFieldGroundM = std::max(ts.elevKm, 0.0f) * 1000.0f;
+        m_weatherFieldSea   = (ts.waterType == Terrain::WaterType::Ocean) ? 1.0f : 0.0f;
         m_weatherFieldPos   = worldPos;
     }
     // Humedad EFECTIVA: la del bioma + el vapor del ciclo del agua (lo evaporado que aún no ha llovido).
     // Con la cota del suelo: la base es un nivel de condensacion SOBRE EL SUELO (sobre una meseta de
     // 1 000 m una base de 950 m dejaba la nube dentro del terreno).
-    return m_weather.sampleAt(dir, m_weatherFieldTempC, m_weather.effectiveHumidity(dir, m_weatherFieldHumid), m_weatherFieldGroundM);
+    return m_weather.sampleAt(dir, m_weatherFieldTempC, m_weather.effectiveHumidity(dir, m_weatherFieldHumid), m_weatherFieldGroundM,
+                              m_weatherFieldSea);
 }
 
 int PlanetarySystem::lightningStrikes(double t0, double t1, double radiusM, std::vector<WeatherSystem::Strike>& out) const {
@@ -1046,6 +1082,10 @@ PlanetarySystem::GroundCover PlanetarySystem::groundCoverAt(const glm::dvec3& wo
         const Terrain::TerrainSample ts = sampleSurface(worldPos);
         m_weatherFieldTempC = ts.tempC;
         m_weatherFieldHumid = ts.humidity;
+        // ⚠️ Comparte el caché con `weatherAt`: al mover la posición sin la cota y el mar, `weatherAt` se quedaba
+        // con el suelo de otro sitio (la base de la nube sobre la meseta equivocada).
+        m_weatherFieldGroundM = std::max(ts.elevKm, 0.0f) * 1000.0f;
+        m_weatherFieldSea   = (ts.waterType == Terrain::WaterType::Ocean) ? 1.0f : 0.0f;
         m_weatherFieldPos   = worldPos;
     }
     const float arid = 1.0f - glm::smoothstep(0.08f, 0.26f, m_weatherFieldHumid);

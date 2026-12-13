@@ -1,3 +1,4 @@
+#include "Haruka/Core/Jobs/JobSystem.h"
 #include "Haruka/Game/Construction/PieceBake.h"
 
 #include <algorithm>
@@ -329,10 +330,23 @@ PieceBakeStats bakePieces(const std::vector<BakePiece>& pieces, BakedMesh& out, 
         ++ch.facesVisible;
         BakedMesh& o = ch.mesh;
         const uint32_t base = (uint32_t)o.positions.size();
-        // Planar axes of the face: a wall's u runs along it, v up; a floor's are fixed horizontal axes.
+        // Planar axes of the face: a wall's u runs along it, v up. A horizontal face (within ~11°): u along its longest
+        // edge, the piece's length (a floor board's grain follows the board, whichever way the room runs; a brick's
+        // top along the wall); a face without a long edge keeps fixed axes.
         glm::dvec3 tu = glm::cross(up, nrm), tv = up;
-        if (glm::dot(tu, tu) < 0.04) { tu = hx; tv = glm::cross(up, hx); }   // within ~11° of horizontal
-        else tu = glm::normalize(tu);
+        if (glm::dot(tu, tu) < 0.04) {
+            tu = hx;
+            double best = 0.0;
+            for (size_t i = 0; i < V.size(); ++i) {
+                glm::dvec3 d = V[(i + 1) % V.size()] - V[i];
+                d -= up * glm::dot(d, up);
+                const double l2 = glm::dot(d, d);
+                if (l2 > best * 1.0001) { best = l2; tu = d; }
+            }
+            tu = best > 1e-12 ? glm::normalize(tu) : hx;
+            if (glm::dot(tu, hx) < -1e-9 || (std::abs(glm::dot(tu, hx)) <= 1e-9 && glm::dot(tu, glm::cross(up, hx)) < 0.0)) tu = -tu;   // one sense per axis: neighbours tile on
+            tv = glm::cross(up, tu);
+        } else tu = glm::normalize(tu);
         for (const glm::dvec3& q : V) {
             o.positions.push_back(glm::vec3(q - opt.origin));
             o.normals.push_back(glm::vec3(nrm));
@@ -369,15 +383,13 @@ PieceBakeStats bakePieces(const std::vector<BakePiece>& pieces, BakedMesh& out, 
     // In chunks of pieces on several threads (the bake only reads the pieces), joined IN ORDER: the same mesh as one
     // thread would make.
     const int np = (int)prisms.size();
-    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    // On the engine's pool (`Core/Jobs`: it owns the threads; the caller works too, so this is fine inside a job).
+    const unsigned hw = Core::Jobs::jobs().workerCount() + 1;
     const int nChunks = std::clamp(np / 2000, 1, (int)std::min(hw, 32u));
     std::vector<Chunk> chunks((size_t)nChunks);
-    {
-        std::vector<std::thread> pool;
-        for (int c = 1; c < nChunks; ++c) pool.emplace_back([&, c] { bakeRange(chunks[(size_t)c], (int)((int64_t)np * c / nChunks), (int)((int64_t)np * (c + 1) / nChunks)); });
-        bakeRange(chunks[0], 0, (int)((int64_t)np / nChunks));
-        for (std::thread& t : pool) t.join();
-    }
+    Core::Jobs::jobs().parallelFor(0, (size_t)nChunks, [&](size_t c) {
+        bakeRange(chunks[c], (int)((int64_t)np * (int64_t)c / nChunks), (int)((int64_t)np * (int64_t)(c + 1) / nChunks));
+    }, Core::Jobs::Priority::Streaming);
     for (Chunk& ch : chunks) {
         s.facesTotal += ch.facesTotal;
         s.facesVisible += ch.facesVisible;

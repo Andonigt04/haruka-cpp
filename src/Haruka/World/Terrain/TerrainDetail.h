@@ -369,4 +369,24 @@ inline float sampleHeightField(const glm::dvec3& dir, int w, int h, const float*
     return sampleHeightFieldTexel(glm::ivec2(fl), glm::vec2(fxy - fl), w, h, field);
 }
 
+/**
+ * @brief THE GROUND of the game under `dir` before the pads: the bake and the detail, exactly as
+ *        `TerrestrialPlanet::sampleHeight` and the GPU compute them (pads then go over their float sum). One function so
+ *        that the planet, the tests and the tools that draw the terrain (the plan's relief) cannot drift.
+ *        `baseRadius`: the planet's base radius; `minFeatureM`: the detail's finest feature (render's spacing).
+ */
+inline void groundParts(const glm::dvec3& dir, int w, int h, const float* field, float baseRadius, float minFeatureM,
+                        float& baseH, float& det) {
+    baseH = sampleHeightField(dir, w, h, field);
+    det = terrainDetail(glm::vec3(dir), baseRadius + baseH, minFeatureM) * seaLevelAttenuation(baseH);
+    // On LAND (baseH > 0) the detail never digs below the sea level, or the ocean (sphere at R) would cover it.
+    if (baseH > 0.0f) det = glm::max(det, -baseH);
+}
+/// The two parts summed in float: what the pads take (`TerrainPads::apply`, like `terrain_node.comp`).
+inline float groundBeforePads(const glm::dvec3& dir, int w, int h, const float* field, float baseRadius, float minFeatureM) {
+    float baseH, det;
+    groundParts(dir, w, h, field, baseRadius, minFeatureM, baseH, det);
+    return baseH + det;
+}
+
 } // namespace Haruka::World::Terrain

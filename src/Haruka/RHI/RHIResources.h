@@ -33,6 +33,10 @@ namespace Haruka::RHI
         // tabla de materiales vino a quitar. Con un array, el material aporta un ÍNDICE DE CAPA y
         // la selección deja de existir. `initialData` apila las capas: layer0, layer1, …
         uint32_t    layers = 1;
+        // >1 → TEXTURA 3D (GL_TEXTURE_3D / VK_IMAGE_TYPE_3D): volumen width×height×depth, muestreado con
+        // `sampler3D`; `initialData` apila los cortes z (z0, z1, …); los mips (si `mipmaps`) reducen las tres
+        // dimensiones. Excluye `cube` y `layers`. Existe para ruidos periódicos precalculados (nubes).
+        uint32_t    depth = 1;
         float       maxAnisotropy = 1.0f;      // 1 = isotrópico (clampeado al máx del driver)
         float       lodBias = 0.0f;            // >0 mips más borrosos (barato), <0 más nítidos
         const void* initialData = nullptr;     // píxeles iniciales, o null si vacía

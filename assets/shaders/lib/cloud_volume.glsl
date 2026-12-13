@@ -23,6 +23,8 @@
 #ifndef HARUKA_CLOUD_VOLUME_GLSL
 #define HARUKA_CLOUD_VOLUME_GLSL
 
+#include "lib/detail_redistribute.glsl"   // harukaNormalCdf (Φ), the same for the march and the composition
+
 // Bordes de la losa, en fracción del grosor. GEMELOS de los de WeatherSystem.cpp.
 // La base es un plano bastante definido (el nivel de condensación es una cota, y por eso todas las
 // nubes de un cielo tienen la panza a la misma altura); el techo se desfleca.
@@ -152,11 +154,12 @@ float harukaCloudFbm3(vec3 p, int octaves) {
  *  Misma receta que tenia la version 2D —domain warp para que salgan formas organicas y no
  *  manchas, mas una erosion de detalle— solo que sobre un dominio de tres dimensiones. */
 float harukaCloudField3(vec3 p, vec3 wind) {
-    vec3 warp = vec3(harukaCloudFbm3(p * 0.6 + wind * 0.5,        2),
-                     harukaCloudFbm3(p * 0.6 + 5.2 - wind * 0.5,  2),
-                     harukaCloudFbm3(p * 0.6 + 11.7 + wind * 0.3, 2));
-    float d = harukaCloudFbm3(p * 1.3 + warp * 1.4 + wind, 4);
-    d -= 0.20 * harukaCloudFbm3(p * 4.0 - wind * 2.0, 4);
+    const vec3 q = p - wind;   // RIGID drift: every octave at the same shifted point (see harukaCloudField3LOD)
+    vec3 warp = vec3(harukaCloudFbm3(q * 0.6,        2),
+                     harukaCloudFbm3(q * 0.6 + 5.2,  2),
+                     harukaCloudFbm3(q * 0.6 + 11.7, 2));
+    float d = harukaCloudFbm3(q * 1.3 + warp * 1.4, 4);
+    d -= 0.20 * harukaCloudFbm3(q * 4.0, 4);
     return d;
 }
 
@@ -225,12 +228,49 @@ float harukaCloudField3LOD(vec3 p, vec3 wind, float fp0, float fp) {
     // banco dio MAS cortes rectos en el cumulo (107 contra 53) y lo saco alargado desde arriba: una
     // malla girada sigue siendo una malla, y el cumulo ya lleva warp, cuatro octavas y erosion.
     // Se queda como estaba; la rotacion es solo para las capas, que no tienen nada de eso.
-    vec3 warp = vec3(harukaCloudFbm3LOD(p * 0.6 + wind * 0.5,        2, fp0 * 0.6, fp * 0.6),
-                     harukaCloudFbm3LOD(p * 0.6 + 5.2 - wind * 0.5,  2, fp0 * 0.6, fp * 0.6),
-                     harukaCloudFbm3LOD(p * 0.6 + 11.7 + wind * 0.3, 2, fp0 * 0.6, fp * 0.6));
-    float d = harukaCloudFbm3LOD(p * 1.3 + warp * 1.4 + wind, 4, fp0 * 1.3, fp * 1.3);
-    d -= 0.20 * harukaCloudFbm3LOD(p * 4.0 - wind * 2.0, 4, fp * 4.0, fp * 4.0, false);   // esta es detalle entera
+    // ⚠️ THE DRIFT IS ONE RIGID SHIFT (12-12): every octave is read at q = p − wind. It used to enter each octave with
+    // its own factor (warp +0.5/−0.5/+0.3, body +1, detail −2): in field space the warp's x moved at −0.83·wind, its y
+    // at +0.83·wind, the body at −0.77·wind (UPWIND) and the detail at +0.5·wind. The warp field was sheared by its
+    // own components moving apart and the body slid through it: the cloud stretched while it moved and went against
+    // the wind (Andoni 12-12: "siguen estiradas o no se mantienen donde deberían"). Now the shape travels whole,
+    // downwind, at the drift speed; where clouds are born and die is the weather's cover, not the noise.
+    // `wind` = the displacement of the field IN THE UNITS OF `p` (the caller scales it: see `harukaCloudDriftFor`).
+    const vec3 q = p - wind;
+    vec3 warp = vec3(harukaCloudFbm3LOD(q * 0.6,        2, fp0 * 0.6, fp * 0.6),
+                     harukaCloudFbm3LOD(q * 0.6 + 5.2,  2, fp0 * 0.6, fp * 0.6),
+                     harukaCloudFbm3LOD(q * 0.6 + 11.7, 2, fp0 * 0.6, fp * 0.6));
+    float d = harukaCloudFbm3LOD(q * 1.3 + warp * 1.4, 4, fp0 * 1.3, fp * 1.3);
+    d -= 0.20 * harukaCloudFbm3LOD(q * 4.0, 4, fp * 4.0, fp * 4.0, false);   // esta es detalle entera
     return d;
+}
+
+/** @brief EL CÚMULO A LA ESCALA QUE DICE EL CLIMA (`World/CloudMeso.h`, `cumulusScaleLog2`): el campo leído a
+ *  `p / 2^k` por NIVELES (k = 0, 1, 2: ×1, ×2, ×4 de ancho), en parches entre dos niveles vecinos. Escalar `p` por
+ *  un factor que varía en el espacio deformaría el campo (|p| son miles de unidades); por niveles cada uno es el
+ *  campo de siempre, rígido, y cada muestra evalúa UNO. Cada nivel, otro trozo del ruido (no el mismo
+ *  dibujo ampliado). `fp0`/`fp` en unidades de `p`, como en `harukaCloudField3LOD`. */
+float harukaCloudField3Scaled(vec3 p, float fp0, float fp, float k0, float frac) {
+    // ⚠️ EL FUNDIDO POR PARCHES, no por mezcla: mezclar los dos niveles en toda la zona de transición evaluaba DOS campos
+    // allí (medido: con la capa de 1,4 km del banco, todo el cielo, 8,4 → 14 ms a 1080p). Ahora cada punto elige nivel
+    // contra un umbral que varía en el espacio (ruido de UNA octava, ~5 km): con un espesor intermedio salen parches de
+    // cúmulos grandes y de pequeños — lo que hace una capa real. `frac` = parte fraccionaria de log2 de la escala:
+    // 0 → todo k0, 1 → todo k0 + 1. El umbral solo hace falta donde puede caer `frac`: fuera, un nivel y sin ruido.
+    // ⚠️ UN SOLO CAMPO POR MUESTRA, CORTE DURO entre parches. Un borde suave evaluaba los dos niveles allí, y basta UN
+    // hilo de una onda de la GPU en el borde para que la onda entera pague el segundo campo: con ~15 % de las muestras en
+    // el borde, casi todas las ondas (medido: parches con borde 11,0 ms · todo ×1 8,0 · todo ×2 8,9). Un TRAMADO en el
+    // borde (cada muestra elige al azar) costaba lo mismo que el corte pero dejaba GRANO visible y el banco del
+    // horizonte fallaba (anisotropía ×1,33 en 2,5-5°). El corte duro no se ve: cae entre nubes o dentro de una opaca, y
+    // `CloudHorizonStreaks` pasa entero.
+    float hiF = step(0.5, frac);
+    if (frac > 0.2 && frac < 0.8)
+        hiF = step(0.2 + 1.2 * harukaCloudFbm3LOD(p * 0.3 + vec3(7.1, 3.3, 9.7), 1, fp0 * 0.3, fp * 0.3), frac);   // umbral en [0,2, 0,8]
+    const float kA = k0 + hiF;
+    const float sA = exp2(-kA);
+    // `fp` SIN escalar para las octavas: con celdas 2^k más grandes, a la misma huella sobrevivía una octava más y
+    // el nivel ×2 costaba +22 % (medido, 1080p). Así las octavas se cortan donde siempre (el detalle más fino de una
+    // nube grande, a media distancia, queda 2x más grueso: borroso, sin alias); la FORMA (fp0) sí va a su escala.
+    const float v = harukaCloudField3LOD(p * sA + vec3(31.7, 12.9, 53.1) * kA, vec3(0.0), fp0 * sA, fp);
+    return v;
 }
 
 /** @brief El campo de las CAPAS (altocúmulo, cirro): el mismo warp, pero LIMITADO EN BANDA.
@@ -268,12 +308,13 @@ float harukaCloudFbm3LODRot(vec3 p, int octaves, float fp0, float fp) {
 }
 
 float harukaCloudFieldLayer(vec3 p, vec3 wind, float fp0, float fp) {
-    vec3 warp = vec3(harukaCloudFbm3LODRot(p * 0.6 + wind * 0.5,        2, fp0 * 0.6, fp * 0.6),
-                     harukaCloudFbm3LODRot(p * 0.6 + 5.2 - wind * 0.5,  2, fp0 * 0.6, fp * 0.6),
-                     harukaCloudFbm3LODRot(p * 0.6 + 11.7 + wind * 0.3, 2, fp0 * 0.6, fp * 0.6));
+    const vec3 q = p - wind;   // RIGID drift, as in harukaCloudField3LOD
+    vec3 warp = vec3(harukaCloudFbm3LODRot(q * 0.6,        2, fp0 * 0.6, fp * 0.6),
+                     harukaCloudFbm3LODRot(q * 0.6 + 5.2,  2, fp0 * 0.6, fp * 0.6),
+                     harukaCloudFbm3LODRot(q * 0.6 + 11.7, 2, fp0 * 0.6, fp * 0.6));
     // Tres octavas, no dos: la tercera (1,1 km en el cirro, 300 m en el altocumulo) es la que
     // redondea el contorno; queda por encima del paso dentro de la losa (ver `finoM`).
-    const float v = harukaCloudFbm3LODRot(HARUKA_CLOUD_ROT_B * (p * 1.3) + warp * 1.8 + wind, 3, fp0 * 1.3, fp * 1.3);
+    const float v = harukaCloudFbm3LODRot(HARUKA_CLOUD_ROT_B * (q * 1.3) + warp * 1.8, 3, fp0 * 1.3, fp * 1.3);
     // El umbral (`harukaCloudThreshold`) esta calibrado para DOS octavas: media 0,375 y sigma
     // HARUKA_CLOUD_SIGMA_CAPA. Con tres la media es 0,4375 y la sigma x1,10 — sin recolocar, el
     // cirro a 0,45 de cobertura salia como un velo casi cerrado (captura). Se devuelve el campo con
@@ -323,11 +364,17 @@ float harukaCloudDensity(float strength, float f, vec3 q) { return harukaCloudDe
 float harukaCloudTowerMul(float excess) {
     return mix(0.75, 1.9, smoothstep(0.0, 0.40, excess));
 }
-float harukaCloudTopBumps(vec3 pfC) {
-    const float b = harukaCloudVNoise3(pfC * 9.0 + vec3(3.3, 8.1, 5.7)) * 0.6
-                  + harukaCloudVNoise3(pfC * 18.0 + vec3(9.2, 1.4, 6.6)) * 0.4;
-    return 0.6 + 0.8 * b;
+/// `fp` = the sample's footprint in units of `pfC`. ⚠️ WITH LOD (12-12): the bumps are 130-265 m and had none;
+/// from orbit (pixels of ~1 km) every pixel read a different top at random — the planet seen as DOTS. Each octave
+/// fades to its mean (0.5) as the footprint covers it, like `harukaCloudFbm3LOD`.
+float harukaCloudTopBumps(vec3 pfC, float fp) {
+    const float w9  = 1.0 - smoothstep(HARUKA_CLOUD_LOD_LO, HARUKA_CLOUD_LOD_HI, fp * 9.0);
+    const float w18 = 1.0 - smoothstep(HARUKA_CLOUD_LOD_LO, HARUKA_CLOUD_LOD_HI, fp * 18.0);
+    const float n9  = (w9  > 0.0) ? mix(0.5, harukaCloudVNoise3(pfC * 9.0 + vec3(3.3, 8.1, 5.7)), w9) : 0.5;
+    const float n18 = (w18 > 0.0) ? mix(0.5, harukaCloudVNoise3(pfC * 18.0 + vec3(9.2, 1.4, 6.6)), w18) : 0.5;
+    return 0.6 + 0.8 * (n9 * 0.6 + n18 * 0.4);
 }
+float harukaCloudTopBumps(vec3 pfC) { return harukaCloudTopBumps(pfC, 0.0); }
 
 /**
  * @brief Fuerza de la nube en [0,1] a partir del campo y el umbral.
@@ -406,12 +453,7 @@ float harukaCloudLodSigmaFrac(float fp0, float fp, int octaves) {
     return sqrt(max(lost, 0.0) / max(total, 1.0e-6));
 }
 /// Φ(z) de la normal estandar (Abramowitz-Stegun 7.1.26, error < 1,5e-7).
-float harukaCloudPhi(float z) {
-    const float x = abs(z) * 0.7071068;
-    const float t = 1.0 / (1.0 + 0.3275911 * x);
-    const float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-x * x);
-    return 0.5 * (1.0 + ((z < 0.0) ? -y : y));
-}
+float harukaCloudPhi(float z) { return harukaNormalCdf(z); }
 /**
  * @brief La FRACCION de nube de una muestra cuya huella no resuelve el campo, y el campo MEDIO dentro
  *        de esa fraccion. El LOD devuelve el campo FILTRADO `f`; lo que se quedo por debajo de la
@@ -449,18 +491,23 @@ vec2 harukaCloudLocalFraction(float f, float lo, float sSub) {
 /// The strength from which a cell's column TAPA (τ ~ 1): below it the cloud is a thin translucent rim
 /// (`smoothstep(0.1, 0.55, strength)` in the density). The coarse fraction counts only these.
 const float HARUKA_CLOUD_SOLID_STRENGTH = 0.35;
-float harukaCloudFieldToReach(float f, float lo, float minTop, float minStrength) {
+/// `loT` = el umbral contra el que se mide la TORRE (ver `cloud_vol.frag`: el del régimen del clima, sin las células);
+/// sin células es `lo`.
+float harukaCloudFieldToReach(float f, float lo, float minTop, float minStrength, float loT) {
     const float tmin = max(HARUKA_CLOUD_MINTOP, minTop);
     const float t0 = lo - 0.25 * HARUKA_CLOUD_SOFT_CUMULO;     // `harukaCloudStrengthCumulo`
     float x = lo;
     for (int k = 0; k < 4; ++k) {   // the top depends on the cell's own excess: damped fixed point
-        const float topMax = tmin + (1.0 - tmin) * (1.0 - exp(-0.55 * harukaCloudTowerMul(x - lo)));
+        const float topMax = tmin + (1.0 - tmin) * (1.0 - exp(-0.55 * harukaCloudTowerMul(x - loT)));
         const float need = (f >= topMax) ? 1.0 : max(0.92 * pow(clamp(f / topMax, 0.0, 1.0), 1.4), minStrength);
         // inverse of smoothstep: x = 1/2 − sin(asin(1 − 2y)/3)
         const float xs = (need >= 1.0) ? 1.0e3 : t0 + HARUKA_CLOUD_SOFT_CUMULO * (0.5 - sin(asin(clamp(1.0 - 2.0 * need, -1.0, 1.0)) / 3.0));
         x = (k == 0) ? xs : 0.5 * (x + xs);
     }
     return max(x, lo);
+}
+float harukaCloudFieldToReach(float f, float lo, float minTop, float minStrength) {
+    return harukaCloudFieldToReach(f, lo, minTop, minStrength, lo);
 }
 
 float harukaCloudInFieldAbove(float cover, float sigma) {
@@ -521,15 +568,20 @@ float harukaCloudDetailLOD(vec3 q, float wavelengthM, float footprintM) {
  * 1/8: el LOD lo apagaba casi siempre y el cúmulo quedaba como una MANCHA LISA. Los bultos de un
  * cúmulo son de cientos de metros y REDONDOS; el ruido de valor da arrugas, no bultos.
  */
-float harukaCloudBillows(vec3 q) {
+float harukaCloudBillowsCells(vec3 q, vec3 cellOff);
+float harukaCloudBillows(vec3 q) { return harukaCloudBillowsCells(q, vec3(0.0)); }
+/** The same bumps at `q + cellOff`, with `cellOff` WHOLE cells kept apart (CloudPass::billowAnchor: a point millions
+ *  of metres away, without losing float precision; the hash wraps at 8192 cells, so `cellOff` may come mod 8192). */
+float harukaCloudBillowsCells(vec3 q, vec3 cellOff) {
     const vec3 cell = floor(q), f = q - cell;
     const ivec3 side = ivec3(step(0.5, f)) * 2 - 1;
     float best = 0.0;
     for (int i = 0; i < 8; ++i) {
         const ivec3 o = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1) * side;
-        const float hx = harukaCloudHash13(cell + vec3(o));
-        const float hy = harukaCloudHash13(cell + vec3(o) + vec3(17.0, 3.0, 5.0));
-        const float hz = harukaCloudHash13(cell + vec3(o) + vec3(7.0, 29.0, 11.0));
+        const vec3  cw = cell + cellOff + vec3(o);
+        const float hx = harukaCloudHash13(cw);
+        const float hy = harukaCloudHash13(cw + vec3(17.0, 3.0, 5.0));
+        const float hz = harukaCloudHash13(cw + vec3(7.0, 29.0, 11.0));
         const vec3 d = vec3(o) + 0.25 + 0.5 * vec3(hx, hy, hz) - f;
         best = max(best, 0.49 - dot(d, d));
     }
@@ -718,3 +770,16 @@ bool harukaRaySphere(vec3 ro, vec3 rd, float R, out float t0, out float t1) {
 }
 
 #endif // HARUKA_CLOUD_VOLUME_GLSL
+
+/**
+ * @brief Distance of a view direction to the HORIZON BAND (CloudPass::horizonBand), in "front radians": 0 at its
+ *        centre, `band.w` at its outer edge. The band is ASYMMETRIC: clouds only lie on one side of the slab's horizon
+ *        (above it seen from below the slab, below it from above), so the other side ("back") only gets 15 % of the
+ *        width (curvature) — the band's cost is the most expensive rays, half of them were wasted there.
+ * @param band   (role, centre, inner, outer) in radians · `eyeAlt` the eye's altitude · `slab` = (base, top) m.
+ */
+float harukaCloudBandDist(vec3 dir, vec3 up, vec4 band, float eyeAlt, vec2 slab) {
+    const float d = asin(clamp(dot(dir, up), -1.0, 1.0)) - band.y;
+    const bool back = (eyeAlt < slab.x) ? (d < 0.0) : ((eyeAlt > slab.y) ? (d > 0.0) : false);
+    return back ? abs(d) / 0.15 : abs(d);
+}

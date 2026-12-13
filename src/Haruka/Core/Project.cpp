@@ -23,18 +23,16 @@ namespace Haruka::Core {
         config.assetsPath = "assets/";
         config.outputPath = "build/";
         // Detectar rutas del motor y editor
-        char absPath[4096];
-        std::string engineBin, editorBin;
-        if (realpath((path + "/../../build/HarukaEngine").c_str(), absPath)) {
-            engineBin = absPath;
-        } else {
-            engineBin = "HarukaEngine"; // Solo nombre, buscar en PATH
-        }
-        if (realpath((path + "/../../build/HarukaEditor").c_str(), absPath)) {
-            editorBin = absPath;
-        } else {
-            editorBin = "HarukaEditor";
-        }
+        // (realpath is POSIX: the same with std::filesystem, which also runs on Windows.)
+        auto resolved = [&](const char* rel, const char* fallback) -> std::string {
+            std::error_code ec;
+            const std::filesystem::path p = std::filesystem::path(path) / rel;
+            if (!std::filesystem::exists(p, ec)) return fallback;   // just the name: look it up in PATH
+            const std::filesystem::path c = std::filesystem::canonical(p, ec);
+            return ec ? std::string(fallback) : c.string();
+        };
+        const std::string engineBin = resolved("../../build/HarukaEngine", "HarukaEngine");
+        const std::string editorBin = resolved("../../build/HarukaEditor", "HarukaEditor");
         config.engineBinary = engineBin;
         config.editorBinary = editorBin;
         try {

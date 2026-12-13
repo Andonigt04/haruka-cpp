@@ -673,6 +673,22 @@ namespace Haruka::RHI::Vulkan
         vkCmdDrawIndexedIndirect(m_dev.m_frameCmd, b->buffer, (VkDeviceSize)offset, drawCount, stride);
     }
 
+    void VKContext::drawIndexedIndirectCount(BufferHandle cmds, size_t offset, BufferHandle countBuf,
+                                             size_t countOffset, uint32_t maxDraws, uint32_t stride)
+    {
+        if (!m_inPass || !maxDraws || !m_dev.supportsIndirectCount()) return;
+        if (!ensurePipeline()) return;
+        bindUsedVertexBuffers(m_dev.m_frameCmd, m_vbs, m_vbUsed, m_vbOff);
+        const VKBuffer* b = m_dev.buffer(cmds);
+        const VKBuffer* c = m_dev.buffer(countBuf);
+        if (!b || !b->buffer || !c || !c->buffer) return;
+        b->lastUse = m_dev.m_frameIndex;
+        c->lastUse = m_dev.m_frameIndex;
+        if (m_ib) vkCmdBindIndexBuffer(m_dev.m_frameCmd, m_ib, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexedIndirectCount(m_dev.m_frameCmd, b->buffer, (VkDeviceSize)offset, c->buffer, (VkDeviceSize)countOffset,
+                                      maxDraws, stride);
+    }
+
     void VKContext::dispatch(uint32_t x, uint32_t y, uint32_t z)
     {
         if (!m_hasPipeline || !m_compute) return;

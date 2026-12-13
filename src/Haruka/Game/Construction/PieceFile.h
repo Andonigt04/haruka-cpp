@@ -4,8 +4,8 @@
  * @brief A model's PIECES as data, next to its mesh: `<model>.glb.pieces`. The loader bakes them (PieceBake.h: the
  * faces nobody sees go) and adds the result to the model in the materials of the `.glb` itself.
  *
- * Written by the plans editor (../haruka, `plans/plan_gltf.cpp`: walls laid in bricks, ashlar, voussoirs, their mortar
- * and plaster): every piece is kept, so what the game draws is the real build without its buried faces.
+ * Whoever writes the model writes them (a tool that lays walls in bricks, ashlar, voussoirs, their mortar and plaster):
+ * every piece is kept, so what the game draws is the real build without its buried faces.
  *
  * FORMAT (little endian):
  *   "HKPIECE1"                                     8 bytes

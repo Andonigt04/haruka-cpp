@@ -1,0 +1,34 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// ================================================================================================
+// LOS TROZOS DE UNA MALLA QUE SE VEN (pasada 1 de `Renderer/ClusterCull`): un hilo por (instancia, cluster) de UNA malla.
+// Genérico: no sabe qué malla es (casa, árbol, roca, hierba como prop). Cada cluster pasa el MISMO recorte que todo lo
+// demás (`World/ViewCull.h`, gemelo `lib/view_cull.glsl`): la pirámide de la vista y lo que tapa (la pirámide de
+// distancias del frame anterior, `Renderer/DepthPyramid`). Escribe 1/0 en `uVis`; los comandos los hace la pasada 2.
+// ================================================================================================
+layout(local_size_x = 64) in;
+
+#include "lib/cluster_cull.glsl"
+layout(std430, binding = 5) readonly buffer Pyramid { float uVcPyramid[]; };
+#define HARUKA_VIEW_CULL_PYRAMID
+#include "lib/view_cull.glsl"
+
+vec3 quatRotate(vec4 q, vec3 v) { const vec3 t = 2.0 * cross(q.xyz, v); return v + q.w * t + cross(q.xyz, t); }
+
+void main() {
+    uint inst, c;
+    if (!ccThread(inst, c)) return;
+    const uint ib = (uJob.z + inst) * 10u;
+    const vec3 pos = vec3(uintBitsToFloat(uInst[ib]), uintBitsToFloat(uInst[ib + 1u]), uintBitsToFloat(uInst[ib + 2u]));
+    const vec4 q = normalize(vec4(unpackSnorm2x16(uInst[ib + 3u]), unpackSnorm2x16(uInst[ib + 4u])));
+    const vec3 scl = vec3(uintBitsToFloat(uInst[ib + 5u]), uintBitsToFloat(uInst[ib + 6u]), uintBitsToFloat(uInst[ib + 7u]));
+    const vec4 sph = uCl[c * 2u];
+    const vec3 rel = pos + quatRotate(q, scl * sph.xyz);
+    const float r = sph.w * max(abs(scl.x), max(abs(scl.y), abs(scl.z)));
+
+    bool seen = !(dot(rel, uFwd.xyz) < -r) && !vcOutsidePlanes(uPlane, rel, r);
+    if (seen && uPyrFwd.w > 0.5)
+        seen = !vcOccluded(rel + uPyrShift.xyz, r, uPyrRight.xyz, uPyrUp.xyz, uPyrFwd.xyz, uPyrRight.w, uPyrUp.w,
+                           uLvl, int(uPyrFwd.w));
+    uVis[uJob.w + gl_GlobalInvocationID.x] = seen ? 1u : 0u;
+}

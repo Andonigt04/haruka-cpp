@@ -1050,12 +1050,12 @@ void testTerrainPadsGpuParity()
         const glm::dvec3 c = nodeTexelDir(node, TERRAIN_NODE_CELLS / 2, TERRAIN_NODE_CELLS / 2);
         const double nodeM = nodeTexelM(node, R) * TERRAIN_NODE_CELLS;
         glm::dvec3 E, Nn; tangentFrame(c, E, Nn);
-        auto pad = [&](double e, double n, double half, double h, double margin, double turn) {
+        auto pad = [&](double e, double n, double half, double h, double margin, double turn, glm::dvec2 slope = glm::dvec2(0.0)) {
             TerrainPad p; p.center = glm::normalize(c + (E * e + Nn * n) / R); tangentFrame(p.center, p.east, p.north);
             const double a = glm::radians(turn);
             const glm::dvec2 k[4] = { { -half, -half }, { half, -half }, { half, half }, { -half, half } };
             for (int i = 0; i < 4; ++i) p.poly[i] = glm::dvec2(k[i].x * std::cos(a) - k[i].y * std::sin(a), k[i].x * std::sin(a) + k[i].y * std::cos(a));
-            p.count = 4; p.heightM = h; p.marginM = margin;
+            p.count = 4; p.heightM = h; p.marginM = margin; p.slope = slope;
             return p;
         };
         std::vector<float> flat((size_t)N * N);
@@ -1069,9 +1069,9 @@ void testTerrainPadsGpuParity()
         std::vector<float> before;
         CHECK(readNode(pool, node, before), "el nodo esta residente");
 
-        // 2) Plataformas: una en el centro (cota del suelo + 3 m), otra cruzando el borde del nodo.
+        // 2) Plataformas: una en el centro (cota del suelo + 3 m), otra cruzando el borde del nodo, en RAMPA (6 % este, −3 % norte).
         pads.addGroup({ pad(0.0, 0.0, nodeM * 0.15, ground + 3.0, nodeM * 0.08, 17.0),
-                        pad(nodeM * 0.5, nodeM * 0.1, nodeM * 0.12, ground - 2.0, nodeM * 0.05, -30.0) });
+                        pad(nodeM * 0.5, nodeM * 0.1, nodeM * 0.12, ground - 2.0, nodeM * 0.05, -30.0, glm::dvec2(0.06, -0.03)) });
         gpu.setPads(pads.packed());
         const size_t stale = pool.markStale([&](const NodeId&) { return true; });
         generateAll(pool, node);

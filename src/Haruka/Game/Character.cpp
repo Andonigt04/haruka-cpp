@@ -160,7 +160,14 @@ void Character::applyWind(float deltaTime) {
     // being dragged. See docs/history/2026-09-13-wind-did-not-move-player.md
     constexpr double kFriction = 4.5;      // m/s²: no es la suela, es perder pie
 
-    const glm::dvec3 rel = vAir - glm::dvec3(physicsBody->velocity);
+    // ⚠️ DE PIE, EL AIRE SE MIDE CONTRA LO QUE NO ES ANDAR. Las piernas sostienen el paso contra el aire (empujan el
+    // suelo); lo que el viento puede mover es la radial y la deriva que ya lleva. Contra la velocidad ENTERA, correr a
+    // 100 m/s sin viento eran 52 m/s² hacia atrás acumulados en la deriva: al pararse, el personaje volvía solo hacia
+    // donde venía ("le mueve hasta el spawn", 12-12; `wind_pushes_character`). En el AIRE no hay piernas: ahí sí la
+    // velocidad entera (saltar a 100 m/s frena de verdad).
+    const glm::dvec3 vBody = glm::dvec3(physicsBody->velocity);
+    const glm::dvec3 vAgainstAir = grounded ? up * glm::dot(vBody, up) + m_windDrift : vBody;
+    const glm::dvec3 rel = vAir - vAgainstAir;
     const double s = glm::length(rel);
     if (s < 1e-6) { /* sin viento relativo no hay fuerza, pero el rozamiento sigue actuando */ }
     glm::dvec3 accel = rel * (kDrag * s);

@@ -43,6 +43,7 @@ void DepthPyramid::shutdown() {
     m_pyr = {}; m_depthRT = {}; m_pipe = {};
     m_srcW = m_srcH = m_levels = 0;
     m_map = World::OcclusionMap{};
+    m_gpuView = GpuView{};
     m_dev = nullptr;
 }
 
@@ -83,6 +84,7 @@ bool DepthPyramid::resize(int w, int h) {
     }
     m_srcW = w; m_srcH = h;
     m_map = World::OcclusionMap{};
+    m_gpuView = GpuView{};   // the buffer is new: nothing in it yet
     HARUKA_LOGI("Oclusion", "piramide de distancias: escena %dx%d · base %dx%d · %d niveles · a la CPU el %d (%dx%d)",
                 w, h, m_lw[0], m_lh[0], m_levels, m_cpuLevel, m_lw[m_cpuLevel], m_lh[m_cpuLevel]);
     return true;
@@ -124,6 +126,10 @@ void DepthPyramid::build(RHI::Context* ctx, RHI::RenderPassHandle scenePass, int
         ctx->memoryBarrier(RHI::Barrier_Storage);   // solo compute → compute/copia
         if (l == m_cpuLevel) break;   // lo de más arriba no lo usa nadie todavía
     }
+    m_gpuView.camPos = view.camPos; m_gpuView.viewDir = view.viewDir; m_gpuView.right = view.right; m_gpuView.up = view.up;
+    m_gpuView.tanH = view.tanH; m_gpuView.tanV = view.tanV;
+    m_gpuView.levels = m_cpuLevel + 1;
+    m_gpuView.w = m_lw; m_gpuView.h = m_lh; m_gpuView.off = m_off;
     const size_t bytes = (size_t)m_lw[m_cpuLevel] * m_lh[m_cpuLevel] * sizeof(float);
     ctx->copyBuffer(m_pyr, slot->buf, (size_t)m_off[m_cpuLevel] * sizeof(float), 0, bytes);
     slot->fence = ctx->signalFence();

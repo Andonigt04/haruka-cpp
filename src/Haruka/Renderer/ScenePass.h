@@ -8,6 +8,7 @@
  *        detras; el cierre lo hace quien llama. Vivia en `Application::passSceneObjects` (~290
  *        lineas) y el arranque en `passSceneSetup`.
  */
+#include "Haruka/World/Props/LoadController.h"
 #include <memory>
 #include <string>
 #include <vector>
@@ -23,16 +24,11 @@ namespace Haruka::World::Planet { class PlanetarySystem; }
 
 namespace Haruka::Renderer {
 
+class ClusterCull;
+class DepthPyramid;
+
 class ScenePass {
 public:
-    /// Un LOTE de instancias de un modelo que aporta un sistema (asentamientos…), ya recortado por la
-    /// vista (`World::ViewCull`) y con su LOD elegido: entra en el pase instanciado de la escena. Cada
-    /// malla del modelo se dibuja con SU material (`Mesh::albedoTexture`). Instancias cámara-relativas.
-    struct ModelBatch {
-        std::string modelPath;
-        int primitive = -1;   ///< o una PRIMITIVA (`Tools::PrimitiveType`, lado 1 centrada), con el color de la instancia
-        std::vector<InstanceDataFloat> instances;
-    };
     struct Frame {
         Core::Camera*         camera  = nullptr;
         World::Planet::PlanetarySystem*      planets = nullptr;    ///< la vertical del planeta para los personajes
@@ -40,16 +36,26 @@ public:
         RHI::RenderPassHandle sceneTargetPass{};    ///< invalido = backbuffer
         uint32_t width = 1, height = 1;
         World::ViewCull view;                       ///< LA vista del frame (`Application::frameView()`)
-        const std::vector<ModelBatch>* batches = nullptr;   ///< lotes de otros sistemas (ver `ModelBatch`)
     };
     /// Lo que mide menos que esto en pantalla no se dibuja (subpíxel).
     static constexpr double kMinPx = 1.0;
+    /// THE ENGINE DECIDES THE LEVEL OF DETAIL (13-12, Andoni: "las casas no deciden lod eso lo hace el motor"): a model
+    /// brings only its level files; the level is its size on screen against ONE threshold for all of them (`lodPx0()`:
+    /// the finest from it, the next from `kLodStep` of it, below that the coarsest), and that threshold is moved by a
+    /// closed loop on the GPU ms of the pass that draws them (`m_lodCtl`, budget scaled by the quality setting). A
+    /// strong GPU sees the fine levels from farther; a slow one drops them sooner. No distances, nothing per object.
+    static constexpr float  kLodPxMin = 100.0f, kLodPxMax = 4000.0f;   ///< the threshold's range (px of the diameter)
+    static constexpr double kLodStep  = 0.24;                          ///< the next level's threshold, of the finest's
+    static constexpr double kLodBudgetMs = 3.0;                        ///< at Medium quality (×1)
+    /// The threshold now (px): the finest level of a model from this size on screen of its diameter.
+    double lodPx0() const;
     /// TOTAL = lo que el frame podia dibujar antes de culling; RENDERED = lo que entro.
     struct DrawStats {
         int renderedDrawCalls = 0, renderedVertices = 0, renderedTriangles = 0;
         int totalDrawCalls = 0,    totalVertices = 0,    totalTriangles = 0;
     };
 
+    ScenePass();    ///< out of line: members of types only the .cpp sees (`Gathered`, `ClusterCull`)
     ~ScenePass();
     void shutdown();
     void beginFrame() { if (m_instancing) m_instancing->beginFrame(); }
@@ -57,9 +63,18 @@ public:
     /// Crea (o recrea, si cambia el look) el pipeline, abre el pass SIN clear y ata los UBO.
     /// `useFinalLook` = final.frag (HDR/bloom/SSAO/IBL/sombras) frente a preview.frag.
     void begin(RHI::Context* ctx, const Frame& f, bool useFinalLook);
-    /// Los objetos de la cola + las piezas de construccion instanciadas. Deja atado `pso()`.
+    /// GATHER, before the scene's render pass opens (and after physics moved things): the cull of each object, the
+    /// instanced batches and the GPU cluster cull of the meshes that come in clusters (`ClusterCull`: a dispatch, so it
+    /// cannot run inside the pass in Vulkan). `pyramid` = what covered the previous frame (may be null).
+    void prepare(RHI::Context* ctx, const Frame& f, const std::vector<Core::Scene::RenderCommand>& queue,
+                 const DepthPyramid* pyramid);
+    /// Los objetos de la cola + las piezas de construccion instanciadas. Deja atado `pso()`. Draws what `prepare`
+    /// gathered this frame; without it (editor, tests), gathers here without the cluster cull.
     void drawObjects(RHI::Context* ctx, const Frame& f, const std::vector<Core::Scene::RenderCommand>& queue, DrawStats& st);
 
+    /// The GPU cluster cull's last count (`ClusterCull`, every few frames): triangles seen of those queued, and the
+    /// meshes it took this frame. 0/0 = nothing counted yet.
+    void clusterStats(uint64_t& seenTris, uint64_t& queuedTris, size_t& jobs, uint64_t* commands = nullptr) const;
     RHI::PipelineHandle pso() const { return m_scenePSO; }        ///< para restaurarlo tras otro pase
     RHI::BufferHandle   perObjectUBO();                           ///< binding 1 (lo crea si falta)
     size_t hostBytes() const { return m_instancing ? m_instancing->hostBytes() : 0; }
@@ -79,6 +94,13 @@ private:
     RHI::PipelineHandle m_constInstPSO{};
     RHI::BufferHandle   m_constParamsUBO{};   // PropParams de la obra (binding 6, prop_inst.frag)
     std::unique_ptr<GPUInstancing> m_instancing;
+    /// The loop of the levels of detail (see `lodPx0`). Starts where the old fixed 500 px was.
+    struct Gathered;
+    std::unique_ptr<Gathered> m_gathered;
+    bool m_prepared = false;
+    std::unique_ptr<ClusterCull> m_clusterCull;
+    World::Props::LoadController m_lodCtl = [] { World::Props::LoadController c; c.detail = 0.564f; return c; }();
+    void feedLodLoop();
 };
 
 } // namespace Haruka::Renderer

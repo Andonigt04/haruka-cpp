@@ -5,8 +5,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>   // el vértice empaquetado del prop (ver propLitPixel)
+#include "Haruka/Core/Components/MeshRendererComponent.h"
+#include "Haruka/Renderer/Model.h"           // testClusterCullScene: the clusters of the loaded mesh
+#include "Haruka/Renderer/DepthPyramid.h"    // testClusterCullUnionBench: the occlusion of the next frame
 #include "Haruka/IO/ImageWriter.h"        // testScenePassModelBatch: el PNG del damero embebido
 #include "Haruka/Renderer/ScenePass.h"     // testScenePassObjects: el pase de escena REAL
+#include "Haruka/Core/Scene/SceneManager.h"   // testScenePassModelBatch: el objeto con LOD
 #include "Haruka/Renderer/SceneUBO.h"
 #include "Haruka/Core/Camera.h"
 #include "Haruka/Core/ApplicationInternal.h"   // cleanupGLStatics: mallas primitivas por backend
@@ -243,7 +247,7 @@ void testScenePassObjects()
 }
 
 // ================================================================================================
-// LOTES DE OTROS SISTEMAS (`ScenePass::ModelBatch`, los asentamientos): con el pase REAL.
+// MODELOS CON LOD (`lod.assets`, los objetos que exporta una herramienta: una ciudad): con el pase REAL.
 //
 // Un glTF sin textura cuyo material es solo `baseColorFactor` VERDE: antes el color se perdia (la malla
 // salia del gris/blanco de la instancia). El lote dibuja cada malla con SU material (`Mesh::albedoTexture`,
@@ -323,9 +327,284 @@ static std::string writeCheckerQuadGlb() {
     return out.string();
 }
 
+// ================================================================================================
+// THE GPU CLUSTER CULL (`Renderer/ClusterCull`, culling plan step 1) with the REAL pass: a big mesh (a 40×40 m grid,
+// 16 k triangles, two-sided) that mostly falls outside the view. Gathered before the pass (`ScenePass::prepare`, as the
+// game does) its clusters go through the GPU cull and are drawn with one indirect draw; gathered inside (no prepare)
+// it is drawn whole. Fixes, in GL and Vulkan:
+//  1. the image is the SAME pixel for pixel (only what is off screen was dropped; the instance stream and the
+//     indirect commands' first index/instance are right);
+//  2. the cull dropped most of it (the GPU's own count: seen < 25 % of the triangles queued);
+//  3. CONTRAPRUEBA: something was drawn at all (green pixels).
+// ================================================================================================
+static std::string writeGridGltf(int n, float sizeM) {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "haruka_batch_test";
+    fs::create_directories(dir);
+    std::vector<float> pos, nrm;
+    std::vector<uint32_t> idx;
+    for (int j = 0; j <= n; ++j)
+        for (int i = 0; i <= n; ++i) {
+            pos.insert(pos.end(), { (i / (float)n - 0.5f) * sizeM, (j / (float)n - 0.5f) * sizeM, 0.0f });
+            nrm.insert(nrm.end(), { 0.0f, 0.0f, 1.0f });
+        }
+    for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i) {
+            const uint32_t a = (uint32_t)(j * (n + 1) + i), b = a + 1, c = a + (uint32_t)n + 1, d = c + 1;
+            idx.insert(idx.end(), { a, b, d, a, d, c, a, d, b, a, c, d });   // both faces
+        }
+    const size_t pb = pos.size() * 4, nb = nrm.size() * 4, ib = idx.size() * 4;
+    {
+        std::ofstream b(dir / "grid.bin", std::ios::binary);
+        b.write((const char*)pos.data(), (std::streamsize)pb); b.write((const char*)nrm.data(), (std::streamsize)nb);
+        b.write((const char*)idx.data(), (std::streamsize)ib);
+    }
+    const int nv = (n + 1) * (n + 1);
+    const float h = sizeM * 0.5f;
+    std::ofstream g(dir / "grid.gltf");
+    g << R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],)"
+      << R"("meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1},"indices":2,"material":0}]}],)"
+      << R"("materials":[{"pbrMetallicRoughness":{"baseColorFactor":[0.05,0.9,0.05,1.0],"metallicFactor":0.0,"roughnessFactor":0.9}}],)"
+      << R"("buffers":[{"uri":"grid.bin","byteLength":)" << (pb + nb + ib) << "}],"
+      << R"("bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":)" << pb << R"(},{"buffer":0,"byteOffset":)" << pb
+      << R"(,"byteLength":)" << nb << R"(},{"buffer":0,"byteOffset":)" << (pb + nb) << R"(,"byteLength":)" << ib << "}],"
+      << R"("accessors":[{"bufferView":0,"componentType":5126,"count":)" << nv << R"(,"type":"VEC3","min":[)" << -h << "," << -h
+      << R"(,0],"max":[)" << h << "," << h << R"(,0]},{"bufferView":1,"componentType":5126,"count":)" << nv
+      << R"(,"type":"VEC3"},{"bufferView":2,"componentType":5125,"count":)" << idx.size() << R"(,"type":"SCALAR"}]})";
+    return (dir / "grid.gltf").string();
+}
+
+void testClusterCullScene()
+{
+    BEGIN("cluster cull: una malla grande, sus trozos fuera de la vista no se dibujan (misma imagen)");
+    using namespace Haruka::Core::Scene;
+    const std::string gltf = writeGridGltf(64, 40.0f);
+    const int W = 256, H = 256;
+    Haruka::Core::Camera cam(Haruka::Tools::WorldPos(glm::dvec3(0.0)));   // mira a -Z
+    Haruka::Renderer::PerFrameUBOData fd{};
+    fd.view = glm::mat4(glm::mat3(cam.getViewMatrix()));
+    fd.projection = cam.getProjectionMatrix((float)W / (float)H);
+    fd.sunDirection = glm::normalize(glm::vec3(0.2f, 0.4f, 1.0f)); fd.sunLightColor = glm::vec3(1.0f);
+    BufferHandle frameUbo = g_dev->createBuffer(BufferUsage::Uniform, sizeof(fd), &fd, BufferMemory::Dynamic);
+    RenderTargetDesc rd{};
+    rd.width = W; rd.height = H;
+    rd.colorFormats = { Format::RGBA8 };
+    rd.hasDepth = true; rd.depthFormat = Format::D32F;
+    RenderPassHandle rt = g_dev->createRenderTarget(rd);
+    CHECK(valid(rt), "target de escena D32F creado");
+    if (!valid(rt)) { g_dev->destroy(frameUbo); return; }
+
+    auto obj = std::make_shared<SceneObject>();
+    obj->name = "grid"; obj->type = "Model";
+    obj->objectType = Haruka::Tools::ObjectType::MODEL;
+    obj->modelPath = gltf;
+    obj->lodSettings = LODSettings{};
+    obj->lodSettings->assets = { gltf };
+    obj->lodSettings->radius = 30.0;
+    obj->position = glm::dvec3(0.0, 0.0, -10.0);
+    obj->useOrientation = true;
+    const Haruka::Renderer::Model* m = Haruka::Core::AppInternal::getOrLoadModelCached(gltf);
+    size_t clusters = 0;
+    if (m) for (const auto& mesh : m->getMeshes()) clusters += mesh.clusters.clusters.size();
+    CHECK(m && clusters > 0, "the big mesh is loaded in clusters");
+    const bool isVk = (g_dev->backend() == Backend::Vulkan);
+    uint64_t seen = 0, queued = 0, cmds = 0;
+    size_t jobs = 0;
+    auto render = [&](bool gather) {
+        Haruka::Renderer::ScenePass pass;
+        Haruka::Renderer::ScenePass::Frame sf;
+        sf.camera = &cam; sf.perFrameUBO = frameUbo; sf.width = W; sf.height = H;
+        sf.sceneTargetPass = rt;
+        sf.view = Haruka::World::ViewCull::make(glm::dvec3(0.0), glm::dvec3(cam.getFront()), glm::radians((double)cam.zoom),
+                                                (double)W / (double)H, H, glm::dvec3(cam.getUp()));
+        std::vector<RenderCommand> queue{ classifySceneObject(*obj) };
+        std::vector<uint8_t> px((size_t)W * H * 4, 0x00);
+        for (int frame = 0; frame < 4; ++frame)   // later frames read the GPU's count of the first (fence)
+            if (Context* c = g_dev->beginFrame()) {
+                Haruka::Renderer::ScenePass::DrawStats st;
+                ClearValues cv;
+                cv.clearColor = true; cv.color[0] = cv.color[1] = cv.color[2] = 0.0f; cv.color[3] = 1.0f;
+                cv.clearDepth = true; cv.depth = 0.0f;
+                c->beginRenderPass(rt, cv);
+                c->setViewport(0, 0, W, H);
+                c->endRenderPass();
+                if (gather) pass.prepare(c, sf, queue, nullptr);   // OUTSIDE the pass, as the game does
+                pass.begin(c, sf, true);
+                c->setViewport(0, 0, W, H);
+                pass.drawObjects(c, sf, queue, st);
+                c->endRenderPass();
+                ClearValues bb; bb.clearColor = true; bb.clearDepth = true; bb.depth = 0.0f;
+                c->beginRenderPass({}, bb);
+                c->endRenderPass();
+                c->blitColor(rt, {}, W, H);
+                if (!isVk) g_dev->readPixels(0, 0, W, H, Format::RGBA8, px.data());
+                g_dev->endFrame();
+                pumpWindowEvents();
+                if (isVk) g_dev->readPixels(0, 0, W, H, Format::RGBA8, px.data());
+            }
+        if (gather) pass.clusterStats(seen, queued, jobs, &cmds);
+        pass.shutdown();
+        return px;
+    };
+    for (int lone = 0; lone < 3; ++lone) {
+    // 0: a model with levels (the instanced batch) · 1: the same model on its own (no levels: drawn with its UBO) ·
+    // 2: the same grid as a MESH OF ITS OWN (`MeshRendererComponent`: a vehicle's parts, a road's bed — objects too)
+    if (lone) obj->lodSettings.reset();
+    if (lone == 2) {
+        std::vector<glm::vec3> vs, ns, cs;
+        std::vector<unsigned int> is;
+        for (const auto& mesh : m->getMeshes()) {
+            const unsigned int base = (unsigned int)vs.size();
+            for (const auto& v : mesh.vertex) { vs.push_back(v.Position); ns.push_back(v.Normal); cs.push_back(glm::vec3(1.0f)); }
+            for (unsigned int i : mesh.index) is.push_back(base + i);
+        }
+        obj->modelPath.clear();
+        obj->type = "Prop";
+        obj->objectType = Haruka::Tools::ObjectType::MESH;
+        obj->meshRenderer = std::make_shared<Haruka::Core::Components::MeshRendererComponent>();
+        obj->meshRenderer->setMesh(vs, ns, cs, is);
+        clusters = obj->meshRenderer->getMesh()->clusters.clusters.size();
+        CHECK(clusters > 0, "a big mesh of its own is split in clusters too");
+    }
+    const auto whole = render(false);
+    const auto culled = render(true);
+    long green = 0, differ = 0;
+    for (size_t i = 0; i < whole.size(); i += 4) {
+        const uint8_t* p = &whole[i];
+        // In a batch the mesh's own material (green); on its own the object's colour (grey): anything lit.
+        if (lone ? (p[0] > 20 || p[1] > 20 || p[2] > 20) : (p[1] > 60 && p[1] > p[0] + 40 && p[1] > p[2] + 40)) ++green;
+        if (std::memcmp(&whole[i], &culled[i], 3) != 0) ++differ;
+    }
+    std::printf("    %s %s: %zu clusters · trabajos %zu · comandos %llu · triángulos vistos %llu de %llu (%.1f %%) · px verdes %ld · px distintos %ld\n",
+                isVk ? "VULKAN" : "OpenGL", lone == 2 ? "malla propia" : lone ? "suelto" : "en lote", clusters, jobs, (unsigned long long)cmds, (unsigned long long)seen, (unsigned long long)queued,
+                queued ? 100.0 * (double)seen / (double)queued : 0.0, green, differ);
+    CHECK(green > 1000, "CONTRAPRUEBA: the grid is drawn");
+    CHECK(jobs >= 1, "the mesh went through the cluster cull");
+    CHECK(queued > 0 && seen > 0 && seen * 4 < queued, "most of it (off screen) was dropped on the GPU");
+    CHECK(differ == 0, "the same image pixel for pixel");
+    CHECK(cmds > 0 && cmds * 4 < clusters, "the seen clusters are joined: far fewer commands than clusters");
+    }
+    g_dev->destroy(rt); g_dev->destroy(frameUbo);
+}
+
+
+// ================================================================================================
+// THE UNION AT LOD0, timed (13-12, after "50ms, mira lo de coste de comandos"): the real building (Survival's capital
+// export, ~4.65 M triangles baked from its pieces), drawn by the REAL pass in the game's loop — gather (`prepare`, with
+// the cluster cull), draw, then the distance pyramid the next frame's occlusion reads — from the same eyes as the CPU
+// test `capital_lod0_clusters`. Frame time (wall, the device waits each frame) with and without the cluster cull, at
+// 1920×1080, no vsync. Prints only (a bench): skipped without the export.
+// ================================================================================================
+void testClusterCullUnionBench()
+{
+    BEGIN("cluster cull: la Union en LOD0, ms por frame con y sin (banco)");
+    namespace fs = std::filesystem;
+    using namespace Haruka::Core::Scene;
+    const fs::path glb = (fs::path(__FILE__).parent_path() / "../../../Survival/assets/settlements/capital/models/house_of_union.lod0.glb").lexically_normal();
+    if (!fs::exists(glb)) { std::printf("    (sin la capital exportada: se salta)\n"); return; }
+    const auto t0 = std::chrono::steady_clock::now();
+    const Haruka::Renderer::Model* model = Haruka::Core::AppInternal::getOrLoadModelCached(glb.string());
+    const double loadS = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(model && model->hasBounds(), "the Union loads");
+    if (!model || !model->hasBounds()) return;
+    size_t tris = 0, clusters = 0;
+    for (const auto& m : model->getMeshes()) { tris += (size_t)m.getTriangleCount(); clusters += m.clusters.clusters.size(); }
+    std::printf("    %zu triángulos · %zu clusters · carga %.1f s\n", tris, clusters, loadS);
+
+    const int W = 1920, H = 1080;
+    RenderTargetDesc rd{};
+    rd.width = W; rd.height = H;
+    rd.colorFormats = { Format::RGBA8 };
+    rd.hasDepth = true; rd.depthFormat = Format::D32F;
+    RenderPassHandle rt = g_dev->createRenderTarget(rd);
+    Haruka::Renderer::PerFrameUBOData fd{};
+    BufferHandle frameUbo = g_dev->createBuffer(BufferUsage::Uniform, sizeof(fd), &fd, BufferMemory::Dynamic);
+    CHECK(valid(rt) && valid(frameUbo), "target + UBO");
+    if (!valid(rt) || !valid(frameUbo)) return;
+
+    auto obj = std::make_shared<SceneObject>();
+    obj->name = "union"; obj->type = "Model";
+    obj->objectType = Haruka::Tools::ObjectType::MODEL;
+    obj->modelPath = glb.string();
+    obj->lodSettings = LODSettings{};
+    obj->lodSettings->assets = { glb.string() };
+    const glm::dvec3 lo(model->boundsMin()), hi(model->boundsMax()), c = (lo + hi) * 0.5;
+    const double R0 = glm::length(hi - lo) * 0.5;
+    obj->lodSettings->radius = std::max(glm::length(lo), glm::length(hi));
+    obj->position = glm::dvec3(0.0);
+    obj->useOrientation = true;
+    std::vector<RenderCommand> queue{ classifySceneObject(*obj) };
+
+    struct Eye { const char* name; glm::dvec3 pos, look; };
+    std::vector<Eye> eyes = { { "dentro, centro", glm::dvec3(c.x, lo.y + 1.7, c.z), glm::dvec3(1, 0, 0) } };
+    for (int k = 0; k < 4; ++k) {
+        const double a = k * 1.5707963;
+        const glm::dvec3 dir(std::cos(a), 0.0, std::sin(a));
+        eyes.push_back({ "cerca, fuera", c + dir * (R0 * 0.8) + glm::dvec3(0, 2, 0), -dir });
+    }
+    eyes.push_back({ "lejos", c + glm::dvec3(R0 * 4.0, R0, 0.0), glm::normalize(-glm::dvec3(R0 * 4.0, R0, 0.0)) });
+
+    const bool isVk = (g_dev->backend() == Backend::Vulkan);
+    auto run = [&](const Eye& e, bool clustersOn, uint64_t& seen, uint64_t& cmds) {
+        Haruka::Core::Camera cam(Haruka::Tools::WorldPos(e.pos));
+        cam.orientation = glm::quatLookAt(glm::normalize(e.look), glm::dvec3(0, 1, 0));
+        cam.setNearPlane(0.1f);
+        fd.view = glm::mat4(glm::mat3(cam.getViewMatrix()));
+        fd.projection = cam.getProjectionMatrix((float)W / (float)H);
+        fd.sunDirection = glm::normalize(glm::vec3(0.2f, 0.6f, 0.4f)); fd.sunLightColor = glm::vec3(1.0f);
+        g_dev->updateBuffer(frameUbo, 0, sizeof(fd), &fd);
+        const glm::mat4 vpRot = fd.projection * fd.view;
+        Haruka::Renderer::ScenePass pass;
+        Haruka::Renderer::DepthPyramid pyr;
+        pyr.init(g_dev);
+        Haruka::Renderer::ScenePass::Frame sf;
+        sf.camera = &cam; sf.perFrameUBO = frameUbo; sf.width = W; sf.height = H; sf.sceneTargetPass = rt;
+        sf.view = Haruka::World::ViewCull::make(e.pos, glm::dvec3(cam.getFront()), glm::radians((double)cam.zoom),
+                                                (double)W / (double)H, H, glm::dvec3(cam.getUp()));
+        const int warm = 8, frames = 40;
+        double ms = 0.0;
+        for (int f = 0; f < warm + frames; ++f) {
+            const auto a = std::chrono::steady_clock::now();
+            if (Context* ctx = g_dev->beginFrame()) {
+                Haruka::Renderer::ScenePass::DrawStats st;
+                ClearValues cv; cv.clearColor = true; cv.clearDepth = true; cv.depth = 0.0f;
+                ctx->beginRenderPass(rt, cv); ctx->setViewport(0, 0, W, H); ctx->endRenderPass();
+                if (clustersOn) pass.prepare(ctx, sf, queue, &pyr);
+                pass.begin(ctx, sf, true);
+                ctx->setViewport(0, 0, W, H);
+                pass.drawObjects(ctx, sf, queue, st);
+                ctx->endRenderPass();
+                pyr.build(ctx, rt, W, H, sf.view, vpRot, 0.1);
+                (void)pyr.latest(ctx);
+            }
+            g_dev->endFrame();
+            g_dev->waitIdle();   // the frame done on the GPU: wall time = its cost
+            pumpWindowEvents();
+            if (f >= warm) ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+        }
+        uint64_t queued = 0; size_t jobs = 0;
+        pass.clusterStats(seen, queued, jobs, &cmds);
+        pyr.shutdown();
+        pass.shutdown();
+        return ms / frames;
+    };
+    double worstOn = 0.0;
+    for (const Eye& e : eyes) {
+        uint64_t s0 = 0, c0 = 0, s1 = 0, c1 = 0;
+        const double off = run(e, false, s0, c0);
+        const double on = run(e, true, s1, c1);
+        worstOn = std::max(worstOn, on);
+        std::printf("    %s %-16s entero %6.2f ms · por clusters %6.2f ms (%.1f×) · %llu comandos · %.1f %% de los triángulos\n",
+                    isVk ? "VULKAN" : "OpenGL", e.name, off, on, on > 0.0 ? off / on : 0.0, (unsigned long long)c1,
+                    tris ? 100.0 * (double)s1 / (double)tris : 0.0);
+    }
+    CHECK(worstOn > 0.0, "it ran");
+    g_dev->destroy(rt); g_dev->destroy(frameUbo);
+}
+
 void testScenePassModelBatch()
 {
-    BEGIN("pase de escena: lotes de modelo (material por malla) y de primitiva");
+    BEGIN("pase de escena: objeto de modelo con LOD (material por malla)");
     using namespace Haruka::Core::Scene;
     const std::string gltf = writeGreenQuadGltf();
 
@@ -344,23 +623,29 @@ void testScenePassModelBatch()
     CHECK(valid(rt), "target de escena D32F creado");
     if (!valid(rt)) { g_dev->destroy(frameUbo); return; }
 
-    std::vector<Haruka::Renderer::ScenePass::ModelBatch> batches(2);
-    batches[0].modelPath = gltf;
-    batches[0].instances.push_back(Haruka::Renderer::InstanceDataFloat::make(
-        glm::vec3(-3.0f, 0.0f, -10.0f), glm::quat(1, 0, 0, 0), glm::vec3(2.0f), glm::vec3(1.0f)));
-    batches[1].primitive = (int)Haruka::Tools::PrimitiveType::CUBE;
-    batches[1].instances.push_back(Haruka::Renderer::InstanceDataFloat::make(
-        glm::vec3(3.0f, 0.0f, -10.0f), glm::quat(1, 0, 0, 0), glm::vec3(3.0f), glm::vec3(1.0f, 0.1f, 0.1f)));
-
+    // A MODEL OBJECT WITH LEVELS OF DETAIL (`lod.assets`): it goes through the queue like any object, and the pass
+    // draws its ready level instanced, each mesh with its own material. Loaded first (the pass never loads on its
+    // thread: `getModelIfReady`; a level not ready is simply not drawn yet).
+    auto model = std::make_shared<SceneObject>();
+    model->name = "lodModel"; model->type = "Model";
+    model->objectType = Haruka::Tools::ObjectType::MODEL;
+    model->modelPath = gltf;
+    model->lodSettings = LODSettings{};
+    model->lodSettings->assets = { gltf };
+    model->lodSettings->radius = 1.5;
+    model->position = glm::dvec3(-3.0, 0.0, -10.0);
+    model->scale = glm::dvec3(2.0);
+    model->useOrientation = true;
+    Haruka::Core::AppInternal::getOrLoadModelCached(gltf);
     const bool isVk = (g_dev->backend() == Backend::Vulkan);
     auto render = [&](bool withBatches, int& draws) {
         Haruka::Renderer::ScenePass pass;
         Haruka::Renderer::ScenePass::Frame sf;
         sf.camera = &cam; sf.perFrameUBO = frameUbo; sf.width = W; sf.height = H;
         sf.sceneTargetPass = rt;
-        sf.batches = withBatches ? &batches : nullptr;
         Haruka::Renderer::ScenePass::DrawStats st;
         std::vector<RenderCommand> queue;
+        if (withBatches) queue.push_back(classifySceneObject(*model));
         std::vector<uint8_t> px((size_t)W * H * 4, 0x00);
         if (Context* c = g_dev->beginFrame()) {
             ClearValues cv;
@@ -406,17 +691,18 @@ void testScenePassModelBatch()
     count(with, g1, c1, l1);
     std::printf("    %s: sin lotes  draws %d · verde %ld · cubo %ld\n", isVk ? "VULKAN" : "OpenGL", d0, g0, c0);
     std::printf("    %s: con lotes  draws %d · verde %ld (de %ld px con algo) · cubo %ld\n", isVk ? "VULKAN" : "OpenGL", d1, g1, l1, c1);
-    CHECK(g0 == 0 && c0 == 0, "CONTRAPRUEBA: sin lotes no hay nada");
-    CHECK(d1 >= 2, "los dos lotes se dibujan (modelo + primitiva)");
+    CHECK(g0 == 0 && c0 == 0, "CONTRAPRUEBA: sin el objeto no hay nada");
+    CHECK(d1 >= 1, "el modelo con LOD se dibuja (instanciado)");
     CHECK(g1 > 200, "el modelo sale con el color de SU material (baseColorFactor verde, sin textura)");
-    CHECK(c1 > 200, "el cubo del lote de primitiva sale con el tinte de la instancia");
+    (void)c1;
 
     // TEXTURA EMBEBIDA (los asentamientos en Vulkan salían de un color liso: la piedra rúnica sin runas ni
     // despiece, en GL sí). El damero 240/40 tiene que verse: claros Y oscuros dentro del cuadrado.
-    batches.resize(1);
-    batches[0].modelPath = writeCheckerQuadGlb();
-    batches[0].instances[0] = Haruka::Renderer::InstanceDataFloat::make(
-        glm::vec3(0.0f, 0.0f, -6.0f), glm::quat(1, 0, 0, 0), glm::vec3(2.0f), glm::vec3(1.0f));
+    const std::string checker = writeCheckerQuadGlb();
+    Haruka::Core::AppInternal::getOrLoadModelCached(checker);
+    model->modelPath = checker;
+    model->lodSettings->assets = { checker };
+    model->position = glm::dvec3(0.0, 0.0, -6.0);
     int d2 = 0;
     const auto tex = render(true, d2);
     long on = 0, bright = 0, dark = 0;

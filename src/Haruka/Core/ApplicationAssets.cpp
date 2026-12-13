@@ -40,6 +40,8 @@ namespace {
 std::unordered_map<std::string, std::shared_ptr<Haruka::Renderer::Model>> g_modelCache;
 // Models whose CPU half (Assimp, piece bake, PNG decoding) is being built on a worker (getModelIfReady).
 std::unordered_map<std::string, std::future<std::unique_ptr<Haruka::Renderer::ModelCpu>>> g_modelPending;
+// Models built and going up to the GPU in slices (`Model::uploadStep`), published to `g_modelCache` once all of it is up.
+std::unordered_map<std::string, std::unique_ptr<Haruka::Renderer::Model>> g_modelUploading;
 std::unique_ptr<Renderer::Mesh> g_sphereMesh;
 std::unique_ptr<Renderer::Mesh> g_cubeMesh;
 std::unique_ptr<Renderer::Mesh> g_capsuleMesh;
@@ -61,6 +63,7 @@ void cleanupGLStatics() {
     }
     g_materialTexCache.clear();
     g_modelCache.clear();
+    g_modelUploading.clear();
     g_modelPending.clear();   // a job still running finishes into a future nobody reads (it holds no GPU resource)
     g_sphereMesh.reset();
     g_cubeMesh.reset();
@@ -107,6 +110,16 @@ Haruka::Renderer::Model* getOrLoadModelCached(const std::string& path) {
     if (it != g_modelCache.end()) {
         return it->second.get();
     }
+    // Already going up in slices: the rest, now (this caller needs it whole on this frame).
+    if (auto uit = g_modelUploading.find(path); uit != g_modelUploading.end()) {
+        uit->second->uploadStep(1e30);
+        std::shared_ptr<Haruka::Renderer::Model> model = std::move(uit->second);
+        g_modelUploading.erase(uit);
+        g_modelPending.erase(path);   // (its future already taken)
+        Haruka::Renderer::Model* modelPtr = model.get();
+        g_modelCache.emplace(path, std::move(model));
+        return modelPtr;
+    }
     // Already being built on a worker: wait for that one rather than loading it twice.
     if (auto pit = g_modelPending.find(path); pit != g_modelPending.end()) {
         std::unique_ptr<Haruka::Renderer::ModelCpu> cpu = pit->second.get();
@@ -140,13 +153,23 @@ Haruka::Renderer::Model* getModelIfReady(const std::string& path, bool request) 
         return nullptr;
     }
     if (g_modelUploads > 0 && g_modelUploadMs >= kModelUploadBudgetMs) return nullptr;
-    if (pit->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return nullptr;
+    // 13-12: the GPU half goes up IN SLICES within the frame's budget (`Model::uploadStep`): one building's finest level
+    // is a million triangles, ~100 ms uploaded whole — the hitches when playing in the capital. Until it is all up the
+    // caller draws a coarser level.
+    auto uit = g_modelUploading.find(path);
+    if (uit == g_modelUploading.end()) {
+        if (pit->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return nullptr;
+        std::unique_ptr<Haruka::Renderer::ModelCpu> cpu = pit->second.get();
+        uit = g_modelUploading.emplace(path, Haruka::Renderer::Model::deferred(std::move(*cpu))).first;
+    }
     const auto t0 = std::chrono::steady_clock::now();
-    std::unique_ptr<Haruka::Renderer::ModelCpu> cpu = pit->second.get();
-    g_modelPending.erase(pit);
-    auto model = std::make_shared<Haruka::Renderer::Model>(std::move(*cpu));   // the GPU half, here
+    const bool done = uit->second->uploadStep(kModelUploadBudgetMs - g_modelUploadMs);
     g_modelUploadMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++g_modelUploads;
+    if (!done) return nullptr;
+    std::shared_ptr<Haruka::Renderer::Model> model = std::move(uit->second);
+    g_modelUploading.erase(uit);
+    g_modelPending.erase(pit);
     Haruka::Renderer::Model* modelPtr = model.get();
     g_modelCache.emplace(path, std::move(model));
     return modelPtr;

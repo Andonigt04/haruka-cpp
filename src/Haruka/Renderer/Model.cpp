@@ -11,6 +11,9 @@
 #include "Haruka/Game/Construction/PieceFile.h"
 #include "Haruka/Core/Logger.h"
 #include <filesystem>
+#include <mutex>
+#include <unordered_map>
+#include <algorithm>
 #include <chrono>
 
 namespace Haruka { namespace Renderer {
@@ -197,7 +200,96 @@ void processNode(aiNode* node, const aiScene* scene, const glm::mat4& parentTran
 
 } // namespace
 
+namespace {
+std::mutex g_procMutex;
+std::unordered_map<std::string, ModelBuilder> g_procBuilders;
+} // namespace
+
+void registerProceduralModel(const std::string& path, ModelBuilder builder) {
+    std::lock_guard<std::mutex> lk(g_procMutex);
+    g_procBuilders[path] = std::move(builder);
+}
+void unregisterProceduralModel(const std::string& path) {
+    std::lock_guard<std::mutex> lk(g_procMutex);
+    g_procBuilders.erase(path);
+}
+bool isProceduralModel(const std::string& path) {
+    std::lock_guard<std::mutex> lk(g_procMutex);
+    return g_procBuilders.count(path) != 0;
+}
+
+std::unique_ptr<ModelCpu> modelCpuFromPieces(const std::vector<Haruka::Game::Construction::BakePiece>& pieces,
+                                             const std::vector<PieceLook>& looks, const glm::dvec3& up, const std::string& path) {
+    namespace GC = Haruka::Game::Construction;
+    auto cpu = std::make_unique<ModelCpu>();
+    cpu->path = path;
+    GC::PieceFile pf;
+    for (size_t k = 0; k < looks.size(); ++k) pf.materials.push_back({ (int)k, looks[k].tile });
+    pf.pieces = pieces;
+    GC::PieceBakeStats st;
+    for (GC::BakedPart& part : GC::bakePieceFile(pf, up, &st)) {
+        if (part.gltfMaterial < 0 || (size_t)part.gltfMaterial >= looks.size()) continue;
+        const PieceLook& L = looks[(size_t)part.gltfMaterial];
+        // Its texture: the colour, and with `grain` a 64² tile of stone-sized patches of tone (one value per 8² texels:
+        // with `tile` = 2 m, a 25 cm patch), so laid stones do not read as one painted block.
+        char key[48];
+        std::snprintf(key, sizeof(key), "piece:%02x%02x%02x:%03d:%u", (int)std::lround(L.color.r * 255.0f), (int)std::lround(L.color.g * 255.0f),
+                      (int)std::lround(L.color.b * 255.0f), (int)std::lround(L.grain * 100.0f), L.seed);
+        if (!cpu->images.count(key)) {
+            ModelCpu::Image img;
+            const int n = L.grain > 0.0f ? 64 : 1;
+            img.w = img.h = n; img.comp = 4; img.nearest = n == 1; img.mips = n > 1;
+            img.px.resize((size_t)n * n * 4);
+            for (int y = 0; y < n; ++y)
+                for (int x = 0; x < n; ++x) {
+                    uint32_t hsh = (uint32_t)((x / 8) * 73856093u) ^ (uint32_t)((y / 8) * 19349663u) ^ (L.seed * 83492791u);
+                    hsh ^= hsh >> 13; hsh *= 0x5bd1e995u; hsh ^= hsh >> 15;
+                    const float v = 1.0f + L.grain * (((float)(hsh & 1023u) / 1023.0f) * 2.0f - 1.0f);
+                    for (int c = 0; c < 3; ++c) img.px[((size_t)y * n + x) * 4 + c] = (uint8_t)std::lround(std::clamp(L.color[c] * v, 0.0f, 1.0f) * 255.0f);
+                    img.px[((size_t)y * n + x) * 4 + 3] = 255;
+                }
+            cpu->images.emplace(key, std::move(img));
+        }
+        std::vector<Vertex> vs(part.positions.size());
+        for (size_t i = 0; i < vs.size(); ++i) {
+            Vertex& v = vs[i];
+            v.Position = part.positions[i];
+            v.Normal = part.normals[i];
+            v.TexCoords = part.uv[i];
+            v.Tangent = part.tangents[i];
+            v.Bitangent = glm::cross(v.Normal, v.Tangent);
+        }
+        addPart(*cpu, std::move(vs), std::vector<unsigned int>(part.indices.begin(), part.indices.end()), { { "texture_diffuse", key } });
+    }
+    cpu->ok = true;
+    return cpu;
+}
+
+// EVERY PART IN CLUSTERS (`MeshClusters.h`), on the loading worker: the index buffer is reordered so each cluster is a
+// range of it, and the GPU cull (`ClusterCull`) can drop the parts of one object that are off screen or covered. Small
+// parts stay whole. Any model, generic.
+static void clusterParts(ModelCpu& cpu) {
+    for (ModelCpu::Part& p : cpu.parts)
+        if (!p.v.empty())
+            p.clusters = buildMeshClusters(&p.v[0].Position.x, p.v.size(), sizeof(Vertex), p.idx);
+}
+
 std::unique_ptr<ModelCpu> Model::loadCpu(const std::string& path) {
+    std::unique_ptr<ModelCpu> cpu = loadCpuParts(path);
+    if (cpu) clusterParts(*cpu);
+    return cpu;
+}
+
+std::unique_ptr<ModelCpu> Model::loadCpuParts(const std::string& path) {
+    {   // a procedural model: its builder, here (on the loading worker), outside the lock
+        ModelBuilder b;
+        { std::lock_guard<std::mutex> lk(g_procMutex); if (auto it = g_procBuilders.find(path); it != g_procBuilders.end()) b = it->second; }
+        if (b) {
+            std::unique_ptr<ModelCpu> cpu = b();
+            if (!cpu) { cpu = std::make_unique<ModelCpu>(); cpu->path = path; cpu->errors.push_back("procedural model built nothing"); }
+            return cpu;
+        }
+    }
     auto cpu = std::make_unique<ModelCpu>();
     cpu->path = path;
     Assimp::Importer importer;
@@ -249,14 +341,37 @@ std::unique_ptr<ModelCpu> Model::loadCpu(const std::string& path) {
     return cpu;
 }
 
-void Model::upload(ModelCpu&& cpu) {
-    const auto t0 = std::chrono::steady_clock::now();
+std::unique_ptr<Model> Model::deferred(ModelCpu&& cpu) {
+    std::unique_ptr<Model> m(new Model());
     for (const std::string& e : cpu.errors)
         HARUKA_RENDERER_ERROR(Tools::ErrorCode::MODEL_LOAD_FAILED, cpu.path + ": " + e);
-    m_min = cpu.min; m_max = cpu.max; m_hasBounds = cpu.hasBounds;
+    m->m_min = cpu.min; m->m_max = cpu.max; m->m_hasBounds = cpu.hasBounds;
+    m->m_cpu = std::make_unique<ModelCpu>(std::move(cpu));
+    m->m_nextImage = m->m_cpu->images.begin();
+    m->meshes.reserve(m->m_cpu->parts.size());
+    return m;
+}
+
+void Model::upload(ModelCpu&& cpu) {
+    std::unique_ptr<Model> m = deferred(std::move(cpu));
+    m->uploadStep(1e30);
+    meshes = std::move(m->meshes);
+    textures_loaded = std::move(m->textures_loaded);
+    m_min = m->m_min; m_max = m->m_max; m_hasBounds = m->m_hasBounds;
+}
+
+bool Model::uploadStep(double budgetMs) {
+    if (!m_cpu) return true;
+    // A slice of a big mesh: ~1-2 ms of copy (staging + memcpy) on the machines measured.
+    constexpr size_t kSliceBytes = 4u << 20;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto spent = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+    auto out = [&] { m_uploadMs += spent(); return false; };
+    ModelCpu& cpu = *m_cpu;
     RHI::Device* dev = RHI::device();
-    std::map<std::string, MeshTexture> made;
-    for (auto& [key, img] : cpu.images) {
+    for (; m_nextImage != cpu.images.end(); ) {
+        if (spent() >= budgetMs) return out();
+        auto& [key, img] = *m_nextImage++;
         if (!dev || img.px.empty()) continue;
         RHI::TextureDesc td;
         td.width = (uint32_t)img.w; td.height = (uint32_t)img.h;
@@ -273,24 +388,35 @@ void Model::upload(ModelCpu&& cpu) {
         if (!RHI::valid(t.rhiHandle)) { HARUKA_RENDERER_ERROR(Tools::ErrorCode::TEXTURE_LOAD_FAILED, cpu.path + ": " + key); continue; }
         t.id = dev->nativeTexture(t.rhiHandle);
         t.path = key;
-        made.emplace(key, t);
+        m_made.emplace(key, t);
         textures_loaded.push_back(t);
+        img.px = {};   // on the GPU now
     }
-    meshes.reserve(cpu.parts.size());
-    for (ModelCpu::Part& p : cpu.parts) {
-        std::vector<MeshTexture> tex;
-        for (const ModelCpu::Tex& k : p.tex) {
-            auto it = made.find(k.key);
-            if (it == made.end()) continue;
-            MeshTexture t = it->second;
-            t.type = k.type;
-            tex.push_back(t);
+    while (m_nextPart < cpu.parts.size()) {
+        if (meshes.size() == m_nextPart) {
+            ModelCpu::Part& p = cpu.parts[m_nextPart];
+            std::vector<MeshTexture> tex;
+            for (const ModelCpu::Tex& k : p.tex) {
+                auto it = m_made.find(k.key);
+                if (it == m_made.end()) continue;
+                MeshTexture t = it->second;
+                t.type = k.type;
+                tex.push_back(t);
+            }
+            meshes.push_back(Mesh(std::move(p.v), std::move(p.idx), std::move(tex), std::move(p.clusters), Mesh::DeferUpload{}));
         }
-        meshes.push_back(Mesh(std::move(p.v), std::move(p.idx), std::move(tex)));
+        bool done = false;
+        while (!(done = meshes.back().uploadSome(kSliceBytes)))
+            if (spent() >= budgetMs) return out();
+        ++m_nextPart;
+        if (m_nextPart < cpu.parts.size() && spent() >= budgetMs) return out();
     }
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (ms > 2.0)
-        HARUKA_LOGI("Model", "%s: uploaded %zu meshes, %zu textures in %.1f ms", cpu.path.c_str(), meshes.size(), textures_loaded.size(), ms);
+    m_uploadMs += spent();
+    if (m_uploadMs > 2.0)
+        HARUKA_LOGI("Model", "%s: uploaded %zu meshes, %zu textures in %.1f ms", cpu.path.c_str(), meshes.size(), textures_loaded.size(), m_uploadMs);
+    m_made.clear();
+    m_cpu.reset();
+    return true;
 }
 
 unsigned int TextureFromFile(const char *path, const std::string &directory, const aiScene *scene,

@@ -4,15 +4,8 @@
 # Se incluye DESPUES de add_library(HarukaEngine): al final cuelga HarukaShaders del motor.
 
 # --- 5. GLSL -> SPIR-V Shader Compilation ---
-find_program(GLSLC     glslc)
-find_program(GLSLANG_V glslangValidator)
-
-if(NOT GLSLC AND NOT GLSLANG_V)
-    message(FATAL_ERROR
-        "glslc or glslangValidator is required to compile SPIR-V shaders.\n"
-        "  Fedora/RHEL: sudo dnf install glslang\n"
-        "  Ubuntu/Deb:  sudo apt install glslang-tools")
-endif()
+# The compiler is glslang's glslangValidator, built by cmake/HarukaDependencies.cmake (${HARUKA_GLSLANG}): the same
+# one on every OS, nothing to install.
 
 # Fuentes de shaders del motor bajo assets/ (raíz de assets del motor: aquí también
 # irían texturas/fuentes por defecto que el motor traiga de serie). El runtime los busca
@@ -95,21 +88,12 @@ foreach(SRC ${SHADER_SOURCES})
     set(SPV     "${SHADER_OUT_DIR}/${NAME}.spv")
     set(DST_SRC "${SHADER_OUT_DIR}/${NAME}")
 
-    if(GLSLC)
-        add_custom_command(OUTPUT ${SPV}
-            COMMAND ${GLSLC} --target-env=opengl -I${SHADER_SRC_DIR} ${SRC} -o ${SPV}
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SRC} ${DST_SRC}
-            DEPENDS ${SRC} ${SHADER_LIBS}
-            COMMENT "glslc  ${NAME} -> ${NAME}.spv"
-            VERBATIM)
-    else()
-        add_custom_command(OUTPUT ${SPV}
-            COMMAND ${GLSLANG_V} -G -I${SHADER_SRC_DIR} ${SRC} -o ${SPV}
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SRC} ${DST_SRC}
-            DEPENDS ${SRC} ${SHADER_LIBS}
-            COMMENT "glslangValidator  ${NAME} -> ${NAME}.spv"
-            VERBATIM)
-    endif()
+    add_custom_command(OUTPUT ${SPV}
+        COMMAND ${HARUKA_GLSLANG} -G -I${SHADER_SRC_DIR} ${SRC} -o ${SPV}
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SRC} ${DST_SRC}
+        DEPENDS ${SRC} ${SHADER_LIBS} glslang-standalone
+        COMMENT "glslangValidator  ${NAME} -> ${NAME}.spv"
+        VERBATIM)
 
     list(APPEND SPIRV_OUTPUTS ${SPV})
 endforeach()
@@ -121,23 +105,13 @@ foreach(SRC ${PLANET_SHADERS})
     set(SPV "${SHADER_OUT_DIR}/planet/${NAME}.spv")
     set(DST_SRC "${SHADER_OUT_DIR}/planet/${NAME}")
 
-    if(GLSLC)
-        add_custom_command(OUTPUT ${SPV}
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT_DIR}/planet"
-            COMMAND ${GLSLC} --target-env=opengl -I${SHADER_SRC_DIR} ${SRC} -o ${SPV}
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SRC} ${DST_SRC}
-            DEPENDS ${SRC} ${SHADER_LIBS}
-            COMMENT "glslc  planet/${NAME} -> planet/${NAME}.spv"
-            VERBATIM)
-    else()
-        add_custom_command(OUTPUT ${SPV}
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT_DIR}/planet"
-            COMMAND ${GLSLANG_V} -G -I${SHADER_SRC_DIR} ${SRC} -o ${SPV}
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SRC} ${DST_SRC}
-            DEPENDS ${SRC} ${SHADER_LIBS}
-            COMMENT "glslangValidator  planet/${NAME} -> planet/${NAME}.spv"
-            VERBATIM)
-    endif()
+    add_custom_command(OUTPUT ${SPV}
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${SHADER_OUT_DIR}/planet"
+        COMMAND ${HARUKA_GLSLANG} -G -I${SHADER_SRC_DIR} ${SRC} -o ${SPV}
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SRC} ${DST_SRC}
+        DEPENDS ${SRC} ${SHADER_LIBS} glslang-standalone
+        COMMENT "glslangValidator  planet/${NAME} -> planet/${NAME}.spv"
+        VERBATIM)
 
     list(APPEND SPIRV_OUTPUTS ${SPV})
 endforeach()

@@ -55,6 +55,12 @@ namespace Haruka::RHI
              *  El vertex/index buffer y el pipeline deben estar ya bindeados. */
             virtual void drawIndexedIndirect(BufferHandle cmds, uint32_t drawCount,
                                              uint32_t stride, size_t offset = 0) = 0;
+            /** @brief Multi-draw indirecto con el NÚMERO de comandos en la GPU: lee un uint32 de `countBuf` en
+             *  `countOffset` (lo escribe un compute, p. ej. la compactación de `ClusterCull`) y dibuja como mucho
+             *  `maxDraws`. GL 4.6: glMultiDrawElementsIndirectCount. Vulkan 1.2: vkCmdDrawIndexedIndirectCount
+             *  (feature `drawIndirectCount`: ver `Device::supportsIndirectCount`). */
+            virtual void drawIndexedIndirectCount(BufferHandle cmds, size_t offset, BufferHandle countBuf,
+                                                  size_t countOffset, uint32_t maxDraws, uint32_t stride) = 0;
             virtual void dispatch(uint32_t x, uint32_t y, uint32_t z) = 0;          // glDispatchCompute
             /** @brief Dispatch INDIRECTO (20-11): los grupos (x, y, z: tres uint32) los lee la GPU de `args` en `offset`,
              *  escritos por un compute anterior (un buffer `BufferUsage::Indirect`, que sirve también de almacenamiento).

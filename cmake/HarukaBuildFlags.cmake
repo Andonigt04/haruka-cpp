@@ -139,12 +139,31 @@ if(NOT MSVC)
     # que juega el usuario, y los tests (que se compilan sin BUILD_TYPE) seguirían en verde.
     # Coste: estos ficheros pierden vectorización agresiva; el grueso del tiempo de generación está en
     # la GPU, no aquí. Si algún día hace falta, se mide antes de tocarlo.
-    set_source_files_properties(
+    # Applied in the root CMakeLists once the module folders exist (a source's properties are those of the folder that
+    # CREATES the target: the engine, HarukaPhysics in Physics/, haruka_simbase in World/).
+    set(HARUKA_EXACT_MATH_SOURCES
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/World/NoiseGenerator.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/World/Planet/PlanetGeology.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/World/Terrain/CubeSphere.cpp"
-        DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/Haruka/World/Terrain/CubeSphere.cpp")
+    set(HARUKA_EXACT_MATH_OPTIONS "-fno-fast-math;-ffp-contract=off")
+endif()
+
+# ── MSVC (Windows) ──────────────────────────────────────────────────────────────────────────────
+# The same rules as above, in MSVC's words:
+#   /fp:precise   no reassociation and NO contraction of a*b+c into FMA (MSVC only contracts with
+#                 /fp:contract or /fp:fast): the CPU<->GPU bit-exact parity needs it, as -ffp-contract=off.
+#   /arch:AVX2    the x86-64-v3 level of HARUKA_ARCH above (AVX2; FMA is not emitted under /fp:precise).
+#   /utf-8        sources and string literals are UTF-8 (Spanish comments, "ñ" in logs and UI text).
+#   /bigobj       some translation units (Application, terrain) pass the default section limit.
+#   /permissive- /Zc:__cplusplus /Zc:preprocessor   standard behaviour (__VA_OPT__, two-phase lookup).
+#   NOMINMAX / WIN32_LEAN_AND_MEAN   <windows.h> without min/max macros or the rarely used headers.
+#   _USE_MATH_DEFINES   M_PI and friends from <cmath>, as glibc gives them.
+if(MSVC)
+    add_compile_options(/utf-8 /bigobj /permissive- /Zc:__cplusplus /Zc:preprocessor /fp:precise /MP)
+    if(NOT HARUKA_ARCH STREQUAL "x86-64-v2")
+        add_compile_options(/arch:AVX2)
+    endif()
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
 endif()
 
 # Sanitizadores (diagnóstico, apagado por defecto). Para cazar QUIÉN pisa memoria ajena o qué acceso

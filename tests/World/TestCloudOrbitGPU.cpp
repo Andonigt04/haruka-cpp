@@ -2,6 +2,9 @@
 // Las nubes desde ORBITA: la vista desde arriba, la configuracion exacta de la partida y la vista
 // orbital con el clima de verdad.
 #include "World/CloudPassBench.h"
+#include "Haruka/Renderer/CloudPass.h"   // CloudPass::horizonBand: the band rule the game uses
+#include <chrono>
+#include <glm/gtc/matrix_transform.hpp>
 
 void CloudPassBench::orbit() {
     BEGIN("nubes: el pase VOLUMETRICO dibuja, y aguanta el angulo rasante");
@@ -265,9 +268,11 @@ void CloudPassBench::orbit() {
                 CHECK(std::abs(corrY) < 0.5 * std::abs(corr), "CONTRAPRUEBA: con la orientacion vertical no correlaciona (el Sol se movio en horizontal)");
                 sunCur = sunAnt;
                 // (b) la fase: desde el suelo, 25 grados de elevacion, hacia el Sol (a 30 grados de la mira)
-                // y en contra, con velo fino (cobertura 0,25).
+                // y en contra, con velo fino (cobertura 0,25). SIN células ni escala del cúmulo (bits 16384|32768): mide la
+                // FASE de una nube fina; las células abiertas juntan esa cobertura en paredes gruesas (dispersión
+                // múltiple: ×1,19 → ×1,09, medido) y la escena deja de ser un velo fino.
                 auto meanLum = [&](const glm::vec3& sun, const glm::dvec3& look) {
-                    sunCur = sun; ojoA = 2.0f; mira = look; modosCur = 7;
+                    sunCur = sun; ojoA = 2.0f; mira = look; modosCur = 7 | 16384 | 32768;
                     std::vector<uint8_t> pxP; render(0.25f, pxP);
                     double sl = 0.0; size_t n = 0;
                     for (size_t k = 0; k + 3 < pxP.size(); k += 4) {
@@ -622,7 +627,94 @@ void CloudPassBench::orbitView() {
                         tNew, 1.0 - acc / (double)(CW * CH), tOld);
             CHECK(tNew > 0.6 * (1.0 - acc / (double)(CW * CH)), "desde orbita se ve el planeta a traves del campo real (T >= 0,6·(1 − cobertura media))");
         }
+        // ⚠️ "DESDE ÓRBITA LAS NUBES FORMAN PUNTOS ALEATORIOS" (Andoni, 12-12). Cúmulos de 1,4 km sobre una cobertura
+        // casi uniforme = palomitas de 1-2 px. Con la organización mesoescalar (`World/CloudMeso.h`) la imagen tiene
+        // ESTRUCTURA: la distancia (px) a la que su brillo deja de parecerse a sí mismo (autocorrelación 0,5).
+        // Contraprueba: la organización apagada (bit 16384) vuelve a los puntos.
+        auto corrPx = [&](const std::vector<uint8_t>& px) {
+            std::vector<double> L((size_t)w * h);
+            double mu = 0.0;
+            for (size_t k = 0; k < L.size(); ++k) { L[k] = px[k * 4] + px[k * 4 + 1] + px[k * 4 + 2]; mu += L[k]; }
+            mu /= (double)L.size();
+            double var = 0.0; for (double x : L) var += (x - mu) * (x - mu);
+            if (var <= 1e-9) return 0.0;
+            for (int lag = 1; lag < 64; ++lag) {
+                double c = 0.0; size_t n = 0;
+                for (int y = 0; y < h - lag; ++y) for (int x = 0; x < w - lag; ++x) {
+                    const double a = L[(size_t)y * w + x] - mu;
+                    c += a * (L[(size_t)y * w + x + lag] - mu) + a * (L[(size_t)(y + lag) * w + x] - mu); n += 2;
+                }
+                if (c / (double)n / (var / (double)L.size()) < 0.5) return (double)lag;
+            }
+            return 64.0;
+        };
+        {
+            const int modosAntes = modosCur;
+            auto orbitImg = [&](int modos) {
+                modosCur = modos; ojoA = 250000.0f; mira = -up0; coverBound = wTex;
+                std::vector<uint8_t> px; render(mx, px);
+                coverBound = coverTex; ojoA = eyeA; mira = fwd;
+                return px;
+            };
+            // Solo la organización: la escala del cúmulo (bit 32768) apagada en LOS DOS, porque sus parches ×1/×2 también
+            // añaden varianza a 9 km y la contraprueba dejaría de ser "puntos sueltos".
+            const std::vector<uint8_t> pxMeso = orbitImg(7 | 32768), pxDots = orbitImg(7 | 16384 | 32768);
+            modosCur = modosAntes;
+            // ⚠️ NO la autocorrelación píxel a píxel: dentro de las paredes siguen los cumulitos y mide su grano (2 px con
+            // células, 1 sin ellas). Lo que distingue es la VARIANZA A ESCALA GRANDE, comparada con la que darían píxeles
+            // INDEPENDIENTES: R = varianza de bloques de 8x8 px (~9 km) / (varianza del píxel / 64). Píxeles sueltos, R ≈ 1;
+            // cumulitos de 1-2 px, unas pocas veces; células de 20-40 km (bloques vacíos y bloques de pared), muchas más.
+            // (Un umbral fijo al coeficiente de variación no vale: puntos escasos y brillantes ya varían 0,74.)
+            auto blockR = [&](const std::vector<uint8_t>& px) {
+                const int B = 8;
+                std::vector<double> L((size_t)w * h); double mu = 0.0;
+                for (size_t k = 0; k < L.size(); ++k) { L[k] = px[k * 4] + px[k * 4 + 1] + px[k * 4 + 2]; mu += L[k]; }
+                mu /= (double)L.size();
+                double vp = 0.0; for (double x : L) vp += (x - mu) * (x - mu); vp /= (double)L.size();
+                double vb = 0.0; int nb = 0;
+                for (int by = 0; by + B <= h; by += B) for (int bx = 0; bx + B <= w; bx += B) {
+                    double m = 0.0;
+                    for (int y = by; y < by + B; ++y) for (int x = bx; x < bx + B; ++x) m += L[(size_t)y * w + x];
+                    m /= (B * B); vb += (m - mu) * (m - mu); ++nb;
+                }
+                vb /= nb;
+                return vp > 1e-9 ? vb / (vp / (B * B)) : 0.0;
+            };
+            const double cMeso = blockR(pxMeso), cDots = blockR(pxDots);
+            std::printf("    estructura desde orbita (varianza a ~9 km / la de pixeles independientes): con celulas %.1f · sin ellas %.1f\n",
+                        cMeso, cDots);
+            CHECK(cDots > 0.0 && cMeso >= 3.0 * cDots, "desde orbita las nubes tienen ESTRUCTURA mesoescalar: 3x mas varianza a 9 km que los puntos sueltos");
+            CHECK(cDots < 6.0, "CONTRAPRUEBA: sin la organizacion son casi pixeles independientes (R < 6): el test distingue");
+            if (dir) {
+                const bool fl = detectRowFlip(pxDots, w, h);
+                std::vector<uint8_t> img(pxDots.size());
+                for (int y = 0; y < h; ++y) std::memcpy(&img[(size_t)y * w * 4], &pxDots[(size_t)(fl ? (h - 1 - y) : y) * w * 4], (size_t)w * 4);
+                Haruka::IO::writePNG(std::string(dir) + "/" + ((g_dev->backend() == Backend::Vulkan) ? "vk_" : "gl_") + "nubes_orbita_sin_celulas.png", w, h, 4, img.data());
+            }
+        }
         g_dev->destroy(wTex);
+        // ── EL CÚMULO DEL TAMAÑO QUE DICE EL CLIMA (`cumulusScaleLog2`): al nadir desde 30 km, sin células (para medir
+        // solo el cúmulo), la misma cobertura con una capa convectiva de 800 m y de 4 000 m: la celda ×4 de ancho.
+        // Contraprueba: la escala apagada (bit 32768) da el mismo tamaño con las dos capas.
+        {
+            const int modosAntes = modosCur;
+            const std::vector<float> flat((size_t)CW * CH, 0.30f);
+            auto nadir = [&](float top, int modos) {
+                TextureHandle t = makeSkyTex(flat, CW, CH, 1200.0f, top, Filter::Linear, Wrap::Repeat);
+                modosCur = modos; ojoA = 30000.0f; mira = -up0; coverBound = t;
+                std::vector<uint8_t> px; render(0.30f, px);
+                coverBound = coverTex; ojoA = eyeA; mira = fwd;
+                g_dev->destroy(t);
+                return corrPx(px);
+            };
+            const double thin = nadir(2000.0f, 7 | 16384), thick = nadir(5200.0f, 7 | 16384);
+            const double thinO = nadir(2000.0f, 7 | 16384 | 32768), thickO = nadir(5200.0f, 7 | 16384 | 32768);
+            modosCur = modosAntes;
+            std::printf("    tamano del cumulo al nadir (autocorrelacion 0,5): capa 800 m %.0f px · capa 4000 m %.0f px (x%.2f) · sin escala %.0f / %.0f px\n",
+                        thin, thick, thin > 0.0 ? thick / thin : 0.0, thinO, thickO);
+            CHECK(thin > 0.0 && thick / thin >= 2.0, "el cumulo de una capa convectiva 5 veces mas gruesa es al menos el doble de ancho");
+            CHECK(thinO > 0.0 && thickO / thinO < 1.5, "CONTRAPRUEBA: sin la escala por el clima, el mismo ancho con las dos capas");
+        }
     }
 }
 
@@ -914,3 +1006,501 @@ void CloudPassBench::driftKeepsShape() {
 }
 void testCloudColorFromOrbit() { CloudPassBench b; if (b.ok) b.colorFromOrbit(); }
 
+
+// ── HORIZON STREAKS. Andoni (12-12): "como que conforme se aleja al horizonte como que se va estirando" (capture: the
+// clouds near the horizon as horizontal smears). Two causes add up and this test SEPARATES them:
+//   · PERSPECTIVE (real): a cloud seen more edge-on looks flatter. It is in the full-resolution march too.
+//   · THE GAME PATH (artifact): the march runs at 1/8 width × 1/4 height (CloudPass.cpp) and is upsampled; a far cloud
+//     thinner than one of its rows is cut by each row at a different height, the B-spline smears it sideways and the
+//     edge hardening (`smoothstep(0.18, 0.55)` in cloud_upsample.frag) turns every row into a crisp line.
+// Measure: per band of elevation, the ANISOTROPY of the image S = √(Σgy² / Σgx²) (1 = no direction; horizontal streaks
+// have vertical gradients → S ≫ 1). The game path's S over the reference's S is the EXCESS: what the path adds over
+// perspective. Expected: no band above ×1.5. Counter-proof: at full resolution through the same upsample (1 × 1) no
+// band stretches over ×1.25. Printed, not asserted: 1/8×1, 1×1/4 and 1/4×1/4, to see WHICH axis stretches. HARUKA_CLOUD_PNG=<dir> writes the three images.
+void testCloudHorizonStreaks() { CloudPassBench b; if (b.ok) b.horizonStreaks(); }
+void CloudPassBench::horizonStreaks() {
+    BEGIN("nubes: hacia el horizonte la nube no se estira (franja del horizonte)");
+    const std::string uvs = base + "shaders/cloud_vol.vert", ufs = base + "shaders/cloud_upsample.frag";
+    PipelineDesc up;
+    up.vertexPath = uvs.c_str(); up.fragmentPath = ufs.c_str();
+    up.topology = PrimitiveTopology::Triangles;
+    up.depth.test = false; up.depth.write = false; up.blend.enable = true;
+    PipelineHandle pipeUp = g_dev->createPipeline(up);
+    CHECK(valid(pipeUp), "pipeline de composicion de nubes creado");
+    auto makeRT = [&](int rw, int rh) {
+        RenderTargetDesc rd; rd.width = rw; rd.height = rh;
+        rd.colorFormats = { Format::RGBA8 }; rd.colorFilter = Filter::Linear; rd.hasDepth = false;
+        return g_dev->createRenderTarget(rd);
+    };
+    using Haruka::Renderer::CloudPass;
+    // EXACT ratios (no 64-texel floor: the bench window is small and the floor made it 1/4 x 1/4).
+    int rwG = std::max(8, w / 8) & ~1, rhG = std::max(8, h / 4);    // the game's coarse target (CloudPass.cpp)
+    int bwB = 2 * rwG, bhB = 2 * rhG;   // its band: 2x2 the coarse (CloudPass), its quarter = the atlas' right half
+    RenderPassHandle rtOut{}; int outW = w, outH = h;   // where the composition goes ({} = the window)
+    // DIAGNOSTIC variants through the same march + upsample, without band (divisor of width x of height): which axis
+    // does what. `lodDy` > 0: full resolution with the LOD of a target 1/lodDy high. The LAST is 1 x 1.
+    struct Variant { int dx, dy, lodDy; RenderPassHandle rt{}; std::vector<uint8_t> px; };
+    std::vector<Variant> vars = { { 8, 1, 0 }, { 1, 4, 0 }, { 1, 1, 4 }, { 1, 1, 0 } };
+    RenderPassHandle rtG = makeRT(rwG, rhG), rtBs[2] = { makeRT(bwB, bhB), makeRT(bwB, bhB) }, rtA = makeRT(2 * rwG, rhG);
+    bool rtsOk = valid(rtG) && valid(rtBs[0]) && valid(rtBs[1]) && valid(rtA);
+    int bCur = 0; unsigned bFrame = 0; bool bHist = false; glm::mat4 bPrevVP(1.0f);   // CloudPass's band history
+    // THE GAME'S RESOLVE: temporal_upscale.frag over the fullscreen triangle, its own UBO (binding 6).
+    const std::string tvs = base + "shaders/fullscreen_tri.vert", tfs = base + "shaders/temporal_upscale.frag";
+    PipelineDesc tr;
+    tr.vertexPath = tvs.c_str(); tr.fragmentPath = tfs.c_str();
+    tr.topology = PrimitiveTopology::Triangles;
+    tr.depth.test = false; tr.depth.write = false; tr.blend.enable = false;
+    PipelineHandle pipeTU = g_dev->createPipeline(tr);
+    struct TUParams { glm::mat4 inv, prev; glm::vec4 tu; };
+    BufferHandle uboTU = g_dev->createBuffer(BufferUsage::Uniform, sizeof(TUParams), nullptr, BufferMemory::Dynamic);
+    rtsOk = rtsOk && valid(pipeTU) && valid(uboTU);
+    static const glm::vec2 kPhase[4] = { { 0, 0 }, { 1, 1 }, { 1, 0 }, { 0, 1 } };   // CloudPass's order
+    for (Variant& v : vars) { v.rt = makeRT(std::max(8, w / v.dx), std::max(8, h / v.dy)); rtsOk = rtsOk && valid(v.rt); }
+    CHECK(rtsOk, "targets reducidos creados");
+    auto cleanup = [&]() {
+        if (valid(pipeUp)) g_dev->destroy(pipeUp);
+        if (valid(rtG)) g_dev->destroy(rtG);
+        for (RenderPassHandle& b : rtBs) if (valid(b)) g_dev->destroy(b);
+        if (valid(rtA)) g_dev->destroy(rtA);
+        if (valid(pipeTU)) g_dev->destroy(pipeTU);
+        if (valid(uboTU)) g_dev->destroy(uboTU);
+        for (Variant& v : vars) if (valid(v.rt)) g_dev->destroy(v.rt);
+    };
+    if (!valid(pipeUp) || !rtsOk) { cleanup(); return; }
+    const float ojoAnt = ojoA; const glm::dvec3 miraAnt = mira; const int hAnt = hCur;
+    const double fovAnt = fovY; const float fCotAnt = fCot; const glm::mat4 projAnt = proj;
+    // THE GAME'S PIXEL DENSITY: 1080 rows over ~60° = 18 px per degree. The bench window is small (256), so the field
+    // of view shrinks to keep 18 px/°; with 60° here the 0.5-1° band was 2 rows and measured nothing. The camera
+    // pitches up 6° so the frame covers about −1° to 13° of elevation.
+    fovY = (double)h / 18.0 * 3.14159265358979 / 180.0;
+    fCot = 1.0f / std::tan((float)fovY * 0.5f);
+    proj = glm::mat4(0.0f);
+    proj[0][0] = fCot / aspect; proj[1][1] = fCot; proj[2][3] = -1.0f; proj[3][2] = 1.0f;
+    const double pitch = 6.0 * 3.14159265358979 / 180.0;
+    ojoA = eyeA; mira = glm::normalize(fwd * std::cos(pitch) + up0 * std::sin(pitch));   // under the layer, at the horizon
+    const float kCover = 0.45f;              // broken cumulus: edges everywhere
+    const bool isVk = (g_dev->backend() == Backend::Vulkan);
+    // The band of the game's rule for THIS frame (coarse column angle = horizontal fov / coarse width).
+    const double fovX = 2.0 * std::atan(std::tan(0.5 * fovY) * (double)aspect);
+    glm::vec4 bandG = CloudPass::horizonBand(R, (double)ojoA, (double)slabBase, (double)slabTop, fovX / (double)rwG);
+    std::printf("    franja del horizonte: centro %.2f° · interior %.2f° · exterior %.2f° · target %dx%d (1/%d x 1/%d)\n",
+                glm::degrees(bandG.y), glm::degrees(bandG.z), glm::degrees(bandG.w), bwB, bhB, CloudPass::kBandDivX, CloudPass::kBandDivY);
+    CHECK(bandG.w > 0.0f, "la regla da una franja para el ojo bajo la capa mirando al horizonte");
+    // One frame of a path. rt invalid = full-resolution march (the reference). With `withBand`, exactly CloudPass:
+    // coarse (role 0) + band (role 1, its own UBO and pixel angle) + composition with binding 2.
+    // mode: 0 = no band · 1 = band marched whole every frame · 2 = band TEMPORAL (a quarter marched + the resolve with
+    // the reprojected history, temporal_upscale.frag), exactly CloudPass.
+    auto drawFrame = [&](Context* ctx, RenderPassHandle rt, int rw, int rh, int mode) {
+        const bool low = valid(rt), withBand = mode > 0;
+        const RenderPassHandle rtB = rtBs[bCur], rtH = rtBs[1 - bCur];
+        // mode 2 = THE ATLAS, as CloudPass: the coarse target is [coarse | band quarter] (rtA), ONE draw for both.
+        const RenderPassHandle rtM = (mode == 2) ? rtA : rt;
+        bandCur = withBand ? bandG : glm::vec4(0.0f);
+        bandT = (mode == 2) ? glm::vec4(kPhase[bFrame & 3u], 1.0f, 0.5f) : glm::vec4(0.0f);
+        hCur = low ? rh : h; fillUBO(kCover);
+        bandT = glm::vec4(0.0f);
+        if (mode == 1) { bandCur.x = 1.0f; hCur = bhB; fillUBO(kCover, uboBand); bandCur = bandG; }
+        if (mode == 2) {
+            TUParams tp{ glm::inverse(lastVPRot), bPrevVP, glm::vec4(kPhase[bFrame & 3u], bHist ? 1.0f : 0.0f, (float)rw) };
+            g_dev->updateBuffer(uboTU, 0, sizeof(tp), &tp);
+        }
+        hCur = h;
+        ClearValues cl; cl.clearColor = true; cl.clearDepth = false;
+        cl.color[0] = cl.color[1] = cl.color[2] = cl.color[3] = 0.0f;
+        auto march = [&](RenderPassHandle target, int tw, int th, BufferHandle u) {
+            ctx->beginRenderPass(target, cl);
+            ctx->setViewport(0, 0, tw, th);
+            ctx->bindPipeline(pipe); ctx->bindUniformBuffer(5, u);
+            ctx->bindTexture(0, depthTex); ctx->bindTexture(1, coverBound); ctx->bindTexture(2, hiDummy);
+            ctx->bindTexture(3, coverBound); ctx->bindTexture(4, hiDummy); ctx->bindTexture(5, mesoTex);
+            ctx->draw(3, 1);
+            ctx->endRenderPass();
+        };
+        if (low) march(rtM, mode == 2 ? 2 * rw : rw, rh, ubo);
+        if (mode == 1) march(rtB, bwB, bhB, uboBand);
+        if (mode == 2) {
+            ClearValues rc; rc.clearColor = false; rc.clearDepth = false;
+            ctx->beginRenderPass(rtB, rc);
+            ctx->setViewport(0, 0, bwB, bhB);
+            ctx->bindPipeline(pipeTU); ctx->bindUniformBuffer(6, uboTU);
+            ctx->bindTexture(0, g_dev->getColorTexture(rtA, 0));
+            ctx->bindTexture(1, g_dev->getColorTexture(rtH, 0));
+            ctx->draw(3, 1);
+            ctx->endRenderPass();
+        }
+        ClearValues cv; cv.clearColor = true; cv.clearDepth = true;
+        cv.color[0] = cv.color[1] = cv.color[2] = 0.0f; cv.color[3] = 1.0f; cv.depth = 0.0f;
+        ctx->beginRenderPass(rtOut, cv);
+        ctx->setViewport(0, 0, outW, outH);
+        if (low) {
+            ctx->bindPipeline(pipeUp); ctx->bindUniformBuffer(5, ubo);
+            ctx->bindTexture(0, g_dev->getColorTexture(rtM, 0));
+            ctx->bindTexture(1, depthTex);   // 1x1: clear sky in front, the guided filter is off
+            ctx->bindTexture(2, g_dev->getColorTexture(withBand ? rtB : rt, 0));
+            ctx->bindTexture(3, coverBound);   // the weather (the detail put back, cloud_upsample.frag)
+        } else {
+            ctx->bindPipeline(pipe); ctx->bindUniformBuffer(5, ubo);
+            ctx->bindTexture(0, depthTex); ctx->bindTexture(1, coverBound); ctx->bindTexture(2, hiDummy);
+            ctx->bindTexture(3, coverBound); ctx->bindTexture(4, hiDummy); ctx->bindTexture(5, mesoTex);
+        }
+        ctx->draw(3, 1);
+        ctx->endRenderPass();
+        if (mode == 2) { bHist = true; bPrevVP = lastVPRot; } else bHist = false;
+        if (withBand) { bCur = 1 - bCur; ++bFrame; }
+    };
+    // `turnDeg`: the camera YAWS that much per frame and ends on the measured direction (the history reprojected
+    // every frame: a turning head, 0.5°/frame = 30°/s at 60 fps). 9 frames: the phase goes round twice.
+    auto paint = [&](RenderPassHandle rt, int rw, int rh, int mode, std::vector<uint8_t>& px, double turnDeg = 0.0) {
+        px.assign((size_t)w * h * 4, 0xAA);
+        const glm::dvec3 mira0 = mira;
+        bHist = false;
+        const int F = 9;
+        for (int f = 0; f < F; ++f) {
+            const double a = glm::radians(turnDeg * (double)(F - 1 - f));
+            mira = glm::normalize(glm::dvec3(glm::rotate(glm::dmat4(1.0), a, glm::dvec3(up0)) * glm::dvec4(mira0, 0.0)));
+            Context* ctx = g_dev->beginFrame();
+            if (!ctx) break;
+            drawFrame(ctx, rt, rw, rh, mode);
+            if (!isVk && f == F - 1) g_dev->readPixels(0, 0, w, h, Format::RGBA8, px.data());
+            g_dev->endFrame(); pumpWindowEvents();
+            if (isVk && f == F - 1) g_dev->readPixels(0, 0, w, h, Format::RGBA8, px.data());
+        }
+        mira = mira0;
+        bandCur = glm::vec4(0.0f);
+    };
+    std::vector<uint8_t> pxR, pxOld, pxNew, pxTaa, pxTurn;
+    // Row direction CALIBRATED ON THE IMAGE: the bottom of the frame is below the horizon (about −1°: no layer there,
+    // dark). `detectRowFlip` (brightest row = up) got it backwards here: the far, bright clouds hug the horizon.
+    auto meanRows = [&](int y0, int y1) {
+        double acc = 0.0; size_t n = 0;
+        for (int y = y0; y < y1; ++y) for (int x = 0; x < w; ++x) {
+            const size_t k = ((size_t)y * w + x) * 4; acc += pxR[k] + pxR[k + 1] + pxR[k + 2]; ++n;
+        }
+        return n ? acc / (double)n : 0.0;
+    };
+    bool flip = false;
+    const double kB[] = { 0.5, 1.25, 2.5, 5.0, 13.0 };   // band edges (degrees of elevation)
+    constexpr int NB = 4;
+    std::vector<double> elevOf(h);
+    auto calibrate = [&]() {
+        flip = meanRows(0, 8) < meanRows(h - 8, h);   // raw row 0 dark = row 0 is the BOTTOM
+        const glm::mat4 iVPh = glm::inverse(proj * glm::mat4(glm::mat3(glm::lookAt(glm::vec3(0.0f), glm::vec3(mira), glm::vec3(up0)))));
+        for (int y = 0; y < h; ++y) {
+            const glm::vec4 far = iVPh * glm::vec4(0.0f, rowToNdcY(y, h, flip), 1.0f, 1.0f);
+            const glm::vec3 d = glm::normalize(glm::vec3(far) / far.w);
+            elevOf[(size_t)y] = std::asin(glm::clamp((double)glm::dot(d, glm::vec3(up0)), -1.0, 1.0)) * 180.0 / 3.14159265358979;
+        }
+    };
+    struct Band { double gx = 0.0, gy = 0.0, lum = 0.0; size_t n = 0; };
+    auto measure = [&](const std::vector<uint8_t>& px, Band* out) {
+        auto L = [&](int x, int y) {
+            const size_t k = ((size_t)y * w + x) * 4;
+            return 0.2126 * px[k] + 0.7152 * px[k + 1] + 0.0722 * px[k + 2];
+        };
+        for (int y = 1; y < h - 1; ++y) {
+            const double e = elevOf[(size_t)y];
+            int b = -1;
+            for (int i = 0; i < NB; ++i) if (e >= kB[i] && e < kB[i + 1]) b = i;
+            if (b < 0) continue;
+            for (int x = 1; x < w - 1; ++x) {
+                const double gx = L(x + 1, y) - L(x - 1, y), gy = L(x, y + 1) - L(x, y - 1);
+                out[b].gx += gx * gx; out[b].gy += gy * gy; out[b].lum += L(x, y); ++out[b].n;
+            }
+        }
+    };
+    // AVERAGED OVER 8 CLOUD FIELDS (the field shifted by the drift): one scene is a few far towers in a 9-row band and
+    // the numbers jumped without order between resolutions.
+    Band bR[NB], bOld[NB], bNew[NB], bTaa[NB], bTurn[NB];
+    std::vector<std::array<Band, NB>> bV(vars.size());
+    const float offX0 = windOffX, offY0 = windOffY;
+    for (int sc = 0; sc < 8; ++sc) {
+        windOffX = offX0 + 37.3f * (float)sc; windOffY = offY0 + 19.1f * (float)sc;
+        paint({}, w, h, 0, pxR);
+        if (sc == 0) calibrate();
+        paint(rtG, rwG, rhG, 0, pxOld);
+        paint(rtG, rwG, rhG, 1, pxNew);
+        paint(rtG, rwG, rhG, 2, pxTaa);
+        paint(rtG, rwG, rhG, 2, pxTurn, 0.5);
+        for (Variant& v : vars) {
+            pixRadLod = v.lodDy > 0 ? (float)fovY / (float)std::max(8, h / v.lodDy) : 0.0f;
+            paint(v.rt, std::max(8, w / v.dx), std::max(8, h / v.dy), 0, v.px);
+        }
+        pixRadLod = 0.0f;
+        measure(pxR, bR); measure(pxOld, bOld); measure(pxNew, bNew); measure(pxTaa, bTaa); measure(pxTurn, bTurn);
+        for (size_t k = 0; k < vars.size(); ++k) measure(vars[k].px, bV[k].data());
+    }
+    windOffX = offX0; windOffY = offY0;
+    auto aniso = [](const Band& b) { return b.gx > 1e-9 ? std::sqrt(b.gy / b.gx) : 0.0; };
+    // DETAIL KEPT: √(edge energy of the path / edge energy of the reference). Anisotropy alone is fooled by a band
+    // blurred in BOTH axes (no edges either way reads "round"): 1 = every edge kept, 0 = mush.
+    auto kept = [](const Band& b, const Band& r) { return (r.gx + r.gy) > 1e-9 ? std::sqrt((b.gx + b.gy) / (r.gx + r.gy)) : 0.0; };
+    std::printf("    gruesa %dx%d (1/8 x 1/4) · pantalla %dx%d · %.1f° de campo (18 px/°) · media de 8 campos\n",
+                rwG, rhG, w, h, fovY * 180.0 / 3.14159265358979);
+    std::printf("    exceso = S / S de la referencia (S = anisotropia; lo que añade el camino a la perspectiva) · /d = detalle conservado\n");
+    std::printf("    elevacion    luz    S ref   sin franja   franja 1/1   TEMPORAL    girando");
+    for (const Variant& v : vars) {
+        if (v.lodDy > 0) std::printf("  1x1 LOD1/%d", v.lodDy);
+        else std::printf("   1/%dx1/%d ", v.dx, v.dy);
+    }
+    std::printf("\n");
+    const double kMaxEx = 1.25, kMinKept = 0.40;
+    int measured = 0; bool newOk = true, oldBad = false, taaOk = true, turnOk = true;
+    for (int i = 0; i < NB; ++i) {
+        const double sR = aniso(bR[i]);
+        const double exO = sR > 0.0 ? aniso(bOld[i]) / sR : 0.0, exN = sR > 0.0 ? aniso(bNew[i]) / sR : 0.0;
+        const double kO = kept(bOld[i], bR[i]), kN = kept(bNew[i], bR[i]);
+        const double lum = bR[i].n ? bR[i].lum / (double)bR[i].n : 0.0;
+        const double exT = sR > 0.0 ? aniso(bTaa[i]) / sR : 0.0, kT = kept(bTaa[i], bR[i]);
+        const double exG = sR > 0.0 ? aniso(bTurn[i]) / sR : 0.0, kG = kept(bTurn[i], bR[i]);
+        std::printf("    %4.1f-%4.1f°  %5.1f   %5.2f   x%.2f/%.2f   x%.2f/%.2f   x%.2f/%.2f  x%.2f/%.2f ",
+                    kB[i], kB[i + 1], lum, sR, exO, kO, exN, kN, exT, kT, exG, kG);
+        for (size_t k = 0; k < vars.size(); ++k)
+            std::printf(" x%.2f/%.2f", sR > 0.0 ? aniso(bV[k][(size_t)i]) / sR : 0.0, kept(bV[k][(size_t)i], bR[i]));
+        std::printf("\n");
+        if (lum < 2.0 || sR <= 0.0) continue;    // no cloud seen in this band: nothing to compare
+        ++measured;
+        newOk  = newOk && exN <= kMaxEx && kN >= kMinKept;
+        taaOk  = taaOk && exT <= kMaxEx && kT >= kMinKept;
+        turnOk = turnOk && exG <= kMaxEx && kG >= kMinKept;
+        oldBad = oldBad || exO > kMaxEx || kO < kMinKept;
+    }
+    {   // still camera: once the phase has gone round, the temporal band IS the whole band (same texels)
+        double d = 0.0; size_t n = 0;
+        for (size_t k = 0; k < pxTaa.size(); k += 4) for (int c = 0; c < 3; ++c) { d += std::abs((int)pxTaa[k + c] - (int)pxNew[k + c]); ++n; }
+        d = n ? d / (double)n : 0.0;
+        std::printf("    temporal quieto vs franja entera: diferencia media %.3f /255\n", d);
+        CHECK(d < 1.0, "con la camara quieta, la franja temporal da la misma imagen que la franja marchada entera");
+    }
+    // ── AL GIRAR, LA NUBE NO NADA (Andoni 12-12: "las nubes al girar como que se mueven") ─────────────────
+    // La cabeza gira 1,5°/frame (90°/s a 60 fps: girar el ratón). Se toman los dos ÚLTIMOS frames y cada píxel del
+    // segundo se lleva al primero por su DIRECCIÓN (la nube está quieta en el mundo: misma dirección, mismo valor).
+    // Lo que queda es lo que la nube "se mueve" al girar. La referencia (marcha entera, sin reducir) pone el suelo:
+    // su resto es solo el remuestreo de la propia comparación.
+    {
+        auto paintPair = [&](RenderPassHandle rt, int rw, int rh, int mode, double stepDeg,
+                             std::vector<uint8_t>& a, std::vector<uint8_t>& b, glm::mat4& vpA, glm::mat4& vpB, bool snap = false) {
+            a.assign((size_t)w * h * 4, 0); b.assign((size_t)w * h * 4, 0);
+            const glm::dvec3 mira0 = mira;
+            bHist = false;
+            gridSnap = snap && valid(rt); gridHave = false; gridOff = glm::vec4(0.0f);
+            gridTexel = glm::vec2(2.0f / (float)rw, 2.0f / (float)rh);
+            const int F = 10;
+            for (int f = 0; f < F; ++f) {
+                const double ang = glm::radians(stepDeg * (double)(F - 1 - f));
+                mira = glm::normalize(glm::dvec3(glm::rotate(glm::dmat4(1.0), ang, glm::dvec3(up0)) * glm::dvec4(mira0, 0.0)));
+                Context* ctx = g_dev->beginFrame();
+                if (!ctx) break;
+                drawFrame(ctx, rt, rw, rh, mode);
+                std::vector<uint8_t>* dst = (f == F - 2) ? &a : (f == F - 1) ? &b : nullptr;
+                if (dst) { if (f == F - 2) vpA = lastVPRot; else vpB = lastVPRot; }
+                if (dst && !isVk) g_dev->readPixels(0, 0, w, h, Format::RGBA8, dst->data());
+                g_dev->endFrame(); pumpWindowEvents();
+                if (dst && isVk) g_dev->readPixels(0, 0, w, h, Format::RGBA8, dst->data());
+            }
+            mira = mira0; bandCur = glm::vec4(0.0f); gridSnap = false;
+        };
+        // Resto medio (luminancia /255) al llevar B sobre A por la dirección de cada píxel, donde hay nube.
+        auto swim = [&](const std::vector<uint8_t>& A, const std::vector<uint8_t>& B, const glm::mat4& vpA, const glm::mat4& vpB) {
+            auto L = [&](const std::vector<uint8_t>& px, int x, int y) {
+                const size_t k = ((size_t)y * w + x) * 4; return 0.2126 * px[k] + 0.7152 * px[k + 1] + 0.0722 * px[k + 2];
+            };
+            const glm::mat4 iB = glm::inverse(vpB);
+            double acc = 0.0; size_t n = 0;
+            for (int y = 2; y < h - 2; ++y) for (int x = 2; x < w - 2; ++x) {
+                const float nx = ((float)x + 0.5f) / (float)w * 2.0f - 1.0f, ny = rowToNdcY(y, h, flip);
+                const glm::vec4 fr = iB * glm::vec4(nx, ny, 1.0f, 1.0f);
+                const glm::vec3 d = glm::normalize(glm::vec3(fr) / fr.w);
+                const glm::vec4 c = vpA * glm::vec4(d, 1.0f);
+                if (c.w <= 1e-6f) continue;
+                const float ax = (c.x / c.w * 0.5f + 0.5f) * (float)w - 0.5f;
+                float ayN = c.y / c.w;   // NDC y → fila, con la misma orientación que `rowToNdcY`
+                const float rowF = flip ? ((ayN * 0.5f + 0.5f) * (float)h - 0.5f) : ((0.5f - ayN * 0.5f) * (float)h - 0.5f);
+                if (ax < 1.0f || ax > (float)w - 2.0f || rowF < 1.0f || rowF > (float)h - 2.0f) continue;
+                const int x0 = (int)ax, y0 = (int)rowF; const double fx = ax - x0, fy = rowF - y0;
+                const double la = (L(A, x0, y0) * (1 - fx) + L(A, x0 + 1, y0) * fx) * (1 - fy)
+                                + (L(A, x0, y0 + 1) * (1 - fx) + L(A, x0 + 1, y0 + 1) * fx) * fy;
+                const double lb = L(B, x, y);
+                if (la < 2.0 && lb < 2.0) continue;   // cielo vacío: nada que comparar
+                acc += std::abs(lb - la); ++n;
+            }
+            return n ? acc / (double)n : 0.0;
+        };
+        // Comprobación del propio método: con rowToNdcY la fila de la referencia tiene que caer donde toca.
+        std::vector<uint8_t> rA, rB, gA, gB, cA, cB; glm::mat4 vA(1.0f), vB(1.0f);
+        double sRef = 0.0, sGame = 0.0, sCoarse = 0.0, sRef0 = 0.0, sGame0 = 0.0, sOld = 0.0, sCoarseOld = 0.0, sRefUp = 0.0, sTexOld = 0.0, sTexNew = 0.0;
+        for (int sc = 0; sc < 4; ++sc) {
+            windOffX = offX0 + 37.3f * (float)sc; windOffY = offY0 + 19.1f * (float)sc;
+            paintPair({}, w, h, 0, 1.5, rA, rB, vA, vB);  sRef    += swim(rA, rB, vA, vB);
+            paintPair(rtG, rwG, rhG, 2, 1.5, gA, gB, vA, vB, true);  sGame      += swim(gA, gB, vA, vB);
+            paintPair(rtG, rwG, rhG, 0, 1.5, cA, cB, vA, vB, true);  sCoarse    += swim(cA, cB, vA, vB);
+            paintPair(rtG, rwG, rhG, 2, 1.5, gA, gB, vA, vB, false); sOld       += swim(gA, gB, vA, vB);
+            paintPair(rtG, rwG, rhG, 0, 1.5, cA, cB, vA, vB, false); sCoarseOld += swim(cA, cB, vA, vB);
+            paintPair({}, w, h, 0, 0.0, rA, rB, vA, vB);  sRef0   += swim(rA, rB, vA, vB);
+            paintPair(vars.back().rt, w, h, 0, 1.5, rA, rB, vA, vB); sRefUp += swim(rA, rB, vA, vB);
+            const double texDeg = 8.0 / 18.0;   // ONE coarse column per frame: same directions on the old grid too
+            paintPair(rtG, rwG, rhG, 0, texDeg, cA, cB, vA, vB, false); sTexOld += swim(cA, cB, vA, vB);
+            paintPair(rtG, rwG, rhG, 0, texDeg, cA, cB, vA, vB, true);  sTexNew += swim(cA, cB, vA, vB);
+            paintPair(rtG, rwG, rhG, 2, 0.0, gA, gB, vA, vB, true);  sGame0  += swim(gA, gB, vA, vB);
+        }
+        windOffX = offX0; windOffY = offY0;
+        sRef /= 4; sGame /= 4; sCoarse /= 4; sRef0 /= 4; sGame0 /= 4; sOld /= 4; sCoarseOld /= 4; sRefUp /= 4; sTexOld /= 4; sTexNew /= 4;
+        std::printf("      referencia CON la composicion (marcha 1x1 + manchas) %.2f · girando UNA columna gruesa/frame: pegada %.2f, anclada %.2f\n", sRefUp, sTexOld, sTexNew);
+        std::printf("    AL GIRAR 1,5°/frame, resto de la nube entre dos frames (luz /255): referencia %.2f · juego (gruesa + franja temporal) %.2f · gruesa sin franja %.2f · QUIETO: referencia %.2f, juego %.2f\n",
+                    sRef, sGame, sCoarse, sRef0, sGame0);
+        std::printf("      CONTRAPRUEBA con la rejilla PEGADA a la pantalla (antes): juego %.2f · gruesa sin franja %.2f\n", sOld, sCoarseOld);
+        CHECK(sOld >= sGame, "la rejilla gruesa anclada al mundo no nada mas que la pegada a la pantalla");
+        CHECK(sRef0 < 0.5, "el metodo: con la camara quieta la referencia da resto ~0 (si no, mide su propio error)");
+        CHECK(sGame <= 2.0 * sRef + 1.0, "al girar, la nube del juego NO se mueve mas que la de referencia (no nada)");
+    }
+    // ── THE COST: frames without readback, the old path against the new one (band = only its texels march) ──
+    {
+        // With the GAME's step count (`CloudPass::steps()`, the bench marches 64): the horizon rays use the budget
+        // `steps x 6`, so the step count sets how much the band's rays cost against the rest.
+        const float pasosAnt = pasos; pasos = (float)CloudPass::steps();
+        auto timeIt = [&](int withBand) {
+            for (int f = 0; f < 3; ++f) { Context* ctx = g_dev->beginFrame(); if (!ctx) break; drawFrame(ctx, rtG, rwG, rhG, withBand); g_dev->endFrame(); }
+            g_dev->waitIdle();
+            const auto t0 = std::chrono::steady_clock::now();
+            const int N = 60;
+            for (int f = 0; f < N; ++f) { Context* ctx = g_dev->beginFrame(); if (!ctx) break; drawFrame(ctx, rtG, rwG, rhG, withBand); g_dev->endFrame(); }
+            g_dev->waitIdle();
+            bandCur = glm::vec4(0.0f);
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / N;
+        };
+        const double msOld = timeIt(0), msNew = timeIt(1), msTaa = timeIt(2);
+        std::printf("    coste por frame (%dx%d, con la composicion, %.1f°, pasos de la partida): sin franja %.3f ms · franja entera %.3f ms (%+.0f %%) · temporal %.3f ms (%+.0f %%)%s\n",
+                    w, h, fovY * 180.0 / 3.14159265358979, msOld, msNew, msOld > 0.0 ? 100.0 * (msNew / msOld - 1.0) : 0.0,
+                    msTaa, msOld > 0.0 ? 100.0 * (msTaa / msOld - 1.0) : 0.0,
+                    (msOld > 15.5 && msOld < 18.0) ? "  ⚠️ VSYNC: no vale, HARUKA_NO_VSYNC=1" : "");
+        // AT 1920x1080 (offscreen, the game's targets, 60° looking at the horizon): the 256-px window does not fill
+        // the GPU, its time is the latency of the longest ray and does not scale with the texels (the quarter cost
+        // the same as the whole there). Only this number says what the band costs in the game.
+        const double fovQ = fovY; const float fCotQ = fCot; const glm::mat4 projQ = proj;
+        const glm::vec4 bandQ = bandG;
+        const int sw = w, sh = h, sRw = rwG, sRh = rhG, sBw = bwB, sBh = bhB;
+        const RenderPassHandle sG = rtG, sB0 = rtBs[0], sB1 = rtBs[1], sQ = rtA;
+        const int W = 1920, H = 1080;
+        rwG = (W / 8) & ~1; rhG = H / 4; bwB = 2 * rwG; bhB = 2 * rhG;
+        rtG = makeRT(rwG, rhG); rtBs[0] = makeRT(bwB, bhB); rtBs[1] = makeRT(bwB, bhB); rtA = makeRT(2 * rwG, rhG);
+        rtOut = makeRT(W, H); outW = W; outH = H;
+        fovY = 60.0 * 3.14159265358979 / 180.0;
+        fCot = 1.0f / std::tan((float)fovY * 0.5f);
+        proj = glm::mat4(0.0f);
+        proj[0][0] = fCot / (16.0f / 9.0f); proj[1][1] = fCot; proj[2][3] = -1.0f; proj[3][2] = 1.0f;
+        mira = fwd;
+        const double fovX1080 = 2.0 * std::atan(std::tan(0.5 * fovY) * (16.0 / 9.0));
+        bandG = CloudPass::horizonBand(R, (double)ojoA, (double)slabBase, (double)slabTop, fovX1080 / (double)rwG);
+        if (valid(rtG) && valid(rtBs[0]) && valid(rtBs[1]) && valid(rtA) && valid(rtOut)) {
+            const double ms60Old = timeIt(0), ms60New = timeIt(1), ms60Taa = timeIt(2);
+            std::printf("    coste a 1920x1080, 60° (franja exterior %.2f°): sin franja %.3f ms · franja entera %.3f ms (%+.0f %%) · temporal %.3f ms (%+.0f %%)\n",
+                        glm::degrees(bandG.w), ms60Old, ms60New, ms60Old > 0.0 ? 100.0 * (ms60New / ms60Old - 1.0) : 0.0,
+                        ms60Taa, ms60Old > 0.0 ? 100.0 * (ms60Taa / ms60Old - 1.0) : 0.0);
+            // FROM ORBIT (the smudge, see "DESDE ORBITA"): the pass at the nadir from 250 and 1000 km with the march at
+            // 1/8 x 1/4 (today), 1/4 x 1/2 and 1/2 x 1/2. No band up there (horizonBand is off above kBandMaxEyeM).
+            const float ojoQ = ojoA; const glm::dvec3 miraQ = mira; const glm::vec4 bandSave = bandG;
+            bandG = glm::vec4(0.0f);
+            for (float alt : { 250000.0f, 1000000.0f }) {
+                ojoA = alt; mira = -up0;
+                std::printf("    coste a 1920x1080 desde %.0f km al nadir:", alt / 1000.0f);
+                for (int dv : { 0, 1, 2 }) {
+                    const int dX = dv == 0 ? 8 : (dv == 1 ? 4 : 2), dY = dv == 0 ? 4 : 2;
+                    const int rw2 = W / dX, rh2 = H / dY;
+                    const RenderPassHandle rt2 = makeRT(rw2, rh2);
+                    if (!valid(rt2)) continue;
+                    const RenderPassHandle keep = rtG; const int kw = rwG, kh = rhG;
+                    rtG = rt2; rwG = rw2; rhG = rh2;
+                    std::printf("  1/%d x 1/%d %.3f ms", dX, dY, timeIt(0));
+                    rtG = keep; rwG = kw; rhG = kh;
+                    g_dev->destroy(rt2);
+                }
+                std::printf("\n");
+            }
+            ojoA = ojoQ; mira = miraQ; bandG = bandSave;
+        }
+        for (RenderPassHandle hnd : { rtG, rtBs[0], rtBs[1], rtA, rtOut }) if (valid(hnd)) g_dev->destroy(hnd);
+        rtG = sG; rtBs[0] = sB0; rtBs[1] = sB1; rtA = sQ; rtOut = {}; outW = sw; outH = sh;
+        rwG = sRw; rhG = sRh; bwB = sBw; bhB = sBh;
+        bandG = bandQ;
+        fovY = fovQ; fCot = fCotQ; proj = projQ; mira = glm::normalize(fwd * std::cos(pitch) + up0 * std::sin(pitch));
+        pasos = pasosAnt;
+    }
+    if (const char* dir = std::getenv("HARUKA_CLOUD_PNG")) {
+        auto dump = [&](const std::vector<uint8_t>& px, const std::string& name) {
+            std::vector<uint8_t> img(px.size());
+            for (int y = 0; y < h; ++y)
+                std::memcpy(&img[(size_t)y * w * 4], &px[(size_t)(flip ? (h - 1 - y) : y) * w * 4], (size_t)w * 4);
+            const std::string path = std::string(dir) + "/" + (isVk ? "vk_" : "gl_") + name;
+            Haruka::IO::writePNG(path, w, h, 4, img.data());
+            std::printf("      -> %s\n", path.c_str());
+        };
+        dump(pxR, "horizonte_referencia.png"); dump(pxOld, "horizonte_sin_franja.png"); dump(pxNew, "horizonte_con_franja.png");
+        dump(pxTaa, "horizonte_franja_temporal.png"); dump(pxTurn, "horizonte_franja_girando.png");
+        for (const Variant& v : vars)
+            dump(v.px, "horizonte_1_" + std::to_string(v.dx) + "x1_" + std::to_string(v.dy)
+                       + (v.lodDy > 0 ? "_lod" + std::to_string(v.lodDy) : std::string()) + ".png");
+    }
+    CHECK(measured >= 3, "hay nube que medir en al menos tres franjas de elevacion (si no, el caso no mide nada)");
+    CHECK(newOk, "con la franja, en ninguna banda de elevacion la nube se estira mas de x1,25 sobre la perspectiva ni pierde mas del 60 % del detalle");
+    CHECK(taaOk, "la franja TEMPORAL (1 de 4 texeles por frame) cumple el mismo criterio con la camara quieta");
+    CHECK(turnOk, "y GIRANDO a 0,5°/frame (30°/s): la reproyeccion no estira ni emborrona por encima del criterio");
+    CHECK(oldBad, "CONTRAPRUEBA: sin la franja (el camino de antes) alguna banda falla ese criterio (el test lo distingue)");
+    {   // and the composition alone does not stretch: 1 x 1 through the same upsample
+        double worstFull = 0.0;
+        for (int i = 0; i < NB; ++i) {
+            const double sR = aniso(bR[i]), lum = bR[i].n ? bR[i].lum / (double)bR[i].n : 0.0;
+            if (lum >= 2.0 && sR > 0.0) worstFull = std::max(worstFull, aniso(bV.back()[(size_t)i]) / sR);
+        }
+        CHECK(worstFull <= kMaxEx, "CONTRAPRUEBA: a resolucion completa por el mismo upsample no se estira (es el target reducido)");
+    }
+    // ── DESDE ÓRBITA: ¿UN MANCHURRÓN? Andoni (12-12): "desde órbita queda como un manchurrón difuminado". The orbit
+    //    benches march at full resolution; the game marches 1/8 x 1/4 and upsamples with a cubic B-spline (which
+    //    smooths). Same density (18 px/°), the eye high up, at the nadir and 60°: reference (full march) vs the same
+    //    full march through the upsample (what the composition does) vs the game path (coarse + upsample).
+    //    Kept = √(edge energy / reference's) · contrast = luminance sd / reference's.
+    {
+        double orbitKept = 1e9, orbitMean = 0.0, orbitOld = 1e9;
+        std::printf("    DESDE ORBITA (camino del juego): detalle conservado / contraste, respecto a la marcha completa\n");
+        std::printf("      ojo        angulo   luz ref  sd ref   1x1+subida      juego (1/8 x 1/4)\n");
+        auto stats = [&](const std::vector<uint8_t>& px, double& E, double& sd, double& mean) {
+            auto L = [&](int x, int y) { const size_t k = ((size_t)y * w + x) * 4; return 0.2126 * px[k] + 0.7152 * px[k + 1] + 0.0722 * px[k + 2]; };
+            double e = 0, s1 = 0, s2 = 0; size_t n = 0;
+            for (int y = 1; y < h - 1; ++y) for (int x = 1; x < w - 1; ++x) {
+                const double gx = L(x + 1, y) - L(x - 1, y), gy = L(x, y + 1) - L(x, y - 1), l = L(x, y);
+                e += gx * gx + gy * gy; s1 += l; s2 += l * l; ++n;
+            }
+            E += e / n; mean += s1 / n; sd += std::sqrt(std::max(s2 / n - (s1 / n) * (s1 / n), 0.0));
+        };
+        const float offX1 = windOffX, offY1 = windOffY;
+        for (float alt : { 60000.0f, 250000.0f, 1000000.0f })
+            for (double ang : { 0.0, 60.0 }) {
+                ojoA = alt;
+                const double Rd = (double)R, rc = Rd + 0.5 * (slabBase + slabTop);
+                const double a = std::asin(std::min(std::sin(glm::radians(ang)) * rc / (Rd + alt), 1.0));
+                mira = glm::normalize(-up0 * std::cos(a) + fwd * std::sin(a));
+                double ER = 0, sR = 0, mR = 0, EU = 0, sU = 0, mU = 0, EG = 0, sG = 0, mG = 0, EO = 0, sO = 0, mO = 0;
+                std::vector<uint8_t> pR, pU, pG, pO;
+                const int modosSave = modosCur;
+                for (int sc = 0; sc < 4; ++sc) {
+                    windOffX = offX1 + 41000.0f * (float)sc; windOffY = offY1 + 23000.0f * (float)sc;
+                    paint({}, w, h, 0, pR); paint(vars.back().rt, w, h, 0, pU); paint(rtG, rwG, rhG, 0, pG);
+                    modosCur = 7 | 65536; paint(rtG, rwG, rhG, 0, pO); modosCur = modosSave;   // without the detail put back
+                    stats(pR, ER, sR, mR); stats(pU, EU, sU, mU); stats(pG, EG, sG, mG); stats(pO, EO, sO, mO);
+                }
+                const double kG = std::sqrt(EG / std::max(ER, 1e-9)), cG = sG / std::max(sR, 1e-9), kO = std::sqrt(EO / std::max(ER, 1e-9));
+                const double mErr = std::abs(mG - mU) / std::max(mU, 1e-9);   // against the same composition (its edge hardening)
+                std::printf("      %5.0f km   %3.0f°    %5.1f   %5.1f    %.2f / %.2f     %.2f / %.2f   (sin reparto %.2f / %.2f) · luz media ref %.1f · 1x1+subida %.1f · juego %.1f · sin reparto %.1f\n",
+                            alt / 1000.0f, ang, mR / 4, sR / 4, std::sqrt(EU / std::max(ER, 1e-9)), sU / std::max(sR, 1e-9),
+                            kG, cG, kO, sO / std::max(sR, 1e-9), mR / 4, mU / 4, mG / 4, mO / 4);
+                if (alt == 250000.0f) {   // 1000 km: see TODO (the edge hardening erases the low-alpha veil)
+                    orbitKept = std::min(orbitKept, std::min(kG, cG)); orbitMean = std::max(orbitMean, mErr);
+                    orbitOld = std::min(orbitOld, kO);
+                }
+            }
+        windOffX = offX1; windOffY = offY1;
+        CHECK(orbitOld < 0.7, "CONTRAPRUEBA: sin el reparto, desde 250 km el camino del juego pierde > 30 % del detalle");
+        CHECK(orbitKept >= 0.8, "desde 250 km el camino del juego conserva >= 80 % del detalle y del contraste de la marcha completa");
+        CHECK(orbitMean <= 0.10, "y la luz media queda a menos de un 10 % de la marcha completa por la misma composicion (el reparto conserva la media)");
+    }
+    ojoA = ojoAnt; mira = miraAnt; hCur = hAnt; fovY = fovAnt; fCot = fCotAnt; proj = projAnt;
+    cleanup();
+}

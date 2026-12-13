@@ -1264,6 +1264,52 @@ void test_physics_fine_pick_character() {
 }
 
 // Registro: el grupo sale de la carpeta de este archivo (ver Common/TestCommon.h).
+// ================================================================================================
+// CORRER MUY RÁPIDO Y PARARSE: el jugador NO vuelve hacia el spawn.
+//
+// Andoni (12-12): "si tiene 100 de velocidad y camina en una dirección y deja de moverse le mueve hasta el
+// spawn; si salta antes se queda quieto, pero si sigue moviéndose intenta llevarlo". A 100 m/s el suelo de
+// colisión se rehace sin parar y, con trabajos de suelo en vuelo, el ORIGEN flotante no se recentra
+// (`recenter`): esto mide si el personaje, ya parado lejos del arranque, deriva y hacia dónde.
+// ================================================================================================
+void test_physics_fast_run_stop() {
+    beginTest("physics_fast_run_stop");
+    auto run = [](double speed, double runS, double& drift, double& towardSpawn, double& ran) {
+        Haruka::Physics::PhysicsEngine eng; RolloWorld w; eng.setWorldProvider(&w);
+        auto b = std::make_shared<Haruka::Physics::RigidBody>();
+        b->position = glm::dvec3(0.0, w.terrainHeightAt(glm::dvec3(0.0, 0.0, 0.0)) + 1.0, 0.0);
+        b->radius = 0.5; b->mass = 70.0; b->name = "player"; b->isCharacter = true;
+        eng.addBody(b);
+        const glm::dvec3 spawn = b->position;
+        for (int i = 0; i < 120; ++i) eng.advance(1.0 / 60.0);                 // se asienta
+        auto tangential = [&](const glm::dvec3& vWant) {
+            const glm::dvec3 up = glm::normalize(b->position - w.center);
+            const glm::dvec3 vRad = up * glm::dot(b->velocity, up);
+            b->velocity = vRad + (vWant - up * glm::dot(vWant, up));
+        };
+        const int nRun = (int)(runS * 60.0);
+        for (int i = 0; i < nRun; ++i) { tangential(glm::dvec3(speed, 0.0, 0.0)); eng.advance(1.0 / 60.0); }
+        const glm::dvec3 stopAt = b->position;
+        ran = glm::length(stopAt - spawn);
+        for (int i = 0; i < 300; ++i) { tangential(glm::dvec3(0.0)); eng.advance(1.0 / 60.0); }   // 5 s parado
+        const glm::dvec3 d = b->position - stopAt;
+        const glm::dvec3 up = glm::normalize(stopAt - w.center);
+        const glm::dvec3 dT = d - up * glm::dot(d, up);
+        drift = glm::length(dT);
+        const glm::dvec3 toSpawn = spawn - stopAt;
+        towardSpawn = glm::dot(dT, glm::normalize(toSpawn - up * glm::dot(toSpawn, up)));
+    };
+    double dSlow, tSlow, rSlow, dFast, tFast, rFast;
+    run(1.5, 10.0, dSlow, tSlow, rSlow);
+    run(100.0, 10.0, dFast, tFast, rFast);
+    std::printf("    andando 1,5 m/s 10 s (%.0f m) y parado 5 s: deriva %.3f m (%.3f m hacia el spawn)\n", rSlow, dSlow, tSlow);
+    std::printf("    corriendo 100 m/s 10 s (%.0f m) y parado 5 s: deriva %.3f m (%.3f m hacia el spawn)\n", rFast, dFast, tFast);
+    CHECK(rFast > 800.0, "a 100 m/s el personaje RECORRE ~1 km en 10 s (si no, el test no llega lejos)");
+    CHECK(dFast < 0.5, "PARADO tras correr a 100 m/s el personaje se queda donde paro (no deriva)");
+    CHECK(tFast < 0.25, "y desde luego NO vuelve hacia el spawn");
+    CHECK(dSlow < 0.5, "CONTRAPRUEBA: andando despacio tampoco deriva");
+}
+
 HARUKA_REGISTER_TESTS(
     { "physics_radial_fall", test_physics_radial_fall },
     { "physics_coriolis", test_physics_coriolis },
@@ -1283,4 +1329,5 @@ HARUKA_REGISTER_TESTS(
     { "physics_fine_pick", test_physics_fine_pick },
     { "physics_fine_pick_character", test_physics_fine_pick_character },
     { "physics_island", test_physics_island },
+    { "physics_fast_run_stop", test_physics_fast_run_stop },
     { "rail_mechanism_jolt", test_rail_mechanism_jolt });

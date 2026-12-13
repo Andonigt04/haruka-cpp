@@ -174,6 +174,23 @@ void testFileAndUv() {
         CHECK(tangentsOk, "tangents lie in their faces");
     }
     {
+        // A floor's top: u along the piece's length, whichever way it runs (a board's grain follows the board), and the
+        // same sense for boards both ways so the texture tiles on; boards along x keep the old fixed axes.
+        BakedMesh mx, my;   // up = +z (the default)
+        bakePieces({ boxPiece({ 0, 0, 0 }, kNoRot, { 4, 0.2, 0.04 }) }, mx);
+        bakePieces({ boxPiece({ 0, 0, 0 }, kNoRot, { 0.2, 4, 0.04 }) }, my);
+        auto topSpan = [](const BakedMesh& m, glm::vec3& tan) {
+            float uMin = 1e9f, uMax = -1e9f;
+            for (size_t i = 0; i < m.positions.size(); ++i)
+                if (m.normals[i].z > 0.99f) { uMin = std::min(uMin, m.uv[i].x); uMax = std::max(uMax, m.uv[i].x); tan = m.tangents[i]; }
+            return uMax - uMin;
+        };
+        glm::vec3 tx{}, ty{};
+        const float sx = topSpan(mx, tx), sy = topSpan(my, ty);
+        CHECK(std::abs(sx - 4.0f) < 1e-5f && std::abs(sy - 4.0f) < 1e-5f, "a floor board's top: u runs its 4 m length, either way");
+        CHECK(std::abs(tx.x - 1.0f) < 1e-6f && std::abs(ty.y - 1.0f) < 1e-6f, "its tangent along the board");
+    }
+    {
         // A file baked into parts by material: two bricks (material 0, tile 0.5) on a slab (material 1); y up (glTF).
         PieceFile f;
         f.materials = { { 7, 0.5f }, { 2, 1.0f } };

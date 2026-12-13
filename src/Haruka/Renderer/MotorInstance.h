@@ -24,10 +24,7 @@ class MotorInstance {
     
 public:
     /** @brief Returns the singleton instance. */
-    static MotorInstance& getInstance() {
-        static MotorInstance instance;
-        return instance;
-    }
+    static MotorInstance& getInstance();   // out of line: ONE instance, in the engine (Core/Export.h)
     
     /** @brief Stores the active render target pointer. */
     void setRenderTarget(RenderTarget* target) {

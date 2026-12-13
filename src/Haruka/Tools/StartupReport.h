@@ -23,10 +23,7 @@ public:
         std::string detail;
     };
 
-    static StartupReport& get() {
-        static StartupReport inst;
-        return inst;
-    }
+    static StartupReport& get();   // out of line: ONE instance, in the engine (Core/Export.h)
 
     void record(const std::string& system, Status status, const std::string& detail = "") {
         entries.push_back({system, status, detail});

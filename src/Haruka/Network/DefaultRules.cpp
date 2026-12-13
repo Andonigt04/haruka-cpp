@@ -15,6 +15,7 @@
 #include "Haruka/Physics/WorldProvider.h"
 #include "Haruka/Physics/PhysicsEngine.h"   // LA MISMA fisica que el cliente: Jolt tambien en el servidor
 #include "Haruka/World/Planet/SOI.h"           // kEarthMeanDensity: la masa del planeta, igual que el motor
+#include "Haruka/World/Terrain/TerrainPadObject.h"   // the scene's terrain shapes over the field
 #include "Haruka/Network/HeightField.h"          // EL SUELO DE VERDAD: el bake que pisa el cliente, sin GL
 
 #include <glm/glm.hpp>
@@ -33,11 +34,14 @@
 // dentro HarukaPhysics y Jolt ESTÁTICOS, como el motor: exportándolo todo (5074 símbolos, 4777 de Jolt), en un proceso con
 // los dos (el host local carga el módulo) el enlazador dinámico resolvía las llamadas del módulo contra la copia del motor
 // —dos Jolt mezclados; ASan: "odr-violation: global 'sInstance' (Jolt/Core/Factory.cpp)"—.
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_WIN32)
+#define HARUKA_RULES_API __declspec(dllexport)   // a DLL exports nothing unless told
+#elif defined(__GNUC__) || defined(__clang__)
 #define HARUKA_RULES_API __attribute__((visibility("default")))
 #else
 #define HARUKA_RULES_API
 #endif
+extern "C" HARUKA_RULES_API int haruka_rules_load_scene_shapes(const char* scenePath, const double planetCenter[3]);
 extern "C" HARUKA_RULES_API int haruka_rules_load_height_field(const char* path);
 
 // THE PIECE CATALOG, and why the client does not send it: `validatePlace` needs each piece's size,
@@ -435,6 +439,16 @@ namespace
             return true;
         }();
         (void)envOnce;
+        // And the scene's TERRAIN SHAPES over that field (a gulf dug, a terrace raised: `TerrainPad` objects): the
+        // client stands on bake + shapes, so the server must judge against the same. `HARUKA_RULES_SCENE=<scene>`
+        // (the files it includes come with it). Once, on the field installed, with this world's planet centre.
+        static const bool sceneOnce = [w] {
+            const char* p = std::getenv("HARUKA_RULES_SCENE");
+            if (!p || !*p || !w) return true;
+            haruka_rules_load_scene_shapes(p, w->planetCenter);
+            return true;
+        }();
+        (void)sceneOnce;
 
         // Y el catalogo, por la misma via y por la misma razon: un servidor al que le han dejado el
         // fichero al lado. Sin el, `validatePlace` juzga contra una lista vacia y rechaza todo.
@@ -916,6 +930,30 @@ extern "C" HARUKA_RULES_API int haruka_rules_load_piece_catalog(const char* path
         g_catalog = std::move(cat);
     }
     return 1;
+}
+
+/// The scene's terrain shapes (`TerrainPad` objects, `World/Terrain/TerrainPadObject.h`) laid over the installed
+/// field: the ground the client stands on is bake + shapes. Needs the field first. Returns how many shapes.
+extern "C" HARUKA_RULES_API int haruka_rules_load_scene_shapes(const char* scenePath, const double planetCenter[3])
+{
+    if (!scenePath || !*scenePath || !planetCenter) return 0;
+    auto cur = currentField();
+    if (!cur || !cur->valid()) { HARUKA_LOGW("Rules", "formas del terreno de '%s': no hay campo de altura sobre el que ponerlas", scenePath); return 0; }
+    std::vector<Haruka::World::Terrain::TerrainPad> list;
+    std::string err;
+    const size_t n = Haruka::World::Terrain::padsFromSceneFile(scenePath, glm::dvec3(planetCenter[0], planetCenter[1], planetCenter[2]), list, &err);
+    if (!err.empty()) HARUKA_LOGW("Rules", "formas del terreno: %s", err.c_str());
+    Haruka::World::Terrain::TerrainPads pads;
+    pads.setRadius((double)cur->baseRadiusM);
+    if (!list.empty()) pads.addGroup(std::move(list));
+    auto f = std::make_shared<Haruka::Network::HeightField>(*cur);   // a new field: live zones keep theirs
+    f->pads = pads.packed();
+    {
+        std::lock_guard<std::mutex> lk(g_fieldMx);
+        g_field = std::move(f);
+    }
+    HARUKA_LOGI("Rules", "formas del terreno de '%s': %zu sobre el campo de altura", scenePath, n);
+    return (int)n;
 }
 
 extern "C" HARUKA_RULES_API int haruka_rules_load_height_field(const char* path)

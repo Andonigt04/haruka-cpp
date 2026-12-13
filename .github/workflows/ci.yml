@@ -43,25 +43,14 @@ jobs:
           run: |
             set -e
             dnf install -y --setopt=install_weak_deps=False \
-              cmake ninja-build g++ pkg-config git \
-              assimp-devel openssl-devel openal-soft-devel postgresql-devel \
-              gtk3-devel glm-devel glslang mesa-libGL-devel mesa-libEGL-devel \
-              mesa-dri-drivers libzstd-devel \
-              wayland-devel wayland-protocols-devel libxkbcommon-devel
-
-            git clone --depth 1 https://github.com/libsdl-org/SDL /tmp/SDL
-            cmake -S /tmp/SDL -B /tmp/SDL/build -G Ninja \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_INSTALL_PREFIX="/tmp/sdl3-install" \
-              -DSDL_X11=OFF \
-              -DSDL_WAYLAND=ON
-            cmake --build /tmp/SDL/build -j"$(nproc)"
-            cmake --install /tmp/SDL/build
+              cmake ninja-build g++ git perl-FindBin perl-IPC-Cmd perl-Time-Piece \
+              mesa-libGL-devel mesa-libEGL-devel wayland-devel wayland-protocols-devel libxkbcommon-devel \
+              pipewire-devel pulseaudio-libs-devel alsa-lib-devel \
+              mesa-dri-drivers
 
             cmake -B build -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
-              -DHARUKA_BUILD_TESTS=ON \
-              -DCMAKE_PREFIX_PATH="/tmp/sdl3-install"
+              -DHARUKA_BUILD_TESTS=ON
             # `haruka_tests_rhi` arrastra HarukaEngine, que a su vez arrastra HarukaShaders: los
             # .spv se compilan solos. Un .spv que falte es MUDO en tiempo de ejecución, así que si
             # esto se rompe alguna vez, mirar ahí primero.
@@ -101,25 +90,14 @@ jobs:
           run: |
             set -e
             dnf install -y --setopt=install_weak_deps=False \
-              cmake ninja-build g++ pkg-config git \
-              assimp-devel openssl-devel openal-soft-devel postgresql-devel \
-              gtk3-devel glm-devel glslang mesa-libGL-devel mesa-libEGL-devel \
-              mesa-vulkan-drivers vulkan-loader libzstd-devel \
-              wayland-devel wayland-protocols-devel libxkbcommon-devel
-
-            git clone --depth 1 https://github.com/libsdl-org/SDL /tmp/SDL
-            cmake -S /tmp/SDL -B /tmp/SDL/build -G Ninja \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_INSTALL_PREFIX="/tmp/sdl3-install" \
-              -DSDL_X11=OFF \
-              -DSDL_WAYLAND=ON
-            cmake --build /tmp/SDL/build -j"$(nproc)"
-            cmake --install /tmp/SDL/build
+              cmake ninja-build g++ git perl-FindBin perl-IPC-Cmd perl-Time-Piece \
+              mesa-libGL-devel mesa-libEGL-devel wayland-devel wayland-protocols-devel libxkbcommon-devel \
+              pipewire-devel pulseaudio-libs-devel alsa-lib-devel \
+              mesa-vulkan-drivers vulkan-loader vulkan-headers
 
             cmake -B build -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
-              -DHARUKA_BUILD_TESTS=ON \
-              -DCMAKE_PREFIX_PATH="/tmp/sdl3-install"
+              -DHARUKA_BUILD_TESTS=ON
             cmake --build build -j"$(nproc)" --target haruka_tests_rhi
 
             export SDL_VIDEODRIVER=offscreen
@@ -158,29 +136,16 @@ jobs:
           run: |
             # Instalar dependencias en Fedora
             dnf install -y --setopt=install_weak_deps=False \
-              cmake ninja-build g++ pkg-config git \
-              assimp-devel openssl-devel openal-soft-devel postgresql-devel \
-              gtk3-devel glm-devel glslang mesa-libGL-devel \
-              wayland-devel wayland-protocols-devel \
-              libxkbcommon-devel mesa-libEGL-devel libzstd-devel
-
-            # Clonar e instalar SDL3 de forma interna en el contenedor
-            git clone --depth 1 https://github.com/libsdl-org/SDL /tmp/SDL
-            cmake -S /tmp/SDL -B /tmp/SDL/build -G Ninja \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_INSTALL_PREFIX="/tmp/sdl3-install" \
-              -DSDL_X11=OFF \
-              -DSDL_WAYLAND=ON
-            cmake --build /tmp/SDL/build -j"$(nproc)"
-            cmake --install /tmp/SDL/build
+              cmake ninja-build g++ git perl-FindBin perl-IPC-Cmd perl-Time-Piece \
+              mesa-libGL-devel mesa-libEGL-devel wayland-devel wayland-protocols-devel libxkbcommon-devel \
+              pipewire-devel pulseaudio-libs-devel alsa-lib-devel
 
             # Configurar el motor Haruka
             cmake -B build -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
               -DHARUKA_BUILD_TESTS=ON \
               -DMODULES="${{ matrix.modules }}" \
-              -DHARUKA_NETWORK=${{ matrix.network }} \
-              -DCMAKE_PREFIX_PATH="/tmp/sdl3-install"
+              -DHARUKA_NETWORK=${{ matrix.network }}
 
             # Compilar el objetivo final
             cmake --build build -j"$(nproc)" --target HarukaEngine
@@ -200,7 +165,6 @@ jobs:
             # Smoke test: build the template game as a headless binary
             cmake -B build/template -S template -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
-              -DPROJECT_NAME="SmokeTest" \
-              -DCMAKE_PREFIX_PATH="/tmp/sdl3-install"
+              -DPROJECT_NAME="SmokeTest"
             cmake --build build/template -j"$(nproc)" --target SmokeTestExe 2>&1 || \
               echo "[smoke] template build skipped (may need game scripts)"

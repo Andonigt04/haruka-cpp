@@ -1,3 +1,4 @@
+#include <cstring>
 #include "Mesh.h"
 
 #include <utility>
@@ -10,16 +11,50 @@
 
 namespace Haruka { namespace Renderer {
 
-Mesh::Mesh(std::vector<Vertex> vertex, std::vector<unsigned int> idx, std::vector<MeshTexture> textures) {
+Mesh::Mesh(std::vector<Vertex> vertex, std::vector<unsigned int> idx, std::vector<MeshTexture> textures,
+           MeshClusterSet clusters) {
     if (vertex.empty()) {
         HARUKA_RENDERER_ERROR(Tools::ErrorCode::MODEL_LOAD_FAILED, "Empty vertex list when creating mesh");
         return;
     }
-    this->vertex = vertex;
-    this->index = idx;
-    this->textures = textures;
+    this->vertex = std::move(vertex);   // (moved: a big building's vertices were copied twice, tens of MB)
+    this->index = std::move(idx);
+    this->textures = std::move(textures);
+    this->clusters = std::move(clusters);
     this->isSimpleGeometry = false;
     setupMesh();
+}
+
+Mesh::Mesh(std::vector<Vertex> vertex, std::vector<unsigned int> idx, std::vector<MeshTexture> textures,
+           MeshClusterSet clusters, DeferUpload) {
+    if (vertex.empty()) {
+        HARUKA_RENDERER_ERROR(Tools::ErrorCode::MODEL_LOAD_FAILED, "Empty vertex list when creating mesh");
+        return;
+    }
+    this->vertex = std::move(vertex);
+    this->index = std::move(idx);
+    this->textures = std::move(textures);
+    this->clusters = std::move(clusters);
+    createBuffers(false);
+}
+
+bool Mesh::uploadSome(size_t maxBytes) {
+    RHI::Device* dev = RHI::device();
+    if (!dev || !RHI::valid(m_vbo)) return true;
+    const size_t vBytes = vertex.size() * sizeof(Vertex), iBytes = index.size() * sizeof(unsigned int);
+    if (m_vUp < vBytes) {
+        const size_t n = std::min(maxBytes, vBytes - m_vUp);
+        dev->updateBuffer(m_vbo, m_vUp, n, (const char*)vertex.data() + m_vUp);
+        m_vUp += n;
+        return false;
+    }
+    if (m_iUp < iBytes && RHI::valid(m_ebo)) {
+        const size_t n = std::min(maxBytes, iBytes - m_iUp);
+        dev->updateBuffer(m_ebo, m_iUp, n, (const char*)index.data() + m_iUp);
+        m_iUp += n;
+        return m_iUp >= iBytes;
+    }
+    return true;
 }
 
 Mesh::Mesh(const std::vector<glm::vec3>& vertices,
@@ -30,32 +65,37 @@ Mesh::Mesh(const std::vector<glm::vec3>& vertices,
     setupSimpleMesh(vertices, normals, indices);
 }
 
-static void releaseMeshBuffers(Haruka::RHI::BufferHandle vbo, Haruka::RHI::BufferHandle ebo) {
+static void releaseMeshBuffers(Haruka::RHI::BufferHandle vbo, Haruka::RHI::BufferHandle ebo,
+                               Haruka::RHI::BufferHandle clusters) {
     using namespace Haruka;
     if (RHI::Device* dev = RHI::device()) {
         if (RHI::valid(vbo)) dev->destroy(vbo);
         if (RHI::valid(ebo)) dev->destroy(ebo);
+        if (RHI::valid(clusters)) dev->destroy(clusters);
     }
 }
 
 Mesh::~Mesh() {
-    releaseMeshBuffers(m_vbo, m_ebo);
+    releaseMeshBuffers(m_vbo, m_ebo, m_clusters);
 }
 
 Mesh::Mesh(Mesh&& o) noexcept
     : vertex(std::move(o.vertex)), index(std::move(o.index)), textures(std::move(o.textures)),
-      m_vbo(o.m_vbo), m_ebo(o.m_ebo),
-      isSimpleGeometry(o.isSimpleGeometry) {
-    o.m_vbo = o.m_ebo = {};
+      clusters(std::move(o.clusters)),
+      m_vbo(o.m_vbo), m_ebo(o.m_ebo), m_clusters(o.m_clusters),
+      isSimpleGeometry(o.isSimpleGeometry), m_vUp(o.m_vUp), m_iUp(o.m_iUp) {
+    o.m_vbo = o.m_ebo = o.m_clusters = {};
 }
 
 Mesh& Mesh::operator=(Mesh&& o) noexcept {
     if (this != &o) {
-        releaseMeshBuffers(m_vbo, m_ebo);
+        releaseMeshBuffers(m_vbo, m_ebo, m_clusters);
         vertex = std::move(o.vertex); index = std::move(o.index); textures = std::move(o.textures);
-        m_vbo = o.m_vbo; m_ebo = o.m_ebo;
+        clusters = std::move(o.clusters);
+        m_vbo = o.m_vbo; m_ebo = o.m_ebo; m_clusters = o.m_clusters;
         isSimpleGeometry = o.isSimpleGeometry;
-        o.m_vbo = o.m_ebo = {};
+        m_vUp = o.m_vUp; m_iUp = o.m_iUp;
+        o.m_vbo = o.m_ebo = o.m_clusters = {};
     }
     return *this;
 }
@@ -76,16 +116,51 @@ void Mesh::drawRHI(Haruka::RHI::Context& ctx) const {
     ctx.drawIndexed(static_cast<uint32_t>(index.size()));
 }
 
-void Mesh::setupMesh() {
+void Mesh::setupMesh() { createBuffers(true); }
+
+void Mesh::createBuffers(bool withData) {
     RHI::Device* dev = RHI::device();
-    m_vbo = dev->createBuffer(RHI::BufferUsage::Vertex, vertex.size() * sizeof(Vertex), &vertex[0]);
-    m_ebo = dev->createBuffer(RHI::BufferUsage::Index,  index.size() * sizeof(unsigned int), &index[0]);
+    const size_t vBytes = vertex.size() * sizeof(Vertex), iBytes = index.size() * sizeof(unsigned int);
+    m_vbo = dev->createBuffer(RHI::BufferUsage::Vertex, vBytes, withData ? vertex.data() : nullptr);
+    m_ebo = dev->createBuffer(RHI::BufferUsage::Index,  iBytes, withData && iBytes ? index.data() : nullptr);
+    m_vUp = withData ? vBytes : 0;
+    m_iUp = withData ? iBytes : 0;
+    if (!clusters.empty()) {
+        std::vector<float> g(clusters.clusters.size() * 8, 0.0f);
+        for (size_t i = 0; i < clusters.clusters.size(); ++i) {
+            const MeshCluster& c = clusters.clusters[i];
+            float* o = &g[i * 8];
+            o[0] = c.center.x; o[1] = c.center.y; o[2] = c.center.z; o[3] = c.radius;
+            std::memcpy(&o[4], &c.firstIndex, 4);
+            std::memcpy(&o[5], &c.indexCount, 4);
+        }
+        m_clusters = dev->createBuffer(RHI::BufferUsage::Storage, g.size() * sizeof(float), g.data());
+    }
 }
 
 void Mesh::setupSimpleMesh(const std::vector<glm::vec3>& vertices,
                            const std::vector<glm::vec3>& normals,
                            const std::vector<unsigned int>& indices) {
-    vertex.clear();
+    SimpleCpu cpu = buildSimple(vertices, normals, indices);
+    vertex = std::move(cpu.vertex);
+    index = std::move(cpu.index);
+    clusters = std::move(cpu.clusters);
+    setupMesh();
+}
+
+Mesh::Mesh(SimpleCpu&& cpu) {
+    isSimpleGeometry = true;
+    if (cpu.vertex.empty()) return;
+    vertex = std::move(cpu.vertex);
+    index = std::move(cpu.index);
+    clusters = std::move(cpu.clusters);
+    setupMesh();
+}
+
+Mesh::SimpleCpu Mesh::buildSimple(const std::vector<glm::vec3>& vertices, const std::vector<glm::vec3>& normals,
+                                  std::vector<unsigned int> indices) {
+    SimpleCpu out;
+    std::vector<Vertex>& vertex = out.vertex;
     vertex.reserve(vertices.size());
     for (size_t i = 0; i < vertices.size(); ++i) {
         Vertex v{};
@@ -108,8 +183,13 @@ void Mesh::setupSimpleMesh(const std::vector<glm::vec3>& vertices,
         v.Bitangent = glm::vec3(0.0f, 1.0f, 0.0f);
         vertex.push_back(v);
     }
-    index = indices;
-    setupMesh();
+    out.index = std::move(indices);
+    // A big mesh of its own (a ship's hull, a road's bed) goes in clusters like any model's: the GPU cull draws only the
+    // parts in view (`ClusterCull`). Small ones (primitives, most parts) stay whole (`kMinTris`).
+    if (!vertex.empty())
+        out.clusters = buildMeshClusters(&vertex[0].Position.x, vertex.size(), sizeof(Vertex), out.index);
+    for (const Vertex& v : vertex) out.radius = std::max(out.radius, glm::length(v.Position));
+    return out;
 }
 
 }} // namespace Haruka::Renderer

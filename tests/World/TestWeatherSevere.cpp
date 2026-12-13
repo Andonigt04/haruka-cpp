@@ -539,6 +539,32 @@ void test_wind_pushes_character() {
     const double brisaAire = correr(glm::dvec3(8.0, 0, 0), false, 120, false);
     std::printf("    la misma brisa de 8 m/s EN EL AIRE: %.2f m/s\n", brisaAire);
     CHECK(brisaAire > 0.3, "en el aire no hay rozamiento: la misma brisa si te lleva");
+
+    // CORRER MUY RÁPIDO SIN VIENTO Y PARARSE (Andoni, 12-12: "si tiene 100 de velocidad y camina en una dirección y
+    // deja de moverse le mueve hasta el spawn"). El arrastre se calculaba contra la velocidad ENTERA del cuerpo, la de
+    // andar incluida: a 100 m/s, 52 m/s² hacia atrás acumulados en la deriva; al pararse, la deriva lo llevaba de
+    // vuelta. De pie las PIERNAS sostienen el paso contra el aire: el viento solo mueve lo que no es andar.
+    {
+        auto [ch, body] = hacerJugador(glm::dvec3(0.0), true);
+        ch->setMoveSpeeds(100.0f, 100.0f, 100.0f);
+        for (int i = 0; i < 300; ++i) { ch->move(glm::vec2(0, 1), dt); ch->setGrounded(true); ch->update(dt); }
+        const double derivaCorriendo = glm::length(ch->getWindDrift());
+        for (int i = 0; i < 120; ++i) { ch->move(glm::vec2(0, 0), dt); ch->setGrounded(true); ch->update(dt); }
+        const glm::dvec3 v = glm::dvec3(body->velocity);
+        const double vTan = glm::length(v - glm::dvec3(0, 1, 0) * glm::dot(v, glm::dvec3(0, 1, 0)));
+        std::printf("    corriendo a 100 m/s SIN viento 5 s: deriva %.2f m/s · parado 2 s despues: velocidad tangencial %.2f m/s\n",
+                    derivaCorriendo, vTan);
+        CHECK(derivaCorriendo < 0.01, "correr de pie SIN viento no acumula deriva (las piernas sostienen el paso)");
+        CHECK(vTan < 0.1, "al pararse el personaje se QUEDA quieto (no lo lleva de vuelta hacia donde venia)");
+    }
+    // Y EN EL AIRE sí: saltar a 100 m/s es volar contra un viento de 360 km/h y frena de verdad.
+    {
+        auto [ch, body] = hacerJugador(glm::dvec3(0.0), false);
+        body->velocity = glm::dvec3(100.0, 0.0, 0.0);
+        for (int i = 0; i < 30; ++i) { ch->setGrounded(false); ch->update(dt); }
+        std::printf("    lanzado a 100 m/s por el aire 0,5 s: deriva %.1f m/s (el aire lo frena)\n", glm::length(ch->getWindDrift()));
+        CHECK(glm::length(ch->getWindDrift()) > 5.0, "CONTRAPRUEBA: en el AIRE el arrastre sobre la velocidad entera sigue frenando");
+    }
 }
 
 // ================================================================================================
@@ -593,6 +619,7 @@ void test_sky_bake() {
     CHECK(towerWet / std::max(nWet, 1) > 2.0 * towerDry / std::max(nDry, 1),
           "donde llueve la torre es al menos el DOBLE de alta: la tormenta se distingue del claro");
     CHECK(topMax > baseMin + 3000.0f, "la banda global tiene sitio para una torre");
+
 
     // ── EL MAR NO SALE CUBIERTO, Y LAS CAPAS ALTAS SON OTRO CAMPO ───────────────────────────────
     //

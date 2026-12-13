@@ -1,7 +1,16 @@
+#include <cstdlib>
+#include <chrono>
+#include "Haruka/Settings/QualityBudget.h"
+#include "Haruka/World/Props/PxLod.h"
 #include "Haruka/Renderer/ScenePass.h"
+#include "Haruka/Renderer/ClusterCull.h"
+#include <array>
+#include <string_view>
+#include <unordered_map>
 
 #include "Haruka/Core/ApplicationInternal.h"   // getTransformMatrix / modelos / primitivas / texturas de material
 #include "Haruka/Core/Camera.h"
+#include "Haruka/Core/Jobs/JobSystem.h"
 #include "Haruka/Core/Components/MaterialComponent.h"
 #include "Haruka/Core/Components/MeshRendererComponent.h"
 #include "Haruka/Core/Scene/SceneManager.h"
@@ -86,16 +95,42 @@ static std::string instancedMaterialKey(const Core::Components::MaterialComponen
 struct ConstInstGroup {
     std::string  meshKey;
     int          primitive = -1;
-    bool         perMesh = false;   ///< material de CADA malla del modelo (`ScenePass::ModelBatch`)
+    bool         perMesh = false;   ///< material de CADA malla del modelo (los modelos con LOD, `lod.assets`)
     ConstGroupMaterial mat;
     std::vector<InstanceDataFloat> instances;
+    std::vector<int> clusterJobs;   ///< per mesh of the model: its `ClusterCull` job (−1 = drawn whole)
 };
 
 } // namespace
 
+/// What `prepare` gathered for `drawObjects`: the objects drawn one by one and the instanced batches.
+struct ScenePass::Gathered {
+    struct Direct {
+        const Core::Scene::RenderCommand* command; glm::vec3 baseColor; bool isStar;
+        std::vector<int> clusterJobs;   ///< a Model drawn on its own: per mesh, its `ClusterCull` job (−1 = whole)
+    };
+    std::vector<Direct> direct;
+    std::unordered_map<std::string, ConstInstGroup> groups;
+    /// The per-object work that needs nothing shared (cull, size on screen, level wanted, transform), done in
+    /// PARALLEL before the ordered loop: one entry per queue command. 0 = the ordered loop does it all; 1 = culled;
+    /// 2 = a model with levels, visible: `want` and `inst` ready.
+    struct Pre { uint8_t state; uint8_t want; InstanceDataFloat inst; };
+    std::vector<Pre> pre;
+};
+
+ScenePass::ScenePass() = default;
+
+void ScenePass::clusterStats(uint64_t& seenTris, uint64_t& queuedTris, size_t& jobs, uint64_t* commands) const {
+    if (commands) *commands = m_clusterCull ? m_clusterCull->commands() : 0;
+    seenTris = m_clusterCull ? m_clusterCull->seenTriangles() : 0;
+    queuedTris = m_clusterCull ? m_clusterCull->queuedTriangles() : 0;
+    jobs = m_clusterCull ? m_clusterCull->jobs() : 0;
+}
 ScenePass::~ScenePass() { shutdown(); }
 
 void ScenePass::shutdown() {
+    m_clusterCull.reset();   // its GPU buffers, while the device lives
+    m_gathered.reset();
     if (RHI::Device* dev = RHI::device()) {
         if (RHI::valid(m_scenePSO))       dev->destroy(m_scenePSO);
         if (RHI::valid(m_skyBodyPSO))     dev->destroy(m_skyBodyPSO);
@@ -188,9 +223,33 @@ void ScenePass::begin(RHI::Context* ctx, const Frame& f, bool useFinalLook) {
     }
 }
 
-void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector<Core::Scene::RenderCommand>& queue, DrawStats& st) {
+double ScenePass::lodPx0() const {
+    static const int s_forced = [] { const char* e = std::getenv("HARUKA_SCENE_LOD_DETAIL"); return e ? std::atoi(e) : -1; }();
+    const float d = s_forced >= 0 ? std::clamp((float)s_forced / 1000.0f, 0.0f, 1.0f) : m_lodCtl.detail;
+    return World::Props::pxThrPx(d, kLodPxMin, kLodPxMax);
+}
+
+void ScenePass::feedLodLoop() {
     RHI::Device* dev = RHI::device();
-    if (!dev || !ctx || !f.camera) return;
+    if (!dev) return;
+    // What the pass that draws the models cost in the last measured frame (GL without timestamps: 0, the loop holds).
+    double ms = 0.0;
+    for (const auto& sc : dev->gpuScopes()) if (sc.name == "scene.construction.instanced") ms += sc.ms;
+    static const double s_budgetEnv = [] { const char* e = std::getenv("HARUKA_SCENE_LOD_BUDGET_MS"); return e ? std::atof(e) : 0.0; }();
+    m_lodCtl.budgetMs = s_budgetEnv > 0.0 ? s_budgetEnv : kLodBudgetMs * Settings::objectBudgetScale();
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    m_lodCtl.update(ms, now);
+}
+
+void ScenePass::prepare(RHI::Context* ctx, const Frame& f, const std::vector<Core::Scene::RenderCommand>& queue,
+                        const DepthPyramid* pyramid) {
+    HARUKA_PROFILE("scene.objects.gather");
+    if (!m_gathered) m_gathered = std::make_unique<Gathered>();
+    Gathered& gat = *m_gathered;
+    gat.direct.clear();
+    gat.groups.clear();
+    m_prepared = true;
+    if (!f.camera) return;
     // Cull face handled by the pipeline
 
     // TOTAL = geometría que el frame podía dibujar ANTES de culling; RENDERED = lo que de verdad
@@ -202,7 +261,7 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
     // acumulan por (malla, material) y se dibujan INSTANCIADAS tras el bucle (1 draw por grupo).
     // El material del grupo es el del MaterialComponent del objeto (per-pixel, MISMO aspecto que
     // el pase de escena); dos piezas con la misma malla y el mismo material comparten el draw.
-    std::unordered_map<std::string, ConstInstGroup> constGroups;
+    auto& constGroups = gat.groups;
 
     // El planeta que tapa: su esfera MENOS lo más hondo que puede haber (11 km): un valle o una fosa
     // por debajo del radio no se rellena (conservador: nunca quita algo que se ve por un cañón).
@@ -210,13 +269,83 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
     const bool hasPlanet = f.planets && f.planets->getActivePlanet(planetC, planetR) && planetR > 20000.0;
     const double occluderR = planetR - 11000.0;
 
-    { HARUKA_PROFILE("scene.objects.draw"); HARUKA_GPU_SCOPE("scene.objects.draw");
-    size_t objSlot = 0;   // UBO por objeto: ver `objectUBO`
-    struct GlassItem { const Core::Scene::SceneObject* obj; PerObjectUBOData data; double dist; };
-    std::vector<GlassItem> glassQueue;   // (29-11) lo transparente, para después de lo opaco
-    for (const auto& command : queue) {
+    // MODELS WITH LEVELS OF DETAIL (`lod.assets`): one batch per level file, drawn with each mesh's own material
+    // (`ConstInstGroup::perMesh`). Keyed by the path's TEXT (a view into the object's string: no allocation per
+    // object), and the level each file resolves to is decided once per frame (`lodPick`).
+    feedLodLoop();
+    const double px0 = lodPx0();
+    std::unordered_map<std::string_view, std::vector<InstanceDataFloat>> lodBatches;
+    std::unordered_map<std::string_view, std::array<int8_t, 4>> lodPick;
+    // The level to draw: the one wanted if it is loaded, else the nearest loaded one (coarser first) — never a stall:
+    // the wanted one is asked for (built on a worker, `getModelIfReady`) and appears when ready.
+    auto readyLod = [&](const std::vector<std::string>& files, size_t want) -> int {
+        auto& c = lodPick.try_emplace(std::string_view(files.front()), std::array<int8_t, 4>{ -2, -2, -2, -2 }).first->second;
+        int8_t& v = c[std::min<size_t>(want, 3)];
+        if (v != -2) return v;
+        v = -1;
+        if (Haruka::Core::AppInternal::getModelIfReady(files[want])) return v = (int8_t)want;
+        for (size_t k = want + 1; k < files.size(); ++k) if (Haruka::Core::AppInternal::getModelIfReady(files[k], false)) return v = (int8_t)k;
+        for (size_t k = want; k-- > 0;) if (Haruka::Core::AppInternal::getModelIfReady(files[k], false)) return v = (int8_t)k;
+        return v;
+    };
+
+    // ── THE PARALLEL HALF (13-12: 67 000 objects — the capital's paving tiles — made this loop 12-26 ms on one
+    // thread): what each object needs only of itself and of the view, on the job pool. Only models with levels and
+    // their radius (the bulk: buildings, doors, paving); the rest keep the ordered loop (it may load, it may ask).
+    gat.pre.resize(queue.size());
+    {
+        HARUKA_PROFILE("scene.objects.gather.cull");
+        const size_t n = queue.size(), chunk = 1024, chunks = (n + chunk - 1) / chunk;
+        auto work = [&](size_t c) {
+            for (size_t i = c * chunk; i < std::min(n, (c + 1) * chunk); ++i) {
+                Gathered::Pre& p = gat.pre[i];
+                p.state = 0;
+                const auto& command = queue[i];
+                const auto* obj = command.object;
+                if (!obj || obj->flags.castLight || command.kind != Core::Scene::RenderKind::Model || !obj->lodSettings ||
+                    obj->lodSettings->assets.empty() || !(obj->lodSettings->radius > 0.0)) continue;
+                const Core::Scene::LODSettings& lod = *obj->lodSettings;
+                const double maxScale = std::max({ (double)obj->scale.x, (double)obj->scale.y, (double)obj->scale.z });
+                const double r = maxScale * lod.radius;
+                const glm::dvec3 pos(obj->position);
+                p.state = 1;
+                if (f.view.sphereOutsideFrustum(pos, r)) continue;
+                if (hasPlanet && f.view.sphereBelowHorizon(pos, r, planetC, occluderR)) continue;
+                if (f.view.sphereOccluded(pos, r)) continue;
+                const double lodPx = f.view.px(2.0 * r, glm::length(pos - f.view.camPos));
+                if (lodPx < kMinPx) continue;
+                const size_t nl = lod.assets.size();
+                size_t want = nl - 1;
+                for (size_t k = 0; k + 1 < nl; ++k) {
+                    const double th = k == 0 ? px0 : px0 * kLodStep;
+                    if (lodPx >= th) { want = k; break; }
+                }
+                glm::vec3 baseColor = glm::vec3(obj->color);
+                if (glm::length(baseColor) < 0.001f) baseColor = glm::vec3(0.75f, 0.76f, 0.80f);
+                const glm::vec3 instColor = baseColor * (obj->material ? obj->material->albedo : glm::vec3(1.0f));
+                p.want = (uint8_t)want;
+                p.inst = InstanceDataFloat::fromMatrix(Haruka::Core::AppInternal::getTransformMatrix(*obj, f.camera->position), instColor);
+                p.state = 2;
+            }
+        };
+        if (chunks > 1) Core::Jobs::jobs().parallelFor(0, chunks, work, Core::Jobs::Priority::Frame);
+        else if (chunks == 1) work(0);
+    }
+
+    {
+    HARUKA_PROFILE("scene.objects.gather.ordered");
+    for (size_t qi = 0; qi < queue.size(); ++qi) {
+        const auto& command = queue[qi];
         const auto* obj = command.object;
         if (!obj) continue;
+        // Done in the parallel half: culled, or a visible model with levels (its level picked HERE: loads are shared).
+        if (const Gathered::Pre& p = gat.pre[qi]; p.state == 1) continue;
+        else if (p.state == 2) {
+            const auto& files = obj->lodSettings->assets;
+            const int pick = readyLod(files, p.want);
+            if (pick >= 0) lodBatches[std::string_view(files[(size_t)pick])].push_back(p.inst);
+            continue;
+        }
 
         // "Emisivo" (estrella, sin sombreado) = el cuerpo EMITE luz. Así un
         // CelestialBody que NO emite (la Luna) queda SOMBREADO por el Sol → se
@@ -226,12 +355,28 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
         // THE SINGLE CULL (`World/ViewCull.h`): out of view, behind the planet or sub-pixel.
         // La esfera del objeto: la esquina de su caja más lejana a su origen, por su escala (una
         // primitiva, de lado 1: media diagonal). Las estrellas no se recortan (se ven desde la órbita).
+        const Core::Scene::LODSettings* lod = (command.kind == Core::Scene::RenderKind::Model && obj->lodSettings &&
+                                               !obj->lodSettings->assets.empty()) ? &*obj->lodSettings : nullptr;
+        double lodPx = 0.0;
         if (!isStar) {
             const double maxScale = std::max({ (double)obj->scale.x, (double)obj->scale.y, (double)obj->scale.z });
             double extent = 0.87;
-            if (command.kind == Core::Scene::RenderKind::Model && !obj->modelPath.empty())
-                if (const Model* m = Haruka::Core::AppInternal::getOrLoadModelCached(obj->modelPath); m && m->hasBounds())
+            if (lod) {
+                // ⚠️ NEVER `getOrLoadModelCached` here: it loads on this thread (the finest level of a building is a
+                // piece bake of a second). The radius comes with the object; without it, from a level already loaded.
+                extent = lod->radius;
+                if (!(extent > 0.0)) {
+                    const Model* m = Haruka::Core::AppInternal::getModelIfReady(lod->assets.back());
+                    if (!m || !m->hasBounds()) continue;   // not known yet: its coarsest level is on its way
                     extent = std::max(glm::length(m->boundsMin()), glm::length(m->boundsMax()));
+                }
+            } else if (command.kind == Core::Scene::RenderKind::Model && !obj->modelPath.empty()) {
+                // 13-12: asked, not loaded here (a model without levels loaded on this thread was the 80-190 ms hitches
+                // of the capital's streaming): built on a worker, uploaded within the frame's budget; drawn once ready.
+                const Model* m = Haruka::Core::AppInternal::getModelIfReady(obj->modelPath);
+                if (!m) continue;
+                if (m->hasBounds()) extent = std::max(glm::length(m->boundsMin()), glm::length(m->boundsMax()));
+            }
             // (28-11) Y una MALLA PROPIA, su caja de verdad (el vértice más lejano a su origen): con 0,87 m, las de un barco —su origen en la
             // quilla— eran una esfera metida en el casco que la oclusión daba por tapada por el propio forro (torres, casetas, chimenea
             // invisibles).
@@ -242,7 +387,8 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
             if (f.view.sphereOutsideFrustum(pos, r)) continue;
             if (hasPlanet && f.view.sphereBelowHorizon(pos, r, planetC, occluderR)) continue;
             if (f.view.sphereOccluded(pos, r)) continue;   // tapado por lo dibujado (Hi-Z, `OcclusionMap`)
-            if (f.view.px(2.0 * r, glm::length(pos - f.view.camPos)) < kMinPx) continue;
+            lodPx = f.view.px(2.0 * r, glm::length(pos - f.view.camPos));
+            if (lodPx < kMinPx) continue;
         }
 
         glm::vec3 baseColor = glm::vec3(obj->color);
@@ -262,6 +408,21 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
         const Core::Components::MaterialComponent* mat = obj->material ? obj->material.get() : nullptr;
         const glm::vec3 instColor = baseColor * (mat ? mat->albedo : glm::vec3(1.0f));
 
+        // A model with LEVELS OF DETAIL: the level by the size on screen of its sphere against the engine's threshold (`lodPx0`), the
+        // nearest READY one if that is still loading, into its level's batch.
+        if (lod) {
+            const size_t nl = lod->assets.size();
+            size_t want = nl - 1;
+            for (size_t k = 0; k + 1 < nl; ++k) {
+                const double th = k == 0 ? px0 : px0 * kLodStep;
+                if (lodPx >= th) { want = k; break; }
+            }
+            const int pick = readyLod(lod->assets, want);
+            if (pick < 0) continue;   // no level of it loaded yet (the one wanted is on its way)
+            lodBatches[std::string_view(lod->assets[(size_t)pick])].push_back(InstanceDataFloat::fromMatrix(
+                Haruka::Core::AppInternal::getTransformMatrix(*obj, f.camera->position), instColor));
+            continue;
+        }
         // Pieza de construcción → al pase INSTANCIADO (no draw individual). Mismo model/color que
         // llevaría por-objeto, así se ve idéntica; el cull de arriba ya se aplicó.
         if (command.instanced && command.kind == Core::Scene::RenderKind::Model && !obj->modelPath.empty()) {
@@ -293,6 +454,84 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
             continue;
         }
 
+        gat.direct.push_back({ &command, baseColor, isStar, {} });
+    }
+
+    }
+    HARUKA_PROFILE("scene.objects.gather.groups");
+    // The models with levels of detail: one group per level file, each mesh with its own material.
+    for (auto& [path, inst] : lodBatches) {
+        if (inst.empty()) continue;
+        ConstInstGroup& g = constGroups["lod:" + std::string(path)];
+        if (g.instances.empty()) { g.meshKey = std::string(path); g.primitive = -1; g.perMesh = true; }
+        if (g.instances.empty()) g.instances = std::move(inst);
+        else g.instances.insert(g.instances.end(), inst.begin(), inst.end());
+    }
+
+
+    // ── THE CLUSTER CULL (`ClusterCull`): every mesh of a batch that comes in clusters gets its parts tested on the GPU,
+    // here, outside any render pass. A mesh without clusters (or no context: called from inside a pass) is drawn whole.
+    HARUKA_PROFILE("scene.objects.gather.clusters");
+    if (!m_clusterCull) m_clusterCull = std::make_unique<ClusterCull>();
+    m_clusterCull->begin();
+    static const bool s_clustersOff = [] { const char* e = std::getenv("HARUKA_CLUSTER_CULL"); return e && e[0] == '0'; }();
+    if (ctx && !s_clustersOff) {
+        if (!m_clusterCull->ready()) m_clusterCull->init(RHI::device());
+        for (auto& kv : constGroups) {
+            ConstInstGroup& g = kv.second;
+            if (g.primitive >= 0 || g.instances.empty()) continue;
+            const Model* model = Haruka::Core::AppInternal::getOrLoadModelCached(g.meshKey);
+            if (!model) continue;
+            const auto& meshes = model->getMeshes();
+            g.clusterJobs.assign(meshes.size(), -1);
+            for (size_t i = 0; i < meshes.size(); ++i)
+                g.clusterJobs[i] = m_clusterCull->add(meshes[i], g.instances.data(), g.instances.size());
+        }
+        // A MODEL DRAWN ON ITS OWN (no levels, not batched): the same, its transform as the one instance. The draw keeps
+        // its per-object UBO; the cull only picks which index ranges go.
+        for (Gathered::Direct& d : gat.direct) {
+            // A MESH OF ITS OWN (a vehicle's parts, a road's bed: objects like any other) in clusters: the same.
+            if (d.command->kind == Core::Scene::RenderKind::MeshComponent) {
+                const Core::Scene::SceneObject& o = *d.command->object;
+                const auto mesh = o.meshRenderer ? o.meshRenderer->getMesh() : nullptr;
+                if (!mesh || mesh->clusters.empty()) continue;
+                const InstanceDataFloat inst = InstanceDataFloat::fromMatrix(
+                    Haruka::Core::AppInternal::getTransformMatrix(o, f.camera->position), glm::vec3(1.0f));
+                d.clusterJobs.assign(1, m_clusterCull->add(*mesh, &inst, 1));
+                continue;
+            }
+            if (d.command->kind != Core::Scene::RenderKind::Model || d.command->object->modelPath.empty()) continue;
+            const Core::Scene::SceneObject& o = *d.command->object;
+            const Model* model = Haruka::Core::AppInternal::getModelIfReady(o.modelPath, false);   // gathered: ready
+            if (!model) continue;
+            const InstanceDataFloat inst = InstanceDataFloat::fromMatrix(
+                Haruka::Core::AppInternal::getTransformMatrix(o, f.camera->position), glm::vec3(1.0f));
+            const auto& meshes = model->getMeshes();
+            d.clusterJobs.assign(meshes.size(), -1);
+            for (size_t i = 0; i < meshes.size(); ++i) d.clusterJobs[i] = m_clusterCull->add(meshes[i], &inst, 1);
+        }
+        HARUKA_PROFILE("scene.objects.gather.clusterDispatch");
+        m_clusterCull->dispatch(ctx, f.view, pyramid);
+    }
+}
+
+void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector<Core::Scene::RenderCommand>& queue, DrawStats& st) {
+    RHI::Device* dev = RHI::device();
+    if (!dev || !ctx || !f.camera) return;
+    // Gathered before the pass (`prepare`, with the cluster cull); if not (editor, tests), here, without it.
+    if (!m_prepared || !m_gathered) prepare(nullptr, f, queue, nullptr);
+    m_prepared = false;
+    Gathered& gat = *m_gathered;
+    auto& constGroups = gat.groups;
+    { HARUKA_PROFILE("scene.objects.draw"); HARUKA_GPU_SCOPE("scene.objects.draw");
+    size_t objSlot = 0;   // UBO por objeto: ver `objectUBO`
+    struct GlassItem { const Core::Scene::SceneObject* obj; PerObjectUBOData data; double dist; };
+    std::vector<GlassItem> glassQueue;   // (29-11) lo transparente, para después de lo opaco
+    for (const Gathered::Direct& d : gat.direct) {
+        const auto& command = *d.command;
+        const auto* obj = command.object;
+        const bool isStar = d.isStar;
+        const glm::vec3 baseColor = d.baseColor;
         PerObjectUBOData objData{};
         if (command.kind == Core::Scene::RenderKind::Primitive && command.primitive == Tools::PrimitiveType::CHARACTER) {
             glm::dvec3 pc(0.0); double pr = 0.0;
@@ -358,13 +597,20 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
 
         switch (command.kind) {
             case Core::Scene::RenderKind::Model: {
-                Model* model = Haruka::Core::AppInternal::getOrLoadModelCached(obj->modelPath);
+                Model* model = Haruka::Core::AppInternal::getModelIfReady(obj->modelPath, false);   // gathered: ready
                 if (!model) break;
                 if (!RHI::valid(m_scenePSO)) break;
                 // The LAZY load above creates meshes, and Mesh::setupMesh() leaves VAO 0 bound → it would unbind
                 // the pipeline's VAO right before drawing (GL_INVALID_OPERATION). Rebind the pipeline after loading.
                 ctx->bindPipeline(m_scenePSO);
-                model->drawRHI(*ctx);
+                {   // Each mesh: its seen clusters (`prepare` queued it) or whole.
+                    const auto& meshes = model->getMeshes();
+                    for (size_t mi = 0; mi < meshes.size(); ++mi) {
+                        const int job = mi < d.clusterJobs.size() ? d.clusterJobs[mi] : -1;
+                        if (job >= 0 && m_clusterCull && m_clusterCull->draw(ctx, job, meshes[mi], ClusterCull::kNoInstanceStream)) continue;
+                        meshes[mi].drawRHI(*ctx);
+                    }
+                }
                 ++st.renderedDrawCalls;
                 st.renderedVertices  += model->getVertexCount();
                 st.renderedTriangles += model->getTriangleCount();
@@ -377,7 +623,12 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
                 if (!obj->meshRenderer || !obj->meshRenderer->isResident()) break;
                 if (!RHI::valid(m_scenePSO)) break;
                 ctx->bindPipeline(skyBody && RHI::valid(m_skyBodyPSO) ? m_skyBodyPSO : m_scenePSO);   // ver nota del caso Model (estado GL)
-                obj->meshRenderer->renderRHI(*ctx);
+                {
+                    const int job = d.clusterJobs.empty() ? -1 : d.clusterJobs[0];
+                    const auto mesh = obj->meshRenderer->getMesh();
+                    if (!(job >= 0 && mesh && m_clusterCull && m_clusterCull->draw(ctx, job, *mesh, ClusterCull::kNoInstanceStream)))
+                        obj->meshRenderer->renderRHI(*ctx);
+                }
                 ++st.renderedDrawCalls;
                 st.renderedVertices  += obj->meshRenderer->getResidentVertexCount();
                 st.renderedTriangles += obj->meshRenderer->getResidentTriangleCount();
@@ -418,18 +669,6 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
         }
     }
     } // scene.objects.draw
-
-    // Los LOTES de otros sistemas (asentamientos): ya vienen recortados y con su LOD.
-    if (f.batches)
-        for (const ModelBatch& b : *f.batches) {
-            if (b.instances.empty() || (b.modelPath.empty() && b.primitive < 0)) continue;
-            const bool prim = b.primitive >= 0;
-            ConstInstGroup& g = constGroups[prim ? "batchprim:" + std::to_string(b.primitive) : "batch:" + b.modelPath];
-            if (g.instances.empty()) {
-                g.meshKey = prim ? std::string() : b.modelPath; g.primitive = b.primitive; g.perMesh = !prim;
-            }
-            g.instances.insert(g.instances.end(), b.instances.begin(), b.instances.end());
-        }
 
     // --- Pase INSTANCIADO de piezas de construcción (mismo render pass/depth que la escena) ---
     if (!constGroups.empty() && RHI::valid(m_scenePSO)) {
@@ -516,17 +755,39 @@ void ScenePass::drawObjects(RHI::Context* ctx, const Frame& f, const std::vector
                 ConstGroupMaterial meshMat = g.mat;
                 if (g.perMesh) meshMat.mask |= 1u;   // kTexAlbedo (SceneUBO.h)
                 bindGroupMaterial(meshMat);
-                for (std::size_t off = 0; off < g.instances.size(); off += cap) {
+                // The meshes the cluster cull took (`prepare`): their seen clusters, all instances in one indirect draw.
+                bool anyWhole = !model;
+                if (model) {
+                    const auto& meshes = model->getMeshes();
+                    for (size_t mi = 0; mi < meshes.size(); ++mi) {
+                        const int job = mi < g.clusterJobs.size() ? g.clusterJobs[mi] : -1;
+                        if (job < 0) { anyWhole = true; continue; }
+                        if (g.perMesh) {
+                            const RHI::TextureHandle a = meshes[mi].albedoTexture();
+                            ctx->bindTexture(0, RHI::valid(a) ? a : fallbackTexture(FallbackTex::White));
+                        }
+                        if (m_clusterCull && m_clusterCull->draw(ctx, job, meshes[mi], 1)) { ++st.renderedDrawCalls; ++st.totalDrawCalls; }
+                        else anyWhole = true;
+                    }
+                }
+                for (std::size_t off = 0; anyWhole && off < g.instances.size(); off += cap) {
                     const std::size_t n = std::min(cap, g.instances.size() - off);
                     fillChunk(g.instances, off);
                     if (model) {
-                        if (g.perMesh)
-                            model->drawInstancedRHI(*ctx, *m_instancing, 1, [&](const Mesh& m) {
+                        // The rest whole (1 draw per mesh), skipping those drawn by clusters above.
+                        const auto& meshes = model->getMeshes();
+                        for (size_t mi = 0; mi < meshes.size(); ++mi) {
+                            const Mesh& m = meshes[mi];
+                            if (mi < g.clusterJobs.size() && g.clusterJobs[mi] >= 0 && m_clusterCull && m_clusterCull->ranThisFrame()) continue;
+                            if (m.getIndexCount() == 0 || !RHI::valid(m.vertexBuffer()) || !RHI::valid(m.indexBuffer())) continue;
+                            if (g.perMesh) {
                                 const RHI::TextureHandle a = m.albedoTexture();
                                 ctx->bindTexture(0, RHI::valid(a) ? a : fallbackTexture(FallbackTex::White));
-                            });
-                        else
-                            model->drawInstancedRHI(*ctx, *m_instancing, 1);   // 1 draw por malla del modelo
+                            }
+                            ctx->bindVertexBuffer(m.vertexBuffer(), 0);
+                            ctx->bindIndexBuffer(m.indexBuffer());
+                            m_instancing->render(ctx, (uint32_t)m.getIndexCount(), 1);
+                        }
                         ++st.renderedDrawCalls;
                         // Piezas de OBRA (casas/puentes): contaban 0 en el panel — se cuentan
                         // aquí por instancia del lote (TOTAL == RENDERED: sin cull, todas entran).

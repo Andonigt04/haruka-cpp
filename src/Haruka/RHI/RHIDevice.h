@@ -166,6 +166,8 @@ namespace Haruka::RHI
             virtual void setVsync(bool /*fifo*/) {}
 
             virtual Backend backend() const = 0;
+            /// ¿Admite `Context::drawIndexedIndirectCount`? (GL 4.6 siempre; Vulkan si el HW da `drawIndirectCount`.)
+            virtual bool supportsIndirectCount() const { return true; }
 
             /** @brief Nombre del dispositivo ACTIVO (`GL_RENDERER` / `VkPhysicalDeviceProperties::
              *  deviceName`), tal cual lo da el driver.

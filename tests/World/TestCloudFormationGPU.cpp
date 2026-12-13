@@ -486,9 +486,12 @@ void CloudPassBench::flatTop() {
             const glm::dvec3 eA = glm::normalize(glm::cross(upCur, glm::dvec3(0.0, 0.0, 1.0)));
             mira = glm::normalize(eA * std::cos(50.0 * 3.14159265358979 / 180.0) + upCur * std::sin(50.0 * 3.14159265358979 / 180.0));
         }
+        // SIN LA ORGANIZACIÓN (bit 16384): desde 200 m a 50° el cuadro son ~2,5 km de cielo, y las células (14-84 km)
+        // pueden dejar la cámara bajo un centro despejado — es lo que tienen que hacer, el clima decide dónde. Esto mide
+        // la BASE del cúmulo, no dónde está; la organización tiene sus tests (`cloud_formation` §6, `CloudOrbitView`).
         double sdB, plB; int nB;
-        cimas(1 | 512, sdB, plB, nB, true);
-        if (std::getenv("HARUKA_CLOUD_PNG")) { double d1, d2; int n1; cimas(1, d1, d2, n1, true); }   // el PNG normal de la base
+        cimas(1 | 512 | 16384, sdB, plB, nB, true);
+        if (std::getenv("HARUKA_CLOUD_PNG")) { double d1, d2; int n1; cimas(1 | 16384, d1, d2, n1, true); }   // el PNG normal de la base
         std::printf("    BASE DIBUJADA desde abajo (200 m, 50 grados arriba): %d nubes · ondula %.0f m (sd) · meseta peor %.0f %%\n", nB, sdB, 100.0 * plB);
         CHECK(nB >= 1, "hay nube opaca sobre el cenit");
         CHECK(sdB > 60.0, "la BASE que se dibuja no es un plano: ondula mas de 60 m (base = LCL exacta daba una lamina)");

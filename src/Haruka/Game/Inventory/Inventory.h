@@ -73,7 +73,7 @@ struct ItemDef {
 /** @brief Global registry of item definitions (id → def). */
 class ItemRegistry {
 public:
-    static ItemRegistry& get() { static ItemRegistry r; return r; }
+    static ItemRegistry& get();   // out of line: ONE instance, in the engine (Core/Export.h)
 
     void registerItem(const ItemDef& def) { m_defs[def.id] = def; }
     const ItemDef* find(const std::string& id) const {

@@ -29,6 +29,14 @@ void MeshRendererComponent::setMesh(const std::vector<glm::vec3>& vertices,
     for (const auto& v : vertices) cachedBoundsRadius = std::max(cachedBoundsRadius, glm::length(v));
 }
 
+void MeshRendererComponent::setMesh(Renderer::Mesh::SimpleCpu&& cpu) {
+    cachedVertexCount = static_cast<int>(cpu.vertex.size());
+    cachedTriangleCount = static_cast<int>(cpu.index.size() / 3);
+    cachedBoundsRadius = cpu.radius;
+    sourceVertices.clear(); sourceNormals.clear(); sourceColors.clear(); sourceIndices.clear();
+    mesh = std::make_shared<Renderer::Mesh>(std::move(cpu));
+}
+
 // Libera sólo el recurso de malla residente.
 void MeshRendererComponent::releaseMesh() {
     mesh.reset();

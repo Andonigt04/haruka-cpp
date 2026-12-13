@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <cstring>
+#include "Haruka/Core/Platform.h"   // last: <windows.h> on Windows
 
 namespace Haruka::Core {
 
@@ -56,8 +57,7 @@ void vlog(LogLevel level, const char* component, const char* fmt, va_list args) 
     if (level < s_level) return;
 
     std::time_t t = std::time(nullptr);
-    std::tm tm;
-    localtime_r(&t, &tm);
+    const std::tm tm = Haruka::Platform::localTime(t);
     char timeBuf[16];
     std::strftime(timeBuf, sizeof(timeBuf), "%H:%M:%S", &tm);
 

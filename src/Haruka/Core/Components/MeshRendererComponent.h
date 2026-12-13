@@ -28,6 +28,8 @@ public:
 
     /** @brief Replaces the current mesh and updates CPU/resident caches. */
     void setMesh(const std::vector<glm::vec3>& vertices, const std::vector<glm::vec3>& normals, const std::vector<glm::vec3>& colors, const std::vector<unsigned int>& indices);
+    /// Ídem from a mesh whose CPU half was built on a worker (`Mesh::buildSimple`): here only its buffers are made.
+    void setMesh(Renderer::Mesh::SimpleCpu&& cpu);
 
     /** @brief Releases the resident mesh from renderer/GPU memory. */
     void releaseMesh();

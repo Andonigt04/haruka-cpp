@@ -54,6 +54,8 @@ namespace Haruka::RHI::Vulkan
 
             void draw(uint32_t vertexCount, uint32_t first = 0, uint32_t instanceCount = 1) override;
             void drawIndexed(uint32_t indexCount, uint32_t first = 0, uint32_t instanceCount = 1) override;
+            void drawIndexedIndirectCount(BufferHandle cmds, size_t offset, BufferHandle countBuf,
+                                          size_t countOffset, uint32_t maxDraws, uint32_t stride) override;
             void drawIndexedIndirect(BufferHandle cmds, uint32_t drawCount,
                                      uint32_t stride, size_t offset = 0) override;
             void dispatch(uint32_t x, uint32_t y, uint32_t z) override;

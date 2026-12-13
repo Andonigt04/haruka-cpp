@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include "Haruka/Core/Platform.h"   // HARUKA_FORCE_INLINE / HARUKA_GCC_VECTORIZE (last: <windows.h>)
 
 namespace Haruka::Physics::Fluid {
 
@@ -60,7 +61,7 @@ void HosOcean::Fft2::init(int nn) {
 namespace {
 // Una mariposa radix 2 sobre `w` columnas (x, y: filas), y = x − w·y, x = x + w·y; con `one`, w = 1 sin multiplicar.
 // Las mismas cuentas que en `HosOcean::Fft2::cols` de una etapa a la vez.
-inline __attribute__((always_inline)) void bfly(double& xr, double& xi, double& yr, double& yi, double wr, double wi, bool one) {
+HARUKA_FORCE_INLINE void bfly(double& xr, double& xi, double& yr, double& yi, double wr, double wi, bool one) {
     double tr, ti;
     if (one) { tr = yr; ti = yi; }
     else { tr = wr * yr - wi * yi; ti = wr * yi + wi * yr; }
@@ -72,7 +73,7 @@ inline __attribute__((always_inline)) void bfly(double& xr, double& xi, double& 
 // (vectorizada) con aritmética real; la de w = 1 (k = 0: polar(1, 0) = (1, 0) exacto) sin multiplicar. LAS ETAPAS DE
 // DOS EN DOS: cada 4 filas se cargan una vez, se hacen sus 4 mariposas de las dos etapas (mismos twiddles, mismo
 // orden: los mismos números que de una en una) y se guardan: la mitad de pasadas por memoria.
-__attribute__((optimize("tree-vectorize", "vect-cost-model=dynamic")))
+HARUKA_GCC_VECTORIZE
 void HosOcean::Fft2::cols(cplx* a, int c0, int c1, bool inverse, bool permuted) const {
     if (c1 <= c0) return;
     if (!permuted)   // las filas en orden de bits invertido (si no lo hizo ya `transposeRev`)
@@ -419,7 +420,7 @@ void HosOcean::toSpecP(const std::vector<double>& phys, std::vector<cplx>& out) 
     // Truncar a los modos del estado: lo que un producto echa por encima no existe en esta malla.
     forRange(&m_parallel, NP, [&](size_t b, size_t e) { for (size_t c = b; c < e; ++c) out[c] = m_keep[c] ? m_buf[c] : cplx(0.0); });
 }
-__attribute__((optimize("tree-vectorize", "vect-cost-model=dynamic")))
+HARUKA_GCC_VECTORIZE
 void HosOcean::toPhys2(const std::vector<cplx>& sA, Mul ma, std::vector<double>& outA,
                        const std::vector<cplx>& sB, Mul mb, std::vector<double>& outB) {
     // A + i·B: los dos campos son reales (espectros hermíticos), así que la parte real es A y la imaginaria B.
@@ -602,7 +603,7 @@ void HosOcean::shelter(const std::vector<cplx>& eh, const std::vector<cplx>& ph,
 }
 
 // ── EL LADO DERECHO: Zakharov con W del desarrollo HOS ────────────────────────────────────────
-__attribute__((optimize("tree-vectorize", "vect-cost-model=dynamic")))
+HARUKA_GCC_VECTORIZE
 void HosOcean::rhs(const std::vector<cplx>& eh, const std::vector<cplx>& ph, double t,
                    std::vector<cplx>& deh, std::vector<cplx>& dph) {
     const int M = m_p.order;

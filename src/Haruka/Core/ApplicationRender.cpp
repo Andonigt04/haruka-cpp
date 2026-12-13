@@ -71,6 +71,7 @@
 #include "Haruka/Renderer/ResourceStore.h"
 #include <cstring>
 #include <iostream>
+#include "Haruka/Core/Platform.h"   // last: <windows.h> on Windows
 
 namespace Haruka {
  namespace Core {
@@ -178,6 +179,7 @@ void Application::renderFrameContent() {
     // SERVICIOS CENTRALES, al empezar el frame: lo que los trabajos de fondo dejaron para el hilo
     // principal, y la GPU que ya no está en ningún frame en vuelo.
     Haruka::Core::Jobs::jobs().drainMain();
+    syncSceneIncludes();   // el editor entra por aquí: lo que los ficheros incluidos traen del pool
     Haruka::Renderer::resources().beginFrame();
     // LA LISTA DE PASES. Cada uno es una funcion con SU trozo del frame (`RenderFrame` lleva lo que
     // comparten: tamaño, target, contexto de escena, UBO por frame, contadores). El orden es el que
@@ -334,28 +336,13 @@ void Application::frameBegin(RenderFrame& f) {
         }
     }
 
-    // NEAR PLANE DINÁMICO: pegado a cualquier superficie (alt ≤ 2 km) near=0.1 (precisión cercana
-    // para terreno/objetos/ítem en mano). En órbita el near sube con la altitud → la precisión del
-    // depth lejano mejora ~millones× → se acaba el z-fight agua↔lecho desde el espacio. Usa el
-    // planeta MÁS CERCANO (no el home) para no recortar superficies cercanas en un sobrevuelo.
-    if (_camera && _planetarySystem) {
-        HARUKA_PROFILE("camera.nearPlane(recorre planetas)");
-        const glm::dvec3 camD = glm::dvec3(_camera->position);
-        double nearestAlt = 1e30;
-        for (const auto& pl : _planetarySystem->getPlanets()) {
-            double a = glm::length(camD - pl.position) - pl.radius;
-            if (a < nearestAlt) nearestAlt = a;
-        }
-        // The near plane is set by the CLOSEST thing to see (the item in hand, the ground underfoot), not by
-        // altitude. Depth is **D32F with reversed-Z** (clear 0, test GREATER) in every target, which makes an
-        // inflated near unnecessary. The 30 km threshold still covers the water↔seabed z-fight from orbit;
-        // the 200 m cap stops the near jumping to `alt/2` in high orbit (nothing close could be drawn).
-        // See docs/history/2026-08-12-near-plane-400m.md
-        float dynNear = 0.1f;
-        if (nearestAlt > 30000.0)
-            dynNear = glm::clamp((float)((nearestAlt - 30000.0) * 0.02), 0.1f, 200.0f);
-        _camera->setNearPlane(dynNear);
-    }
+    // NEAR PLANE: lo fija lo MÁS CERCANO que hay que ver (el objeto en la mano, a ~0,45 m), nunca la altitud.
+    // ⚠️ Crecía con la altitud por encima de 30 km ("el objeto de la mano desaparece si pasas de cierta altura",
+    // 12-12; el 12-08 fue lo mismo a 2 km): a 30 022 m ya recortaba el objeto. Se justificaba por el z-fight
+    // agua↔lecho desde órbita, pero con Z INVERTIDA infinita en D32F la profundidad es n/z y su resolución en
+    // metros (z·2⁻²⁴) NO depende de n: a 400 km, 22 valores entre el agua y el lecho 1 m debajo con near 0,1 y
+    // 22 con near 200 (`near_plane_altitude`). Inflarlo solo recortaba.
+    if (_camera) _camera->setNearPlane(0.1f);
 
     // Props del mundo: refresca el scatter global si la cámara cruzó un tramo (caché por posición).
     // Debe correr ANTES del render pass de escena, donde el pase instanciado lee el registro.
@@ -564,27 +551,9 @@ void Application::passSceneSetup(RenderFrame& f) {
     // (Los programas de planet.* y water.* los poseen ahora los PSO del TerrainRenderer y del
     //  WaterRenderer — cada pase ata su propio pipeline; ya no hay Shader suelto que bindear.)
 
-    // El PASE DE ESCENA (Renderer/ScenePass.h) crea su pipeline, abre el pass sin clear y ata los UBO.
-    f.sceneCtx = uboDev->beginFrame();
-    {
-        Haruka::Renderer::ScenePass::Frame sf;
-        sf.camera = _camera.get(); sf.planets = _planetarySystem.get(); sf.perFrameUBO = m_uboPerFrameH;
-        sf.sceneTargetPass = f.sceneTargetPass; sf.width = f.width; sf.height = f.height;
-        m_scene.begin(f.sceneCtx, sf, useFinalLook);
-    }
-
-    // Upload per-frame UBO
     const glm::vec3  cameraOrigin = glm::vec3(_camera->position);
-
-    f.frameData.view            = glm::mat4(glm::mat3(_camera->getViewMatrix()));
-    f.frameData.projection      = _camera->getProjectionMatrix(f.aspect);
-    f.frameData.cameraPos       = cameraOrigin;
-    // LAS LUCES DEL FRAME (sol, luna, ambiente del cielo) las pone `Renderer::FrameLights` (Renderer/FrameLights.h).
-    Haruka::Renderer::FrameLights::Frame lf;
-    lf.camera = _camera.get(); lf.world = _worldSystem.get(); lf.planets = _planetarySystem.get(); lf.scene = _currentScene;
-    lf.cameraOrigin = cameraOrigin; lf.heightPx = (int)f.height; lf.diagClock = m_diagClock;
-    lf.sky = &m_skyLight.data();
-    m_lights.fill(f.frameData, lf);
+    // ⚠️ PHYSICS BEFORE THE SCENE IS GATHERED: `ScenePass::prepare` (below) reads the objects' transforms, so the bodies
+    // must already be where this frame draws them.
     // Viento atmosférico → arrastre aerodinámico de la física (por cuerpo, barato).
     if (_physicsEngine && _worldSystem)
         _physicsEngine->setWind(_worldSystem->getWind(glm::dvec3(cameraOrigin)));
@@ -599,6 +568,30 @@ void Application::passSceneSetup(RenderFrame& f) {
         physicsFrameMs() = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - tPhys0).count();
     }
+
+    // El PASE DE ESCENA (Renderer/ScenePass.h): GATHER first, OUTSIDE any render pass (the GPU cluster cull is a dispatch,
+    // illegal inside one in Vulkan; the sky closed its pass), then the pipeline, the pass without clear and the UBOs.
+    f.sceneCtx = uboDev->beginFrame();
+    {
+        Haruka::Renderer::ScenePass::Frame sf;
+        sf.camera = _camera.get(); sf.planets = _planetarySystem.get(); sf.perFrameUBO = m_uboPerFrameH;
+        sf.sceneTargetPass = f.sceneTargetPass; sf.width = f.width; sf.height = f.height;
+        sf.view = m_frameView;
+        m_scene.prepare(f.sceneCtx, sf, g_sceneRenderQueue, m_depthPyramidInit ? &m_depthPyramid : nullptr);
+        m_scene.begin(f.sceneCtx, sf, useFinalLook);
+    }
+
+    // Upload per-frame UBO
+
+    f.frameData.view            = glm::mat4(glm::mat3(_camera->getViewMatrix()));
+    f.frameData.projection      = _camera->getProjectionMatrix(f.aspect);
+    f.frameData.cameraPos       = cameraOrigin;
+    // LAS LUCES DEL FRAME (sol, luna, ambiente del cielo) las pone `Renderer::FrameLights` (Renderer/FrameLights.h).
+    Haruka::Renderer::FrameLights::Frame lf;
+    lf.camera = _camera.get(); lf.world = _worldSystem.get(); lf.planets = _planetarySystem.get(); lf.scene = _currentScene;
+    lf.cameraOrigin = cameraOrigin; lf.heightPx = (int)f.height; lf.diagClock = m_diagClock;
+    lf.sky = &m_skyLight.data();
+    m_lights.fill(f.frameData, lf);
     // Only advertise a feature if its GPU resources are actually allocated.
     // Enabling a flag without the corresponding FBO/texture bound causes
     // undefined behaviour in final.frag (samples from empty texture units).
@@ -642,9 +635,6 @@ void Application::passSceneObjects(RenderFrame& f) {
     sf.camera = _camera.get(); sf.planets = _planetarySystem.get(); sf.perFrameUBO = m_uboPerFrameH;
     sf.sceneTargetPass = f.sceneTargetPass; sf.width = f.width; sf.height = f.height;
     sf.view = m_frameView;
-    m_settlementBatches.clear();
-    m_settlements.collect(m_frameView, glm::dvec3(_camera->position), _planetarySystem.get(), m_settlementBatches);
-    sf.batches = &m_settlementBatches;
     Haruka::Renderer::ScenePass::DrawStats st;
     m_scene.drawObjects(f.sceneCtx, sf, g_sceneRenderQueue, st);
     f.renderedDrawCalls += st.renderedDrawCalls; f.renderedVertices += st.renderedVertices; f.renderedTriangles += st.renderedTriangles;
@@ -1123,12 +1113,7 @@ void Application::captureScreenshotIfPending(int width, int height) {
     std::string path = m_screenshotPath;
     if (path.empty()) {
         std::time_t t = std::time(nullptr);
-        std::tm tm{};
-#if defined(_WIN32)
-        localtime_s(&tm, &t);
-#else
-        localtime_r(&t, &tm);
-#endif
+        const std::tm tm = Haruka::Platform::localTime(t);
         char name[64];
         std::strftime(name, sizeof(name), "screenshots/shot_%Y%m%d_%H%M%S.png", &tm);
         path = name;

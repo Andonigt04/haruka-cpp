@@ -104,7 +104,7 @@ namespace Haruka::Core::Scene {
             if (lod.contains("type") && !lod["type"].is_string()) result.addError(owner + ".lod.type debe ser string.");
             if (lod.contains("maxDepth") && !lod["maxDepth"].is_number_integer()) result.addError(owner + ".lod.maxDepth debe ser entero.");
             if (lod.contains("splitThreshold") && !lod["splitThreshold"].is_number()) result.addError(owner + ".lod.splitThreshold debe ser numérico.");
-            if (lod.contains("thresholds") && !lod["thresholds"].is_array()) result.addError(owner + ".lod.thresholds debe ser un array.");
+            if (lod.contains("thresholds")) result.addError(owner + ".lod.thresholds: el nivel de detalle lo decide el motor (tamaño en pantalla + ms), no el objeto.");
             if (lod.contains("assets") && !lod["assets"].is_array()) result.addError(owner + ".lod.assets debe ser un array.");
         }
 
@@ -298,9 +298,16 @@ namespace Haruka::Core::Scene {
 
         static void validateObject(const nlohmann::json& obj, const nlohmann::json& fullData, ValidationResult& result) {
             std::string name = obj.value("name", "Unknown");
+            const std::string owner = "Objeto '" + name + "'";   // once (a town brings tens of thousands of objects)
+            // Its template (what the loader merges into it): a field it brings counts as the object's own.
+            const nlohmann::json* tmpl = nullptr;
+            if (obj.contains("template") && obj["template"].is_string() && fullData.contains("templates") && fullData["templates"].is_object()) {
+                auto t = fullData["templates"].find(obj["template"].get<std::string>());
+                if (t != fullData["templates"].end() && t->is_object()) tmpl = &*t;
+            }
 
-            // Regla: Todo objeto necesita un tipo
-            if (!obj.contains("type")) {
+            // Regla: Todo objeto necesita un tipo (suyo o de su template)
+            if (!obj.contains("type") && !(tmpl && tmpl->contains("type"))) {
                 result.addError("Objeto '" + name + "' no tiene definido un 'type'.");
             }
 
@@ -314,18 +321,18 @@ namespace Haruka::Core::Scene {
 
             // Regla: Validación de posición (precisión astronómica)
             if (obj.contains("position")) {
-                validateArray3Field(obj, result, "Objeto '" + name + "'", "position");
+                validateArray3Field(obj, result, owner, "position");
             }
-            validateRotationField(obj, result, "Objeto '" + name + "'");
+            validateRotationField(obj, result, owner);
             if (obj.contains("scale")) {
-                validateArray3Field(obj, result, "Objeto '" + name + "'", "scale");
+                validateArray3Field(obj, result, owner, "scale");
             }
 
-            validateFlags(obj, result, "Objeto '" + name + "'");
-            validateLodBlock(obj, result, "Objeto '" + name + "'");
-            validateStreamingBlock(obj, result, "Objeto '" + name + "'");
-            validateTerrainBlock(obj, result, "Objeto '" + name + "'");
-            validateSurfaceBlock(obj, result, "Objeto '" + name + "'");
+            validateFlags(!obj.contains("flags") && tmpl && tmpl->contains("flags") ? *tmpl : obj, result, owner);
+            validateLodBlock(obj, result, owner);
+            validateStreamingBlock(obj, result, owner);
+            validateTerrainBlock(obj, result, owner);
+            validateSurfaceBlock(obj, result, owner);
 
             if (obj.contains("components") && !obj["components"].is_object()) {
                 result.addError("Objeto '" + name + "'.components debe ser un objeto.");
@@ -334,7 +341,7 @@ namespace Haruka::Core::Scene {
                 result.addError("Objeto '" + name + "'.properties debe ser un objeto.");
             }
 
-            validateVisualBlock(obj, result, "Objeto '" + name + "'");
+            validateVisualBlock(obj, result, owner);
 
             // Regla: Validación específica para Planetas
             if (obj.value("type", "") == "Planet") {

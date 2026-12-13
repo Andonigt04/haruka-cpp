@@ -81,6 +81,7 @@ namespace Haruka::RHI::OpenGL
             Context* beginFrame() override;
             void     endFrame() override;
             Backend  backend() const override { return Backend::OpenGL; }
+            void     waitIdle() override;   ///< glFinish: todo lo enviado, terminado en la GPU
             const std::string& deviceName() const override { return m_deviceName; }
             /** @brief Tamaño en píxeles del backbuffer (la ventana). Es lo que el pase a pantalla usa de
              *  viewport in `beginRenderPass` (with 0 the pass would inherit the last viewport). */

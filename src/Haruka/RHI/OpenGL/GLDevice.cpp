@@ -368,6 +368,14 @@ namespace Haruka::RHI::OpenGL
         {
             m_glContext   = existing;
             m_ownsContext = false;   // glad ya está cargado por la Window; no re-inicializar
+            // ⚠️ ...on Linux. There this module sees the loader table of whoever loaded it (the editor's,
+            // by symbol interposition). A Windows DLL has its OWN glad table, empty until loaded here:
+            // without this every gl* call of the engine inside the editor jumps to null.
+            if (!glad_glGetString && !gladLoadGLLoader((GLADloadproc)SDL_GL_GetProcAddress))
+            {
+                HARUKA_LOGE("RHI/GL", "gladLoadGLLoader falló (contexto adoptado)");
+                return;
+            }
         }
         else
         {
@@ -515,28 +523,36 @@ namespace Haruka::RHI::OpenGL
     TextureHandle GLDevice::createTexture(const TextureDesc& d)
     {
         GLTexture t;
-        const bool isArray = (d.layers > 1) && !d.cube;
+        const bool is3D = (d.depth > 1) && !d.cube;
+        const bool isArray = (d.layers > 1) && !d.cube && !is3D;
         const GLenum target = d.cube ? GL_TEXTURE_CUBE_MAP
-                                     : (isArray ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D);
+                                     : (is3D ? GL_TEXTURE_3D : (isArray ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D));
         glCreateTextures(target, 1, &t.id);
         t.target = target;
         GLTexFmt fmt = texFmt(d.format);
-        GLsizei levels = (d.mipmaps && d.width && d.height) ? mipLevels(d.width, d.height) : 1;
+        GLsizei levels = (d.mipmaps && d.width && d.height)
+                       ? mipLevels(std::max(d.width, is3D ? d.depth : 1u), d.height) : 1;
         // glTextureStorage2D asigna las 6 caras si el target es cubemap (una llamada). El render
         // por-cara (attach a FBO) lo hace el llamador (p.ej. IBL) contra la textura inmutable.
-        if (isArray)
+        if (is3D)
+            glTextureStorage3D(t.id, levels, fmt.internal, (GLsizei)d.width, (GLsizei)d.height,
+                               (GLsizei)d.depth);
+        else if (isArray)
             glTextureStorage3D(t.id, levels, fmt.internal, (GLsizei)d.width, (GLsizei)d.height,
                                (GLsizei)d.layers);
         else
             glTextureStorage2D(t.id, levels, fmt.internal, (GLsizei)d.width, (GLsizei)d.height);
-        if (d.cube) glTextureParameteri(t.id, GL_TEXTURE_WRAP_R, toWrap(d.wrap));
+        if (d.cube || is3D) glTextureParameteri(t.id, GL_TEXTURE_WRAP_R, toWrap(d.wrap));
 
         if (d.initialData)
         {
             // Alinea filas a 1 byte: sin esto, un RGB8 de anchura no-múltiplo-de-4 sale sesgado
             // (GL_UNPACK_ALIGNMENT por defecto = 4). Robusto para cualquier formato/anchura.
             glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            if (isArray)
+            if (is3D)
+                glTextureSubImage3D(t.id, 0, 0, 0, 0, (GLsizei)d.width, (GLsizei)d.height,
+                                    (GLsizei)d.depth, fmt.format, fmt.type, d.initialData);
+            else if (isArray)
                 // Las capas van CONTIGUAS en initialData: una sola subida para todo el array.
                 glTextureSubImage3D(t.id, 0, 0, 0, 0, (GLsizei)d.width, (GLsizei)d.height,
                                     (GLsizei)d.layers, fmt.format, fmt.type, d.initialData);
@@ -952,4 +968,7 @@ namespace Haruka::RHI::OpenGL
                             fmt.format, fmt.type, data);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     }
+
+    void GLDevice::waitIdle() { glFinish(); }
+
 }

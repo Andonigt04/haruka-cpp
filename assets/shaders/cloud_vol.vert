@@ -32,6 +32,13 @@ layout(std140, binding = 5) uniform CloudParams {
     vec4  u_blend;
     vec4  u_vortexEmit[4];   // rgb = color que EMITE · w = 1 del JUEGO (hechizo: metros, sin tormenta, sin oscurecer)
     vec4  u_drift;          // xyz = DERIVA del campo con el viento: UN vector 3D para todos los puntos (ver CloudPass.cpp)
+    vec4  u_band;           // HORIZON BAND (CloudPass::horizonBand): x role (0 coarse, 1 band) · y centre · z inner · w outer (rad; w 0 = off)
+    vec4  u_bandT;          // ATLAS [coarse | band at a quarter] (temporal_upscale.frag): xy = phase (0/1) · z = 1 this
+                            // draw marches both halves · w = the coarse's share of the target's width (0.5 atlas, 0 = 1)
+    vec4  u_grid;           // xy = offset of the COARSE grid (NDC), world-anchored: its texels march the same directions
+                            // while the camera turns (CloudPass::snapGridOffset) · zw = whole texels it has moved (jitter)
+    vec4  u_billow[4];      // THE SCALLOP ANCHORED TO THE FIELD (CloudPass::billowAnchor), per bump size (380 m, 150 m):
+                            // [2k] xyz = camera − drift − whole cells (m, small) · [2k+1] xyz = whole cells mod 8192
 };
 
 layout(location = 0) out vec3 vRayDir;

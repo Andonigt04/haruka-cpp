@@ -17,6 +17,8 @@
 #include <nlohmann/json.hpp>
 #include <memory>
 #include <mutex>
+#include <future>
+#include <chrono>
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -47,8 +49,12 @@ namespace Haruka::Core::Scene {
         std::string type;
         int maxDepth = 0;
         double splitThreshold = 0.0;
-        std::vector<double> thresholds;
+        /// Model objects: the files of the model's levels of detail, finest first (`modelPath` is the finest). WHICH one
+        /// is drawn is the engine's (`ScenePass::lodPx0`: size on screen + ms loop), never the object's.
         std::vector<std::string> assets;
+        /// The model's bounding radius from its origin (m, unscaled), so it is culled and its level picked before
+        /// any level is loaded. 0 = from the loaded model.
+        double radius = 0.0;
     };
 
     struct StreamingSettings {
@@ -166,6 +172,16 @@ namespace Haruka::Core::Scene {
         /// pueda llamar las veces que haga falta sin duplicar un montaje entero.
         bool prefabExpanded = false;
 
+        /// A FILE OF OBJECTS this entry brings into the scene (`"include"` in the .scene: a file with an `objects`
+        /// array, like a scene). Its objects are ordinary objects of the scene — drawn, collided, culled like any
+        /// other — loaded right after the entry. Paths inside that file (`modelPath`, `lod.assets`,
+        /// `components.collider.mesh`) are relative to the file. What a tool exported (a whole town: thousands of
+        /// buildings, doors and terrain shapes) stays ONE line in the scene and is exported again without
+        /// touching the scene.
+        std::string include;
+        /// This object CAME FROM an `include` file: derived, not data. Not saved (the entry is), like `fromPrefab`.
+        bool fromInclude = false;
+
         // Jerarquía (Opcional para naves dentro de planetas o lunas)
         int parentIndex = -1;
         std::vector<int> childrenIndices;
@@ -221,11 +237,56 @@ namespace Haruka::Core::Scene {
             m_idRegistry[id] = obj;
         }
 
+        /// Many at once (a file's objects): one lock, the room reserved once.
+        void addLoadedObjects(const std::vector<std::shared_ptr<SceneObject>>& objs) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_objects.reserve(m_objects.size() + objs.size());
+            m_registry.reserve(m_registry.size() + objs.size());
+            m_idRegistry.reserve(m_idRegistry.size() + objs.size());
+            for (const auto& obj : objs) {
+                if (!obj) continue;
+                m_objects.push_back(obj);
+                m_registry[obj->name] = obj;
+                m_idRegistry[std::hash<std::string>{}(obj->name)] = obj;
+            }
+        }
+
+        // ── THE FILES SCENE ENTRIES INCLUDE (`SceneObject::include`), loaded on the job pool ──────────────────────
+        // The loader hands each one to the pool (read, check, build its objects) and the scene keeps going; the main
+        // thread adds what is ready at the start of a frame (`pumpIncludes`, Application) — the scene opens without
+        // waiting for a city of tens of thousands of objects. A scene cleared or loaded again drops what had not
+        // arrived (the job only builds objects: it touches nothing of the scene).
+        using IncludeObjects = std::vector<std::shared_ptr<SceneObject>>;
+        void addPendingInclude(std::string entry, std::future<IncludeObjects> objects) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_pendingIncludes.push_back({ std::move(entry), std::move(objects) });
+        }
+        /// Adds the included objects that are ready (`wait`: all, waiting for them — tests, tools). Returns how many.
+        size_t pumpIncludes(bool wait = false) {
+            std::vector<std::future<IncludeObjects>> ready;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                for (size_t i = 0; i < m_pendingIncludes.size();) {
+                    auto& f = m_pendingIncludes[i].objects;
+                    if (wait || f.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                        ready.push_back(std::move(f));
+                        m_pendingIncludes.erase(m_pendingIncludes.begin() + (long)i);
+                    } else ++i;
+                }
+            }
+            size_t n = 0;
+            for (auto& f : ready) {
+                IncludeObjects objs;
+                try { objs = f.get(); } catch (...) { continue; }   // the job logs its own failure
+                addLoadedObjects(objs);
+                n += objs.size();
+            }
+            return n;
+        }
+        bool includesPending() const { std::lock_guard<std::mutex> lock(m_mutex); return !m_pendingIncludes.empty(); }
+
         void setName(const std::string& name) { m_name = name; }
         const std::string& getName() const { return m_name; }
-        /// Los ASENTAMIENTOS de la escena (carpetas con `settlement.json`; `World::Settlement`).
-        const std::vector<std::string>& settlements() const { return m_settlements; }
-        void setSettlements(std::vector<std::string> s) { m_settlements = std::move(s); }
 
         void setEventManager(Tools::EventManager* eventManager) { m_eventManager = eventManager; }
         Tools::EventManager* getEventManager() const { return m_eventManager; }
@@ -330,7 +391,7 @@ namespace Haruka::Core::Scene {
             m_objects.clear();
             m_registry.clear();
             m_idRegistry.clear();
-            m_settlements.clear();
+            m_pendingIncludes.clear();   // what had not arrived is dropped (the job still ends; nobody reads it)
         }
 
     private:
@@ -338,9 +399,10 @@ namespace Haruka::Core::Scene {
         std::unordered_map<std::string, std::shared_ptr<SceneObject>> m_registry;
         std::unordered_map<uint64_t, std::shared_ptr<SceneObject>> m_idRegistry;
         std::string m_name = "Untitled";
-        std::vector<std::string> m_settlements;   ///< carpetas de asentamientos (`"settlements"` del .scene)
         Tools::EventManager* m_eventManager = nullptr;
         PrefabExpander m_prefabExpander;   ///< ver setPrefabExpander
+        struct PendingInclude { std::string entry; std::future<IncludeObjects> objects; };
+        std::vector<PendingInclude> m_pendingIncludes;   ///< ver addPendingInclude
         
         mutable std::mutex m_mutex; // Para que el StreamingSystem pueda leer mientras el Loader carga
     };

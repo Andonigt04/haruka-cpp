@@ -31,7 +31,11 @@ public:
     // m_cur/m_stack), so a global singleton would be corrupted by concurrent enter/leave from workers
     // (e.g. the LOD recompute). The render thread reads its tree (the HUD); work moved to a worker must
     // NOT appear in the render thread's frame tree anyway.
-    static Profiler& get() { thread_local Profiler p; return p; }
+#if defined(_WIN32)
+    static Profiler& get();   // in Profiler.cpp: an inline thread_local is one per MODULE on Windows (Core/Export.h)
+#else
+    static Profiler& get() { thread_local Profiler p; return p; }   // inline: it is on every HARUKA_PROFILE
+#endif
 
     /** @brief Un nodo del árbol de perfilado (tiempo INCLUSIVO = self + hijos). */
     struct Node {

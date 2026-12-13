@@ -139,10 +139,7 @@ struct ErrorInfo {
  */
 class ErrorReporter {
 public:
-    static ErrorReporter& getInstance() {
-        static ErrorReporter instance;
-        return instance;
-    }
+    static ErrorReporter& getInstance();   // out of line: ONE instance, in the engine (Core/Export.h)
 
     /** @brief Reports an error and stores it as the last error. */
     static void report(

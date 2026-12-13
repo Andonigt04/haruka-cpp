@@ -3,6 +3,8 @@
 
 namespace Haruka::Game::Inventory {
 
+ItemRegistry& ItemRegistry::get() { static ItemRegistry r; return r; }
+
 // Sin política instalada apila solo lo EXACTAMENTE igual: es lo que hacía el sistema de siempre y
 // es la opción segura. El juego instala su criterio de bandas en el arranque.
 static Inventory::StackPolicy g_stackPolicy = nullptr;

@@ -12,6 +12,8 @@
 // ================================================================================================
 #include "Common/TestCommon.h"
 #include "Haruka/World/Terrain/TerrainPads.h"
+#include "Haruka/World/Terrain/TerrainPadObject.h"
+#include <glm/gtc/quaternion.hpp>
 
 #include <cmath>
 #include <cstdio>
@@ -65,7 +67,7 @@ double reference(const std::vector<TerrainPad>& pads, const glm::dvec3& dir, dou
         if (inside) dist = 0.0;
         if (dist >= p.marginM) continue;
         const double s = 1.0 - (dist / p.marginM) * (dist / p.marginM);
-        h += (p.heightM - h) * (s * s);
+        h += (p.heightM + p.slope.x * lx + p.slope.y * ly - h) * (s * s);
     }
     return h;
 }
@@ -120,6 +122,12 @@ void test_terrain_pads_index_matches_bruteforce() {
         list.push_back(squarePad(offset(c, U(rng), U(rng)), S(rng), H(rng), 4.0, A(rng)));
     // Una plaza grande encima de todo (lo grande también entra en muchas celdas).
     list.push_back(squarePad(offset(c, 100.0, -50.0), 150.0, 215.0, 20.0, 5.0));
+    // Rampas (formas con pendiente) entre ellas: el índice y el empaquetado las llevan igual.
+    for (int k = 0; k < 40; ++k) {
+        TerrainPad r = squarePad(offset(c, U(rng), U(rng)), S(rng) * 3.0, H(rng), 6.0, A(rng));
+        r.slope = { U(rng) * 1e-4, U(rng) * 1e-4 };   // hasta ±10 %
+        list.push_back(r);
+    }
     TerrainPads pads; pads.setRadius(kR);
     pads.addGroup(list);
     // Otro grupo lejos (no debe influir aquí, y el índice tiene que saltarlo).
@@ -158,7 +166,61 @@ void test_terrain_pads_order_and_remove() {
     CHECK(pads.caps().empty(), "sin grupos no hay casquetes que invalidar");
 }
 
+// UNA RAMPA (13-12, el puerto de la capital: del muelle a la ciudad hay que subir): una forma con pendiente. Dentro, el
+// suelo es el PLANO `heightM + slope·(x, y)` (mm), no la cota llana — contraprueba: la misma forma sin pendiente se separa
+// metros; fuera del margen, intacto; el borde, continuo. Y como objeto de una escena (`slope` en sus ejes x/z, girado
+// con él): `padFromProperties` la deja apuntando a donde dice el objeto.
+void test_terrain_pads_ramp() {
+    const glm::dvec3 c = dirAt(-41.0, 130.22);
+    TerrainPad ramp = squarePad(c, 60.0, 201.0, 4.0, 25.0);   // sobre el terreno de prueba (~200 m)
+    ramp.slope = { 0.08, -0.02 };   // 8 % de subida hacia el este, 2 % de bajada hacia el norte
+    TerrainPads pads; pads.setRadius(kR);
+    pads.addGroup({ ramp });
+    glm::dvec3 E, N; tangentFrame(c, E, N);
+    double maxIn = 0.0, flatGap = 0.0, maxStep = 0.0;
+    bool outTouched = false;
+    for (int j = -100; j <= 100; ++j)
+        for (int i = -100; i <= 100; ++i) {
+            const double e = i * 0.9, n = j * 0.9;
+            const glm::dvec3 d = offset(c, e, n);
+            const float h0 = hill(d), h = pads.apply(d, kR, h0);
+            const double lx = kR * glm::dot(d - c, E), ly = kR * glm::dot(d - c, N);
+            if (e * e + n * n < 58.0 * 58.0) {
+                maxIn = std::max(maxIn, std::abs((double)h - (201.0 + 0.08 * lx - 0.02 * ly)));
+                flatGap = std::max(flatGap, std::abs((double)h - 201.0));
+            }
+            if (e * e + n * n > (60.0 * 1.4143 + 4.01) * (60.0 * 1.4143 + 4.01) && h != h0) outTouched = true;
+        }
+    float prev = pads.apply(c, kR, hill(c));
+    for (int k = 1; k <= 1600; ++k) {   // de dentro afuera, cruzando el borde, a pasos de 5 cm
+        const glm::dvec3 d = offset(c, k * 0.05 * 0.6, k * 0.05 * 0.8);
+        const float h = pads.apply(d, kR, hill(d));
+        maxStep = std::max(maxStep, (double)std::abs(h - prev));
+        prev = h;
+    }
+    std::printf("    rampa: dentro |h - plano| max %.4f m · contra la cota llana se separa %.2f m · fuera tocado %s · escalon max %.4f m / 5 cm\n",
+                maxIn, flatGap, outTouched ? "SI" : "no", maxStep);
+    CHECK(flatGap > 3.0, "CONTRAPRUEBA: la rampa no es la plataforma llana (se separa metros)");
+    CHECK(maxIn < 2e-3, "dentro de la rampa el suelo es su plano (mm)");
+    CHECK(!outTouched, "fuera del margen el terreno queda intacto");
+    CHECK(maxStep < 0.25, "el borde de la rampa es continuo");
+
+    // Como objeto: girado 90° (su x mira al norte del mapa), `slope` [0.1, 0] sube hacia donde mira su x.
+    const glm::dvec3 planetC(0.0), pos = c * kR;
+    glm::dvec3 up = c;
+    const glm::dvec3 X = N, Z = glm::cross(X, up);   // ejes del objeto: x = norte, y = arriba, z = x × arriba
+    const glm::dquat q = glm::quat_cast(glm::dmat3(X, up, Z));
+    const nlohmann::json props = { { "heightM", 5.0 }, { "marginM", 3.0 }, { "slope", { 0.1, 0.0 } },
+                                   { "polygon", { { -20.0, -20.0 }, { 20.0, -20.0 }, { 20.0, 20.0 }, { -20.0, 20.0 } } } };
+    const TerrainPad op = padFromProperties(pos, q, planetC, props);
+    TerrainPads p2; p2.setRadius(kR); p2.addGroup({ op });
+    const float hN = p2.apply(offset(c, 0.0, 10.0), kR, 0.0f), hE = p2.apply(offset(c, 10.0, 0.0), kR, 0.0f);
+    std::printf("    como objeto girado: 10 m al norte %.3f m · 10 m al este %.3f m (centro 5)\n", hN, hE);
+    CHECK(std::abs(hN - 6.0f) < 2e-3f && std::abs(hE - 5.0f) < 2e-3f, "la pendiente de un objeto sube hacia donde mira su x");
+}
+
 HARUKA_REGISTER_TESTS(
+    { "terrain_pads_ramp", test_terrain_pads_ramp },
     { "terrain_pads_flat_inside", test_terrain_pads_flat_inside },
     { "terrain_pads_index_matches_bruteforce", test_terrain_pads_index_matches_bruteforce },
     { "terrain_pads_order_and_remove", test_terrain_pads_order_and_remove },

@@ -35,6 +35,7 @@
 #include <glm/gtc/packing.hpp>   // packSnorm3x10_1x2 / packUnorm4x8: PropVertex empaquetado
 #include <glm/gtc/quaternion.hpp>   // glm::mat4_cast
 #include <glm/gtx/quaternion.hpp>   // glm::rotation (up del prototipo → dir radial)
+#include "Haruka/Core/Platform.h"   // HARUKA_PREFETCH (last: <windows.h> on Windows)
 
 namespace Haruka::World::Props {
 
@@ -579,8 +580,8 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
         // Prefetch a 8 instancias de `m_gpu` y del registro: en el primer barrido tras el apply
         // las páginas están frías y la latencia de cada `model[3]`/`io` dominaba (~20 ms).
         if (ii + 8 < nInst) {
-            __builtin_prefetch(&m_gpu[ii + 8], 0, 3);
-            __builtin_prefetch(&insts[ii + 8], 0, 3);
+            HARUKA_PREFETCH(&m_gpu[ii + 8]);
+            HARUKA_PREFETCH(&insts[ii + 8]);
         }
         const auto& io = insts[ii];
         ++nSwept;
@@ -790,8 +791,8 @@ void PropSystem::drawShadows(RHI::Context* ctx, const glm::mat4& lightSpace, Cor
     const size_t nInstS = insts.size();
     for (uint32_t ii = 0; ii < (uint32_t)nInstS; ++ii) {
         if (ii + 8 < nInstS) {
-            __builtin_prefetch(&m_gpu[ii + 8], 0, 3);
-            __builtin_prefetch(&insts[ii + 8], 0, 3);
+            HARUKA_PREFETCH(&m_gpu[ii + 8]);
+            HARUKA_PREFETCH(&insts[ii + 8]);
         }
         const auto& io = insts[ii];
         if (io.prototype < 0 || io.prototype >= protoCount) continue;

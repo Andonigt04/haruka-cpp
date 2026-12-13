@@ -266,6 +266,20 @@ namespace Haruka::RHI::OpenGL
                                     (GLsizei)drawCount, (GLsizei)stride);
     }
 
+    void GLContext::drawIndexedIndirectCount(BufferHandle cmds, size_t offset, BufferHandle countBuf,
+                                             size_t countOffset, uint32_t maxDraws, uint32_t stride)
+    {
+        if (!m_hasPipeline || !maxDraws) return;
+        const GLBuffer* b = m_device->buffer(cmds);
+        const GLBuffer* c = m_device->buffer(countBuf);
+        if (!b || !c) return;
+        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, b->id);
+        glBindBuffer(GL_PARAMETER_BUFFER, c->id);
+        glMultiDrawElementsIndirectCount((GLenum)m_topology, GL_UNSIGNED_INT, (const void*)(uintptr_t)offset,
+                                         (GLintptr)countOffset, (GLsizei)maxDraws, (GLsizei)stride);
+        glBindBuffer(GL_PARAMETER_BUFFER, 0);
+    }
+
     void GLContext::dispatch(uint32_t x, uint32_t y, uint32_t z)
     {
         if (std::getenv("HARUKA_GL_TEXPROBE")) {

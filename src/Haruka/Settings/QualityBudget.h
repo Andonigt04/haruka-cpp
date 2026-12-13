@@ -36,6 +36,9 @@ inline int waterQualityLevel() {
 inline bool   waterIsReference()   { return waterQualityLevel() == (int)WaterQuality::Reference; }
 /// Escala del presupuesto del agua (mar abierto, franja 3D): en Referencia, como Ultra.
 inline double waterBudgetScale()   { return qualityBudgetScale(std::min(waterQualityLevel(), 3)); }
+/// Escala del presupuesto de los MODELOS con niveles de detalle (edificios, `ScenePass`): la del terreno (lo construido es
+/// el mundo dibujado, como el suelo).
+inline double objectBudgetScale()  { return qualityBudgetScale((int)SettingsManager::get().graphics().terrainQuality); }
 inline double foliageBudgetScale() { return qualityBudgetScale((int)SettingsManager::get().graphics().foliageQuality); }
 
 } // namespace Haruka::Settings

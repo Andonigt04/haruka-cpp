@@ -7,6 +7,7 @@
  */
 #pragma once
 
+#include <unordered_set>
 #include <memory>
 #include <vector>
 #include <string>
@@ -228,6 +229,9 @@ public:
     void syncFromScene(const Core::Scene::SceneManager& scene);
     /** @brief Construye planetas desde los objetos de escena con surfaceConfig. */
     void buildFromScene(Core::Scene::SceneManager& scene);
+    /** @brief The scene's terrain shapes (`TerrainPad` objects) not yet on their planet: a new group with them. For the
+     *  ones a scene file includes, which arrive from the job pool after the scene (`SceneManager::pumpIncludes`). */
+    size_t addSceneShapes(Core::Scene::SceneManager& scene);
     /**
      * @brief Regenera UN planeta leyendo SU surfaceConfig actual del SceneManager.
      *
@@ -517,6 +521,7 @@ private:
     bool m_waterAuthoritySea = false;                           ///< ver `setWaterAuthoritySeaState`
     std::vector<Planet> m_planets;
     std::vector<std::unique_ptr<TerrestrialPlanet>> m_simplePlanets;
+    std::unordered_set<uint64_t> m_shapeUids;   ///< `TerrainPad` objects already on their planet (ver addSceneShapes)
     double m_simulationTime = 0.0;
     double m_worldClock     = -1.0;   // < 0 = no cluster clock, accumulate locally (see setWorldClock)
     /// Estado del mar del frame. Lo calcula `updateOceanState`, lo suben los shaders y lo lee la
@@ -550,6 +555,7 @@ private:
     mutable glm::dvec3            m_weatherFieldPos{1e300};
     mutable float                 m_weatherFieldTempC = 15.0f;
     mutable float                 m_weatherFieldHumid = 0.5f;
+    mutable float                 m_weatherFieldSea   = 0.0f;   ///< 1 = océano bajo el punto (convección sin ciclo diario)
     mutable float m_weatherFieldGroundM = 0.0f;   // cota del suelo bajo la muestra (m)
     // Caché de vórtices POR INSTANTE. No es estado del clima (que sigue siendo puro): es memoria de
     // la última evaluación, porque juzgar los 28 huecos cuesta 28 muestreos de terreno y en un frame

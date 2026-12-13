@@ -4,6 +4,8 @@
 #include "Haruka/Core/Camera.h"
 #include "Haruka/Core/Logger.h"
 #include "Haruka/World/CloudColumn.h"
+#include "Haruka/World/SkySurfaceBake.h"
+#include "Haruka/World/CloudMeso.h"
 #include "Haruka/World/WeatherSystem.h"
 #include "Haruka/World/WorldSystem.h"
 #include "Haruka/World/Planet/PlanetarySystem.h"
@@ -49,8 +51,26 @@ struct CloudParams {
     glm::vec4 blend;          // 320..336  x = peso del horneado NUEVO frente al anterior (bindings 3/4)
     glm::vec4 vortexEmit[4];  // 336..400  rgb = color que EMITE el embudo · w = 1 del JUEGO (hechizo) / 0 del clima
     glm::vec4 drift;          // 400..416  xyz = DERIVA del campo con el viento (unidades del campo, mundo): UN vector para todos
+    glm::vec4 band;           // 416..432  HORIZON BAND (CloudPass::horizonBand): x role (0 coarse, 1 band), y centre, z inner, w outer (rad; w 0 = off)
+    glm::vec4 bandT;          // 432..448  the band marched at a quarter: xy = phase (0/1) · z = 1 on
+    glm::vec4 grid;           // 448..464  xy = offset of the coarse grid (NDC), world-anchored (`snapGridOffset`)
+    glm::vec4 billow[4];      // 464..528  the scallop anchored to the field (`billowAnchor`): local + whole cells, per size
 };
-static_assert(sizeof(CloudParams) == 416, "CloudParams std140 size mismatch");
+static_assert(sizeof(CloudParams) == 528, "CloudParams std140 size mismatch");
+
+/// temporal_upscale.frag's UBO (binding 6).
+struct TemporalUpscaleParams {
+    glm::mat4 invVPRot;       // this frame
+    glm::mat4 prevVPRot;      // last frame
+    glm::vec4 tu;             // xy phase · z history valid
+};
+static_assert(sizeof(TemporalUpscaleParams) == 144, "TemporalUpscaleParams std140 size mismatch");
+
+/// The 2x2 phase order: diagonal first, so two frames already cover both axes.
+static glm::vec2 bandPhase(uint32_t frame) {
+    static const glm::vec2 k[4] = { { 0, 0 }, { 1, 1 }, { 1, 0 }, { 0, 1 } };
+    return k[frame & 3u];
+}
 /** @brief Techo de embudos que el shader dibuja a la vez. Cuatro en pantalla ya es el fin del mundo. */
 constexpr int kCloudMaxVortices = 4;
 
@@ -234,24 +254,56 @@ void CloudPass::drawClumps(RHI::Context* ctx, RHI::BufferHandle perFrameUBO, RHI
     m_clumpsHigh.draw(ctx, perFrameUBO, restorePSO, time);
 }
 
+RHI::TextureHandle CloudPass::createMesoTexture(RHI::Device* dev) {
+    const World::MesoVolume& v = World::mesoVolume();
+    RHI::TextureDesc d;
+    d.width = d.height = d.depth = (uint32_t)World::kMesoTexels;
+    d.format = RHI::Format::RG8; d.filter = RHI::Filter::Linear; d.wrap = RHI::Wrap::Repeat;
+    d.mipmaps = true;   // el LOD: el patrón promediado = la cobertura promediada
+    d.initialData = v.levels[0].data();
+    return dev->createTexture(d);
+}
+
+RHI::TextureHandle CloudPass::createMesoDummy(RHI::Device* dev) {
+    uint8_t px[16];
+    for (int i = 0; i < 8; ++i) {
+        px[i * 2 + 0] = (uint8_t)std::lround(World::kMesoMeanClosed * 255.0f);
+        px[i * 2 + 1] = (uint8_t)std::lround(World::kMesoMeanOpen * 255.0f);
+    }
+    RHI::TextureDesc d;
+    d.width = d.height = d.depth = 2;
+    d.format = RHI::Format::RG8; d.filter = RHI::Filter::Nearest; d.wrap = RHI::Wrap::Repeat;
+    d.initialData = px;
+    return dev->createTexture(d);
+}
+
 void CloudPass::shutdown() {
     if (m_skyBakeJob.valid()) m_skyBakeJob.wait();   // el hilo del horneado no puede sobrevivir al objeto
+    if (m_mesoJob.valid()) m_mesoJob.wait();
     m_clumps.shutdown(); m_clumpsMid.shutdown(); m_clumpsHigh.shutdown();
     m_clumpsTried = false; m_clumpsActive = false;
     RHI::Device* dev = RHI::device();
     if (dev) {
         for (RHI::TextureHandle* t : { &m_cloudCoverTex, &m_cloudHiTex, &m_cloudCoverTexPrev, &m_cloudHiTexPrev, &m_cloudCoverDummy,
+                                       &m_mesoTex, &m_mesoDummy,
                                        &m_cloudMidTex, &m_cloudMidTexPrev, &m_cloudHighTex, &m_cloudHighTexPrev })
             if (RHI::valid(*t)) dev->destroy(*t);
         if (RHI::valid(m_cloudRT))      dev->destroy(m_cloudRT);
         if (RHI::valid(m_cloudDepthRT)) dev->destroy(m_cloudDepthRT);
         if (RHI::valid(m_cloudUBO))     dev->destroy(m_cloudUBO);
+        for (RHI::RenderPassHandle& b : m_cloudBandRT) if (RHI::valid(b)) dev->destroy(b);
+        if (RHI::valid(m_cloudBandUBO))   dev->destroy(m_cloudBandUBO);
+        if (RHI::valid(m_bandResolveUBO)) dev->destroy(m_bandResolveUBO);
+        if (RHI::valid(m_bandResolvePSO)) dev->destroy(m_bandResolvePSO);
         if (RHI::valid(m_cloudPSO))     dev->destroy(m_cloudPSO);
         if (RHI::valid(m_cloudUpPSO))   dev->destroy(m_cloudUpPSO);
     }
     m_cloudCoverTex = m_cloudHiTex = m_cloudCoverTexPrev = m_cloudHiTexPrev = m_cloudCoverDummy = {};
+    m_mesoTex = m_mesoDummy = {};
     m_cloudMidTex = m_cloudMidTexPrev = m_cloudHighTex = m_cloudHighTexPrev = {};
     m_cloudRT = m_cloudDepthRT = {}; m_cloudUBO = {}; m_cloudPSO = m_cloudUpPSO = {};
+    m_cloudBandRT[0] = m_cloudBandRT[1] = {}; m_cloudAtlas = false; m_cloudBandUBO = m_bandResolveUBO = {}; m_bandResolvePSO = {};
+    m_cloudBandW = m_cloudBandH = 0; m_bandHist = false;
 }
 
 void CloudPass::draw(const Frame& f) {
@@ -324,6 +376,8 @@ void CloudPass::draw(const Frame& f) {
                 m_cloudPSO = dev->createPipeline(pd);
                 m_cloudUBO = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(CloudParams),
                                                nullptr, RHI::BufferMemory::Dynamic);
+                m_cloudBandUBO = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(CloudParams),
+                                                   nullptr, RHI::BufferMemory::Dynamic);
 
                 // El MISMO vertex que la marcha: da el rayo de cada píxel, con el que la subida ancla el
                 // borde y el pincel a la nube.
@@ -336,6 +390,19 @@ void CloudPass::draw(const Frame& f) {
                 up.depth.test   = false;  up.depth.write = false;
                 up.blend.enable = true;   // ESTE si: es el que compone la nube sobre la escena
                 m_cloudUpPSO = dev->createPipeline(up);
+
+                // The band's temporal resolve (generic: temporal_upscale.frag over the fullscreen triangle).
+                const std::string tvs = Shader::baseDir() + "shaders/fullscreen_tri.vert";
+                const std::string tfs = Shader::baseDir() + "shaders/temporal_upscale.frag";
+                RHI::PipelineDesc tr;
+                tr.vertexPath   = tvs.c_str();
+                tr.fragmentPath = tfs.c_str();
+                tr.topology     = RHI::PrimitiveTopology::Triangles;
+                tr.depth.test   = false;  tr.depth.write = false;
+                tr.blend.enable = false;
+                m_bandResolvePSO = dev->createPipeline(tr);
+                m_bandResolveUBO = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(TemporalUpscaleParams),
+                                                     nullptr, RHI::BufferMemory::Dynamic);
 
                 HARUKA_LOGI("Clouds", "pase volumetrico: %s · composicion: %s",
                             RHI::valid(m_cloudPSO)   ? "ok" : "FALLO (se sigue viendo el cielo de fondo)",
@@ -364,12 +431,21 @@ void CloudPass::draw(const Frame& f) {
                 const int v = std::atoi(e);
                 if (v >= 1 && v <= 8) resDivY = v;
             }
-            const int rw = std::max(64, cw / resDiv), rh = std::max(64, ch / resDivY);
+            // THE HORIZON BAND (see `horizonBand`). ON by default (12-12, Andoni: +1.3 ms at 1080p in the bench for
+            // x1.43/19 % -> x1.07/41 % at the horizon, test `CloudHorizonStreaks`); HARUKA_CLOUD_BAND=0 turns it off.
+            // TEMPORAL by default (the ATLAS: the band at a quarter in the right half of this same target, one draw);
+            // HARUKA_CLOUD_BAND_TAA=0 marches it whole in its own pass.
+            static const bool s_bandOn = [] { const char* e = std::getenv("HARUKA_CLOUD_BAND"); return !(e && e[0] == '0'); }();
+            static const bool s_taa = [] { const char* e = std::getenv("HARUKA_CLOUD_BAND_TAA"); return !(e && e[0] == '0'); }();
+            const bool atlas = s_bandOn && s_taa;
+            // Even width in the atlas: no 2x2 quad straddles the seam (the march's derivatives stay in one half).
+            const int rw = std::max(64, cw / resDiv) & (atlas ? ~1 : ~0), rh = std::max(64, ch / resDivY);
             if (RHI::valid(m_cloudPSO) && (!RHI::valid(m_cloudRT) ||
-                                           m_cloudRTW != rw || m_cloudRTH != rh)) {
+                                           m_cloudRTW != rw || m_cloudRTH != rh || m_cloudAtlas != atlas)) {
                 if (RHI::valid(m_cloudRT)) dev->destroy(m_cloudRT);
                 RHI::RenderTargetDesc rd;
-                rd.width = rw; rd.height = rh;
+                rd.width = atlas ? 2 * rw : rw; rd.height = rh;
+                m_cloudAtlas = atlas;
                 rd.colorFormats = { RHI::Format::RGBA8 };
                 rd.colorFilter  = RHI::Filter::Linear;
                 rd.hasDepth     = false;   // la nube no escribe z; la oclusion sale de la copia de depth
@@ -378,6 +454,23 @@ void CloudPass::draw(const Frame& f) {
                 HARUKA_LOGI("Clouds", "target de marcha %dx%d (1/%d de %dx%d · %.1fx menos pixeles)",
                             rw, rh, resDiv, cw, ch,
                             (double)(cw * ch) / (double)(rw * rh));
+            }
+            // The band's targets: 2x2 the coarse (= 1/kBandDivX x 1/kBandDivY of the screen), so its quarter IS the
+            // coarse's size (the atlas' two halves match).
+            const int bw = 2 * rw, bh = 2 * rh;
+            if (s_bandOn && RHI::valid(m_cloudPSO) && (!RHI::valid(m_cloudBandRT[0]) || m_cloudBandW != bw || m_cloudBandH != bh)) {
+                RHI::RenderTargetDesc rd;
+                rd.width = bw; rd.height = bh;
+                rd.colorFormats = { RHI::Format::RGBA8 };
+                rd.colorFilter  = RHI::Filter::Linear;
+                rd.hasDepth     = false;
+                for (RHI::RenderPassHandle& b : m_cloudBandRT) {
+                    if (RHI::valid(b)) dev->destroy(b);
+                    b = dev->createRenderTarget(rd);
+                }
+                m_cloudBandW = bw; m_cloudBandH = bh;
+                m_bandHist = false;   // a new size: nothing to reproject
+                HARUKA_LOGI("Clouds", "franja del horizonte: target %dx%d (1/%d x 1/%d)", bw, bh, kBandDivX, kBandDivY);
             }
 
             // Copia del DEPTH de la escena. ⚠️ No se puede samplear la profundidad del MISMO target
@@ -504,35 +597,25 @@ void CloudPass::draw(const Frame& f) {
                         std::vector<float>& groundField = m_cloudGroundField;
                         if (humField.size() != (size_t)CW * CH) {
                             const auto tHum = std::chrono::steady_clock::now();
-                            humField.assign((size_t)CW * CH, 0.5f);
-                            tempField.assign((size_t)CW * CH, 15.0f);
-                            waterField.assign((size_t)CW * CH, 0.0f);
-                            groundField.assign((size_t)CW * CH, 0.0f);
-                            const double kPiH = 3.14159265358979323846;
-                            for (int y = 0; y < CH; ++y) {
-                                const double lat = (0.5 - ((double)y + 0.5) / CH) * kPiH;
-                                for (int x = 0; x < CW; ++x) {
-                                    const double lon = (((double)x + 0.5) / CW - 0.5) * 2.0 * kPiH;
-                                    const glm::dvec3 dd(std::cos(lat) * std::cos(lon), std::sin(lat),
-                                                        std::cos(lat) * std::sin(lon));
-                                    const World::Terrain::TerrainSample ts =
-                                        f.planets->sampleSurface(pcD + dd * (prD + 1.0));
-                                    humField[(size_t)y * CW + x]   = ts.humidity;
-                                    tempField[(size_t)y * CW + x]  = ts.tempC;
-                                    // ⚠️ NO `landMask`: es la puerta del continente y aqui salia 1 en todo el
-                                    // planeta (MAR 0.000 en el log). El mar es la cota bajo el nivel del mar.
-                                    waterField[(size_t)y * CW + x] = (ts.waterType == World::Terrain::WaterType::Ocean) ? 1.0f : 0.0f;
-                                    groundField[(size_t)y * CW + x] = std::max(ts.elevKm, 0.0f) * 1000.0f;   // la nube nace SOBRE el suelo
-                                }
-                            }
+                            // The ground under each sky texel; on the coasts the SHARE of sea (`World/SkySurfaceBake.h`).
+                            // ⚠️ NOT `landMask`: it is the continent's gate and gave 1 over the whole planet (SEA 0.000 in
+                            // the log). The sea is the height under sea level (`sampleSurface` → Ocean).
+                            const int coastal = World::bakeSurfaceFields(CW, CH, 4, [&](const glm::dvec3& dd) {
+                                const World::Terrain::TerrainSample ts = f.planets->sampleSurface(pcD + dd * (prD + 1.0));
+                                World::SurfacePoint sp;
+                                sp.humidity = ts.humidity; sp.tempC = ts.tempC;
+                                sp.groundM = std::max(ts.elevKm, 0.0f) * 1000.0f;   // la nube nace SOBRE el suelo
+                                sp.sea = (ts.waterType == World::Terrain::WaterType::Ocean);
+                                return sp;
+                            }, humField, tempField, waterField, groundField);
                             double sh = 0.0; float hmn = 1.0f, hmx = 0.0f;
                             for (float v : humField) { sh += v; hmn = std::min(hmn, v); hmx = std::max(hmx, v); }
                             const double hmean = sh / (double)humField.size();
                             HARUKA_LOGI("Clouds", "campo de HUMEDAD+TEMP %dx%d en %.0f ms · humedad min %.3f · media "
-                                        "%.3f · max %.3f%s", CW, CH,
+                                        "%.3f · max %.3f · %d texels de costa%s", CW, CH,
                                         std::chrono::duration<double, std::milli>(
                                             std::chrono::steady_clock::now() - tHum).count(),
-                                        hmn, hmean, hmx,
+                                        hmn, hmean, hmx, coastal,
                                         (hmean < 0.02) ? "  <- DEGENERADO: el clima aun no estaba listo,"
                                                          " se reintenta" : "");
                             // ⚠️ A flat zero field is not cached: it means the planet's climate did not exist yet.
@@ -706,6 +789,16 @@ void CloudPass::draw(const Frame& f) {
                             dd.mipmaps = false; dd.initialData = one;
                             m_cloudCoverDummy = dev->createTexture(dd);
                         }
+                        // La organización mesoescalar: el horneado va al pool de trabajos (`Core/Jobs`); hasta que acaba, la media (sin células).
+                        if (!RHI::valid(m_mesoDummy)) m_mesoDummy = createMesoDummy(dev);
+                        if (!RHI::valid(m_mesoTex)) {
+                            if (!m_mesoJob.valid())
+                                m_mesoJob = Core::Jobs::jobs().submit(Core::Jobs::Priority::Background, []() { (void)World::mesoVolume(); });
+                            else if (m_mesoJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                                m_mesoJob.get();
+                                m_mesoTex = createMesoTexture(dev);
+                            }
+                        }
                         // (La traza con min/media/max va DENTRO del bloque que las calcula: sacarla
                         //  fuera la dejaba fuera de ambito y ademas mentia cuando no se horneo nada.)
                     }
@@ -794,6 +887,11 @@ void CloudPass::draw(const Frame& f) {
                     }
                     cp.wind  = glm::vec4(0.0f, 0.0f, ct, altEye);
                     cp.drift = glm::vec4(glm::vec3(m_cloudDrift.offset), 0.0f);
+                    // The composition's scallop, fixed to the field (not to the view: it swam when turning).
+                    for (int k = 0; k < 2; ++k) {
+                        const auto an = billowAnchor(camD - pcD, m_cloudDrift.offset, World::WeatherSystem::kFieldScale, kBillowM[k]);
+                        cp.billow[2 * k] = glm::vec4(an.first, 0.0f); cp.billow[2 * k + 1] = glm::vec4(an.second, 0.0f);
+                    }
 
                     // No altitude fade: from outside the layer clouds are not crossed but they are SEEN, and `sky.frag`
                     // paints space there. The pass handles viewing from ABOVE the layer (`cloud_vol.frag`, case
@@ -858,7 +956,47 @@ void CloudPass::draw(const Frame& f) {
                         cp.blend = glm::vec4((float)f, 0.0f, 0.0f, 0.0f);
                     }
 
+                    // THE HORIZON BAND: by the coarse COLUMN's angle (horizontal field of view / its width).
+                    const bool bandOn = s_bandOn && RHI::valid(m_cloudBandRT[0]) && RHI::valid(m_cloudBandRT[1]) && RHI::valid(m_cloudBandUBO);
+                    if (bandOn) {
+                        const double fovXc = 2.0 * std::atan(std::tan(0.5 * (double)fovYc) * (double)aspectC);
+                        cp.band = horizonBand(prD, (double)altEye, (double)cp.slab.x, (double)cp.slab.y,
+                                              fovXc / (double)std::max(m_cloudRTW, 1));
+                    } else cp.band = glm::vec4(0.0f);
+                    const bool bandDraw = bandOn && cp.band.w > 0.0f;
+                    const glm::mat4 vpRot = proj * glm::mat4(glm::mat3(view));
+                    // The band TEMPORAL in the atlas (the coarse draw marches both halves) + temporal_upscale.
+                    const bool bandTaa = bandDraw && m_cloudAtlas && RHI::valid(m_bandResolvePSO) && RHI::valid(m_bandResolveUBO);
+                    cp.bandT = glm::vec4(bandPhase(m_bandFrame), bandTaa ? 1.0f : 0.0f, m_cloudAtlas ? 0.5f : 0.0f);
+                    // The coarse grid follows the WORLD, not the screen (`snapGridOffset`: no swimming when turning).
+                    {
+                        const glm::vec2 texelNdc(2.0f / (float)std::max(m_cloudRTW, 1), 2.0f / (float)std::max(m_cloudRTH, 1));
+                        if (!m_gridHave) m_gridTotal = glm::dvec2(0.0);
+                        cp.grid = snapGridOffset(m_gridTotal, m_gridHave ? m_gridPrevVP : vpRot, vpRot, texelNdc);
+                        m_gridPrevVP = vpRot; m_gridHave = true;
+                    }
                     dev->updateBuffer(m_cloudUBO, 0, sizeof(cp), &cp);
+                    if (bandDraw && !bandTaa) {   // the band's own pass: its own role and pixel angle (the LOD follows ITS texel)
+                        CloudParams cb = cp;
+                        cb.band.x = 1.0f;
+                        cb.vortexN.z = fovYc / (float)std::max(m_cloudBandH, 1);
+                        cb.bandT = glm::vec4(0.0f);
+                        dev->updateBuffer(m_cloudBandUBO, 0, sizeof(cb), &cb);
+                    }
+                    {
+                        if (bandTaa) {
+                            // HISTORY: last frame's band, if it was the same band (centre/edges moved < 2 % of its
+                            // width: the reprojected texels lie where they were marched).
+                            const float tol = 0.02f * std::max(cp.band.w, 1.0e-4f);
+                            const bool hist = m_bandHist && std::abs(m_bandPrev.y - cp.band.y) < tol &&
+                                              std::abs(m_bandPrev.w - cp.band.w) < tol;
+                            TemporalUpscaleParams tp;
+                            tp.invVPRot  = glm::inverse(vpRot);
+                            tp.prevVPRot = m_bandPrevVP;
+                            tp.tu = glm::vec4(bandPhase(m_bandFrame), hist ? 1.0f : 0.0f, (float)m_cloudRTW);   // fresh: the atlas' right half
+                            dev->updateBuffer(m_bandResolveUBO, 0, sizeof(tp), &tp);
+                        }
+                    }
 
                     RHI::Context* cctx = dev->beginFrame();
                     if (cctx) {
@@ -871,7 +1009,7 @@ void CloudPass::draw(const Frame& f) {
                         cl.clearColor = true;  cl.clearDepth = false;
                         cl.color[0] = cl.color[1] = cl.color[2] = cl.color[3] = 0.0f;
                         cctx->beginRenderPass(m_cloudRT, cl);
-                        cctx->setViewport(0, 0, m_cloudRTW, m_cloudRTH);
+                        cctx->setViewport(0, 0, bandTaa ? 2 * m_cloudRTW : m_cloudRTW, m_cloudRTH);   // the atlas: both halves
                         cctx->bindPipeline(m_cloudPSO);
                         cctx->bindUniformBuffer(5, m_cloudUBO);
                         cctx->bindTexture(0, dev->getDepthTexture(m_cloudDepthRT));
@@ -885,8 +1023,41 @@ void CloudPass::draw(const Frame& f) {
                                           : (RHI::valid(m_cloudCoverTex) ? m_cloudCoverTex : m_cloudCoverDummy));
                         cctx->bindTexture(4, RHI::valid(m_cloudHiTexPrev) ? m_cloudHiTexPrev
                                           : (RHI::valid(m_cloudHiTex) ? m_cloudHiTex : m_cloudCoverDummy));
+                        cctx->bindTexture(5, RHI::valid(m_mesoTex) ? m_mesoTex : m_mesoDummy);
                         cctx->draw(3);
                         cctx->endRenderPass();
+
+                        // ── THE HORIZON BAND: the same march, finer, only its texels (the rest return at once) ──
+                        const int bandW = m_bandCur, bandR = 1 - m_bandCur;   // write one, reproject the other
+                        if (bandDraw && !bandTaa) {
+                            cctx->beginRenderPass(m_cloudBandRT[bandW], cl);
+                            cctx->setViewport(0, 0, m_cloudBandW, m_cloudBandH);
+                            cctx->bindPipeline(m_cloudPSO);
+                            cctx->bindUniformBuffer(5, m_cloudBandUBO);
+                            cctx->bindTexture(0, dev->getDepthTexture(m_cloudDepthRT));
+                            cctx->bindTexture(1, RHI::valid(m_cloudCoverTex) ? m_cloudCoverTex : m_cloudCoverDummy);
+                            cctx->bindTexture(2, RHI::valid(m_cloudHiTex) ? m_cloudHiTex : m_cloudCoverDummy);
+                            cctx->bindTexture(3, RHI::valid(m_cloudCoverTexPrev) ? m_cloudCoverTexPrev
+                                              : (RHI::valid(m_cloudCoverTex) ? m_cloudCoverTex : m_cloudCoverDummy));
+                            cctx->bindTexture(4, RHI::valid(m_cloudHiTexPrev) ? m_cloudHiTexPrev
+                                              : (RHI::valid(m_cloudHiTex) ? m_cloudHiTex : m_cloudCoverDummy));
+                            cctx->bindTexture(5, RHI::valid(m_mesoTex) ? m_mesoTex : m_mesoDummy);
+                            cctx->draw(3);
+                            cctx->endRenderPass();
+                        }
+                        {
+                            if (bandTaa) {   // the resolve: the atlas' quarter + last frame's band -> this frame's band
+                                RHI::ClearValues rc; rc.clearColor = false; rc.clearDepth = false;
+                                cctx->beginRenderPass(m_cloudBandRT[bandW], rc);
+                                cctx->setViewport(0, 0, m_cloudBandW, m_cloudBandH);
+                                cctx->bindPipeline(m_bandResolvePSO);
+                                cctx->bindUniformBuffer(6, m_bandResolveUBO);
+                                cctx->bindTexture(0, dev->getColorTexture(m_cloudRT, 0));
+                                cctx->bindTexture(1, dev->getColorTexture(m_cloudBandRT[bandR], 0));
+                                cctx->draw(3);
+                                cctx->endRenderPass();
+                            }
+                        }
 
                         // ── Y LA COMPOSICION SOBRE LA ESCENA, A RESOLUCION COMPLETA ─────────────
                         RHI::ClearValues keep;
@@ -906,8 +1077,15 @@ void CloudPass::draw(const Frame& f) {
                         // escena (el otro lado de la silueta del terreno). Sin esto el recorte sale en
                         // escalera de bloques de 4 px — ver la nota larga de `cloud_upsample.frag`.
                         cctx->bindTexture(1, dev->getDepthTexture(m_cloudDepthRT));
+                        // The band (binding 2). ⚠️ ALWAYS bound (Vulkan): without a band, the coarse one, unused (band.w = 0).
+                        cctx->bindTexture(2, dev->getColorTexture(bandDraw ? m_cloudBandRT[bandW] : m_cloudRT, 0));
+                        // The weather (binding 3): the cumulus size at the cloud point for the detail put back at the pixel.
+                        cctx->bindTexture(3, RHI::valid(m_cloudCoverTex) ? m_cloudCoverTex : m_cloudCoverDummy);
                         cctx->draw(3);
                         cctx->endRenderPass();
+                        // The band's history for the next frame.
+                        m_bandHist = bandTaa;
+                        if (bandDraw) { m_bandPrevVP = vpRot; m_bandPrev = cp.band; m_bandCur = 1 - m_bandCur; ++m_bandFrame; }
                     }
                 }
             }

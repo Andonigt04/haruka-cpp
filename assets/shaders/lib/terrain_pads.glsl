@@ -29,7 +29,7 @@ double harukaPadApply(uint P, dvec3 dir, double radiusM, double h) {
     bool inside = true;
     precise double d2 = 1e30LF;
     for (uint i = 0u; i < n; ++i) {
-        const uint E = P + 16u + 5u * i;
+        const uint E = P + 18u + 5u * i;
         precise double px = lx - double(uPads[E]);
         precise double py = ly - double(uPads[E + 1u]);
         const double dx = double(uPads[E + 2u]), dy = double(uPads[E + 3u]);
@@ -45,7 +45,8 @@ double harukaPadApply(uint P, dvec3 dir, double radiusM, double h) {
     if (inside) d2 = 0.0LF;
     if (d2 >= m2) return h;
     precise double s = 1.0LF - d2 / m2;
-    precise double r = h + (double(uPads[P + 12u]) - h) * (s * s);
+    precise double top = double(uPads[P + 12u]) + lx * double(uPads[P + 16u]) + ly * double(uPads[P + 17u]);   // llano o rampa
+    precise double r = h + (top - h) * (s * s);
     return r;
 }
 

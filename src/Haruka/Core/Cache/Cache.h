@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Haruka/Core/Jobs/JobSystem.h"
 #include "MemoryBudget.h"
 #include <unordered_map>
 #include <list>
@@ -142,7 +143,8 @@ public:
         m_diskSave = std::move(saveFn);
         m_diskLoad = std::move(loadFn);
         if (!m_diskDir.empty() && !m_diskThread.joinable()) {
-            m_diskThread = std::thread(&Cache::diskWriterLoop, this);
+            // A long-lived loop, not a job: registered with the engine's pool (`spawnDedicated`) so it counts.
+            m_diskThread = Jobs::jobs().spawnDedicated("cache-disk", [this](std::stop_token) { diskWriterLoop(); });
         }
     }
 
@@ -266,7 +268,7 @@ private:
     std::deque<DiskJob> m_diskQueue;
     mutable std::mutex m_diskMx;
     std::condition_variable m_diskCv;
-    std::thread m_diskThread;
+    std::jthread m_diskThread;
     std::atomic<bool> m_diskStop{false};
 
     void enqueueDiskWrite(const K& key, const V& value) {

@@ -1,11 +1,17 @@
 #include "SceneLoader.h"
 #include "Haruka/IO/BlobCodec.h"
 #include "Haruka/Core/Components/MaterialComponent.h"
+#include "Haruka/Core/AssetPaths.h"
+#include "Haruka/Core/Logger.h"
 
 #include <fstream>
 #include <iostream>
 #include <filesystem>
 #include <cstring>
+#include <chrono>
+#include "Haruka/Core/Jobs/JobSystem.h"
+#include <algorithm>
+#include <unordered_map>
 
 namespace {
 
@@ -66,16 +72,12 @@ Haruka::Core::Scene::LODSettings parseLodSettings(const nlohmann::json& value) {
     settings.type = value.value("type", "");
     settings.maxDepth = value.value("maxDepth", 0);
     settings.splitThreshold = value.value("splitThreshold", 0.0);
-    if (value.contains("thresholds") && value["thresholds"].is_array()) {
-        for (const auto& item : value["thresholds"]) {
-            if (item.is_number()) settings.thresholds.push_back(item.get<double>());
-        }
-    }
     if (value.contains("assets") && value["assets"].is_array()) {
         for (const auto& item : value["assets"]) {
             if (item.is_string()) settings.assets.push_back(item.get<std::string>());
         }
     }
+    settings.radius = value.value("radius", 0.0);
     return settings;
 }
 
@@ -108,8 +110,8 @@ nlohmann::json toJson(const Haruka::Core::Scene::LODSettings& settings) {
     if (!settings.type.empty()) value["type"] = settings.type;
     if (settings.maxDepth != 0) value["maxDepth"] = settings.maxDepth;
     if (settings.splitThreshold != 0.0) value["splitThreshold"] = settings.splitThreshold;
-    if (!settings.thresholds.empty()) value["thresholds"] = settings.thresholds;
     if (!settings.assets.empty()) value["assets"] = settings.assets;
+    if (settings.radius > 0.0) value["radius"] = settings.radius;
     return value;
 }
 
@@ -179,14 +181,99 @@ bool SceneLoader::loadFromFile(const std::string& filepath) {
     // 3. Cargar objetos
     parseObjects(data["objects"]);
 
-    // 4. Los asentamientos (carpetas exportadas por el editor de planos; ver World/Settlement).
-    if (data.contains("settlements") && data["settlements"].is_array()) {
-        std::vector<std::string> s;
-        for (const auto& v : data["settlements"]) if (v.is_string()) s.push_back(v.get<std::string>());
-        m_manager.setSettlements(std::move(s));
-    }
+    // 4. Los objetos de los ficheros que traen las entradas con `include` (ver `SceneObject::include`).
+    parseIncludes();
 
     return true;
+}
+
+namespace {
+/// A path inside an included file, relative to that file (absolute ones and empty stay as they are).
+std::string relativeTo(const std::filesystem::path& dir, const std::string& p) {
+    if (p.empty() || std::filesystem::path(p).is_absolute()) return p;
+    return (dir / p).lexically_normal().generic_string();
+}
+} // namespace
+
+void SceneLoader::parseIncludes() {
+    namespace fs = std::filesystem;
+    // Copied first: the included objects go into the same list (and an included file may not include again: one level,
+    // so a file cannot bring itself in a loop). Each file goes to the JOB POOL: the scene opens without waiting for it,
+    // and the main thread adds its objects when they are ready (`SceneManager::pumpIncludes`).
+    std::vector<std::shared_ptr<SceneObject>> entries;
+    for (const auto& o : m_manager->getAllObjects())
+        if (o && !o->include.empty() && !o->fromInclude) entries.push_back(o);
+    for (const auto& entry : entries) {
+        fs::path file(entry->include);
+        if (file.is_relative() && !fs::exists(file) && !AssetPaths::projectRoot().empty())
+            file = fs::path(AssetPaths::projectRoot()) / entry->include;
+        m_manager->addPendingInclude(entry->name, Jobs::jobs().submit(Jobs::Priority::Streaming,
+            [f = file.string(), name = entry->name] { return buildInclude(f, name); }));
+    }
+}
+
+SceneManager::IncludeObjects SceneLoader::buildInclude(const std::string& path, const std::string& entryName) {
+    namespace fs = std::filesystem;
+    const fs::path file(path);
+    const auto t0 = std::chrono::steady_clock::now();
+    // Whole file into memory, then parsed (`stream >> json` reads it a character at a time: twice the time).
+    std::ifstream in(file, std::ios::binary);
+    std::string text;
+    if (in) { in.seekg(0, std::ios::end); text.resize((size_t)std::max<std::streamoff>(in.tellg(), 0)); in.seekg(0); in.read(text.data(), (std::streamsize)text.size()); }
+    nlohmann::json data;
+    try { if (in) data = nlohmann::json::parse(text); }
+    catch (const std::exception& e) { HARUKA_LOGE("Scene", "'%s' (include de '%s'): JSON: %s", path.c_str(), entryName.c_str(), e.what()); return {}; }
+    if (!in || !data.is_object()) { HARUKA_LOGE("Scene", "'%s' (include de '%s'): no se puede leer", path.c_str(), entryName.c_str()); return {}; }
+    const auto tParsed = std::chrono::steady_clock::now();
+    const auto report = SceneValidator::validate(data);
+    if (!report.isValid) {
+        HARUKA_LOGE("Scene", "'%s' (include de '%s') no es valido: %s", path.c_str(), entryName.c_str(),
+                    report.errors.empty() ? "?" : report.errors.front().c_str());
+        return {};
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const fs::path dir = file.parent_path();
+    SceneLoader own;   // its own templates (the file's), no scene: it only builds objects
+    own.m_templates = data.value("templates", nlohmann::json::object());
+    // The same few paths repeat in thousands of objects: each resolved once.
+    std::unordered_map<std::string, std::string> resolved;
+    auto rel = [&](const std::string& p) -> const std::string& {
+        auto it = resolved.find(p);
+        if (it == resolved.end()) it = resolved.emplace(p, relativeTo(dir, p)).first;
+        return it->second;
+    };
+    // Each object is built on its own (its JSON and the templates, read only): in parallel on the engine's pool
+    // (`jobs()`; inside this job the caller works too), in chunks, in order.
+    auto& arr = data["objects"];
+    SceneManager::IncludeObjects built(arr.size());
+    {
+        const size_t total = arr.size(), chunk = 512, chunks = (total + chunk - 1) / chunk;
+        Jobs::jobs().parallelFor(0, chunks, [&](size_t c) {
+            for (size_t i = c * chunk; i < std::min(total, (c + 1) * chunk); ++i) built[i] = own.createObjectFromJSON(std::move(arr[i]));
+        }, Jobs::Priority::Streaming);
+    }
+    SceneManager::IncludeObjects out;
+    out.reserve(built.size());
+    for (auto& obj : built) {
+        if (!obj) continue;
+        obj->fromInclude = true;
+        obj->include.clear();
+        obj->modelPath = rel(obj->modelPath);
+        if (obj->lodSettings) for (std::string& a : obj->lodSettings->assets) a = rel(a);
+        if (obj->components.is_object()) {
+            if (auto c = obj->components.find("collider"); c != obj->components.end() && c->is_object() && c->contains("mesh"))
+                (*c)["mesh"] = rel(c->value("mesh", std::string()));
+            // Pieces laid along a path (World/Paths/PathPieces.h): their file, next to the objects.
+            if (auto c = obj->components.find("pathPieces"); c != obj->components.end() && c->is_object() && c->contains("file"))
+                (*c)["file"] = rel(c->value("file", std::string()));
+        }
+        out.push_back(std::move(obj));
+    }
+    const auto t2 = std::chrono::steady_clock::now();
+    HARUKA_LOGI("Scene", "'%s': %zu objetos de %s · leer %.0f ms (validar %.0f), objetos %.0f ms (en el pool)", entryName.c_str(), out.size(), path.c_str(),
+                std::chrono::duration<double, std::milli>(t1 - t0).count(), std::chrono::duration<double, std::milli>(t1 - tParsed).count(),
+                std::chrono::duration<double, std::milli>(t2 - t1).count());
+    return out;
 }
 
 bool SceneLoader::loadPacked(const std::string& filepath, nlohmann::json& out) {
@@ -239,18 +326,18 @@ void SceneLoader::parseObjects(const nlohmann::json& objectsArray) {
         auto obj = createObjectFromJSON(objJson);
         if (obj) {
             // Aquí el manager lo guarda en su registro O(1) y lista global
-            m_manager.addLoadedObject(obj);
+            m_manager->addLoadedObject(obj);
         }
     }
 }
 
-std::shared_ptr<SceneObject> SceneLoader::createObjectFromJSON(const nlohmann::json& objJson) {
-    // Clonamos el JSON del objeto para poder modificarlo sin romper el original
-    nlohmann::json mergedJson = objJson;
+std::shared_ptr<SceneObject> SceneLoader::createObjectFromJSON(nlohmann::json mergedJson) {
+    // Por VALOR: quien ya no necesita el JSON lo pasa con `std::move` (los ficheros incluidos: decenas de miles de
+    // objetos) y no se copia; el resto paga la copia que antes se hacía aquí dentro.
 
     // Lógica de Herencia: Si el objeto tiene un template, mezclamos los datos
-    if (objJson.contains("template")) {
-        const std::string templateName = objJson.value("template", "");
+    if (mergedJson.contains("template")) {
+        const std::string templateName = mergedJson.value("template", "");
         if (!templateName.empty()) {
             applyTemplate(mergedJson, templateName);
         }
@@ -293,6 +380,12 @@ std::shared_ptr<SceneObject> SceneLoader::createObjectFromJSON(const nlohmann::j
     obj->position = parseDVec3(mergedJson, "position", {0,0,0});
     obj->scale    = parseDVec3(mergedJson, "scale",    {1,1,1});
     obj->rotation = parseRotation(mergedJson.contains("rotation") ? mergedJson["rotation"] : nlohmann::json());
+    // The EXACT orientation (w, x, y, z), for who has a quaternion: see `SceneObject::orientation`.
+    if (auto o = mergedJson.find("orientation"); o != mergedJson.end() && o->is_array() && o->size() == 4) {
+        obj->orientation = glm::normalize(glm::dquat((*o)[0].get<double>(), (*o)[1].get<double>(), (*o)[2].get<double>(), (*o)[3].get<double>()));
+        obj->useOrientation = true;
+    }
+    obj->include = mergedJson.value("include", std::string());
 
     // Flags block is mandatory - read from flags object and assign to struct
     if (mergedJson.contains("flags")) {
@@ -310,10 +403,10 @@ std::shared_ptr<SceneObject> SceneLoader::createObjectFromJSON(const nlohmann::j
         obj->terrainSettings = parseTerrainSettings(mergedJson["terrainSettings"]);
     }
     if (mergedJson.contains("surface") && mergedJson["surface"].is_object()) {
-        obj->surfaceConfig = mergedJson["surface"];
+        obj->surfaceConfig = std::move(mergedJson["surface"]);
     }
-    if (mergedJson.contains("components"))       obj->components = mergedJson["components"];
-    if (mergedJson.contains("properties"))       obj->properties = mergedJson["properties"];
+    if (mergedJson.contains("components"))       obj->components = std::move(mergedJson["components"]);
+    if (mergedJson.contains("properties"))       obj->properties = std::move(mergedJson["properties"]);
     if (mergedJson.contains("modelPath"))        obj->modelPath  = mergedJson["modelPath"].get<std::string>();
     // `material` (MaterialComponent) también es parte del objeto y se serializa en save(). Sin esto,
     // las texturas que hornea el editor de node graph (y cualquier material asignado por código) se
@@ -350,8 +443,9 @@ std::shared_ptr<SceneObject> SceneLoader::createObjectFromJSON(const nlohmann::j
 }
 
 void SceneLoader::applyTemplate(nlohmann::json& target, const std::string& templateName) {
-    if (m_templates.contains(templateName)) {
-        const auto& templ = m_templates[templateName];
+    const nlohmann::json& templates = m_templates;   // read only (called from several threads for an include)
+    if (auto found = templates.find(templateName); found != templates.end()) {
+        const auto& templ = *found;
         
         // Mezclamos recursivamente: el objeto (target) tiene prioridad sobre el template
         // Esto permite que el objeto "sobreescriba" solo lo que necesite
@@ -403,7 +497,6 @@ bool SceneManager::save(const std::string& filepath) const {
     root["sceneName"] = m_name;
     root["version"] = "2.0";
     root["objects"] = nlohmann::json::array();
-    if (!m_settlements.empty()) root["settlements"] = m_settlements;
 
     // ── REMAPEO DE LA JERARQUÍA ─────────────────────────────────────────────────────────────────
     //
@@ -416,7 +509,7 @@ bool SceneManager::save(const std::string& filepath) const {
         int w = 0;
         for (size_t i = 0; i < m_objects.size(); ++i) {
             const auto& o = m_objects[i];
-            if (!o || o->fromPrefab) continue;
+            if (!o || o->fromPrefab || o->fromInclude) continue;
             remap[i] = w++;
         }
     }
@@ -434,7 +527,7 @@ bool SceneManager::save(const std::string& filepath) const {
         //
         // ⚠️ Esto NO es "objetos temporales del editor". Una pieza colocada es un objeto de verdad
         // mientras vive —se dibuja, se toca, la física la usa—; lo que no es, es DATO: es derivada.
-        if (obj.fromPrefab) continue;
+        if (obj.fromPrefab || obj.fromInclude) continue;   // lo incluido tampoco: se guarda la entrada (`include`)
         nlohmann::json item;
         item["name"] = obj.name;
         item["type"] = obj.type;
@@ -442,6 +535,8 @@ bool SceneManager::save(const std::string& filepath) const {
         item["position"] = {obj.position.x, obj.position.y, obj.position.z};
         item["rotation"] = {obj.rotation.x, obj.rotation.y, obj.rotation.z, obj.rotation.w};
         item["scale"] = {obj.scale.x, obj.scale.y, obj.scale.z};
+        if (obj.useOrientation) item["orientation"] = {obj.orientation.w, obj.orientation.x, obj.orientation.y, obj.orientation.z};
+        if (!obj.include.empty()) item["include"] = obj.include;
         item["flags"] = nlohmann::json::object({
             {"hasChunks", obj.flags.hasChunks},
             {"isPersistent", obj.flags.isPersistent},

@@ -2,6 +2,8 @@
 
 namespace Haruka { namespace Tools {
 
+ErrorReporter& ErrorReporter::getInstance() { static ErrorReporter instance; return instance; }
+
 std::string ErrorInfo::getComponentName() const {
     switch (component) {
         case ErrorComponent::MOTOR: return "MOTOR";

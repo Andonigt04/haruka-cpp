@@ -1,4 +1,5 @@
 #include "AssetStreamer.h"
+#include "Haruka/Core/Jobs/JobSystem.h"
 #include <new>
 #include <iostream>
 #include <fstream>
@@ -10,6 +11,8 @@ namespace Haruka { namespace IO {
 
 namespace fs = std::filesystem;
 
+AssetStreamer& AssetStreamer::getInstance() { static AssetStreamer instance; return instance; }
+
 AssetStreamer::AssetStreamer() {}
 
 AssetStreamer::~AssetStreamer() {
@@ -17,40 +20,22 @@ AssetStreamer::~AssetStreamer() {
 }
 
 void AssetStreamer::init(size_t maxCacheMemoryMB, int numWorkerThreads) {
+    // The loads run on the engine's pool (`Core/Jobs`, Streaming priority): it owns the threads, this
+    // streamer only queues. `numWorkerThreads` is kept in the signature for callers; the pool decides.
     maxCacheMemoryBytes = maxCacheMemoryMB * 1024 * 1024;
     numWorkers = numWorkerThreads;
-
-    try {
-        running = true;
-        for (int i = 0; i < numWorkers; i++)
-            workers.emplace_back(&AssetStreamer::workerThread, this);
-        healthy = true;
-        std::cout << "✓ Asset Streamer initialized ("
-                  << maxCacheMemoryMB << " MB, "
-                  << numWorkerThreads << " workers)\n";
-    } catch (const std::exception& e) {
-        running = false;
-        healthy = false;
-        HARUKA_ASSET_ERROR(Tools::ErrorCode::ASSET_STREAMER_INIT_FAILED,
-            std::string("init failed, falling back to sync loading: ") + e.what());
-    }
+    running = true;
+    healthy = true;
+    std::cout << "✓ Asset Streamer initialized (" << maxCacheMemoryMB << " MB, job pool)\n";
 }
 
 void AssetStreamer::shutdown() {
     running = false;
-    cv.notify_all();
-
-    for (auto& worker : workers) {
-        if (worker.joinable()) {
-            try {
-                worker.join();
-            } catch (const std::system_error& e) {
-                HARUKA_IO_ERROR(Tools::ErrorCode::THREAD_ERROR,
-                    std::string("thread join failed during shutdown: ") + e.what());
-            }
-        }
+    // Jobs already queued see `running == false` and leave; wait for the ones running now.
+    {
+        std::unique_lock<std::mutex> lock(queueMutex);
+        cv.wait(lock, [this] { return inFlight == 0; });
     }
-
     assetCache.clear();
     std::cout << "✓ Asset Streamer shutdown\n";
 }
@@ -93,8 +78,9 @@ void AssetStreamer::requestAsset(
     {
         std::lock_guard<std::mutex> lock(queueMutex);
         loadQueue.push(request);
+        ++inFlight;
     }
-    cv.notify_one();
+    Core::Jobs::jobs().submit(Core::Jobs::Priority::Streaming, [this] { loadOne(); });
 }
 
 Asset* AssetStreamer::getAsset(const std::string& assetId, float timeoutMs) {
@@ -240,19 +226,16 @@ std::unique_ptr<Asset> AssetStreamer::loadAssetSync(const StreamRequest& request
     }
 }
 
-void AssetStreamer::workerThread() {
+void AssetStreamer::loadOne() {
+    // One queued request per job (the most recent requests are not reordered: FIFO, as before).
+    StreamRequest request;
+    bool have = false;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        if (!loadQueue.empty()) { request = loadQueue.front(); loadQueue.pop(); have = true; }
+    }
     try {
-        while (running) {
-            StreamRequest request;
-            {
-                std::unique_lock<std::mutex> lock(queueMutex);
-                cv.wait(lock, [this] { return !loadQueue.empty() || !running; });
-                if (!running) break;
-                if (loadQueue.empty()) continue;
-                request = loadQueue.front();
-                loadQueue.pop();
-            }
-
+        if (have && running) {
             auto loadedAsset = loadAssetSync(request);
             if (loadedAsset) {
                 std::lock_guard<std::mutex> lock(cacheMutex);
@@ -267,13 +250,17 @@ void AssetStreamer::workerThread() {
     } catch (const std::exception& e) {
         healthy = false;
         HARUKA_ASSET_ERROR(Tools::ErrorCode::ASSET_STREAMER_INIT_FAILED,
-            std::string("worker thread crashed: ") + e.what()
-            + " — future requests will use sync fallback");
+            std::string("load job failed: ") + e.what() + " — future requests will use sync fallback");
     } catch (...) {
         healthy = false;
         HARUKA_ASSET_ERROR(Tools::ErrorCode::ASSET_STREAMER_INIT_FAILED,
-            "worker thread crashed (unknown exception) — future requests will use sync fallback");
+            "load job failed (unknown exception) — future requests will use sync fallback");
     }
+    {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        --inFlight;
+    }
+    cv.notify_all();
 }
 
 void AssetStreamer::trimCache() {

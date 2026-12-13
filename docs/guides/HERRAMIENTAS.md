@@ -28,7 +28,7 @@ Medir antes de optimizar y probar antes de dar algo por bueno: perfilador de CPU
 | `src/Haruka/Tools/ProcGraph/ProcGraph.h` | Grafo procedural de nodos |
 | `tests/Common/TestCommon.h` | Utilidades de tests |
 | `tests/RHI/RHITestMain.cpp` | Banco de tests de GPU |
-| `cmake/HarukaTests.cmake` | Targets y grupos de CTest |
+| `tests/CMakeLists.txt` | Targets y grupos de CTest |
 | `tools/smoke_test.sh` | Arranque headless de humo |
 
 ## Opciones

@@ -66,6 +66,7 @@ namespace Haruka::RHI::Vulkan
             case Format::RG32F:      return 8;
             case Format::R11G11B10F: return 4;
             case Format::R8:         return 1;
+            case Format::RG8:        return 2;
             case Format::R32F:       return 4;
             default:                 return 0;
         }
@@ -358,6 +359,17 @@ namespace Haruka::RHI::Vulkan
         }
         v11.pNext = &v12;
         v12.runtimeDescriptorArray = VK_TRUE;   // usado por los arrays de texturas del set compartido
+        // `vkCmdDrawIndexedIndirectCount` (el número de comandos lo escribe la GPU: la compactación de `ClusterCull`).
+        // Core 1.2 pero OPCIONAL: se pide si el HW lo anuncia; si no, ClusterCull no arranca (modelos enteros).
+        {
+            VkPhysicalDeviceVulkan12Features q12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+            VkPhysicalDeviceFeatures2 q{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+            q.pNext = &q12;
+            vkGetPhysicalDeviceFeatures2(m_physical, &q);
+            v12.drawIndirectCount = q12.drawIndirectCount;
+            m_indirectCount = q12.drawIndirectCount == VK_TRUE;
+            if (!m_indirectCount) HARUKA_LOGW("RHI/VK", "drawIndirectCount no soportado: el cluster cull no se usara");
+        }
 
         // Características base del device que el motor pide EXPLÍCITAMENTE: los pipelines de teselado
         // del planeta usan PATCH_LIST + tess control/eval, los samplers usan aniso, y los shaders de
@@ -1072,9 +1084,11 @@ namespace Haruka::RHI::Vulkan
         t.width = d.width;
         t.height = d.height;
         t.cube = d.cube;
-        t.array = (d.layers > 1) && !d.cube;
-        t.layers = d.cube ? 6 : std::max(1u, d.layers);
-        t.mipLevels = (d.mipmaps && d.width && d.height) ? (uint32_t)(1 + std::floor(std::log2((float)std::max(d.width, d.height)))) : 1;
+        t.depth = (d.depth > 1 && !d.cube) ? d.depth : 1;
+        t.array = (d.layers > 1) && !d.cube && t.depth == 1;
+        t.layers = d.cube ? 6 : (t.depth > 1 ? 1 : std::max(1u, d.layers));
+        t.mipLevels = (d.mipmaps && d.width && d.height)
+                    ? (uint32_t)(1 + std::floor(std::log2((float)std::max(std::max(d.width, d.height), t.depth)))) : 1;
         // ⚠️ Y SOLO SI EL FORMATO ADMITE BLIT LINEAL. Si no, se anuncia UN nivel: mas vale perder el
         // filtrado por distancia que reservar niveles que nadie va a rellenar — que es justo el bug
         // que esto viene a cerrar (ver `generateMips`).
@@ -1095,9 +1109,9 @@ namespace Haruka::RHI::Vulkan
         const bool isDepth = (d.format == Format::D24 || d.format == Format::D24S8 || d.format == Format::D32F);
 
         VkImageCreateInfo ii{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
-        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.imageType = (t.depth > 1) ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
         ii.format = t.format;
-        ii.extent = { d.width, d.height, 1 };
+        ii.extent = { d.width, d.height, t.depth };
         ii.mipLevels = t.mipLevels;
         ii.arrayLayers = t.layers;
         ii.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -1130,7 +1144,8 @@ namespace Haruka::RHI::Vulkan
         VkImageViewCreateInfo iv{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
         iv.image = t.image;
         iv.viewType = d.cube ? VK_IMAGE_VIEW_TYPE_CUBE
-                             : (t.array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
+                             : (t.depth > 1 ? VK_IMAGE_VIEW_TYPE_3D
+                                            : (t.array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D));
         iv.format = t.format;
         iv.subresourceRange = { (VkImageAspectFlags)(isDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, t.mipLevels, 0, t.layers };
         if (!vkSuccess(vkCreateImageView(m_device, &iv, nullptr, &t.view), "create image view"))
@@ -1178,7 +1193,7 @@ namespace Haruka::RHI::Vulkan
             // Alinea filas a 1 byte y sube capas CONTIGUAS (igual que GL_UNPACK_ALIGNMENT=1).
             const size_t bpp = bytesPerPixel(d.format);
             const size_t rowBytes = (size_t)d.width * bpp;
-            const size_t total = rowBytes * d.height * t.layers;
+            const size_t total = rowBytes * d.height * t.layers * t.depth;
             if (bpp && total)
             {
                 VkBuffer staging = VK_NULL_HANDLE;
@@ -1206,7 +1221,7 @@ namespace Haruka::RHI::Vulkan
                         r.bufferImageHeight = 0;
                         r.imageSubresource = { (VkImageAspectFlags)(isDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT),
                                                0, 0, t.layers };
-                        r.imageExtent = { d.width, d.height, 1 };
+                        r.imageExtent = { d.width, d.height, t.depth };
                         vkCmdCopyBufferToImage(c, staging, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
 
                         // ── MIPS ARE GENERATED HERE ───────────────────────────────────────────────────────────────
@@ -1218,7 +1233,7 @@ namespace Haruka::RHI::Vulkan
                         // de una vez (el terreno son 4 capas).
                         if (t.mipLevels > 1 && !isDepth)
                         {
-                            int32_t mw = (int32_t)d.width, mh = (int32_t)d.height;
+                            int32_t mw = (int32_t)d.width, mh = (int32_t)d.height, md = (int32_t)t.depth;
                             for (uint32_t level = 1; level < t.mipLevels; ++level)
                             {
                                 VkImageMemoryBarrier bs{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
@@ -1236,12 +1251,13 @@ namespace Haruka::RHI::Vulkan
 
                                 const int32_t nw = (mw > 1) ? mw / 2 : 1;
                                 const int32_t nh = (mh > 1) ? mh / 2 : 1;
+                                const int32_t nd = (md > 1) ? md / 2 : 1;   // 3D: también se reduce z
                                 VkImageBlit bl{};
                                 bl.srcOffsets[0] = { 0, 0, 0 };
-                                bl.srcOffsets[1] = { mw, mh, 1 };
+                                bl.srcOffsets[1] = { mw, mh, md };
                                 bl.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, t.layers };
                                 bl.dstOffsets[0] = { 0, 0, 0 };
-                                bl.dstOffsets[1] = { nw, nh, 1 };
+                                bl.dstOffsets[1] = { nw, nh, nd };
                                 bl.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, 0, t.layers };
                                 vkCmdBlitImage(c,
                                                t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -1257,7 +1273,7 @@ namespace Haruka::RHI::Vulkan
                                 vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                                      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                                      0, 0, nullptr, 0, nullptr, 1, &br);
-                                mw = nw; mh = nh;
+                                mw = nw; mh = nh; md = nd;
                             }
                             // el ULTIMO nivel nunca fue origen: sigue en TRANSFER_DST
                             VkImageMemoryBarrier bl1{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };

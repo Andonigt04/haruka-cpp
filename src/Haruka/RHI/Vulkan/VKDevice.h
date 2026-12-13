@@ -50,6 +50,7 @@ namespace Haruka::RHI::Vulkan
         VkFormat       format = VK_FORMAT_UNDEFINED;
         uint32_t       width = 0, height = 0;
         uint32_t       layers = 1;
+        uint32_t       depth = 1;      // >1 = imagen 3D (TextureDesc::depth)
         uint32_t       mipLevels = 1;
         bool           cube = false;
         bool           array = false;
@@ -149,6 +150,7 @@ namespace Haruka::RHI::Vulkan
             // la UI sobre el backbuffer. Solo Vulkan; los demás backends no-op.
             bool     initUi() override;
             Backend  backend() const override { return Backend::Vulkan; }
+            bool     supportsIndirectCount() const override { return m_indirectCount; }
             void     setVsync(bool fifo) override;
             const std::string& deviceName() const override { return m_deviceName; }
             void     readPixels(int x, int y, int w, int h, Format format, void* data) override;
@@ -276,6 +278,7 @@ namespace Haruka::RHI::Vulkan
             // `HARUKA_VK_FRAMES=1` waits for the GPU every frame (for comparison). See docs/history/2026-10-10-vulkan-frames-in-flight.md
             static constexpr uint32_t kMaxFrames = 2;
             uint32_t m_framesInFlight = kMaxFrames;
+            bool     m_indirectCount = false;     ///< feature `drawIndirectCount` pedida (ver createDevice)
             uint64_t m_frameIndex = 0;            ///< frames EMPEZADOS; el que se graba es m_frameIndex - 1
             uint64_t m_completedFrame = 0;        ///< todos los frames <= esto (índice + 1) han terminado en la GPU
             uint32_t m_slot = 0;                  ///< hueco del frame que se graba (o se grabó el último)
