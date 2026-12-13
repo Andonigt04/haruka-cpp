@@ -465,6 +465,7 @@ namespace Haruka::RHI::Vulkan
     // Serializa con la queue: correcto y simple para uploads; el N-buffering es de la fase 5.
     bool VKDevice::submitOneShot(const std::function<void(VkCommandBuffer)>& record)
     {
+        flushFrameUploads();   // what this frame uploaded before is on the queue first
         // Devolvia `false` para CUATRO fallos distintos sin decir cual: con eso, cualquier cosa que
         // dependa de esta funcion (subidas por staging, readback de capturas) falla en silencio y
         // el sintoma aparece muy lejos de la causa. Cada paso dice ahora su VkResult.
@@ -505,8 +506,74 @@ namespace Haruka::RHI::Vulkan
     // everything already sent, as in submitOneShot) and one at the end (before everything sent later,
     // the frame that uses it). The staging is released with the frame being recorded, which is sent
     // after this copy, so when it ends the copy has ended too.
+    VkCommandBuffer VKDevice::frameUploadCmd()
+    {
+        if (!m_frameActive || m_framesInFlight <= 1) return VK_NULL_HANDLE;
+        FrameSlot& sl = m_slots[m_slot];
+        if (!sl.upload || sl.uploadSent) return VK_NULL_HANDLE;
+        if (!sl.uploadOpen) {
+            vkResetCommandBuffer(sl.upload, 0);
+            VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            if (vkBeginCommandBuffer(sl.upload, &bi) != VK_SUCCESS) return VK_NULL_HANDLE;
+            // After everything sent before (the frames still reading what a copy overwrites). The frame's own barrier
+            // at its start orders these copies before its reads.
+            VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+            mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+            mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            vkCmdPipelineBarrier(sl.upload, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 0, 1, &mb, 0, nullptr, 0, nullptr);
+            sl.uploadOpen = true;
+        }
+        return sl.upload;
+    }
+
+    void VKDevice::flushFrameUploads()
+    {
+        if (!m_frameActive) return;
+        FrameSlot& sl = m_slots[m_slot];
+        if (!sl.uploadOpen) return;
+        sl.uploadOpen = false;
+        sl.uploadSent = true;   // the buffer is in flight: no more into it this frame
+        if (vkEndCommandBuffer(sl.upload) != VK_SUCCESS) return;
+        VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &sl.upload;
+        vkQueueSubmit(m_graphicsQueue, 1, &si, VK_NULL_HANDLE);   // the frame's fence, later on the queue, covers it
+    }
+
+    bool VKDevice::stageBytes(size_t bytes, const void* data, VkBuffer& buf, VkDeviceSize& offset)
+    {
+        if (!m_frameActive || m_framesInFlight <= 1 || bytes == 0) return false;
+        FrameSlot& sl = m_slots[m_slot];
+        constexpr VkDeviceSize kAlign = 256, kBlock = 32ull << 20;
+        for (FrameSlot::Stage& b : sl.stage) {
+            const VkDeviceSize at = (b.used + kAlign - 1) / kAlign * kAlign;
+            if (at + bytes > b.size) continue;
+            std::memcpy((char*)b.map + at, data, bytes);
+            b.used = at + bytes;
+            buf = b.buf; offset = at;
+            return true;
+        }
+        FrameSlot::Stage b;
+        b.size = std::max<VkDeviceSize>(kBlock, bytes);
+        if (!allocHostBuffer((size_t)b.size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, b.buf, b.mem, b.map) || !b.map) return false;
+        std::memcpy(b.map, data, bytes);
+        b.used = bytes;
+        buf = b.buf; offset = 0;
+        sl.stage.push_back(b);
+        return true;
+    }
+
     void VKDevice::submitUpload(const std::function<void(VkCommandBuffer)>& record, std::function<void()> release)
     {
+        // Inside a frame: into the frame's upload command buffer, sent with it (see FrameSlot::upload). What it frees
+        // goes when this slot's frame is done.
+        if (VkCommandBuffer fc = frameUploadCmd()) {
+            record(fc);
+            if (release) m_slots[m_slot].pending.push_back(std::move(release));
+            return;
+        }
         if (m_framesInFlight <= 1 || m_frameIndex == 0 || !m_uploadCmd[0]) {
             submitOneShot(record);
             if (release) release();
@@ -551,11 +618,19 @@ namespace Haruka::RHI::Vulkan
 
     void VKDevice::uploadViaStaging(const VKBuffer& dst, size_t dstOffset, size_t bytes, const void* data)
     {
+        const VkBuffer dstBuf = dst.buffer;
+        if (data) {   // inside a frame: from its staging blocks, into its upload command buffer
+            VkBuffer sb = VK_NULL_HANDLE; VkDeviceSize so = 0;
+            if (frameUploadCmd() && stageBytes(bytes, data, sb, so)) {
+                VkBufferCopy r{ so, (VkDeviceSize)dstOffset, bytes };
+                vkCmdCopyBuffer(frameUploadCmd(), sb, dstBuf, 1, &r);
+                return;
+            }
+        }
         VkBuffer staging = VK_NULL_HANDLE;
         VkDeviceMemory mem = VK_NULL_HANDLE;
         if (!createStagingBuffer(staging, mem, bytes, data)) return;
 
-        const VkBuffer dstBuf = dst.buffer;
         VkDevice dev = m_device;
         submitUpload([=](VkCommandBuffer c) {
             VkBufferCopy r{ 0, (VkDeviceSize)dstOffset, bytes };
@@ -1896,6 +1971,7 @@ namespace Haruka::RHI::Vulkan
             ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             ai.commandBufferCount = 1;
             if (!vkSuccess(vkAllocateCommandBuffers(m_device, &ai, &sl.cmd), "alloc frame cmd")) return false;
+            if (!vkSuccess(vkAllocateCommandBuffers(m_device, &ai, &sl.upload), "alloc frame upload cmd")) sl.upload = VK_NULL_HANDLE;
             VkSemaphoreCreateInfo si{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
             if (!vkSuccess(vkCreateSemaphore(m_device, &si, nullptr, &sl.imgAvailable), "create imageAvailable sem")) return false;
             VkFenceCreateInfo fi{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
@@ -1920,6 +1996,8 @@ namespace Haruka::RHI::Vulkan
             if (sl.fence) vkDestroyFence(m_device, sl.fence, nullptr);
             if (sl.imgAvailable) vkDestroySemaphore(m_device, sl.imgAvailable, nullptr);
             if (sl.cmd) vkFreeCommandBuffers(m_device, m_framePool, 1, &sl.cmd);
+            if (sl.upload) vkFreeCommandBuffers(m_device, m_framePool, 1, &sl.upload);
+            for (FrameSlot::Stage& b : sl.stage) { if (b.buf) vkDestroyBuffer(m_device, b.buf, nullptr); if (b.mem) vkFreeMemory(m_device, b.mem, nullptr); }
             if (sl.queries) vkDestroyQueryPool(m_device, sl.queries, nullptr);
             sl = FrameSlot{};
         }
@@ -1959,6 +2037,7 @@ namespace Haruka::RHI::Vulkan
                 HARUKA_LOGW("RHI/VK", "la GPU tardo %.0f ms en el frame %llu", ms, (unsigned long long)sl.frame);
         }
         sl.submitted = false;
+        for (FrameSlot::Stage& b : sl.stage) b.used = 0;   // its copies are done
         m_completedFrame = std::max(m_completedFrame, sl.frame);
         // Los timestamps de ESE frame ya están escritos.
         resolveGpuScopesFrom(sl.queries, sl.queryUsed, m_gpuScopesSlot[slot]);
@@ -2254,8 +2333,16 @@ namespace Haruka::RHI::Vulkan
             si.waitSemaphoreCount = 1;
             si.pWaitSemaphores = &m_imgAvailable;
             si.pWaitDstStageMask = &waitStage;
-            si.commandBufferCount = 1;
-            si.pCommandBuffers = &m_frameCmd;
+            // This frame's uploads go first, in the same submit (FrameSlot::upload).
+            VkCommandBuffer cmds[2] = { VK_NULL_HANDLE, m_frameCmd };
+            {
+                FrameSlot& us = m_slots[m_slot];
+                if (us.uploadOpen && vkEndCommandBuffer(us.upload) == VK_SUCCESS) cmds[0] = us.upload;
+                us.uploadOpen = false;
+                us.uploadSent = false;
+            }
+            si.commandBufferCount = cmds[0] ? 2u : 1u;
+            si.pCommandBuffers = cmds[0] ? cmds : &m_frameCmd;
             VkSemaphore renderFinished = renderFinishedFor(m_currentImage);
             si.signalSemaphoreCount = renderFinished ? 1u : 0u;
             si.pSignalSemaphores = &renderFinished;

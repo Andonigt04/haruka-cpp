@@ -26,7 +26,7 @@ bool PathPiecesData::load(const std::string& path, std::string* error) {
     char magic[4];
     uint32_t head[4];
     if (!f.read(magic, 4) || std::memcmp(magic, "HPP1", 4) != 0) return fail("not a path-pieces file (HPP1)");
-    if (!f.read((char*)head, sizeof head) || head[0] != 1) return fail("unknown version");
+    if (!f.read((char*)head, sizeof head) || head[0] < 1 || head[0] > 2) return fail("unknown version");
     const uint32_t nPath = head[1], nMat = head[2], nPieces = head[3];
     if (nPath < 2 || nMat == 0 || nMat > 255) return fail("bad header");
     S.resize(nPath);
@@ -61,6 +61,19 @@ bool PathPiecesData::load(const std::string& path, std::string* error) {
         p.s0 = p.s1 = verts[p.first].x;
         for (uint32_t k = 0; k < p.count; ++k) { p.s0 = std::min(p.s0, verts[p.first + k].x); p.s1 = std::max(p.s1, verts[p.first + k].x); }
         pieces.push_back(p);
+    }
+    // Version 2: the GROUND to level besides the path's band (a road's junction corners), convex, in (s, o).
+    ground.clear();
+    if (head[0] >= 2) {
+        uint32_t nGround = 0;
+        if (!f.read((char*)&nGround, 4)) return fail("truncated ground");
+        ground.resize(nGround);
+        for (auto& g : ground) {
+            uint8_t h[4];
+            if (!f.read((char*)h, 4)) return fail("truncated ground");
+            g.resize(h[0]);
+            for (auto& v : g) if (!f.read((char*)&v, 8)) return fail("truncated ground");
+        }
     }
     return true;
 }

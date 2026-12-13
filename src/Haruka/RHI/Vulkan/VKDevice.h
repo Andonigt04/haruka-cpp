@@ -291,6 +291,16 @@ namespace Haruka::RHI::Vulkan
                 uint64_t        frame = 0;        ///< qué frame (índice + 1) se envió en este hueco; 0 = ninguno
                 bool            submitted = false;
                 std::vector<std::function<void()>> pending;     ///< destrucciones aplazadas
+                /// (13-12) THIS FRAME'S UPLOADS: every copy asked while it is recorded goes here, sent with it (before it)
+                /// in ONE submit — each upload was its own command buffer, two full barriers and its own submit, dozens
+                /// a frame when models and road chunks came into view.
+                VkCommandBuffer upload = VK_NULL_HANDLE;
+                bool            uploadOpen = false;
+                bool            uploadSent = false;   ///< sent early this frame (a waited submit needed it): the rest go alone
+                /// Staging blocks for those copies, reused once the slot's frame is done (each upload allocated and
+                /// freed its own memory).
+                struct Stage { VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; void* map = nullptr; VkDeviceSize size = 0, used = 0; };
+                std::vector<Stage> stage;
             };
             FrameSlot m_slots[kMaxFrames];
             std::vector<std::function<void()>> m_pendingNextFrame;   ///< aplazado FUERA de un frame: va al slot del siguiente
@@ -298,6 +308,12 @@ namespace Haruka::RHI::Vulkan
             void waitSlot(uint32_t slot);          ///< espera el frame del hueco y suelta lo suyo
             void waitFrameDone(uint64_t frame);    ///< espera hasta que el frame (índice + 1) acabe
             void deferDestroy(std::function<void()> fn);
+            /// The recording frame's upload command buffer (begun on first use), or null outside a frame.
+            VkCommandBuffer frameUploadCmd();
+            /// Sends the recording frame's uploads now (before a submit that waits and may read them).
+            void flushFrameUploads();
+            /// `bytes` of `data` into the recording frame's staging blocks; false outside a frame (use a staging buffer).
+            bool stageBytes(size_t bytes, const void* data, VkBuffer& buf, VkDeviceSize& offset);
             void flushAllPending();
             void makeVersioned(VKBuffer& b, uint32_t id);
             void syncVersioned(uint32_t slot);     ///< al empezar el frame: copia al hueco lo que cambió

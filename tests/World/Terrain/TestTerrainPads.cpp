@@ -18,6 +18,12 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
 
 using namespace Haruka::World::Terrain;
 
@@ -219,7 +225,151 @@ void test_terrain_pads_ramp() {
     CHECK(std::abs(hN - 6.0f) < 2e-3f && std::abs(hE - 5.0f) < 2e-3f, "la pendiente de un objeto sube hacia donde mira su x");
 }
 
+// THE REAL CAPITAL (13-12: 3 300 shapes in one group; RenderDoc showed the water VS, the terrain FS and the node
+// compute spending most of the frame in `harukaTerrainPads`, and perf 26 % of the CPU in `apply`). What each point
+// pays is the length of its cell's list (each entry = up to 8 edges in fp64). Measured on the real shapes, at points
+// over the city: entries per point (mean / p99 / max), ns per `apply`, and the index against walking EVERY shape in
+// order (it must not lose one, nor change the ground by more than float rounding).
+namespace {
+// The list length the index hands to the point `dir` (the same lookup as `apply`, over the packed layout).
+uint32_t padsVisited(const std::vector<float>& w, const glm::dvec3& dir, double radiusM) {
+    auto U = [&](size_t i) { uint32_t u; std::memcpy(&u, &w[i], 4); return u; };
+    uint32_t total = 0;
+    for (uint32_t g = 0, ng = U(0); g < ng; ++g) {
+        const size_t G = 4 + 20 * (size_t)g;
+        const glm::dvec3 c((double)w[G] + (double)w[G + 3], (double)w[G + 1] + (double)w[G + 4], (double)w[G + 2] + (double)w[G + 5]);
+        const glm::dvec3 q = dir - c;
+        const double lx = radiusM * (q.x * (double)w[G + 6] + q.y * (double)w[G + 7] + q.z * (double)w[G + 8]);
+        const double ly = radiusM * (q.x * (double)w[G + 9] + q.y * (double)w[G + 10] + q.z * (double)w[G + 11]);
+        const double fx = (lx - (double)w[G + 12]) / (double)w[G + 14], fy = (ly - (double)w[G + 13]) / (double)w[G + 14];
+        const uint32_t nx = U(G + 15), ny = U(G + 16);
+        if (fx < 0.0 || fy < 0.0 || fx >= (double)nx || fy >= (double)ny) continue;
+        total += U(U(G + 17) + 2u * ((uint32_t)fy * nx + (uint32_t)fx) + 1u);
+    }
+    return total;
+}
+} // namespace
+
+void test_terrain_pads_capital_cost() {
+    namespace fs = std::filesystem;
+    const fs::path root = (fs::path(__FILE__).parent_path() / "../../../../Survival").lexically_normal();
+    const fs::path scenePath = root / "scenes/main.scene", objFile = root / "assets/settlements/capital/objects.json";
+    if (!fs::exists(scenePath) || !fs::exists(objFile)) { std::printf("    (sin capital o escena: se salta)\n"); return; }
+    glm::dvec3 PC(0.0);
+    double R = kR;
+    {
+        std::ifstream sf(scenePath);
+        const nlohmann::json s = nlohmann::json::parse(sf, nullptr, false);
+        for (const auto& o : s["objects"])
+            if (o.value("type", "") == "Planet" && o.contains("surface")) {
+                PC = { o["position"][0], o["position"][1], o["position"][2] };
+                if (o.contains("scale")) R = std::max({ o["scale"][0].get<double>(), o["scale"][1].get<double>(), o["scale"][2].get<double>() });
+                break;
+            }
+    }
+    // The capital's file alone, as a scene that includes it (what the game loads).
+    const fs::path tmp = fs::temp_directory_path() / "haruka_pads_capital.scene";
+    { std::ofstream o(tmp); o << nlohmann::json{ { "objects", { { { "name", "capital" }, { "include", objFile.string() } } } } }.dump(); }
+    std::vector<TerrainPad> list;
+    std::string err;
+    padsFromSceneFile(tmp.string(), PC, list, &err);
+    fs::remove(tmp);
+    CHECK(list.size() > 1000, "the capital's shapes load (thousands)");
+    if (list.size() < 10) return;
+    const double Rf = (double)(float)R;   // the game passes the radius through float (Planet.cpp)
+    TerrainPads pads; pads.setRadius(Rf);
+    const auto tb0 = std::chrono::steady_clock::now();
+    pads.addGroup(list);
+    const double buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
+
+    // Points: around the shapes' own centres (where the city is: what the camera sees most) and uniform over the whole.
+    std::mt19937 rng(11);
+    glm::dvec3 lo(1e30), hi(-1e30);
+    for (const TerrainPad& p : list) { lo = glm::min(lo, p.center); hi = glm::max(hi, p.center); }
+    std::uniform_int_distribution<size_t> pick(0, list.size() - 1);
+    std::uniform_real_distribution<double> J(-60.0, 60.0), U01(0.0, 1.0);
+    std::vector<glm::dvec3> pts;
+    for (int k = 0; k < 60000; ++k) {
+        if (k % 3 == 2) pts.push_back(glm::normalize(lo + (hi - lo) * glm::dvec3(U01(rng), U01(rng), U01(rng))));
+        else {
+            const TerrainPad& p = list[pick(rng)];
+            pts.push_back(glm::normalize(p.center + (p.east * J(rng) + p.north * J(rng)) / Rf));
+        }
+    }
+    std::vector<uint32_t> visits;
+    visits.reserve(pts.size());
+    double sum = 0.0;
+    for (const auto& d : pts) { visits.push_back(padsVisited(pads.packed(), d, Rf)); sum += visits.back(); }
+    std::vector<uint32_t> sorted = visits;
+    std::sort(sorted.begin(), sorted.end());
+    const double mean = sum / (double)visits.size();
+    const uint32_t p99 = sorted[sorted.size() * 99 / 100], mx = sorted.back();
+
+    volatile float sink = 0.0f;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int rep = 0; rep < 3; ++rep)
+        for (const auto& d : pts) sink = sink + pads.apply(d, Rf, 50.0f);
+    const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / (3.0 * (double)pts.size());
+
+    // Against every shape in order (the reference above uses `kR`: its own copy with this radius).
+    double maxErr = 0.0, floorSum = 0.0;   // floor: the shapes that DO reach the point (dist < margin): no index can go below
+    int touched = 0;
+    for (size_t k = 0; k < pts.size(); k += 3) {
+        const glm::dvec3& d = pts[k];
+        double h = 50.0;
+        for (const TerrainPad& p : list) {
+            const glm::dvec3 q = d - glm::normalize(p.center);
+            const double lx = Rf * glm::dot(q, p.east), ly = Rf * glm::dot(q, p.north);
+            bool inside = true; double dist = 1e30;
+            for (int i = 0; i < p.count; ++i) {
+                const glm::dvec2 a = p.poly[i], b = p.poly[(i + 1) % p.count], e = b - a, w(lx - a.x, ly - a.y);
+                if (e.x * w.y - e.y * w.x < 0.0) inside = false;
+                const double t = std::clamp(glm::dot(w, e) / glm::dot(e, e), 0.0, 1.0);
+                dist = std::min(dist, glm::length(w - e * t));
+            }
+            if (inside) dist = 0.0;
+            const double m = std::max(p.marginM, 0.01);
+            if (dist >= m) continue;
+            floorSum += 1.0;
+            const double s = 1.0 - (dist / m) * (dist / m);
+            h += (p.heightM + p.slope.x * lx + p.slope.y * ly - h) * (s * s);
+        }
+        const float hi2 = pads.apply(d, Rf, 50.0f);
+        if (hi2 != 50.0f) ++touched;
+        maxErr = std::max(maxErr, std::abs((double)hi2 - h));
+    }
+    // Adding ONE small shape (`PlanetarySystem` flattens with single-shape groups) must not index the capital again:
+    // the main thread publishes it. And the capital's ground stays the same after adding and removing it.
+    TerrainPad small = list.front();
+    small.center = glm::normalize(list.front().center + list.front().east * (5000.0 / Rf));
+    const auto ta0 = std::chrono::steady_clock::now();
+    const int gSmall = pads.addGroup({ small });
+    const double addMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
+    pads.removeGroup(gSmall);
+    double afterErr = 0.0;
+    {
+        TerrainPads fresh; fresh.setRadius(Rf); fresh.addGroup(list);
+        for (size_t k = 0; k < pts.size(); k += 7)
+            afterErr = std::max(afterErr, (double)std::abs(fresh.apply(pts[k], Rf, 50.0f) - pads.apply(pts[k], Rf, 50.0f)));
+    }
+    const double floorMean = floorSum / (double)((pts.size() + 2) / 3);
+    std::printf("    capital: %zu shapes · build %.1f ms · %zu packed words (%.2f MB) · add one small group after it %.2f ms\n",
+                list.size(), buildMs, pads.packed().size(), pads.packed().size() * 4.0 / 1e6, addMs);
+    std::printf("    shapes evaluated per point: mean %.2f (floor: %.2f reach it) · p99 %u · max %u · CPU %.0f ns/apply · |index - all in order| max %.5f m (%d of %zu points flattened)\n",
+                mean, floorMean, p99, mx, ns, maxErr, touched, (pts.size() + 2) / 3);
+    CHECK(touched > 1000, "CONTRAPRUEBA: many points fall on some shape");
+    CHECK(maxErr < 2e-3, "the index gives the same ground as walking every shape in order (mm)");
+    // Clamps (13-12, before the fix: mean 45, p99 = max 96, 1 596 ns/apply, a 210 m cell holding whole boxes).
+    // The floor (shapes that DO reach a point) is 1.7: half-median cells + exact touch + covered-drop give ~2.5.
+    CHECK(mean < 1.6 * floorMean, "a point evaluates few shapes more than those that reach it");
+    CHECK(mx <= 12, "no point evaluates dozens of shapes");
+    CHECK(pads.packed().size() * 4 < 8u * 1024u * 1024u, "the index stays small (< 8 MB)");
+    CHECK(addMs < 3.0, "adding a small group does not index the capital again (main thread)");
+    CHECK(afterErr == 0.0, "after adding and removing a group the capital's ground is bit-identical");
+}
+
 HARUKA_REGISTER_TESTS(
+    { "terrain_pads_capital_cost", test_terrain_pads_capital_cost },
     { "terrain_pads_ramp", test_terrain_pads_ramp },
     { "terrain_pads_flat_inside", test_terrain_pads_flat_inside },
     { "terrain_pads_index_matches_bruteforce", test_terrain_pads_index_matches_bruteforce },

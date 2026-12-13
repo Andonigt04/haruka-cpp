@@ -112,6 +112,44 @@ void test_path_pieces_follow_curve() {
 
 } // namespace
 
+// Version 2 (13-12, road junctions): after the pieces, the GROUND to level (a road's curb-return corners, convex, in (s, o)).
+// Read as written; a version-1 file has none.
+void test_path_pieces_ground_v2() {
+    const std::string path = (std::filesystem::temp_directory_path() / "haruka_test_path_v2.hpp").string();
+    {
+        std::ofstream f(path, std::ios::binary);
+        auto u32 = [&](uint32_t v) { f.write((const char*)&v, 4); };
+        auto f32 = [&](float v) { f.write((const char*)&v, 4); };
+        f.write("HPP1", 4);
+        u32(2); u32(2); u32(1); u32(1);
+        f32(0.f); f32(30.f);
+        for (float v : { 0.5f, 0.5f, 0.5f, 0.05f, 0.05f, 0.0f }) f32(v);
+        const uint8_t ph[4] = { 0, 0, 0, 0 };
+        f.write((const char*)ph, 4);
+        for (float v : { 0.f, 30.f, -3.f, 3.f }) f32(v);
+        u32(2);
+        const uint8_t g4[4] = { 4, 0, 0, 0 }, g3[4] = { 3, 0, 0, 0 };
+        f.write((const char*)g4, 4);
+        for (float v : { 20.f, 3.f, 26.f, 3.f, 26.f, 9.f, 20.f, 9.f }) f32(v);
+        f.write((const char*)g3, 4);
+        for (float v : { 20.f, -3.f, 20.f, -9.f, 26.f, -3.f }) f32(v);
+    }
+    PathPiecesData d;
+    std::string err;
+    const bool ok = d.load(path, &err);
+    std::printf("    v2: %s · %zu pieces · %zu ground polygons (%zu, %zu corners)\n", ok ? "read" : err.c_str(), d.pieces.size(), d.ground.size(),
+                d.ground.size() > 0 ? d.ground[0].size() : 0, d.ground.size() > 1 ? d.ground[1].size() : 0);
+    CHECK(ok && d.pieces.size() == 1, "a version-2 file reads its pieces");
+    CHECK(d.ground.size() == 2 && d.ground[0].size() == 4 && d.ground[1].size() == 3, "and its ground polygons");
+    CHECK(d.ground.size() == 2 && d.ground[0][2] == glm::vec2(26.f, 9.f) && d.ground[1][1] == glm::vec2(20.f, -9.f), "their corners as written");
+    std::filesystem::remove(path);
+    const std::string v1 = writeFile({ 0.f, 10.f }, { { 0, 0, 10, -2, 2 } });
+    PathPiecesData d1;
+    CHECK(d1.load(v1, &err) && d1.ground.empty(), "a version-1 file has no ground");
+    std::filesystem::remove(v1);
+}
+
 HARUKA_REGISTER_TESTS(
+    { "path_pieces_ground_v2", test_path_pieces_ground_v2 },
     { "path_pieces_file_and_place", test_path_pieces_file_and_place },
     { "path_pieces_follow_curve", test_path_pieces_follow_curve });

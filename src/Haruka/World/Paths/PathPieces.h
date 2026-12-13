@@ -37,6 +37,9 @@ struct PathPiecesData {
     std::vector<Material>  mats;
     std::vector<Piece>     pieces;     ///< sorted by their middle s
     std::vector<glm::vec2> verts;      ///< (s, o) corners, counter-clockwise
+    /// GROUND to level besides the path's band (version 2: a road's junction corners): convex polygons in (s, o). The
+    /// world that lays the path levels them with it (a road system: at its bed there).
+    std::vector<std::vector<glm::vec2>> ground;
 
     bool load(const std::string& path, std::string* error = nullptr);
     double length() const { return S.empty() ? 0.0 : S.back(); }

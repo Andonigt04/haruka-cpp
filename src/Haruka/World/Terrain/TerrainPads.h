@@ -37,7 +37,9 @@
  * ── ÍNDICE ─────────────────────────────────────────────────────────────────────────────────────────
  * Las plataformas se agrupan en GRUPOS (un asentamiento). Cada grupo tiene su plano tangente y una
  * rejilla de celdas con la lista de plataformas que tocan cada una (en orden de índice). Un punto mira
- * los grupos (pocos), la celda que le toca y solo esas plataformas.
+ * los grupos (pocos), la celda que le toca y solo esas plataformas. Cómo se hace la lista corta (celda,
+ * toque exacto, la que tapa quita las de antes): `buildGroup`. Cada grupo guarda su índice: añadir o quitar
+ * uno no rehace los demás (solo se vuelve a empaquetar, copiando).
  *
  * ── HILOS ──────────────────────────────────────────────────────────────────────────────────────────
  * ⚠️ `sampleHeight` se llama desde los workers (anillos de colisión, props) mientras el hilo principal
@@ -136,10 +138,12 @@ public:
     TerrainPads& operator=(const TerrainPads&) = delete;
 
     /// El radio base del planeta con que se dimensiona el índice (el MISMO que se pasará a `apply`).
-    void setRadius(double radiusM) { if (radiusM > 0.0 && radiusM != m_radius) { m_radius = radiusM; rebuild(); } }
+    void setRadius(double radiusM) {
+        if (radiusM > 0.0 && radiusM != m_radius) { m_radius = radiusM; m_index.clear(); rebuild(); }   // el índice depende del radio
+    }
     double radius() const { return m_radius; }
     /// Vacía todo.
-    void clear() { m_groups.clear(); rebuild(); }
+    void clear() { m_groups.clear(); m_index.clear(); rebuild(); }
     /// Añade un GRUPO de plataformas (un asentamiento). Devuelve su índice.
     int addGroup(std::vector<TerrainPad> pads) {
         m_groups.push_back(std::move(pads));
@@ -150,6 +154,7 @@ public:
     void removeGroup(int g) {
         if (g < 0 || g >= (int)m_groups.size()) return;
         m_groups[(size_t)g].clear();
+        m_index[(size_t)g] = GroupIndex{};
         rebuild();
     }
     bool   empty() const { return m_padCountLive.load(std::memory_order_acquire) == 0; }
@@ -238,9 +243,67 @@ private:
         return h + (top - h) * (s * s);
     }
 
+    // ── Geometría del índice (solo `rebuild`) ──
+    static double cross2(const glm::dvec2& a, const glm::dvec2& b) { return a.x * b.y - a.y * b.x; }
+    static double segPointDist(const glm::dvec2& a, const glm::dvec2& b, const glm::dvec2& p) {
+        const glm::dvec2 e = b - a, w = p - a;
+        const double L2 = glm::dot(e, e);
+        const double t = L2 > 0.0 ? std::clamp(glm::dot(w, e) / L2, 0.0, 1.0) : 0.0;
+        return glm::length(w - e * t);
+    }
+    /// `p` dentro del polígono convexo (cualquier giro; el borde cuenta como dentro).
+    static bool insideConvex(const glm::dvec2* v, int n, const glm::dvec2& p) {
+        bool pos = false, neg = false;
+        for (int i = 0; i < n; ++i) {
+            const double c = cross2(v[(i + 1) % n] - v[i], p - v[i]);
+            pos |= c > 0.0; neg |= c < 0.0;
+        }
+        return !(pos && neg);
+    }
+    static bool segsCross(const glm::dvec2& a, const glm::dvec2& b, const glm::dvec2& c, const glm::dvec2& d) {
+        const double d1 = cross2(b - a, c - a), d2 = cross2(b - a, d - a), d3 = cross2(d - c, a - c), d4 = cross2(d - c, b - c);
+        return ((d1 > 0.0) != (d2 > 0.0)) && ((d3 > 0.0) != (d4 > 0.0));
+    }
+    /// Distancia entre dos polígonos convexos (0 si se pisan).
+    static double convexDistance(const glm::dvec2* A, int na, const glm::dvec2* B, int nb) {
+        if (insideConvex(B, nb, A[0]) || insideConvex(A, na, B[0])) return 0.0;
+        double d = 1e300;
+        for (int i = 0; i < na; ++i)
+            for (int k = 0; k < nb; ++k) {
+                const glm::dvec2 &a = A[i], &b = A[(i + 1) % na], &c = B[k], &e = B[(k + 1) % nb];
+                if (segsCross(a, b, c, e)) return 0.0;
+                d = std::min({ d, segPointDist(a, b, c), segPointDist(c, e, a) });
+            }
+        return d;
+    }
+    /// El polígono de la forma (antihorario, como lo lee `padApply`) contiene el cuadrilátero entero con `slack` m de
+    /// holgura a cada lado: todo punto de la celda queda dentro (peso 1).
+    static bool coversQuad(const glm::dvec2* poly, int n, const glm::dvec2* quad, double slack) {
+        for (int i = 0; i < n; ++i) {
+            const glm::dvec2 a = poly[i], e = poly[(i + 1) % n] - a;
+            const double L = glm::length(e);
+            if (L <= 0.0) continue;
+            for (int k = 0; k < 4; ++k)
+                if (cross2(e, quad[k] - a) / L < slack) return false;
+        }
+        return true;
+    }
+
+    /// El índice de UN grupo, guardado: `rebuild` solo indexa los grupos nuevos y empaqueta copiando los demás.
+    struct GroupIndex {
+        bool built = false;
+        glm::dvec3 gc{ 0.0 }, ge{ 0.0 }, gn{ 0.0 };
+        double x0 = 0.0, y0 = 0.0, cell = 1.0, cosMin = 1.0;
+        uint32_t nx = 0, ny = 0;
+        std::vector<float>    padWords;    ///< `kPadWords` por forma, en orden
+        std::vector<uint32_t> cellStart;   ///< nx·ny + 1: dónde empieza la lista de cada celda en `cellPads`
+        std::vector<uint32_t> cellPads;    ///< índices de forma (en el grupo), ordenados en cada celda
+    };
+    void buildGroup(size_t g);
     void rebuild();
 
     std::vector<std::vector<TerrainPad>> m_groups;
+    std::vector<GroupIndex> m_index;   ///< paralelo a `m_groups`
     std::vector<float> m_packed;   ///< lo que construye `rebuild` (solo el hilo que escribe)
     std::vector<Cap>   m_caps;
     size_t   m_padCount = 0;
@@ -253,92 +316,177 @@ private:
     double   m_radius = 6371000.0;
 };
 
-inline void TerrainPads::rebuild() {
-    m_packed.assign(4, 0.0f);
-    m_caps.clear();
-    m_padCount = 0;
-    std::vector<const std::vector<TerrainPad>*> groups;
-    for (const auto& g : m_groups) if (!g.empty()) groups.push_back(&g);
-    m_packed[0] = uBits((uint32_t)groups.size());
-    m_packed.resize(4 + (size_t)kGroupWords * groups.size(), 0.0f);
-    // Las plataformas, primero (las listas apuntan a ellas).
-    struct Local { double lx0, ly0, lx1, ly1; uint32_t word; };
-    std::vector<std::vector<Local>> locals(groups.size());
-    std::vector<glm::dvec3> gc(groups.size()), ge(groups.size()), gn(groups.size());
+inline void TerrainPads::buildGroup(size_t gi) {
+    const std::vector<TerrainPad>& pads = m_groups[gi];
+    GroupIndex& G = m_index[gi];
+    G = GroupIndex{};
+    G.built = true;
+    if (pads.empty()) return;
     // El radio de `setRadius` dimensiona el índice; `apply` debe recibir el mismo (las cajas se inflan
     // además con el margen + 1 m).
     const double kR = m_radius;
-    for (size_t g = 0; g < groups.size(); ++g) {
-        glm::dvec3 sum(0.0);
-        for (const TerrainPad& p : *groups[g]) sum += glm::normalize(p.center);
-        gc[g] = glm::normalize(sum);
-        tangentFrame(gc[g], ge[g], gn[g]);
-        double cosMin = 1.0;
-        for (const TerrainPad& p : *groups[g]) {
-            const uint32_t word = (uint32_t)m_packed.size();
-            m_packed.resize(m_packed.size() + kPadWords, 0.0f);
-            float* P = m_packed.data() + word;
-            const glm::dvec3 c = glm::normalize(p.center);
-            storeD(P, c);
-            for (int k = 0; k < 3; ++k) { P[6 + k] = (float)p.east[k]; P[9 + k] = (float)p.north[k]; }
-            P[12] = (float)p.heightM;
-            P[16] = (float)p.slope.x; P[17] = (float)p.slope.y;
-            const double margin = std::max(p.marginM, 0.01);
-            P[13] = (float)(margin * margin);
-            const int n = std::clamp(p.count, 0, TerrainPad::kMaxVerts);
-            P[14] = uBits((uint32_t)n);
-            // Los lados: origen, vector y 1/|vector|² (polígono antihorario).
-            double rx = 0.0;
-            for (int i = 0; i < n; ++i) {
-                const glm::dvec2 a = p.poly[i], b = p.poly[(i + 1) % n];
-                float* E = P + kEdgeWord + 5 * i;
-                E[0] = (float)a.x; E[1] = (float)a.y;
-                E[2] = (float)(b.x - a.x); E[3] = (float)(b.y - a.y);
-                const double L2 = (double)E[2] * (double)E[2] + (double)E[3] * (double)E[3];
-                E[4] = (float)(L2 > 0.0 ? 1.0 / L2 : 0.0);
-                rx = std::max(rx, std::sqrt(a.x * a.x + a.y * a.y));
-            }
-            // Su caja en el plano del grupo: el centro proyectado ± (radio + margen + 1 m).
-            const glm::dvec3 q = c - gc[g];
-            const double cx = kR * glm::dot(q, ge[g]), cy = kR * glm::dot(q, gn[g]);
-            const double rr = rx + p.marginM + 1.0;
-            locals[g].push_back({ cx - rr, cy - rr, cx + rr, cy + rr, word });
-            cosMin = std::min(cosMin, std::cos(std::acos(std::clamp(glm::dot(c, gc[g]), -1.0, 1.0)) + rr / kR));
-            ++m_padCount;
+    glm::dvec3 sum(0.0);
+    for (const TerrainPad& p : pads) sum += glm::normalize(p.center);
+    G.gc = glm::normalize(sum);
+    tangentFrame(G.gc, G.ge, G.gn);
+    // Las plataformas (bloques sin direcciones absolutas: se copian tal cual al empaquetar).
+    struct Box { double lx0, ly0, lx1, ly1; };
+    std::vector<Box> boxes;
+    boxes.reserve(pads.size());
+    G.padWords.assign(pads.size() * (size_t)kPadWords, 0.0f);
+    G.cosMin = 1.0;
+    for (size_t k = 0; k < pads.size(); ++k) {
+        const TerrainPad& p = pads[k];
+        float* P = G.padWords.data() + k * (size_t)kPadWords;
+        const glm::dvec3 c = glm::normalize(p.center);
+        storeD(P, c);
+        for (int i = 0; i < 3; ++i) { P[6 + i] = (float)p.east[i]; P[9 + i] = (float)p.north[i]; }
+        P[12] = (float)p.heightM;
+        P[16] = (float)p.slope.x; P[17] = (float)p.slope.y;
+        const double margin = std::max(p.marginM, 0.01);
+        P[13] = (float)(margin * margin);
+        const int n = std::clamp(p.count, 0, TerrainPad::kMaxVerts);
+        P[14] = uBits((uint32_t)n);
+        // Los lados: origen, vector y 1/|vector|² (polígono antihorario).
+        double rx = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const glm::dvec2 a = p.poly[i], b = p.poly[(i + 1) % n];
+            float* E = P + kEdgeWord + 5 * i;
+            E[0] = (float)a.x; E[1] = (float)a.y;
+            E[2] = (float)(b.x - a.x); E[3] = (float)(b.y - a.y);
+            const double L2 = (double)E[2] * (double)E[2] + (double)E[3] * (double)E[3];
+            E[4] = (float)(L2 > 0.0 ? 1.0 / L2 : 0.0);
+            rx = std::max(rx, std::sqrt(a.x * a.x + a.y * a.y));
         }
-        m_caps.push_back({ gc[g], cosMin });
+        // Su caja en el plano del grupo: el centro proyectado ± (radio + margen + 1 m).
+        const glm::dvec3 q = c - G.gc;
+        const double cx = kR * glm::dot(q, G.ge), cy = kR * glm::dot(q, G.gn);
+        const double rr = rx + p.marginM + 1.0;
+        boxes.push_back({ cx - rr, cy - rr, cx + rr, cy + rr });
+        G.cosMin = std::min(G.cosMin, std::cos(std::acos(std::clamp(glm::dot(c, G.gc), -1.0, 1.0)) + rr / kR));
     }
-    // Las rejillas.
-    for (size_t g = 0; g < groups.size(); ++g) {
-        double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300, area = 0.0;
-        for (const Local& l : locals[g]) {
-            x0 = std::min(x0, l.lx0); y0 = std::min(y0, l.ly0); x1 = std::max(x1, l.lx1); y1 = std::max(y1, l.ly1);
-            area += (l.lx1 - l.lx0) * (l.ly1 - l.ly0);
+
+    // La rejilla. Lo que paga un punto es la LONGITUD de la lista de su celda (cada entrada, hasta 8 lados en fp64,
+    // en la CPU y en la GPU: vértices del agua, nodos, píxeles del terreno). Tres reglas la dejan corta:
+    //  · celda = MEDIA mediana del lado de las cajas (la mitad de una plataforma típica). ⚠️ No la raíz del área
+    //    media: unas pocas zonas de kilómetros (la ciudad, el golfo) la dominan, y la capital (3 300 formas) tenía
+    //    celdas de 210 m con hasta 96 formas en la lista (13-12, RenderDoc: el agua y el terreno se iban en esto);
+    //  · una forma entra solo en las celdas que su polígono + margen TOCA de verdad, no en todas las de su caja
+    //    (la caja de una zona de 2 km en diagonal cubre kilómetros que no toca);
+    //  · si una forma CUBRE una celda entera (todo dentro: peso 1), las anteriores de esa celda no cuentan (manda
+    //    la última) y se quitan de la lista.
+    // Capital medida (test `terrain_pads_capital_cost`): formas por punto, media 45 → 2,5 (las que lo alcanzan de
+    // verdad: 1,7), máx 96 → 9. Las pruebas son conservadoras con `kSlackM` (los lados se guardan en float; el paso
+    // del plano del grupo al de la forma no es afín por la curvatura: micras a kilómetros): una celda dudosa se
+    // lista, nunca se pierde. Se prueba primero por BLOQUES de `kBlock`² celdas (fuera o tapado entero: de una
+    // vez), y celda a celda solo en el borde: las zonas de kilómetros no recorren cientos de miles de celdas.
+    constexpr double kSlackM = 1.0;
+    constexpr uint32_t kBlock = 8;
+    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+    std::vector<double> sides;
+    sides.reserve(boxes.size());
+    for (const Box& b : boxes) {
+        x0 = std::min(x0, b.lx0); y0 = std::min(y0, b.ly0); x1 = std::max(x1, b.lx1); y1 = std::max(y1, b.ly1);
+        sides.push_back(std::max(b.lx1 - b.lx0, b.ly1 - b.ly0));
+    }
+    std::nth_element(sides.begin(), sides.begin() + (std::ptrdiff_t)(sides.size() / 2), sides.end());
+    double cell = std::max(sides[sides.size() / 2] * 0.5, 1.0);
+    while ((x1 - x0) / cell * (y1 - y0) / cell > 512.0 * 512.0) cell *= 1.5;
+    const uint32_t nx = (uint32_t)std::max(1.0, std::ceil((x1 - x0) / cell));
+    const uint32_t ny = (uint32_t)std::max(1.0, std::ceil((y1 - y0) / cell));
+    G.x0 = x0; G.y0 = y0; G.cell = cell; G.nx = nx; G.ny = ny;
+    // Las esquinas de la rejilla como direcciones (exacto: las coordenadas del grupo son la proyección
+    // ortográfica de la dirección sobre `ge`, `gn`).
+    std::vector<glm::dvec3> corner((size_t)(nx + 1) * (ny + 1));
+    for (uint32_t j = 0; j <= ny; ++j)
+        for (uint32_t i = 0; i <= nx; ++i) {
+            const double gx = (x0 + i * cell) / kR, gy = (y0 + j * cell) / kR;
+            const double a = std::sqrt(std::max(0.0, 1.0 - gx * gx - gy * gy));
+            corner[(size_t)j * (nx + 1) + i] = G.gc * a + G.ge * gx + G.gn * gy;
         }
-        // Celda ~ del tamaño de una plataforma media (pocas por celda), con tope de 512² celdas.
-        double cell = std::max(std::sqrt(area / std::max<size_t>(locals[g].size(), 1)), 1.0);
-        while ((x1 - x0) / cell * (y1 - y0) / cell > 512.0 * 512.0) cell *= 1.5;
-        const uint32_t nx = (uint32_t)std::max(1.0, std::ceil((x1 - x0) / cell));
-        const uint32_t ny = (uint32_t)std::max(1.0, std::ceil((y1 - y0) / cell));
-        std::vector<std::vector<uint32_t>> cells((size_t)nx * ny);
-        for (const Local& l : locals[g]) {   // en orden: las listas salen ordenadas por índice
-            const uint32_t i0 = (uint32_t)std::clamp((l.lx0 - x0) / cell, 0.0, (double)nx - 1), i1 = (uint32_t)std::clamp((l.lx1 - x0) / cell, 0.0, (double)nx - 1);
-            const uint32_t j0 = (uint32_t)std::clamp((l.ly0 - y0) / cell, 0.0, (double)ny - 1), j1 = (uint32_t)std::clamp((l.ly1 - y0) / cell, 0.0, (double)ny - 1);
-            for (uint32_t j = j0; j <= j1; ++j) for (uint32_t i = i0; i <= i1; ++i) cells[(size_t)j * nx + i].push_back(l.word);
-        }
+    std::vector<std::vector<uint32_t>> cells((size_t)nx * ny);
+    for (size_t k = 0; k < pads.size(); ++k) {   // en orden: las listas salen ordenadas por índice
+        const TerrainPad& p = pads[k];
+        const Box& l = boxes[k];
+        const int n = std::clamp(p.count, 0, TerrainPad::kMaxVerts);
+        if (n < 3) continue;
+        const glm::dvec3 pc = glm::normalize(p.center);
+        const double reach = std::max(p.marginM, 0.01) + kSlackM;
+        const uint32_t i0 = (uint32_t)std::clamp((l.lx0 - x0) / cell, 0.0, (double)nx - 1), i1 = (uint32_t)std::clamp((l.lx1 - x0) / cell, 0.0, (double)nx - 1);
+        const uint32_t j0 = (uint32_t)std::clamp((l.ly0 - y0) / cell, 0.0, (double)ny - 1), j1 = (uint32_t)std::clamp((l.ly1 - y0) / cell, 0.0, (double)ny - 1);
+        auto at = [&](uint32_t i, uint32_t j) {   // esquina (i, j) de la rejilla en el plano de la forma
+            const glm::dvec3 q = corner[(size_t)j * (nx + 1) + i] - pc;
+            return glm::dvec2(kR * glm::dot(q, p.east), kR * glm::dot(q, p.north));
+        };
+        auto put = [&](uint32_t i, uint32_t j, bool covers) {
+            auto& list = cells[(size_t)j * nx + i];
+            if (covers) list.clear();   // la tapa entera: manda ella
+            list.push_back((uint32_t)k);
+        };
+        for (uint32_t bj = j0; bj <= j1; bj += kBlock)
+            for (uint32_t bi = i0; bi <= i1; bi += kBlock) {
+                const uint32_t ei = std::min(bi + kBlock - 1, i1), ej = std::min(bj + kBlock - 1, j1);
+                if (ei > bi || ej > bj) {   // un bloque de varias celdas: fuera o tapado entero, de una vez
+                    const glm::dvec2 bq[4] = { at(bi, bj), at(ei + 1, bj), at(ei + 1, ej + 1), at(bi, ej + 1) };
+                    if (convexDistance(bq, 4, p.poly, n) >= reach) continue;
+                    if (coversQuad(p.poly, n, bq, kSlackM)) {
+                        for (uint32_t j = bj; j <= ej; ++j) for (uint32_t i = bi; i <= ei; ++i) put(i, j, true);
+                        continue;
+                    }
+                }
+                for (uint32_t j = bj; j <= ej; ++j)
+                    for (uint32_t i = bi; i <= ei; ++i) {
+                        const glm::dvec2 quad[4] = { at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1) };   // antihorario
+                        if (convexDistance(quad, 4, p.poly, n) >= reach) continue;
+                        put(i, j, coversQuad(p.poly, n, quad, kSlackM));
+                    }
+            }
+    }
+    G.cellStart.resize(cells.size() + 1);
+    size_t total = 0;
+    for (const auto& c : cells) total += c.size();
+    G.cellPads.reserve(total);
+    for (size_t c = 0; c < cells.size(); ++c) {
+        G.cellStart[c] = (uint32_t)G.cellPads.size();
+        G.cellPads.insert(G.cellPads.end(), cells[c].begin(), cells[c].end());
+    }
+    G.cellStart[cells.size()] = (uint32_t)G.cellPads.size();
+}
+
+inline void TerrainPads::rebuild() {
+    // Solo se indexan los grupos NUEVOS (o todos si cambió el radio): añadir uno pequeño no rehace la capital.
+    m_index.resize(m_groups.size());
+    for (size_t g = 0; g < m_groups.size(); ++g)
+        if (!m_index[g].built) buildGroup(g);
+    m_packed.assign(4, 0.0f);
+    m_caps.clear();
+    m_padCount = 0;
+    std::vector<size_t> live;
+    for (size_t g = 0; g < m_groups.size(); ++g) if (!m_groups[g].empty()) live.push_back(g);
+    m_packed[0] = uBits((uint32_t)live.size());
+    m_packed.resize(4 + (size_t)kGroupWords * live.size(), 0.0f);
+    for (size_t s = 0; s < live.size(); ++s) {
+        const GroupIndex& G = m_index[live[s]];
+        const uint32_t padBase = (uint32_t)m_packed.size();
+        m_packed.insert(m_packed.end(), G.padWords.begin(), G.padWords.end());
+        m_padCount += m_groups[live[s]].size();
+        const size_t ncell = (size_t)G.nx * G.ny;
         const uint32_t cellWord = (uint32_t)m_packed.size();
-        m_packed.resize(m_packed.size() + 2 * cells.size(), 0.0f);
-        for (size_t k = 0; k < cells.size(); ++k) {
-            const uint32_t listWord = (uint32_t)m_packed.size();
-            for (uint32_t pw : cells[k]) m_packed.push_back(uBits(pw));
-            m_packed[cellWord + 2 * k] = uBits(listWord);
-            m_packed[cellWord + 2 * k + 1] = uBits((uint32_t)cells[k].size());
+        m_packed.resize(m_packed.size() + 2 * ncell, 0.0f);
+        const uint32_t listBase = (uint32_t)m_packed.size();
+        m_packed.resize(m_packed.size() + G.cellPads.size(), 0.0f);
+        for (size_t c = 0; c < ncell; ++c) {
+            m_packed[cellWord + 2 * c] = uBits(listBase + G.cellStart[c]);
+            m_packed[cellWord + 2 * c + 1] = uBits(G.cellStart[c + 1] - G.cellStart[c]);
         }
-        float* G = m_packed.data() + 4 + (size_t)kGroupWords * g;
-        storeD(G, gc[g]);
-        for (int k = 0; k < 3; ++k) { G[6 + k] = (float)ge[g][k]; G[9 + k] = (float)gn[g][k]; }
-        G[12] = (float)x0; G[13] = (float)y0; G[14] = (float)cell;
-        G[15] = uBits(nx); G[16] = uBits(ny); G[17] = uBits(cellWord);
+        for (size_t k = 0; k < G.cellPads.size(); ++k)
+            m_packed[listBase + k] = uBits(padBase + (uint32_t)kPadWords * G.cellPads[k]);
+        float* H = m_packed.data() + 4 + (size_t)kGroupWords * s;
+        storeD(H, G.gc);
+        for (int k = 0; k < 3; ++k) { H[6 + k] = (float)G.ge[k]; H[9 + k] = (float)G.gn[k]; }
+        H[12] = (float)G.x0; H[13] = (float)G.y0; H[14] = (float)G.cell;
+        H[15] = uBits(G.nx); H[16] = uBits(G.ny); H[17] = uBits(cellWord);
+        m_caps.push_back({ G.gc, G.cosMin });
     }
     // Publicar: el nuevo entra con un store release; el viejo se retira (ver la nota de HILOS).
     const auto now = std::chrono::steady_clock::now();

@@ -218,9 +218,3 @@ if(PROJECT_IS_TOP_LEVEL)
         FILES_MATCHING PATTERN "*.spv"
         PATTERN "tests" EXCLUDE)   # shaders del banco de pruebas (tests/Shaders/): no se instalan
 endif()
-
-# --- 7. Examples ---
-option(HARUKA_BUILD_EXAMPLES "Build example projects" OFF)
-if(HARUKA_BUILD_EXAMPLES)
-    add_subdirectory(examples/planet_demo)
-endif()
