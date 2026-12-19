@@ -41,6 +41,16 @@
  * toque exacto, la que tapa quita las de antes): `buildGroup`. Cada grupo guarda su índice: añadir o quitar
  * uno no rehace los demás (solo se vuelve a empaquetar, copiando).
  *
+ * ⚠️ ENCIMA, LAS ZONAS: QUÉ GRUPOS MIRAR. Un punto recorría TODOS los grupos (proyección fp64 al plano del
+ * grupo + una división fp64 cada uno) para descartar los que no le tocan. Con un grupo por asentamiento eran
+ * pocos; pero cada vía de `RoadSystem` es un grupo, y la capital con sus carreteras son 143: medido en
+ * partida (18-12, HARUKA_GPU_SPIKE_MS), `v5.gen` (generar nodos, `harukaTerrainPads` por texel) se comía
+ * 25-83 ms de GPU por frame, y `TerrainPads::apply` el 36 % de la CPU de los jobs. Los grupos cuyos casquetes
+ * se pisan forman una ZONA con su rejilla gruesa (`buildZones`): cada celda lista, en orden creciente, los
+ * grupos que la alcanzan. El punto busca su celda en cada zona (pocas) y aplica solo esos grupos, en el
+ * MISMO orden que antes: los que no lista no le tocan (la prueba es conservadora), así que la altura es
+ * bit a bit la de recorrerlos todos (`terrain_pads_zones_exact`).
+ *
  * ── HILOS ──────────────────────────────────────────────────────────────────────────────────────────
  * ⚠️ `sampleHeight` se llama desde los workers (anillos de colisión, props) mientras el hilo principal
  * puede añadir un asentamiento. El buffer publicado es INMUTABLE: cada cambio construye uno nuevo y lo
@@ -119,10 +129,11 @@ inline TerrainPad padFromLocalPolygon(const glm::dvec3& position, const glm::dqu
  * @brief El conjunto de plataformas del planeta, empaquetado.
  *
  * Disposición de `packed()` (palabras de 32 bits; los enteros van como sus bits en un float):
- *   [0] nº de grupos (u)
+ *   [0] nº de grupos (u) · [1] nº de ZONAS (u) · [2] palabra de la primera zona (u) · [3] 0
  *   grupo g en 4 + 20·g: chi.xyz · clo.xyz · east.xyz · north.xyz · x0 · y0 · celda (m) · nx (u) · ny (u) · celdas (u: palabra) · 0 · 0
  *   celdas: por celda 2 u — (palabra de su lista, cuántas)
  *   listas: u — palabra de cada plataforma
+ *   zona z en [2] + 20·z: como un grupo, pero sus listas son ÍNDICES DE GRUPO (u, crecientes)
  *   plataforma: chi.xyz · clo.xyz · east.xyz · north.xyz · cota · margen² · lados (u) · 0 · pendiente.xy · 8 × (ax, ay, dx, dy, 1/|d|²)
  */
 class TerrainPads {
@@ -177,28 +188,22 @@ public:
      */
     static float apply(const float* w, size_t words, const glm::dvec3& dir, double radiusM, float h) {
         if (!w || words < 4) return h;
+        const uint32_t nz = bitsU(w[1]), zoneWord = bitsU(w[2]);
+        double hd = (double)h;
+        for (uint32_t z = 0; z < nz; ++z) {
+            const float* Z = w + zoneWord + (size_t)kGroupWords * z;
+            uint32_t list = 0, cnt = 0;
+            if (!cellOf(w, Z, dir, radiusM, list, cnt)) continue;
+            for (uint32_t k = 0; k < cnt; ++k) hd = groupApply(w, bitsU(w[list + k]), dir, radiusM, hd);
+        }
+        return (float)hd;
+    }
+    /// Recorrer TODOS los grupos, sin zonas: la referencia de `terrain_pads_zones_exact` (lo que `apply` hacía hasta el 18-12).
+    static float applyAllGroups(const float* w, size_t words, const glm::dvec3& dir, double radiusM, float h) {
+        if (!w || words < 4) return h;
         const uint32_t ng = bitsU(w[0]);
         double hd = (double)h;
-        for (uint32_t g = 0; g < ng; ++g) {
-            const float* G = w + 4 + (size_t)kGroupWords * g;
-            const glm::dvec3 c = loadD(G);
-            const glm::dvec3 e((double)G[6], (double)G[7], (double)G[8]);
-            const glm::dvec3 n((double)G[9], (double)G[10], (double)G[11]);
-            const glm::dvec3 q = dir - c;
-            const double lx = radiusM * (q.x * e.x + q.y * e.y + q.z * e.z);
-            const double ly = radiusM * (q.x * n.x + q.y * n.y + q.z * n.z);
-            const double cell = (double)G[14];
-            const double fx = (lx - (double)G[12]) / cell, fy = (ly - (double)G[13]) / cell;
-            const uint32_t nx = bitsU(G[15]), ny = bitsU(G[16]);
-            if (fx < 0.0 || fy < 0.0 || fx >= (double)nx || fy >= (double)ny) continue;
-            const uint32_t ci = (uint32_t)fy * nx + (uint32_t)fx;
-            const float* C = w + bitsU(G[17]) + 2u * ci;
-            const uint32_t list = bitsU(C[0]), cnt = bitsU(C[1]);
-            for (uint32_t k = 0; k < cnt; ++k) {
-                const float* P = w + bitsU(w[list + k]);
-                hd = padApply(P, dir, radiusM, hd);
-            }
-        }
+        for (uint32_t g = 0; g < ng; ++g) hd = groupApply(w, g, dir, radiusM, hd);
         return (float)hd;
     }
     float apply(const glm::dvec3& dir, double radiusM, float h) const {
@@ -214,6 +219,32 @@ private:
     }
     static void storeD(float* p, const glm::dvec3& v) {
         for (int k = 0; k < 3; ++k) { const float hi = (float)v[k]; p[k] = hi; p[3 + k] = (float)(v[k] - (double)hi); }
+    }
+
+    /// La celda de `dir` en la rejilla con cabecera `G` (un grupo o una zona: misma forma): su lista y cuántas.
+    /// false = fuera de la rejilla. ⚠️ Gemelo de `harukaPadCell`.
+    static bool cellOf(const float* w, const float* G, const glm::dvec3& dir, double radiusM, uint32_t& list, uint32_t& cnt) {
+        const glm::dvec3 c = loadD(G);
+        const glm::dvec3 e((double)G[6], (double)G[7], (double)G[8]);
+        const glm::dvec3 n((double)G[9], (double)G[10], (double)G[11]);
+        const glm::dvec3 q = dir - c;
+        const double lx = radiusM * (q.x * e.x + q.y * e.y + q.z * e.z);
+        const double ly = radiusM * (q.x * n.x + q.y * n.y + q.z * n.z);
+        const double cell = (double)G[14];
+        const double fx = (lx - (double)G[12]) / cell, fy = (ly - (double)G[13]) / cell;
+        const uint32_t nx = bitsU(G[15]), ny = bitsU(G[16]);
+        if (fx < 0.0 || fy < 0.0 || fx >= (double)nx || fy >= (double)ny) return false;
+        const uint32_t ci = (uint32_t)fy * nx + (uint32_t)fx;
+        const float* C = w + bitsU(G[17]) + 2u * ci;
+        list = bitsU(C[0]); cnt = bitsU(C[1]);
+        return true;
+    }
+    /// Las plataformas del grupo `g` sobre `hd`. ⚠️ Gemelo de `harukaPadGroup`.
+    static double groupApply(const float* w, uint32_t g, const glm::dvec3& dir, double radiusM, double hd) {
+        uint32_t list = 0, cnt = 0;
+        if (!cellOf(w, w + 4 + (size_t)kGroupWords * g, dir, radiusM, list, cnt)) return hd;
+        for (uint32_t k = 0; k < cnt; ++k) hd = padApply(w + bitsU(w[list + k]), dir, radiusM, hd);
+        return hd;
     }
 
     /// Una plataforma sobre la altura `h`. ⚠️ Gemelo de `harukaPadApply`.
@@ -298,7 +329,11 @@ private:
         std::vector<float>    padWords;    ///< `kPadWords` por forma, en orden
         std::vector<uint32_t> cellStart;   ///< nx·ny + 1: dónde empieza la lista de cada celda en `cellPads`
         std::vector<uint32_t> cellPads;    ///< índices de forma (en el grupo), ordenados en cada celda
+        /// Hasta dónde alcanza cada forma (para las ZONAS): su centro y su radio (polígono + margen + 1 m).
+        std::vector<glm::dvec3> padCenter;
+        std::vector<double>     padReach;
     };
+    void buildZones(const std::vector<size_t>& live);
     void buildGroup(size_t g);
     void rebuild();
 
@@ -363,6 +398,8 @@ inline void TerrainPads::buildGroup(size_t gi) {
         const double cx = kR * glm::dot(q, G.ge), cy = kR * glm::dot(q, G.gn);
         const double rr = rx + p.marginM + 1.0;
         boxes.push_back({ cx - rr, cy - rr, cx + rr, cy + rr });
+        G.padCenter.push_back(c);
+        G.padReach.push_back(rr);
         G.cosMin = std::min(G.cosMin, std::cos(std::acos(std::clamp(glm::dot(c, G.gc), -1.0, 1.0)) + rr / kR));
     }
 
@@ -488,6 +525,7 @@ inline void TerrainPads::rebuild() {
         H[15] = uBits(G.nx); H[16] = uBits(G.ny); H[17] = uBits(cellWord);
         m_caps.push_back({ G.gc, G.cosMin });
     }
+    buildZones(live);
     // Publicar: el nuevo entra con un store release; el viejo se retira (ver la nota de HILOS).
     const auto now = std::chrono::steady_clock::now();
     m_retired.erase(std::remove_if(m_retired.begin(), m_retired.end(), [&](const Retired& r) {
@@ -498,6 +536,91 @@ inline void TerrainPads::rebuild() {
     m_cur = std::move(fresh);
     m_padCountLive.store(m_padCount, std::memory_order_release);
     m_revision.fetch_add(1, std::memory_order_acq_rel);
+}
+
+inline void TerrainPads::buildZones(const std::vector<size_t>& live) {
+    // ── LAS ZONAS: los grupos cuyos casquetes se pisan, juntos (unión-búsqueda; G pequeño: O(G²)) ──────────
+    const size_t G = live.size();
+    std::vector<size_t> parent(G);
+    for (size_t a = 0; a < G; ++a) parent[a] = a;
+    auto find = [&](size_t a) { while (parent[a] != a) a = parent[a] = parent[parent[a]]; return a; };
+    std::vector<double> ang(G);
+    for (size_t a = 0; a < G; ++a) ang[a] = std::acos(std::clamp(m_index[live[a]].cosMin, -1.0, 1.0));
+    constexpr double kSlackM = 1.0;
+    for (size_t a = 0; a < G; ++a)
+        for (size_t b = a + 1; b < G; ++b) {
+            const double d = std::acos(std::clamp(glm::dot(m_index[live[a]].gc, m_index[live[b]].gc), -1.0, 1.0));
+            if (d <= ang[a] + ang[b] + 2.0 * kSlackM / m_radius) parent[find(a)] = find(b);
+        }
+    std::vector<std::vector<size_t>> zones;   // posiciones `s` (en `live`) de cada zona, crecientes
+    {
+        std::vector<int> zoneOf(G, -1);
+        for (size_t a = 0; a < G; ++a) {
+            const size_t r = find(a);
+            if (zoneOf[r] < 0) { zoneOf[r] = (int)zones.size(); zones.emplace_back(); }
+            zones[(size_t)zoneOf[r]].push_back(a);
+        }
+    }
+    const double kR = m_radius;
+    const uint32_t zoneWord = (uint32_t)m_packed.size();
+    m_packed[1] = uBits((uint32_t)zones.size());
+    m_packed[2] = uBits(zoneWord);
+    m_packed.resize(m_packed.size() + (size_t)kGroupWords * zones.size(), 0.0f);
+    for (size_t zi = 0; zi < zones.size(); ++zi) {
+        const std::vector<size_t>& members = zones[zi];
+        glm::dvec3 sum(0.0);
+        for (size_t a : members) sum += m_index[live[a]].gc;
+        const glm::dvec3 zc = glm::normalize(sum);
+        glm::dvec3 ze, zn;
+        tangentFrame(zc, ze, zn);
+        // La caja de cada forma en el plano de la zona (proyección ortográfica, como la del grupo) ± su alcance.
+        struct Box { double x0, y0, x1, y1; };
+        std::vector<std::vector<Box>> boxes(members.size());
+        double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+        for (size_t m = 0; m < members.size(); ++m) {
+            const GroupIndex& Gi = m_index[live[members[m]]];
+            boxes[m].reserve(Gi.padCenter.size());
+            for (size_t k = 0; k < Gi.padCenter.size(); ++k) {
+                const glm::dvec3 q = Gi.padCenter[k] - zc;
+                const double cx = kR * glm::dot(q, ze), cy = kR * glm::dot(q, zn);
+                const double rr = Gi.padReach[k] + kSlackM;
+                const Box b{ cx - rr, cy - rr, cx + rr, cy + rr };
+                boxes[m].push_back(b);
+                x0 = std::min(x0, b.x0); y0 = std::min(y0, b.y0); x1 = std::max(x1, b.x1); y1 = std::max(y1, b.y1);
+            }
+        }
+        // Rejilla gruesa: ≥ 32 m, a lo sumo 256² celdas. Lo que paga un punto es una celda y la lista de GRUPOS
+        // (en la capital: ella y las vías que pasan cerca), no las formas.
+        double cell = 32.0;
+        while ((x1 - x0) / cell * (y1 - y0) / cell > 256.0 * 256.0) cell *= 1.5;
+        const uint32_t nx = (uint32_t)std::max(1.0, std::ceil((x1 - x0) / cell));
+        const uint32_t ny = (uint32_t)std::max(1.0, std::ceil((y1 - y0) / cell));
+        std::vector<std::vector<uint32_t>> cells((size_t)nx * ny);
+        for (size_t m = 0; m < members.size(); ++m) {   // en orden: las listas salen crecientes
+            const uint32_t gIdx = (uint32_t)members[m];
+            for (const Box& b : boxes[m]) {
+                const uint32_t i0 = (uint32_t)std::clamp((b.x0 - x0) / cell, 0.0, (double)nx - 1), i1 = (uint32_t)std::clamp((b.x1 - x0) / cell, 0.0, (double)nx - 1);
+                const uint32_t j0 = (uint32_t)std::clamp((b.y0 - y0) / cell, 0.0, (double)ny - 1), j1 = (uint32_t)std::clamp((b.y1 - y0) / cell, 0.0, (double)ny - 1);
+                for (uint32_t j = j0; j <= j1; ++j)
+                    for (uint32_t i = i0; i <= i1; ++i) {
+                        auto& l = cells[(size_t)j * nx + i];
+                        if (l.empty() || l.back() != gIdx) l.push_back(gIdx);
+                    }
+            }
+        }
+        const uint32_t cellWord = (uint32_t)m_packed.size();
+        m_packed.resize(m_packed.size() + 2 * cells.size(), 0.0f);
+        for (size_t c = 0; c < cells.size(); ++c) {
+            m_packed[cellWord + 2 * c] = uBits((uint32_t)m_packed.size());
+            m_packed[cellWord + 2 * c + 1] = uBits((uint32_t)cells[c].size());
+            for (uint32_t g : cells[c]) m_packed.push_back(uBits(g));
+        }
+        float* H = m_packed.data() + zoneWord + (size_t)kGroupWords * zi;
+        storeD(H, zc);
+        for (int k = 0; k < 3; ++k) { H[6 + k] = (float)ze[k]; H[9 + k] = (float)zn[k]; }
+        H[12] = (float)x0; H[13] = (float)y0; H[14] = (float)cell;
+        H[15] = uBits(nx); H[16] = uBits(ny); H[17] = uBits(cellWord);
+    }
 }
 
 } // namespace Haruka::World::Terrain

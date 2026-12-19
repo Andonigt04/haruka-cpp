@@ -368,7 +368,90 @@ void test_terrain_pads_capital_cost() {
     CHECK(afterErr == 0.0, "after adding and removing a group the capital's ground is bit-identical");
 }
 
+// ── MANY GROUPS: A CITY AND ITS ROADS (18-12) ───────────────────────────────────────────────────
+// Each `RoadSystem` road is its own group: the capital + its roads were 143 groups, and every point walked all of
+// them (fp64 projection + division each) — `v5.gen` 25-83 ms of GPU per frame in game, `apply` 36 % of the jobs'
+// CPU. The ZONES (`buildZones`) hand the point only the groups whose reach covers its cell, in the same order.
+// Clamps: the ground is BIT-identical to walking every group (`applyAllGroups`), and a point looks at few groups.
+void test_terrain_pads_zones_exact() {
+    const glm::dvec3 c0 = dirAt(31.0, 126.0);
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<double> U(-2500.0, 2500.0), H(0.0, 40.0), A(0.0, 6.283185307179586);
+    TerrainPads pads; pads.setRadius(kR);
+    std::vector<TerrainPad> city;
+    for (int k = 0; k < 3000; ++k) city.push_back(squarePad(offset(c0, U(rng), U(rng)), 6.0 + 10.0 * (k % 3), H(rng), 4.0, 15.0 * (k % 6)));
+    pads.addGroup(city);
+    // 142 roads: straight strips of 25 m quads crossing the city, flattening at their bed (a ramp along the road).
+    for (int r = 0; r < 142; ++r) {
+        const double x = U(rng), y = U(rng), th = A(rng), len = 400.0 + std::fmod(std::abs(U(rng)), 1600.0);
+        std::vector<TerrainPad> road;
+        for (double s = 0.0; s < len; s += 25.0) {
+            TerrainPad p = squarePad(offset(c0, x + std::cos(th) * s, y + std::sin(th) * s), 0.0, 10.0 + 0.01 * s, 3.0);
+            const glm::dvec2 f(std::cos(th), std::sin(th)), side(-f.y * 5.0, f.x * 5.0);
+            p.poly[0] = -f * 13.0 - side; p.poly[1] = f * 13.0 - side; p.poly[2] = f * 13.0 + side; p.poly[3] = -f * 13.0 + side;
+            p.slope = f * 0.01;
+            road.push_back(p);
+        }
+        pads.addGroup(road);
+    }
+    // And two far settlements (their own zones).
+    pads.addGroup({ squarePad(dirAt(-20.0, 40.0), 30.0, 5.0, 6.0) });
+    pads.addGroup({ squarePad(dirAt(60.0, -100.0), 30.0, 5.0, 6.0) });
+    const std::vector<float>& w = pads.packed();
+    auto U32 = [&](size_t i) { uint32_t u; std::memcpy(&u, &w[i], 4); return u; };
+    const uint32_t ng = U32(0), nz = U32(1);
+
+    std::uniform_real_distribution<double> P(-3000.0, 3000.0);
+    std::vector<glm::dvec3> pts;
+    for (int k = 0; k < 40000; ++k) pts.push_back(offset(c0, P(rng), P(rng)));
+    pts.push_back(offset(dirAt(-20.0, 40.0), 10.0, 5.0));
+    pts.push_back(offset(dirAt(60.0, -100.0), -20.0, 3.0));
+    size_t diff = 0, touched = 0;
+    for (const auto& d : pts) {
+        const float hh = hill(d);
+        const float a = TerrainPads::apply(w.data(), w.size(), d, kR, hh), b = TerrainPads::applyAllGroups(w.data(), w.size(), d, kR, hh);
+        if (std::memcmp(&a, &b, 4) != 0) ++diff;
+        if (a != hh) ++touched;
+    }
+    // Groups a point looks at: the length of its zone cell's list.
+    double groupsSum = 0.0; uint32_t groupsMax = 0;
+    for (const auto& d : pts) {
+        uint32_t n = 0;
+        for (uint32_t z = 0; z < nz; ++z) {
+            const size_t Z = U32(2) + 20 * (size_t)z;
+            const glm::dvec3 c((double)w[Z] + (double)w[Z + 3], (double)w[Z + 1] + (double)w[Z + 4], (double)w[Z + 2] + (double)w[Z + 5]);
+            const glm::dvec3 q = d - c;
+            const double lx = kR * (q.x * (double)w[Z + 6] + q.y * (double)w[Z + 7] + q.z * (double)w[Z + 8]);
+            const double ly = kR * (q.x * (double)w[Z + 9] + q.y * (double)w[Z + 10] + q.z * (double)w[Z + 11]);
+            const double fx = (lx - (double)w[Z + 12]) / (double)w[Z + 14], fy = (ly - (double)w[Z + 13]) / (double)w[Z + 14];
+            const uint32_t nx = U32(Z + 15), ny = U32(Z + 16);
+            if (fx < 0.0 || fy < 0.0 || fx >= (double)nx || fy >= (double)ny) continue;
+            n += U32(U32(Z + 17) + 2u * ((uint32_t)fy * nx + (uint32_t)fx) + 1u);
+        }
+        groupsSum += n; groupsMax = std::max(groupsMax, n);
+    }
+    volatile float sink = 0.0f;
+    auto time = [&](bool zones) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int rep = 0; rep < 3; ++rep)
+            for (const auto& d : pts) sink = sink + (zones ? TerrainPads::apply(w.data(), w.size(), d, kR, 50.0f)
+                                                           : TerrainPads::applyAllGroups(w.data(), w.size(), d, kR, 50.0f));
+        return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / (3.0 * (double)pts.size());
+    };
+    const double nsAll = time(false), nsZones = time(true);
+    std::printf("    %u groups in %u zones · %zu points (%zu flattened) · groups looked at per point: mean %.2f, max %u\n",
+                ng, nz, pts.size(), touched, groupsSum / (double)pts.size(), groupsMax);
+    std::printf("    CPU: every group %.0f ns/apply · by zones %.0f ns/apply (x%.1f) · points differing %zu\n",
+                nsAll, nsZones, nsAll / std::max(nsZones, 1e-9), diff);
+    CHECK(ng == 145 && nz == 3, "145 groups: the city + its roads one zone, the two far settlements their own");
+    CHECK(touched > 5000, "CONTRAPRUEBA: many points fall on a city shape or a road");
+    CHECK(diff == 0, "by zones the ground is BIT-identical to walking every group in order");
+    CHECK(groupsSum / (double)pts.size() < 4.0, "a point looks at a few groups, not all 145");
+    CHECK(nsZones * 3.0 < nsAll, "and it is at least 3x cheaper on the CPU");
+}
+
 HARUKA_REGISTER_TESTS(
+    { "terrain_pads_zones_exact", test_terrain_pads_zones_exact },
     { "terrain_pads_capital_cost", test_terrain_pads_capital_cost },
     { "terrain_pads_ramp", test_terrain_pads_ramp },
     { "terrain_pads_flat_inside", test_terrain_pads_flat_inside },

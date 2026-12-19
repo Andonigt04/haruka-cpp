@@ -61,6 +61,7 @@
 #include "Haruka/Tools/ProcGraph/TreeTextures.h"   // TreeCombineRGBNode (bake de material per-pixel de props)
 #include "Haruka/Tools/ProcGraph/ProcTexture.h"    // evaluateToRGBA / evaluateToNormalMap / createRHIFromRGBA
 
+#include "Haruka/UI/WorldPanels.h"   // paneles interactivos en el mundo (mesas, máquinas)
 #include <vector>
 #include <string>
 #include <unordered_map>
@@ -121,6 +122,9 @@ void Application::buildRenderQueue() {
 #ifdef HARUKA_NETWORK
     m_ghostObjects.clear();
     for (const auto& ghost : m_dgs.pollGhosts()) {
+        // Ground dug on the other side of a zone border.
+        const int32_t ghostChunk[3] = { ghost.chunkX, ghost.chunkY, ghost.chunkZ };
+        if (m_digSync.receive(ghostChunk, ghost.data, std::min<size_t>(ghost.dataSize, sizeof(ghost.data)))) continue;
         Haruka::Core::Scene::SceneObject obj;
         obj.name = "ghost_" + std::to_string(ghost.uuid);
         obj.type = "Character";
@@ -196,6 +200,10 @@ void Application::renderFrameContent() {
     // los updates que publican (el vox remalla dentro de `passPlanetUpdate`) y antes de los pases
     // que dibujan, así una malla publicada este frame se ve en este frame, como antes.
     { HARUKA_PROFILE("resources.upload"); Haruka::Renderer::resources().processUploads(kUploadBudgetMs); }
+    // LOS PANELES DEL MUNDO pintan SU textura aquí: el pase de escena ya se cerró (passProps) y el del
+    // planeta aún no se abrió, y en Vulkan no se abre un render pass dentro de otro (UI/WorldPanels.h).
+    if (f.sceneOk && _camera) { HARUKA_PROFILE("worldPanels.paint");
+        UI::WorldPanels::get().renderTargets(glm::dvec3(_camera->position), deltaTime); }
     passShadows(f);           // mapa de sombras del sol + mascara cenital + suelo mojado
     passPlanet(f);            // terreno + agua + alambre de colision + stats del terreno
     _iRenderedDrawCalls = f.renderedDrawCalls; _iRenderedVertices = f.renderedVertices; _iRenderedTriangles = f.renderedTriangles;
@@ -443,7 +451,7 @@ void Application::passCompute(RenderFrame& f) {
             if (!s_occOff && d && !m_depthPyramidInit) { m_depthPyramidInit = true; m_depthPyramid.init(d); }
             m_frameView.occ = (!s_occOff && d) ? m_depthPyramid.latest(d->beginFrame()) : nullptr;
         }
-        _planetarySystem->prepareSimplePlanets(m_frameView);
+        { HARUKA_GPU_SCOPE("compute.planets"); _planetarySystem->prepareSimplePlanets(m_frameView); }
 
         // LA CUBIERTA DENSA DE HIERBA: campo de suelo + siembra en la GPU. Aquí y no en el pase de
         // escena por lo mismo que lo de arriba (un dispatch dentro de un render pass es ilegal en
@@ -454,7 +462,7 @@ void Application::passCompute(RenderFrame& f) {
         gf.snow = m_sky.weather().snowAccum;
         gf.dt = deltaTime > 0.0f ? (float)deltaTime : 0.016f;
         if (Settings::SettingsManager::get().graphics().grass)
-            if (RHI::Device* d = RHI::device()) m_grass.prepareGpu(d->beginFrame(), gf);
+            if (RHI::Device* d = RHI::device()) { HARUKA_GPU_SCOPE("compute.grass"); m_grass.prepareGpu(d->beginFrame(), gf); }
 
         // EL LÍQUIDO 3D: colocar, empujar (viento, cuerpos), avanzar y extraer su superficie. Compute,
         // así que aquí y no en el pase de escena.
@@ -462,7 +470,7 @@ void Application::passCompute(RenderFrame& f) {
         // EL MAR COMO NIVELES DE LÍQUIDO (de serie desde el 27-11; `HARUKA_WATER_LEVELS=0` o el ajuste `Liquid=0` lo apagan: queda solo el
         // agua del planeta). La franja `LiquidPatch` ya no existe.
         if (World::Water::LiquidSea::enabled() && Settings::SettingsManager::get().graphics().liquid) {
-            if (RHI::Device* d = RHI::device()) m_liquidSea.prepare(d->beginFrame(), liquidFrame(vpW, vpH));
+            if (RHI::Device* d = RHI::device()) { HARUKA_GPU_SCOPE("compute.liquid"); m_liquidSea.prepare(d->beginFrame(), liquidFrame(vpW, vpH)); }
         } else {
             m_liquidSea.disable();   // devuelve el agua al planeta
         }
@@ -475,7 +483,7 @@ void Application::passCompute(RenderFrame& f) {
             cf.camera = _camera.get(); cf.planets = _planetarySystem.get();
             cf.windVec = m_sky.weather().windVec;
             cf.view = m_frameView;
-            if (RHI::Device* d = RHI::device()) m_clouds.prepareClumps(d->beginFrame(), cf);
+            if (RHI::Device* d = RHI::device()) { HARUKA_GPU_SCOPE("compute.clumps"); m_clouds.prepareClumps(d->beginFrame(), cf); }
         }
     }
 }
@@ -775,6 +783,13 @@ void Application::passGameWorld(RenderFrame& f) {
             dev->beginFrame()->bindUniformBuffer(0, m_uboPerFrameH);
         _gameInterface->onRenderWorld(view, proj, camPos);
     }
+    // Los planos de los paneles del mundo: con el UBO de frame atado (el juego no lo cambia) y el depth
+    // de la escena, cámara-relativos como el resto.
+    if (_camera) {
+        if (RHI::Device* dev = RHI::device(); dev && RHI::valid(m_uboPerFrameH))
+            dev->beginFrame()->bindUniformBuffer(0, m_uboPerFrameH);
+        UI::WorldPanels::get().draw(glm::dvec3(_camera->position));
+    }
 }
 
 void Application::passLightning(RenderFrame& f) {
@@ -1052,7 +1067,7 @@ void Application::renderFrame() {
     _lastFrameTimeMs = deltaTime * 1000.0f;
 
 #ifdef HARUKA_NETWORK
-    m_entitySync.sync(m_dgs, _currentScene);
+    syncNetwork();
 #endif
 
     // In standalone mode (run()), the main loop handles swap + FPS.

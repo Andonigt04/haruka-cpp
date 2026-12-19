@@ -779,7 +779,7 @@ public:
         { HARUKA_PROFILE("v5.prioritise");
         m_pool.prioritisePending(camPos, planetCenter, planetRadiusM);
         }
-        { HARUKA_PROFILE("v5.gen"); fs.generated = m_gpu.generatePending(ctx, m_pool, planetRadiusM); }
+        { HARUKA_PROFILE("v5.gen"); HARUKA_GPU_SCOPE("v5.gen"); fs.generated = m_gpu.generatePending(ctx, m_pool, planetRadiusM); }
         fs.nodesPerSec = (dtSeconds > 0.0) ? (double)fs.generated / dtSeconds : 0.0;
 
         // ── RESOLVE AGAIN WITH WHAT WAS JUST GENERATED ─────────────────────────────────────────────

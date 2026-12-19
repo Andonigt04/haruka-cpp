@@ -7,6 +7,7 @@
  */
 #include "Common/TestCommon.h"
 #include "Haruka/World/Vox/VoxWorld.h"
+#include "Haruka/World/Vox/VoxFineBricks.h"
 #include "Haruka/World/Terrain/BakeUtil.h"
 #include "Haruka/Tools/WorldEditPanel.h"
 
@@ -1431,9 +1432,203 @@ void test_vox_cave_roof_net() {
     std::filesystem::remove_all(tmp, ec);
 }
 
+/// `groundVersion` (perf 16-12): streaming ALL-ROCK chunks in and out must not say "the ground changed" —
+/// with `version` it relaunched the near collision ring and the prop re-scatter on every chunk loaded while
+/// moving, and `TerrainPads::apply` inside their sampling took ~49 % of the CPU. What does change the surface
+/// (a stroke, unloading or reloading an edited chunk) must still move it.
+void test_vox_ground_version() {
+    beginTest("vox: groundVersion ignora el streaming de roca maciza y sigue viendo los cambios de suelo");
+    const std::string tmp = (std::filesystem::temp_directory_path() / "haruka_vox_groundver").string();
+    std::error_code ec; std::filesystem::remove_all(tmp, ec);
+    World::Vox::caveSetAutoProbability(0.0f);
+    World::Vox::VoxWorld w; w.configure(7u, kR, tmp + "/bakes", tmp + "/save", [](const glm::dvec3&) { return 300.0f; });
+    w.setSynchronousBake(true);
+    const glm::dvec3 d = glm::normalize(glm::dvec3(0.2, 0.7, 0.6));
+    const glm::dvec3 surf = d * (kR + 300.0 - 5.0);    // just under the ground: a 12 m sphere here opens it
+
+    // Ground seen from outside, on a grid over the area (what the rings and the scatter read).
+    const glm::dvec3 ref = (std::fabs(d.y) < 0.99) ? glm::dvec3(0, 1, 0) : glm::dvec3(1, 0, 0);
+    const glm::dvec3 e1 = glm::normalize(glm::cross(ref, d)), e2 = glm::cross(d, e1);
+    auto cuts = [&] {
+        std::vector<float> v;
+        for (int y = -20; y <= 20; ++y)
+            for (int x = -20; x <= 20; ++x) v.push_back(w.surfaceCut(glm::normalize(d + (e1 * (x * 20.0) + e2 * (y * 20.0)) / kR)));
+        return v;
+    };
+    const std::vector<float> before = cuts();
+
+    // (1) Streaming rock: load a patch of chunks around and under the area, then unload them all.
+    const uint64_t g0 = w.groundVersion(), v0 = w.version();
+    int loaded = 0;
+    for (int y = -3; y <= 3; ++y)
+        for (int x = -3; x <= 3; ++x) {
+            const glm::dvec3 p = glm::normalize(d + (e1 * (x * 128.0) + e2 * (y * 128.0)) / kR) * (kR + 300.0 - 20.0);
+            World::Vox::VoxKey k = w.keyAt(p);
+            for (int dk = -2; dk <= 0; ++dk) { World::Vox::VoxKey kk = k; kk.k += dk; w.ensure(kk); ++loaded; }
+        }
+    const uint64_t vLoaded = w.version(), gLoaded = w.groundVersion();
+    const std::vector<float> withRock = cuts();
+    w.unloadFar(-d, 1.0);   // the antipode: everything loaded is "far"
+    const uint64_t gUnloaded = w.groundVersion();
+    std::printf("    roca: %d ensure · version %llu -> %llu -> %llu · groundVersion %llu -> %llu -> %llu\n", loaded,
+                (unsigned long long)v0, (unsigned long long)vLoaded, (unsigned long long)w.version(),
+                (unsigned long long)g0, (unsigned long long)gLoaded, (unsigned long long)gUnloaded);
+    CHECK(vLoaded > v0 && w.version() > vLoaded, "CONTRAPRUEBA: version() sube con el streaming (lo que relanzaba anillo y scatter)");
+    CHECK(gLoaded == g0 && gUnloaded == g0, "groundVersion no se mueve al cargar ni al descargar roca maciza");
+    CHECK(before == withRock, "y es verdad: el suelo visto desde fuera (surfaceCut) es bit a bit el mismo con la roca cargada");
+
+    // (2) A stroke opens the ground: it must move.
+    w.ensure(w.keyAt(surf));
+    const uint64_t gS0 = w.groundVersion();
+    World::Vox::VoxWorld::Brush sph{ World::Vox::VoxWorld::Brush::Shape::Sphere, 12.0f, 0.0f };
+    w.stroke(surf, sph, true);
+    const uint64_t gS1 = w.groundVersion();
+    CHECK(gS1 > gS0, "un trazo mueve groundVersion");
+    CHECK(cuts() != before, "CONTRAPRUEBA: y de verdad cambia el suelo visto desde fuera");
+    // (3) Unloading and reloading the EDITED chunk changes the ground both times.
+    w.unloadFar(-d, 1.0);
+    const uint64_t gS2 = w.groundVersion();
+    w.ensure(w.keyAt(surf));
+    const uint64_t gS3 = w.groundVersion();
+    CHECK(gS2 > gS1, "descargar un chunk editado mueve groundVersion (su hueco desaparece)");
+    CHECK(gS3 > gS2, "y recargarlo también (el hueco vuelve)");
+    std::filesystem::remove_all(tmp, ec);
+}
+
+// ---------------------------------------------- TEST: digging with a hand tool: small balls, one over another
+// What the shovel needs: (1) the volume it is told it moved is the real one; (2) the next ray lands at the BOTTOM of
+// the hole, so the hole gets deeper (with the grid ray it never did); (3) what is dug and put back adds up; (4) the
+// cost of a brick with hundreds of scoops in it.
+void test_vox_hand_dig() {
+    beginTest("vox: hand digging - measured volume, the ray follows the hole, material adds up");
+    const std::string tmp = (std::filesystem::temp_directory_path() / "haruka_vox_handdig").string();
+    std::error_code ec; std::filesystem::remove_all(tmp, ec);
+    World::Vox::caveSetAutoProbability(0.0f);
+    World::Vox::VoxWorld w; w.configure(7u, kR, tmp + "/bakes", tmp + "/save", [](const glm::dvec3&) { return 300.0f; });
+    w.setSynchronousBake(true);
+    const glm::dvec3 d = glm::normalize(glm::dvec3(0.2, 0.7, 0.6));
+    const double ground = kR + 300.0, r = 0.25, ball = 4.0 / 3.0 * 3.14159265358979 * r * r * r;
+    const glm::dvec3 eye = d * (ground + 1.7);
+
+    const double inRock = w.volumeIn(d * (ground - 5.0), r, true), inAir = w.volumeIn(d * (ground + 5.0), r, true);
+    const double half = w.volumeIn(d * ground, r, true);
+    std::printf("    bola de %.1f L: en roca %.1f L, a ras %.1f L, en el aire %.1f L\n", ball * 1e3, inRock * 1e3, half * 1e3, inAir * 1e3);
+    CHECK(std::fabs(inRock - ball) < 1e-6 && inAir == 0.0, "buried it is the whole ball, in the air nothing");
+    CHECK(std::fabs(half - 0.5 * ball) < 0.05 * ball, "on the surface, half (5 %)");
+
+    double dug = 0.0, prev = ground, grid = 0.0;
+    bool deeper = true;
+    for (int i = 0; i < 8; ++i) {
+        glm::dvec3 hit;
+        if (!w.raycast(eye, -d, 8.0, hit, true)) { deeper = false; break; }
+        if (i > 0 && !(glm::length(hit) < prev - 0.5 * r)) deeper = false;
+        prev = glm::length(hit);
+        dug += w.volumeIn(hit, r, true);
+        w.stroke(hit, (float)r, true);
+    }
+    glm::dvec3 gHit, fHit;
+    CHECK(w.raycast(eye, -d, 8.0, fHit, true), "the fine ray reaches the bottom");
+    if (w.raycast(eye, -d, 8.0, gHit)) grid = ground - glm::length(gHit);
+    const double depth = ground - glm::length(fHit);
+    std::printf("    8 paladas: %.1f L, hondo %.2f m (rayo fino) · %.2f m (rayo de rejilla)\n", dug * 1e3, depth, grid);
+    CHECK(deeper && std::fabs(depth - 8.0 * r) < 0.03, "each scoop starts at the bottom of the last one");
+    CHECK(grid < 0.1, "COUNTER-PROOF: the grid ray still hits the old ground");
+
+    // Put it back with one ball over the whole pit: it fills only the air under it.
+    const double c = 1.0, R = 1.3;
+    const double before = w.volumeIn(d * (ground - c), R, true), filled = w.volumeIn(d * (ground - c), R, false);
+    w.stroke(d * (ground - c), (float)R, false);
+    const double after = w.volumeIn(d * (ground - c), R, true);
+    std::printf("    relleno: %.1f L de aire -> roca %.1f -> %.1f L\n", filled * 1e3, before * 1e3, after * 1e3);
+    CHECK(std::fabs((after - before) - filled) < 1e-6 && filled > 0.0, "what the fill says it takes is what appears");
+
+    // COST, with the scoops in three layouts: one pit going down, a 1.2 m disc (all in one brick), and a 10 m patch.
+    const glm::dvec3 e1 = glm::normalize(glm::cross(glm::dvec3(0, 1, 0), d)), e2 = glm::cross(d, e1);
+    for (int layout = 0; layout < 3; ++layout) {
+        World::Vox::VoxWorld v; v.configure(7u, kR, tmp + "/bakes", tmp + "/save" + std::to_string(layout), [](const glm::dvec3&) { return 300.0f; });
+        v.setSynchronousBake(true);
+        auto at = [&](int i) {
+            const double a = i * 2.399963, R = layout == 2 ? 5.0 : 1.2, q = R * std::sqrt((i % 97) / 97.0);
+            if (layout == 0) return d * (ground - 0.0075 * i) + (e1 * std::cos(a) + e2 * std::sin(a)) * 0.15;   // 3 m deep at 400
+            return d * (ground - 0.3) + e1 * (q * std::cos(a)) + e2 * (q * std::sin(a));
+        };
+        World::Vox::VoxFineBricks bricks;
+        auto settle = [&] { for (int k = 0; k < 200; ++k) { const uint64_t x = bricks.version(); bricks.update(v, d * ground); bricks.finishJobs(); if (bricks.version() == x) break; } };
+        for (int i = 0; i < 400; ++i) v.stroke(at(i), (float)r, true);
+        settle();
+        const uint64_t v0 = bricks.version();
+        v.stroke(at(400), (float)r, true);
+        settle();
+        const int rebuilt = (int)(bricks.version() - v0);
+        double worst = 0.0; size_t walls = 0; float diff = 0.0f; int samples = 0;
+        bricks.forEach([&](const World::Vox::VoxFineBricks::Brick& br) {
+            World::Vox::CaveMesh m, so;
+            const auto t0 = std::chrono::steady_clock::now();
+            v.buildFineMesh(br.key.key, br.key.cell, 32, m, 200000, &so);
+            worst = std::max(worst, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            walls += m.indices.empty() ? 0 : 1;
+            // EXACT: every vertex that is not on the skirt sits on the wall of the UNCULLED field.
+            for (size_t i = 0; i < so.positions.size(); i += 7) { diff = std::max(diff, std::fabs(v.fieldAt(so.origin + glm::dvec3(so.positions[i])))); ++samples; }
+        });
+        const auto t0 = std::chrono::steady_clock::now();
+        glm::dvec3 hit; v.raycast(eye, -d, 8.0, hit, true); v.volumeIn(hit, r, true);
+        const double aimMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        static const char* kName[] = { "pozo hacia abajo", "disco de 1,2 m", "repartidas en 10 m" };
+        std::printf("    400 paladas, %-18s: %zu ladrillos · el peor %.1f ms · una palada mas rehace %d · apuntar+medir %.2f ms · pared a %.3f m del campo (%d)\n",
+                    kName[layout], bricks.size(), worst, rebuilt, aimMs, diff, samples);
+        CHECK(aimMs < 5.0, "aiming and measuring does not blow up with the scoops in the chunk");
+        CHECK(walls > 0 && samples > 100 && diff < 0.1f && worst < 60.0, "the culled mesh is the wall of the whole field (less than a cell)");
+        CHECK(rebuilt >= 1 && rebuilt <= 8, "one scoop rebuilds the bricks it reaches, not the chunk");
+    }
+    std::filesystem::remove_all(tmp, ec);
+}
+
+// ---------------------------------- TEST: the same stroke on several machines
+void test_vox_shared_strokes() {
+    beginTest("vox: shared strokes — once each, saved with their id, taken back exactly");
+    const std::string tmp = (std::filesystem::temp_directory_path() / "haruka_vox_shared").string();
+    std::error_code ec; std::filesystem::remove_all(tmp, ec);
+    World::Vox::caveSetAutoProbability(0.0f);
+    const glm::dvec3 d = glm::normalize(glm::dvec3(0.5, 0.7, -0.2));
+    const glm::dvec3 a = d * (kR + 500.0 - 40.0), b = a + glm::normalize(glm::cross(d, glm::dvec3(0, 1, 0))) * 6.0;
+    using Brush = World::Vox::VoxWorld::Brush;
+    Brush dig; dig.radiusM = 4.0f;
+    Brush fill = dig; fill.op = Brush::Op::Add; fill.radiusM = 5.0f;
+    const uint64_t idA = 0xF123456789ABCDEFull, idB = 7;   // 64 bits survive the file
+    auto open = [&](World::Vox::VoxWorld& v) { v.configure(3u, kR, tmp + "/bakes", tmp + "/save", [](const glm::dvec3&) { return 500.0f; }); v.setSynchronousBake(true); };
+    {
+        World::Vox::VoxWorld v; open(v);
+        CHECK(v.strokeShared(a, dig, idA, true), "the first time it digs");
+        const float before = v.fieldAt(b);
+        CHECK(!v.strokeShared(a, dig, idA, false) && !v.strokeShared(a, dig, idA, true), "and when it comes back from the server it does not");
+        CHECK(v.undoCount() == 1, "one gesture, one entry to undo");
+        CHECK(v.strokeShared(b, fill, idB, false) && v.undoCount() == 1, "somebody else's is not mine to undo");
+        uint64_t last = 0; std::vector<World::Vox::VoxWorld::GroundEdit> ed;
+        v.groundEditsSince(0, ed, &last);
+        CHECK(v.retract(idB) && !v.retract(idB), "a refused one is taken back, once");
+        CHECK(v.fieldAt(b) == before, "and the ground is as it was, to the bit");
+        v.groundEditsSince(last, ed, &last);
+        CHECK(!ed.empty(), "whoever keeps a copy of the ground is told");
+        CHECK(v.saveEdits(), "save");
+    }
+    {
+        World::Vox::VoxWorld v; open(v);
+        v.ensure(v.keyAt(a));
+        CHECK(v.fieldAt(a) < 0.0f, "the hole is in the save");
+        CHECK(!v.strokeShared(a, dig, idA, false), "and the server's copy of it does not dig twice");
+        const uint64_t e = v.strokesEpoch();
+        v.setSaveDir(tmp + "/other");
+        CHECK(v.strokesEpoch() != e && v.strokeShared(a, dig, idA, false), "another save: it has to be told again");
+    }
+    std::filesystem::remove_all(tmp, ec);
+}
+
 // Registro: el grupo sale de la carpeta de este archivo (ver Common/TestCommon.h).
 HARUKA_REGISTER_TESTS(
     { "vox_world", test_vox_world },
+    { "vox_ground_version", test_vox_ground_version },
+    { "vox_hand_dig", test_vox_hand_dig },
+    { "vox_shared_strokes", test_vox_shared_strokes },
     { "vox_mesh_lean", test_vox_mesh_lean },
     { "vox_crater_scale", test_vox_crater_scale },
     { "vox_field_fine", test_vox_field_fine },

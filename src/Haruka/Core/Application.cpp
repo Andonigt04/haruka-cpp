@@ -15,6 +15,7 @@
  * - El backend sale del ajuste gráfico, y `HARUKA_BACKEND=vulkan|opengl` lo fuerza
  *   sin tocar el ajuste guardado.
  */
+#include "Haruka/UI/WorldPanels.h"
 #include "Application.h"
 #include "Haruka/Core/Modules.h"
 #include "ApplicationInternal.h"
@@ -41,7 +42,10 @@
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_opengl3.h>
-#include <imgui_impl_vulkan.h>
+#if __has_include(<vulkan/vulkan.h>)   // the Vulkan backend is optional (no SDK, no backend)
+#  include <imgui_impl_vulkan.h>
+#  define HARUKA_RHI_HAS_VULKAN 1
+#endif
 
 #include "Haruka/Renderer/MotorInstance.h"
 #include "Haruka/Renderer/Shader.h"
@@ -322,6 +326,7 @@ void Application::cleanup() {
     _currentScene = nullptr;
     _ownedScene.reset();
 
+    UI::WorldPanels::get().shutdown();   // contextos de ImGui y GPU de los paneles del mundo
     // ⚠️ PROPS BEFORE THE PLANET: their reseed thread reads the planet (density maps, height) and
     // `shutdown` waits for it. The device is still alive here, so releasing their GPU is fine too.
     // See docs/history/2026-07-17-shutdown-order.md
@@ -872,7 +877,9 @@ void Application::run(const std::string& startScenePath, bool headless) {
                         }
                     }
                 }
+#if defined(HARUKA_RHI_HAS_VULKAN)
                 ImGui_ImplVulkan_NewFrame();   // construye el atlas (ya a la resolución correcta)
+#endif
             } else {
                 ImGuiIO& io = ImGui::GetIO();
                 io.DisplaySize = ImVec2((float)_window->getWidth(), (float)_window->getHeight());
@@ -1018,7 +1025,7 @@ void Application::run(const std::string& startScenePath, bool headless) {
         // ⚠️ BEFORE DRAWING, AND HERE, BECAUSE THE GAME DOES NOT CALL `renderFrame()` (that is the editor's
         // path; the game loop is this one). See docs/history/2026-09-21-entity-sync-dead-in-game.md
 #ifdef HARUKA_NETWORK
-        m_entitySync.sync(m_dgs, _currentScene);
+        syncNetwork();
 #endif
         syncVoxColliders();
         syncSceneIncludes();

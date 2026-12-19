@@ -1070,8 +1070,10 @@ void testTerrainPadsGpuParity()
         CHECK(readNode(pool, node, before), "el nodo esta residente");
 
         // 2) Plataformas: una en el centro (cota del suelo + 3 m), otra cruzando el borde del nodo, en RAMPA (6 % este, −3 % norte).
-        pads.addGroup({ pad(0.0, 0.0, nodeM * 0.15, ground + 3.0, nodeM * 0.08, 17.0),
-                        pad(nodeM * 0.5, nodeM * 0.1, nodeM * 0.12, ground - 2.0, nodeM * 0.05, -30.0, glm::dvec2(0.06, -0.03)) });
+        // ⚠️ DOS GRUPOS (18-12): la GPU busca los grupos por ZONAS (`TerrainPads::buildZones`); con uno solo ese camino
+        // (varios grupos de una zona, en orden) no se probaba.
+        pads.addGroup({ pad(0.0, 0.0, nodeM * 0.15, ground + 3.0, nodeM * 0.08, 17.0) });
+        pads.addGroup({ pad(nodeM * 0.5, nodeM * 0.1, nodeM * 0.12, ground - 2.0, nodeM * 0.05, -30.0, glm::dvec2(0.06, -0.03)) });
         gpu.setPads(pads.packed());
         const size_t stale = pool.markStale([&](const NodeId&) { return true; });
         generateAll(pool, node);

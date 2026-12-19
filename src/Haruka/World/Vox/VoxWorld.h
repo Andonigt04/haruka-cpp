@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <functional>
 #include <future>
+#include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -93,6 +95,24 @@ namespace Haruka::World::Vox {
         /// Bumped by every change of the field in this chunk (bake, stroke): what the fine bricks
         /// compare to know they are stale (`dirty` belongs to the coarse mesh and is cleared by it).
         uint64_t revision = 0;
+        /// WHERE it changed: the last ball-shaped strokes, and the last change that touches everything. Without this a
+        /// scoop made every brick of the chunk stale, however far from it.
+        struct Touch { glm::dvec3 at; double reachM; uint64_t revision; };
+        std::vector<Touch> touches;
+        uint64_t wholeRevision = 0;
+        static constexpr size_t kTouchKeep = 64;
+        /// Has the field changed in (or by) coarse cell `cell` since revision `since`?
+        bool changedInCell(const glm::ivec3& cell, uint64_t since) const {
+            if (since >= revision) return false;
+            if (wholeRevision > since) return true;
+            const glm::dvec3 mpv(metresPerVoxel());
+            for (const Touch& t : touches) {
+                if (t.revision <= since) continue;
+                const glm::dvec3 g = gridOf(t.at), lo(cell), hi = lo + 1.0;
+                if (glm::length((g - glm::clamp(g, lo, hi)) * mpv) <= t.reachM) return true;
+            }
+            return false;
+        }
         bool dirty  = true;                                  ///< la malla no refleja `d`
         bool pendingCave = false;                            ///< una cueva que lo cruza se está horneando en hilo: `d` es provisional
         /// Las cuevas (celdas) y pozos con los que se horneó: con ellos el delantal de la malla puede
@@ -344,6 +364,15 @@ namespace Haruka::World::Vox {
          *  su centro (relativo al centro del planeta) y su alcance. Es la ÚNICA fuente de "se ha
          *  tocado el suelo aquí" para quien guarde una copia del lecho (el agua de columnas): da igual
          *  si el trazo vino del jugador, de la red o de una explosión. Lo leen por número de serie. */
+        /** @brief A stroke that EXISTS ON OTHER MACHINES (`id` != 0). A chunk that already has that id ignores it, so the
+         *  same one may come from the save and from the server, in any order, as often as it likes.
+         *  `mine` = given by this player: it enters the undo history. @return false if every chunk already had it. */
+        bool strokeShared(const glm::dvec3& worldPos, const Brush& brush, uint64_t id, bool mine);
+        /// Takes out the stroke with that `id` (the server said no). @return false if it is not here.
+        bool retract(uint64_t id);
+        /// Rises when the strokes in memory are thrown away (another save, another planet): what others told us is gone too.
+        uint64_t strokesEpoch() const { return m_strokesEpoch; }
+
         struct GroundEdit { glm::dvec3 pos{0.0}; double reachM = 0.0; uint64_t seq = 0; };
         /// Los cambios con `seq > since` (los más viejos se olvidan: se guardan `kGroundEditKeep`), y
         /// el último número en `latest`. Si se han perdido algunos, `lost` = true.
@@ -361,7 +390,14 @@ namespace Haruka::World::Vox {
         /** @brief Rayo contra el CAMPO (no contra la malla): marcha a medio vóxel y afina por
          *  bisección. `o` relativo al centro del planeta. @return true con `outHit` en el primer
          *  punto con roca; false si `o` ya está en roca o no hay nada en `maxM`. */
-        bool raycast(const glm::dvec3& o, const glm::dvec3& dir, double maxM, glm::dvec3& outHit) const;
+        /** `fine`: march the ANALYTIC field (`fieldAt`) instead of the 4 m grid. The grid does not see a hole smaller
+         *  than a voxel: aiming into a 25 cm pit hit the ground that is no longer there, and digging never got
+         *  deeper. Dearer per sample, so for short reaches (a tool in the hand); the editor's long rays stay on the grid. */
+        bool raycast(const glm::dvec3& o, const glm::dvec3& dir, double maxM, glm::dvec3& outHit, bool fine = false) const;
+        /** @brief How much ROCK (`solid`) or AIR (`!solid`) there is now inside a sphere, in m³, on the analytic field
+         *  (a lattice of ~900 points inside the ball). Asked BEFORE a stroke it is what the stroke will really
+         *  remove or fill: half a ball in the air, or over an old hole, counts for what it is. */
+        double volumeIn(const glm::dvec3& center, double radiusM, bool solid) const;
 
         /** @brief Cota del terreno (m sobre el nivel del mar) en una dirección; 0 sin función. */
         float elevAt(const glm::dvec3& dir) const { return m_elev ? m_elev(glm::normalize(dir)) : 0.0f; }
@@ -444,20 +480,35 @@ namespace Haruka::World::Vox {
         /// Cambia cada vez que el campo cambia (ensure con cueva, trazo, descarga): lo que mira el
         /// render para saber si su ventana de recorte sigue valiendo.
         uint64_t version() const { return m_version; }
+        /**
+         * @brief Cambia SOLO cuando el SUELO visto desde fuera puede cambiar (para quien muestrea la
+         *  superficie: los anillos de colisión, el scatter de props, la ventana de recorte del render).
+         *
+         * `version()` cambia también al CARGAR o DESCARGAR un chunk de ROCA MACIZA (`d` y `a` vacíos),
+         * que es lo que hace el streaming al moverse: medido en partida (perf 16-12), eso relanzaba
+         * el anillo cercano de colisión y la re-siembra de props sin parar, y `TerrainPads::apply`
+         * dentro de sus muestreos se llevaba el ~49 % de la CPU. Un chunk así no cambia nada de la
+         * superficie: `surfaceCut` da 0 exacto en él (ver `loadedCutColumns`), y su malla no emite
+         * nada (`buildMesh`). Lo que SÍ la cambia sube este contador: cargar/descargar/rehornear un
+         * chunk con hueco o añadido, un trazo, cuevas/islas nuevas, recoger una cueva horneada.
+         */
+        uint64_t groundVersion() const { return m_groundVersion.load(std::memory_order_relaxed); }
 
     private:
         /// Un trazo tal como se guarda por chunk: el pincel entero, en coordenadas de REJILLA del chunk.
         struct Stroke { glm::vec3 local; float r; bool remove; bool designer = false; uint8_t shape = 0; float halfM = 0.0f; uint64_t seq = 0;
                         uint8_t op = 0; float amount = 4.0f; float hardness = 0.5f; glm::vec3 localB{0.0f};
-                        uint8_t falloff = 0, pattern = 0, sides = 0; float patternM = 8.0f; };
+                        uint8_t falloff = 0, pattern = 0, sides = 0; float patternM = 8.0f; uint64_t id = 0; };
         /// Un trazo de la sesión, tal como se dio (para rehacer y para saber qué chunks tocó).
         struct HistoryEntry { glm::dvec3 worldPos; Brush brush; bool remove; bool designer; uint64_t seq; std::vector<VoxKey> keys; };
         std::vector<HistoryEntry> m_history, m_redo;
         uint64_t m_seq = 0;
+        uint64_t m_strokesEpoch = 0;
         std::vector<GroundEdit> m_groundEdits;   ///< anillo de los últimos `kGroundEditKeep` (ver groundEditsSince)
         uint64_t m_groundEditSeq = 0;
         void noteGroundEditNoLock(const glm::dvec3& worldPos, const Brush& b);
         void rebakeNoLock(VoxChunk& c, const VoxKey& key);
+        int  strokeWith(const glm::dvec3& worldPos, const Brush& brush, uint64_t id, bool history, bool& fresh);
 
         // ⚠️ LO LEE LA FÍSICA DESDE SUS HILOS (los anillos de colisión se muestrean en workers) y lo
         // escribe el hilo principal (streaming, trazos). Sin esto, `unordered_map` bajo un `ensure`
@@ -479,6 +530,8 @@ namespace Haruka::World::Vox {
         /// (building a frame per stroke per sample was most of the cost: ~1.5 us a sample).
         struct FrameCache;
         void finePartsCached(const glm::dvec3& p, const VoxChunk* hint, FrameCache& cache, float& dc, float& da) const;
+        /// `fieldAt` for many samples under ONE lock: the stroke frames of the chunk are built once, not per sample.
+        float fieldCached(const glm::dvec3& p, FrameCache& cache) const;
         float addedDensityNoLock(const glm::dvec3& p) const;
         /// Trilineal de un canal de un chunk en coordenadas de rejilla (sujetadas).
         static float sampleChannel(const VoxChunk& c, const std::vector<float>& ch, const glm::dvec3& g);
@@ -492,6 +545,13 @@ namespace Haruka::World::Vox {
         VoxElevFn   m_elev;
         int         m_lastBakeCaves = 0;
         uint64_t    m_version = 1;
+        std::atomic<uint64_t> m_groundVersion{ 1 };   ///< ver `groundVersion`
+        /// The cut columns (`loadedCutColumns`) as of `m_cutColsVersion` (= a `groundVersion`): `surfaceCut`'s gate.
+        /// Rebuilt lazily when the ground version moved (every `d` change moves it, see `groundVersion`).
+        mutable std::mutex m_cutColsMx;
+        mutable std::shared_ptr<const std::unordered_set<VoxKey, VoxKeyHash>> m_cutCols;
+        mutable std::atomic<uint64_t> m_cutColsVersion{ 0 };
+        std::shared_ptr<const std::unordered_set<VoxKey, VoxKeyHash>> cutColumnsNow() const;
         std::unordered_map<VoxKey, VoxChunk, VoxKeyHash>          m_chunks;
         std::unordered_map<VoxKey, std::vector<Stroke>, VoxKeyHash> m_strokes;   // por chunk, en local
         std::unordered_map<uint32_t, CaveSystem>                    m_caves;     // por celda de cueva
@@ -508,8 +568,8 @@ namespace Haruka::World::Vox {
         std::string             m_designerDir;
         bool                    m_designerMode = false;
         const IslandSystem* islandFor(const IslandBox& box);
-        const CaveDef*   caveDefById(uint32_t id) const;
-        const IslandDef* islandDefById(uint32_t id) const;
+        const CaveDef*   caveDefById(uint64_t id) const;
+        const IslandDef* islandDefById(uint64_t id) const;
         CaveBox   boxFor(const CaveDef& d) const;
         IslandBox boxFor(const IslandDef& d) const;
         std::string strokePathIn(const std::string& dir, const VoxKey& key) const;
@@ -534,7 +594,7 @@ namespace Haruka::World::Vox {
         // ── CRÁTERES ─────────────────────────────────────────────────────────────────────────────
         // Viven en `m_strokes` (se guardan, cargan y deshacen como cualquier trazo) y además en un
         // ÍNDICE POR COLUMNA derivado de ellos, que es lo que consulta `surfaceDeltaM`.
-        struct CraterRef { glm::dvec3 dir; double radiusM, depthM; VoxKey key; uint32_t idx; };
+        struct CraterRef { glm::dvec3 dir; double radiusM, depthM; VoxKey key; uint64_t idx; };
         std::unordered_map<VoxKey, std::vector<CraterRef>, VoxKeyHash> m_craterCols;   // columna (k=0) → cráteres
         uint64_t m_craterVersion = 0;
         std::atomic<size_t> m_craterCount{0};   ///< columnas con cráter: 0 = `surfaceDeltaM` no toma el cerrojo (camino caliente de la colisión)

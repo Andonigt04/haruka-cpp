@@ -143,27 +143,26 @@ PreviewGeo previewPrefabGeo(const Game::Prefab::Prefab& pf, const PreviewGeoOf& 
 // render target por objeto para no ver nada y la UI pasa a un icono plano. Degradación, no arreglo.
 bool previewWorks() { return !g_pipeFailed; }
 
-uint64_t previewTexture(const std::string& key, const std::function<PreviewGeo()>& make, int px) {
+namespace {
+/// La miniatura de `key` en la caché (renderizándola la primera vez), o un handle inválido.
+R::TextureHandle cachedPreview(const std::string& key, const std::function<PreviewGeo()>& make, int px) {
     R::Device* dev = R::device();
-    if (!dev || g_pipeFailed) return 0;
+    if (!dev || g_pipeFailed) return {};
 
-    // Ya generado: solo hay que traducir la textura a un id de ImGui. La traducción se rehace en cada
-    // llamada A PROPÓSITO — en Vulkan el descriptor set no existe hasta que el backend de UI arranca,
-    // así que cachear el id daría 0 para siempre en los items pedidos durante los primeros frames.
     if (auto it = g_cache.find(key); it != g_cache.end())
-        return it->second.failed ? 0 : dev->imguiTextureId(it->second.tex);
+        return it->second.failed ? R::TextureHandle{} : it->second.tex;
 
     PreviewGeo geo = make();
-    if (geo.idx.empty()) { g_cache[key] = { {}, {}, {}, {}, {}, true }; return 0; }
+    if (geo.idx.empty()) { g_cache[key] = { {}, {}, {}, {}, {}, true }; return {}; }
 
     R::PipelineHandle pipe = pipeline();
-    if (!R::valid(pipe)) return 0;            // sin marcar como fallido el item: la culpa es del pipeline
+    if (!R::valid(pipe)) return {};           // sin marcar como fallido el item: la culpa es del pipeline
 
     // El Context del frame EN CURSO: beginFrame() es idempotente (mismo command buffer), así que esto
     // graba el pase del icono dentro del frame que la UI está construyendo. Puede no haberlo todavía
     // (Vulkan sin swapchain), y entonces no se cachea nada: se reintenta en el siguiente frame.
     R::Context* ctx = dev->beginFrame();
-    if (!ctx) return 0;
+    if (!ctx) return {};
 
     // Encuadre: se centra y se escala para que quepa entero, sea cual sea su tamaño real en metros.
     glm::vec3 lo(1e9f), hi(-1e9f);
@@ -185,7 +184,7 @@ uint64_t previewTexture(const std::string& key, const std::function<PreviewGeo()
     if (!R::valid(cc.rt)) {
         SDL_Log("[Preview] no se pudo crear el render target de '%s'", key.c_str());
         g_cache[key] = { {}, {}, {}, {}, {}, true };
-        return 0;
+        return {};
     }
     cc.tex = dev->getColorTexture(cc.rt, 0);
     cc.vb  = dev->createBuffer(R::BufferUsage::Vertex, geo.data.size() * sizeof(float), geo.data.data());
@@ -240,7 +239,22 @@ uint64_t previewTexture(const std::string& key, const std::function<PreviewGeo()
     ctx->endRenderPass();
 
     g_cache[key] = cc;
-    return dev->imguiTextureId(cc.tex);
+    return cc.tex;
+}
+} // namespace
+
+uint64_t previewTexture(const std::string& key, const std::function<PreviewGeo()>& make, int px) {
+    // La traducción a id de ImGui se rehace en cada llamada A PROPÓSITO — en Vulkan el descriptor set
+    // no existe hasta que el backend de UI arranca, así que cachear el id daría 0 para siempre en los
+    // items pedidos durante los primeros frames.
+    const R::TextureHandle t = cachedPreview(key, make, px);
+    R::Device* dev = R::device();
+    return (dev && R::valid(t)) ? dev->imguiTextureId(t) : 0;
+}
+
+uint32_t previewTextureHandle(const std::string& key, const std::function<PreviewGeo()>& make, int px) {
+    const R::TextureHandle t = cachedPreview(key, make, px);
+    return R::valid(t) ? t.id : 0u;
 }
 
 void invalidatePreview(const std::string& key) {

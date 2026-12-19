@@ -323,7 +323,9 @@ public:
         // sólo crecen, así que la suma cambia siempre que cambie cualquiera.
         // + the fine bricks: one that starts (or stops) replacing the ground changes the ring too.
         // + the PADS (flattened ground under settlements, `TerrainPads`): adding or removing a group moves the ground.
-        return tp ? tp->vox().version() + tp->vox().craterVersion() + tp->voxRenderer().fineBricks().version()
+        // ⚠️ `groundVersion`, NOT `version`: streaming all-rock chunks in and out changes no surface, and with
+        // `version` it relaunched this ring on every chunk loaded while moving (perf 16-12, see `VoxWorld::groundVersion`).
+        return tp ? tp->vox().groundVersion() + tp->vox().craterVersion() + tp->voxRenderer().fineBricks().version()
                       + tp->terrainPads().revision() : 0;
     }
 
@@ -486,15 +488,16 @@ public:
         if (nThreads <= 1) {
             for (size_t r = 0; r < rows.size(); ++r) doRow(r);
         } else {
-            std::atomic<size_t> next{0};
-
             // Reparto DINÁMICO (cada hilo coge la siguiente fila libre) y no en bloques: las filas
             // cuestan muy distinto — las del hueco central salen por el `continue` sin muestrear nada
             // y las de fuera evalúan hasta 4 octavas. Con bloques fijos, el hilo que pillara el anillo
             // interior acabaría enseguida y se quedaría mirando.
-            auto worker = [&] { for (size_t r; (r = next++) < rows.size(); ) doRow(r); };
-            Haruka::Core::Jobs::jobs().parallelFor(0, nThreads, [&](size_t) { worker(); },
-                                             Haruka::Core::Jobs::Priority::Frame);
+            // ⚠️ ONE INDEX PER ROW, AT `Streaming` (18-12). This was `parallelFor(0, nThreads)` at `Frame` with each
+            // index looping over ALL rows: the ground's rebuild (a background job, tens of ms at the capital) held every
+            // worker until the last row, ahead of the frame's own work. Per row, a helper yields to waiting Frame work
+            // between rows (`JobSystem::parallelFor`); the result is the same (each row writes only its own samples).
+            Haruka::Core::Jobs::jobs().parallelFor(0, rows.size(), [&](size_t r) { doRow(r); },
+                                             Haruka::Core::Jobs::Priority::Streaming);
         }
 
         if (cutSamples.load() > 0)

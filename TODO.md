@@ -360,6 +360,23 @@ Lo que se cierre se mueve a docs/history/ y desaparece de aquí.
 
 ## 4. Terreno, colisión y props
 
+- [ ] **Muro y suelo del piso en el MISMO plano (18-12, Andoni: "nunca debería coincidir en el mismo punto un objeto")**:
+  editor `haruka/src/plans/plan_mesh.cpp`. `solidWall` sube el muro a `cota + altura de planta` y cierra arriba; el suelo
+  de la planta de arriba (`floorMesh`, `kFloorSlab` 0,2 m) tiene su cara superior a esa misma cota → tapa del muro y suelo
+  coplanares y solapados = dientes en la profundidad (captura: losas/madera contra muralla de runas). Medido en los LOD1
+  de la capital: 20 solapes en 10 modelos (apartment_block, caravanserai, exchange, merchant_house, school, workshop_house,
+  house_of_union, hall_of_peace, great_library, lighthouse) a cotas de piso 0/4/4,5/5 m. Decidido: el muro acaba en la
+  cara de ABAJO del suelo, pero SOLO donde el suelo lo cubre (la mitad de los tramos bajo suelo están cubiertos a medias:
+  el suelo llega al eje, no a la fachada → bajar el muro entero abriría una ranura de 20 cm). Plan: celdas convexas
+  exactas del muro cortado por las rectas del contorno del suelo; `solidWall` por celda; aparejados (`laidWythe`,
+  `stripPieces`) acaban la última hilada ahí y parten las piezas en la frontera; sin canto del suelo ni cara interna
+  contra el muro; test "ninguna cara horizontal solapada con otra de igual orientación a la misma cota" (hoy 20 → 0) y
+  sin ranuras en fachada; re-exportar la capital. Pendiente de hacer.
+- [ ] **Runas en todas las caras de la piedra rúnica**: `Survival/templates/materials/runic_ashlar.graph` reparte las runas
+  por todo el azulejo (nodo `glyphs`), sin banda; "at hand height" solo está en el nombre del material. Salen también en
+  tapas y caras horizontales. Sin decidir: banda en la textura + V del muro a la altura de la mano en el export, o
+  material liso para lo horizontal.
+
 - [ ] **Lo exportado = objetos normales del mundo (12-12 noche, Andoni: "que los settlement sean objetos normales")**:
   `World/Settlement` y la clave `"settlements"` BORRADOS. La escena trae un fichero de objetos con una entrada
   `{"include": ".../objects.json"}` (`SceneObject::include`, lo traído no se guarda); objetos `TerrainPad` (formas del
@@ -458,6 +475,24 @@ Lo que se cierre se mueve a docs/history/ y desaparece de aquí.
 
 ## 5. Sin ver en pantalla (el autor mira; los tests ya están en verde)
 
+- [ ] **Cavar por capacidad** (18-12, Survival `scripts/Terrain/`, datos `assets/data/terrain/digging.json`): el clic ya no
+  destruye terreno. Pala/pico en la mano + izquierdo mantenido = golpes; derecho con tierra/arena/piedra = ponerla; un
+  impacto (`impactGround`: cuerpos que caen, consola `impacto [J] [radio]`) hace hoyo según energía y tamaño.
+  Lo arrancado por un impacto cae en un montón (E lo recoge); `G` y el terreno del modo construcción gastan/dan material;
+  las herramientas se gastan (`durability`, tooltip) y talar/picar (E) suman el `power` de la del oficio.
+  En red (motor `Network/DigSync`, dgs `log_entity.h`): cada cambio del suelo va al registro de su celda de 125 m, que el
+  servidor guarda; un rechazo lo deshace y cobra el material. El validador conoce los hoyos (bajar a uno no es noclip).
+  Falta: probar con dos clientes reales; el servidor no comprueba herramienta ni alcance (no lleva inventarios); lo cavado
+  sin conexión no se sube al conectar; armas de fuego que llamen a `impactGround`; dejar una herramienta gastada en una mesa
+  la devuelve nueva (`Station` no guarda `used`); el allanado de `G` no se guarda en la partida (en red sí, en el servidor).
+- [ ] **Modo construcción** (18-12, Survival `scripts/Construction/BuildSystem`, cuentas en `BuildPose.h`): se apunta a las
+  piezas (no solo al suelo), `R` gira, `N` quita el enganche, `C` recorre lo que puedes pagar. Cada pieza cuesta una hecha o
+  su material en bruto por masa; quitarla (`X`) la devuelve y lo que cae queda en el suelo. Las de forma ya no salen medio
+  enterradas, chocan, tienen fantasma y se guardan con su grafo. Suelo 3×3 y camino avisan al servidor, y un rechazo se deshace.
+  Las piezas de otros entran en tu grafo (chocan y te apoyas en ellas; no puedes quitarlas) y las tuyas de otra sesión se
+  reconocen en vez de salir dos veces. Quitar una libera su sitio en el validador.
+  Falta: texturas por material (no hay ninguna de construcción); el servidor no guarda de quién es cada pieza; si
+  otro quita una tuya, en tu partida sigue.
 - [ ] **Terreno v5** (08-24): terreno lejano, costuras entre caras, continentes, nodo igual que el clipmap y
   "chunks cortados".
   - Sigue sin aclarar el *"veo con los 3 igual"* de las vistas de depuración.
@@ -491,6 +526,20 @@ Lo que se cierre se mueve a docs/history/ y desaparece de aquí.
   - Editor + `.so` en la máquina del autor, con el round-trip de Play Mode.
   - Texturas en el inspector (sin reproducir).
 - [ ] **`Survival/scenes/main.scene`** perdió el bloque `surface` de sus planetas en un guardado viejo: hay que rehacerlo.
+- [ ] **Law, amigos y gremios** (18-12): servidor HECHO y en verde (dgs `social_graph.h`, `law.h`,
+  nodo social + Mongo; `law_test`, `social_law_e2e`, `social_persist_e2e`). En Survival, consola
+  `amigo`/`gremio`/`ley` + plantillas de serie (`assets/data/law/templates.json`). Falta:
+  - Verlo con un cluster de verdad: `DGS::Client::sendSocialRequest`/`pollSocial` no tienen e2e propio.
+  - La INTERFAZ de la Law en el juego (hoy solo consola) y nombres en vez de uuids.
+  - Que el juego APLIQUE las penalizaciones/fianzas que la Law registra (necesita inventarios en el servidor).
+  - Peticiones de amistad e invitaciones pendientes no sobreviven a reiniciar el nodo social (como los grupos).
+- [ ] **Mesas de crafteo con tablero en el mundo** (18-12): `UI/WorldPanels` (motor, GL+VK en verde) +
+  `Survival/scripts/Crafting/` (estado, test `station` en verde). Visto en juego con la consola
+  (`estacion dejar/fabricar/recoger`); falta pulsar el tablero con el RATÓN de verdad (clic izquierdo con
+  la mira) y leerlo de noche (hoy es emisivo, `brightness` fijo).
+  - **Red**: lo colocado sigue siendo LOCAL (InitPlacement.cpp) y la mesa también; sus acciones ya van
+    por una cola (`Crafting::Action`) con la forma que validará el servidor cuando lleve inventarios.
+  - El requisito de **manual** de las recetas (`manual`, `vaelith` en recipes.json) no lo comprueba nadie.
 
 ---
 

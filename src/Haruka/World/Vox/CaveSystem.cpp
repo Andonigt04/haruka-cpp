@@ -1474,11 +1474,11 @@ bool caveSaveStrokes(const std::string& path, const std::vector<CaveStroke>& str
     std::FILE* f = std::fopen(path.c_str(), "w");
     if (!f) return false;
     // v3: 13 columnas. Las líneas de 5 (v1, esferas) y de 7 (v2, formas) se siguen leyendo.
-    std::fprintf(f, "# trazos (local x y z, radio m, 1=abrir 0=rellenar, forma 0=esfera 1=cilindro 2=caja 3=capsula, medio alto m, op 0=quitar 1=poner 2=allanar 3=subir 4=bajar 5=suavizar 6=esculpir 7=crater, cantidad, dureza, extremo bx by bz, caida, patron, lados, paso del patron m)\n");
+    std::fprintf(f, "# trazos (local x y z, radio m, 1=abrir 0=rellenar, forma 0=esfera 1=cilindro 2=caja 3=capsula, medio alto m, op 0=quitar 1=poner 2=allanar 3=subir 4=bajar 5=suavizar 6=esculpir 7=crater, cantidad, dureza, extremo bx by bz, caida, patron, lados, paso del patron m, id)\n");
     for (const CaveStroke& s : strokes)
-        std::fprintf(f, "%.3f %.3f %.3f %.3f %d %d %.3f %d %.3f %.3f %.3f %.3f %.3f %d %d %d %.3f\n", s.centerLocal.x, s.centerLocal.y,
+        std::fprintf(f, "%.3f %.3f %.3f %.3f %d %d %.3f %d %.3f %.3f %.3f %.3f %.3f %d %d %d %.3f %llu\n", s.centerLocal.x, s.centerLocal.y,
                      s.centerLocal.z, s.radiusM, s.remove ? 1 : 0, (int)s.shape, s.halfM, (int)s.op, s.amountM, s.hardness,
-                     s.endLocal.x, s.endLocal.y, s.endLocal.z, (int)s.falloff, (int)s.pattern, (int)s.sides, s.patternM);
+                     s.endLocal.x, s.endLocal.y, s.endLocal.z, (int)s.falloff, (int)s.pattern, (int)s.sides, s.patternM, (unsigned long long)s.id);
     std::fclose(f);
     return true;
 }
@@ -1489,16 +1489,17 @@ bool caveLoadStrokes(const std::string& path, std::vector<CaveStroke>& out) {
     char line[256];
     while (std::fgets(line, sizeof(line), f)) {
         if (line[0] == '#' || line[0] == '\n') continue;
-        CaveStroke s; int rem = 1, shape = 0, op = -1, fall = 0, pat = 0, sides = 0; float half = 0.0f, amount = 4.0f, hard = 0.5f, patM = 8.0f; glm::vec3 e(0.0f);
-        const int n = std::sscanf(line, "%f %f %f %f %d %d %f %d %f %f %f %f %f %d %d %d %f", &s.centerLocal.x, &s.centerLocal.y,
+        CaveStroke s; unsigned long long id = 0; int rem = 1, shape = 0, op = -1, fall = 0, pat = 0, sides = 0; float half = 0.0f, amount = 4.0f, hard = 0.5f, patM = 8.0f; glm::vec3 e(0.0f);
+        const int n = std::sscanf(line, "%f %f %f %f %d %d %f %d %f %f %f %f %f %d %d %d %f %llu", &s.centerLocal.x, &s.centerLocal.y,
                                   &s.centerLocal.z, &s.radiusM, &rem, &shape, &half, &op, &amount, &hard, &e.x, &e.y, &e.z,
-                                  &fall, &pat, &sides, &patM);
+                                  &fall, &pat, &sides, &patM, &id);
         if (n >= 5) {
             s.remove = (rem != 0);
             s.op = s.remove ? 0 : 1;
             if (n >= 7) { s.shape = (uint8_t)std::clamp(shape, 0, 3); s.halfM = half; }
             if (n >= 13) { s.op = (uint8_t)std::clamp(op, 0, 7); s.amountM = amount; s.hardness = hard; s.endLocal = e; }
             if (n >= 17) { s.falloff = (uint8_t)std::clamp(fall, 0, 6); s.pattern = (uint8_t)std::clamp(pat, 0, 5); s.sides = (uint8_t)std::clamp(sides, 0, 12); s.patternM = patM; }
+            s.id = id;
             out.push_back(s);
         }
     }

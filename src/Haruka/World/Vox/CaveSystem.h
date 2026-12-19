@@ -365,6 +365,7 @@ namespace Haruka::World::Vox {
         /// v4: esculpir (curva de caída, patrón, paso del patrón, lados de la huella).
         uint8_t   falloff = 0, pattern = 0, sides = 0;
         float     patternM = 8.0f;
+        uint64_t  id = 0;             ///< v5: identidad del trazo entre máquinas (0 = de antes, o del editor)
     };
 
     /** @brief Aplica un trazo al volumen ya cargado. Devuelve cuántos vóxeles cambiaron de medio. */

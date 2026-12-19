@@ -3,6 +3,7 @@
 #
 #   include(${ENGINE_ROOT}/cmake/HarukaGame.cmake)
 #   haruka_game_runtime(<exe target>)                       # its DLLs next to it (Windows)
+#   haruka_game_plugin(<plugin target>)                     # its .lib/.pdb do not clash with the exe's (Windows)
 #   haruka_game_link_dir(<target> <source dir> <link path>) # dev: assets without copying
 #   haruka_game_installer(TARGET <exe> NAME "My Game" VERSION 1.0 [VENDOR ..] [ICON file.ico]
 #                         [DESCRIPTION ..] [LICENSE file])  # `cpack` -> .exe installer / .tar.gz
@@ -25,6 +26,23 @@ function(haruka_game_runtime TARGET)
                     $<TARGET_RUNTIME_DLLS:${TARGET}> $<TARGET_FILE_DIR:${TARGET}>
             COMMAND_EXPAND_LISTS
             COMMENT "DLLs -> ${TARGET}'s directory")
+    endif()
+endfunction()
+
+# ── The plugin and the executable may share their name ────────────────────────────────────────────
+# The editor loads lib<Name>.so / <Name>.dll and the player runs <name> / <name>.exe. On Windows both also leave a
+# .lib, .exp and .pdb named after them, in the same directories and without telling capitals apart: the second one
+# linked overwrites the first's (or fails with the file in use). The plugin's get a name of their own; the DLL keeps its.
+function(haruka_game_plugin TARGET)
+    if(WIN32)
+        get_target_property(_name ${TARGET} OUTPUT_NAME)
+        if(NOT _name)
+            set(_name ${TARGET})
+        endif()
+        set_target_properties(${TARGET} PROPERTIES
+            PREFIX              ""
+            ARCHIVE_OUTPUT_NAME "${_name}-plugin"
+            PDB_NAME            "${_name}-plugin")
     endif()
 endfunction()
 

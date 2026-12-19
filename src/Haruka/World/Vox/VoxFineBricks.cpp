@@ -75,7 +75,10 @@ void VoxFineBricks::update(VoxWorld& world, const glm::dvec3& focus) {
         s.b.key = w.key; s.b.wanted = true; s.b.dist = w.dist; s.b.halfDiag = w.halfDiag;
         const VoxChunk* c = world.get(w.key.key);
         const uint64_t rev = c ? c->revision : 0;
-        if (s.building || (s.b.built() && s.chunkRev == rev) || inFlight >= kJobs) continue;
+        if (s.building) continue;
+        // Stale only if something changed NEAR it: a scoop rebuilds the bricks it reaches, not the chunk's.
+        if (s.b.built() && s.chunkRev <= rev && c && !c->changedInCell(w.key.cell, s.chunkRev)) { s.chunkRev = rev; continue; }
+        if (inFlight >= kJobs) continue;
         VoxWorld* wp = &world;
         const VoxKey key = w.key.key;
         const glm::ivec3 cell = w.key.cell;

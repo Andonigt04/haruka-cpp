@@ -11,6 +11,7 @@
  * Los detalles "dónde dibujar" (RenderPassHandle{} id 0 = pantalla) y las transiciones de layout
  * de attachments viven aquí; el device solo presta el command buffer y los recursos.
  */
+#if __has_include(<vulkan/vulkan.h>)   // like the rest of the backend: without the headers this file is empty
 #include "Haruka/RHI/Vulkan/VKContext.h"
 #include "Haruka/RHI/Vulkan/VKDevice.h"
 #include <algorithm>
@@ -1076,3 +1077,4 @@ namespace Haruka::RHI::Vulkan
                              0, 1, &mb, 0, nullptr, 0, nullptr);
     }
 }
+#endif

@@ -51,25 +51,43 @@ double harukaPadApply(uint P, dvec3 dir, double radiusM, double h) {
 }
 
 /// La altura `h` (m) en `dir` tras las plataformas. `radiusM` = radio base del planeta.
+// La celda de `dir` en la rejilla con cabecera en `G` (un grupo o una ZONA: misma forma). false = fuera.
+// ⚠️ Gemelo de `TerrainPads::cellOf`.
+bool harukaPadCell(uint G, dvec3 dir, double radiusM, out uint list, out uint cnt) {
+    list = 0u; cnt = 0u;
+    precise dvec3 q = dir - harukaPadD(G);
+    precise double lx = radiusM * (q.x * double(uPads[G + 6u]) + q.y * double(uPads[G + 7u]) + q.z * double(uPads[G + 8u]));
+    precise double ly = radiusM * (q.x * double(uPads[G + 9u]) + q.y * double(uPads[G + 10u]) + q.z * double(uPads[G + 11u]));
+    const double cell = double(uPads[G + 14u]);
+    precise double fx = (lx - double(uPads[G + 12u])) / cell;
+    precise double fy = (ly - double(uPads[G + 13u])) / cell;
+    const uint nx = harukaPadU(G + 15u), ny = harukaPadU(G + 16u);
+    if (fx < 0.0LF || fy < 0.0LF || fx >= double(nx) || fy >= double(ny)) return false;
+    const uint ci = uint(fy) * nx + uint(fx);
+    const uint C = harukaPadU(G + 17u) + 2u * ci;
+    list = harukaPadU(C); cnt = harukaPadU(C + 1u);
+    return true;
+}
+
+// Las plataformas del grupo `g` sobre `hd`. ⚠️ Gemelo de `TerrainPads::groupApply`.
+double harukaPadGroup(uint g, dvec3 dir, double radiusM, double hd) {
+    uint list, cnt;
+    if (!harukaPadCell(4u + 20u * g, dir, radiusM, list, cnt)) return hd;
+    for (uint k = 0u; k < cnt; ++k) hd = harukaPadApply(harukaPadU(list + k), dir, radiusM, hd);
+    return hd;
+}
+
+// ⚠️ POR ZONAS, NO POR GRUPOS (18-12): recorrer los 143 grupos de la capital y sus vías (proyección + división
+// fp64 cada uno) por texel costaba 25-83 ms de GPU por frame en `v5.gen`. La celda de la zona lista los grupos
+// que alcanzan el punto, en el mismo orden: la misma altura, bit a bit. Gemelo de `TerrainPads::apply`.
 float harukaTerrainPads(dvec3 dir, double radiusM, float h) {
-    const uint ng = harukaPadU(0u);
+    const uint nz = harukaPadU(1u), zoneWord = harukaPadU(2u);
     double hd = double(h);
-    for (uint g = 0u; g < ng; ++g) {
-        const uint G = 4u + 20u * g;
-        precise dvec3 q = dir - harukaPadD(G);
-        precise double lx = radiusM * (q.x * double(uPads[G + 6u]) + q.y * double(uPads[G + 7u]) + q.z * double(uPads[G + 8u]));
-        precise double ly = radiusM * (q.x * double(uPads[G + 9u]) + q.y * double(uPads[G + 10u]) + q.z * double(uPads[G + 11u]));
-        const double cell = double(uPads[G + 14u]);
-        precise double fx = (lx - double(uPads[G + 12u])) / cell;
-        precise double fy = (ly - double(uPads[G + 13u])) / cell;
-        const uint nx = harukaPadU(G + 15u), ny = harukaPadU(G + 16u);
-        if (fx < 0.0LF || fy < 0.0LF || fx >= double(nx) || fy >= double(ny)) continue;
-        const uint ci = uint(fy) * nx + uint(fx);
-        const uint C = harukaPadU(G + 17u) + 2u * ci;
-        const uint list = harukaPadU(C), cnt = harukaPadU(C + 1u);
-        for (uint k = 0u; k < cnt; ++k) hd = harukaPadApply(harukaPadU(list + k), dir, radiusM, hd);
+    for (uint z = 0u; z < nz; ++z) {
+        uint list, cnt;
+        if (!harukaPadCell(zoneWord + 20u * z, dir, radiusM, list, cnt)) continue;
+        for (uint k = 0u; k < cnt; ++k) hd = harukaPadGroup(harukaPadU(list + k), dir, radiusM, hd);
     }
     return float(hd);
 }
-
 #endif // HARUKA_TERRAIN_PADS_GLSL

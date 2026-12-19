@@ -130,9 +130,31 @@ void EntitySync::adoptWorldObject(uint32_t uuid, Core::Scene::SceneManager* scen
     m_lastSeen.erase(uuid);
     m_kind.erase(uuid);
     m_hist.erase(uuid);
+    m_pieces.erase(uuid);
+    m_released.erase(uuid);
 }
 
-void EntitySync::sync(DGS::Client& dgs, Core::Scene::SceneManager* scene) {
+static double steadySeconds() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void EntitySync::releaseWorldObject(uint32_t uuid) {
+    if (!uuid) return;
+    m_locallyOwnedWorld.erase(uuid);
+    m_pieces.erase(uuid);
+    m_lastSeen.erase(uuid);
+    m_kind.erase(uuid);
+    m_released[uuid] = steadySeconds() + kReleaseS;
+}
+
+void EntitySync::drop(uint32_t uuid, Core::Scene::SceneManager* scene) {
+    if (m_pieces.erase(uuid)) { PlacedPiece p; p.uuid = uuid; p.gone = true; m_pieceEvents.push_back(p); }
+    else scene->removeObject("entity_" + std::to_string(uuid));
+    m_kind.erase(uuid);
+    m_hist.erase(uuid);
+}
+
+void EntitySync::sync(DGS::Client& dgs, Core::Scene::SceneManager* scene, DigSync& digs) {
     if (scene) {
         // A clock of its own: the TTL below is about wall time since a player was last heard from,
         // which no frame counter answers.
@@ -154,10 +176,18 @@ void EntitySync::sync(DGS::Client& dgs, Core::Scene::SceneManager* scene) {
                 if (m_localUuid != 0) m_lastHeardSelfAt = nowSeconds;   // la zona devuelve tu eco
                 continue;
             }
+            if (transfer.state & DGS::STATE_WORLD_OWNED) {
+                const int32_t chunk[3] = { transfer.chunkX, transfer.chunkY, transfer.chunkZ };
+                if (digs.receive(chunk, transfer.data, std::min<size_t>(transfer.dataSize, sizeof(transfer.data)))) continue;
+            }
             // Y lo que este cliente ya dibuja por su cuenta: lo que TÚ tiraste vuelve por el feed
             // como cualquier otro objeto del mundo, y crear aquí una segunda copia deja tu objeto
             // real cayendo debajo de otro idéntico que no se mueve. Ver `adoptWorldObject`.
             if (m_locallyOwnedWorld.count(transfer.uuid)) continue;
+            if (auto r = m_released.find(transfer.uuid); r != m_released.end()) {
+                if (nowSeconds < r->second) continue;
+                m_released.erase(r);   // sigue llegando: el servidor no lo quitó
+            }
 
             const std::string name = "entity_" + std::to_string(transfer.uuid);
             const Haruka::Tools::WorldPos where(
@@ -172,6 +202,13 @@ void EntitySync::sync(DGS::Client& dgs, Core::Scene::SceneManager* scene) {
             m_lastSeen[transfer.uuid] = nowSeconds;
             m_kind[transfer.uuid] = (transfer.state & DGS::STATE_WORLD_OWNED) ? 2
                                   : (transfer.type == DGS::ENT_NPC) ? 1 : 0;
+
+            if (PlacedPiece piece; (transfer.state & DGS::STATE_WORLD_OWNED)
+                && parsePlacedPiece(transfer.data, std::min<size_t>(transfer.dataSize, sizeof(transfer.data)), piece)) {
+                piece.uuid = transfer.uuid;
+                if (m_pieces.insert(transfer.uuid).second) m_pieceEvents.push_back(piece);
+                continue;   // no se mueve ni se interpola
+            }
 
             // The object is NOT moved here: the snapshot goes to the history, and `interpolateAll` sets the
             // position PER FRAME with a fixed delay (`kInterpDelayS`). See docs/history/2026-09-24-remote-entities-jerky.md
@@ -249,17 +286,13 @@ void EntitySync::sync(DGS::Client& dgs, Core::Scene::SceneManager* scene) {
         // dónde está. Sin regla (solo radio) el silencio sigue siendo la única señal, y el TTL de abajo.
         for (uint32_t uuid : dgs.pollGone()) {
             if (uuid == m_localUuid || m_locallyOwnedWorld.count(uuid)) continue;
-            scene->removeObject("entity_" + std::to_string(uuid));
-            m_kind.erase(uuid);
-            m_hist.erase(uuid);
+            drop(uuid, scene);
             m_lastSeen.erase(uuid);
         }
 
         for (auto it = m_lastSeen.begin(); it != m_lastSeen.end(); ) {
             if (nowSeconds - it->second < kTtlS) { ++it; continue; }
-            scene->removeObject("entity_" + std::to_string(it->first));
-            m_kind.erase(it->first);
-            m_hist.erase(it->first);
+            drop(it->first, scene);
             it = m_lastSeen.erase(it);
         }
 

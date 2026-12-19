@@ -42,6 +42,7 @@ void JobSystem::enqueue(Priority prio, Task task, bool helper) {
     {
         std::lock_guard lk(m_mutex);
         m_queues[(int)prio].push_back({ std::move(task), std::chrono::steady_clock::now(), helper });
+        if (prio == Priority::Frame) m_frameQueued.fetch_add(1, std::memory_order_relaxed);
     }
     m_cv.notify_one();
 }
@@ -66,6 +67,7 @@ void JobSystem::workerLoop(unsigned index) {
                     queued = m_queues[p].front().queued;
                     helper = m_queues[p].front().helper;
                     m_queues[p].pop_front();
+                    if (p == (int)Priority::Frame) m_frameQueued.fetch_sub(1, std::memory_order_relaxed);
                     prio = p;
                     break;
                 }
@@ -104,8 +106,13 @@ void JobSystem::parallelFor(size_t begin, size_t end, const std::function<void(s
     auto sh = std::make_shared<Shared>();
     sh->n = n; sh->begin = begin; sh->fn = fn;
 
-    auto drain = [](Shared& s) {
-        for (size_t i; (i = s.next.fetch_add(1)) < s.n;) {
+    // `yieldTo`: a helper leaves BEFORE taking an index while Frame work waits (see the header). Only helpers yield:
+    // the caller drains to the end, so every index still runs.
+    auto drain = [](Shared& s, const std::atomic<size_t>* yieldTo) {
+        for (;;) {
+            if (yieldTo && yieldTo->load(std::memory_order_relaxed) > 0) return;
+            const size_t i = s.next.fetch_add(1);
+            if (i >= s.n) return;
             s.fn(s.begin + i);
             if (s.done.fetch_add(1) + 1 == s.n) {
                 std::lock_guard lk(s.m);
@@ -113,9 +120,10 @@ void JobSystem::parallelFor(size_t begin, size_t end, const std::function<void(s
             }
         }
     };
+    const std::atomic<size_t>* yieldTo = prio == Priority::Frame ? nullptr : &m_frameQueued;
     const size_t helpers = std::min<size_t>(m_workers.size(), n - 1);
-    for (size_t h = 0; h < helpers; ++h) enqueue(prio, [sh, drain] { drain(*sh); }, /*helper=*/true);
-    drain(*sh);   // quien llama también trabaja: por eso no se cuelga dentro de un trabajo
+    for (size_t h = 0; h < helpers; ++h) enqueue(prio, [sh, drain, yieldTo] { drain(*sh, yieldTo); }, /*helper=*/true);
+    drain(*sh, nullptr);   // quien llama también trabaja: por eso no se cuelga dentro de un trabajo
     std::unique_lock lk(sh->m);
     sh->cv.wait(lk, [&] { return sh->done.load() == sh->n; });
 }

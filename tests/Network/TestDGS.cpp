@@ -4,6 +4,7 @@
 // movimiento REAL (paso legal → acepta; teleport y noclip → rechaza). El .so usa el MISMO sampler de
 // terreno que el cliente, así que cliente y host deciden igual con el mismo código.
 // ================================================================================================
+#include "Haruka/Network/PlacedPiece.h"
 #include "Haruka/World/WeatherSystem.h"
 #include "Haruka/Core/Scene/SceneRenderPolicy.h"
 #include "Common/TestCommon.h"
@@ -311,6 +312,18 @@ void test_dgs_rules_module() {
         { auto b = mkPlace(onSurf, 1.0);
           CHECK(m->validateAction(zone, 1u, (const uint8_t*)&b, sizeof(b), &w) == 0,
                 "ACT_PLACE repetida en el mismo sitio (solapa) → RECHAZADA"); }
+        // (10b) QUITARLA libera el sitio: se puede volver a construir donde estaba.
+        { auto b = mkPlace(onSurf, 1.0); b.h.verb = DGS::ACT_DESTROY;
+          CHECK(m->validateAction(zone, 1u, (const uint8_t*)&b, sizeof(b), &w) == 1, "ACT_DESTROY de la pieza → ACEPTADA");
+          b = mkPlace(onSurf, 1.0);
+          CHECK(m->validateAction(zone, 1u, (const uint8_t*)&b, sizeof(b), &w) == 1, "y el sitio queda LIBRE: recolocar → ACEPTADA"); }
+        // Lo que viaja a los demás ES esa pieza, exacta; y un objeto tirado no se confunde con una.
+        { auto b = mkPlace(onSurf, 1.0);
+          Haruka::Network::PlacedPiece pp;
+          CHECK(Haruka::Network::parsePlacedPiece((const uint8_t*)&b.p, sizeof(b.p), pp) && pp.typeId == 1 && pp.position == onSurf,
+                "el vecino lee tipo y sitio exactos del payload");
+          const std::string path(sizeof(b.p), 'a');
+          CHECK(!Haruka::Network::parsePlacedPiece((const uint8_t*)path.data(), path.size(), pp), "una ruta de modelo igual de larga no es una pieza"); }
         // (11) Lejísimos del punto declarado de la acción → RECHAZADA (colocar a distancia arbitraria).
         { auto b = mkPlace(glm::dvec3(dir) * (surf + 400.0), 400.0);
           CHECK(m->validateAction(zone, 1u, (const uint8_t*)&b, sizeof(b), &w) == 0,

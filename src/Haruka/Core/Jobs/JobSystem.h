@@ -78,7 +78,11 @@ public:
 
     /** @brief `fn(i)` para cada i de [begin, end), repartido entre el pool Y el hilo que llama.
      *  Bloquea hasta terminar. Se puede llamar desde dentro de un trabajo: quien llama también
-     *  toma índices, así que avanza aunque todos los hilos del pool estén ocupados (no se cuelga). */
+     *  toma índices, así que avanza aunque todos los hilos del pool estén ocupados (no se cuelga).
+     *  ⚠️ A helper of a NON-Frame `parallelFor` YIELDS between indices while Frame work waits in the queue (it
+     *  leaves; the caller and the other helpers finish the range). Before (perf 18-12), a background job's helpers
+     *  (the collision rings, tens of ms) held every worker to the end of their range and the frame's own
+     *  `parallelFor` ran on the main thread alone. */
     void parallelFor(size_t begin, size_t end, const std::function<void(size_t)>& fn,
                      Priority prio = Priority::Streaming);
 
@@ -116,6 +120,8 @@ private:
     std::atomic<unsigned> m_dedicated{0};
     std::atomic<uint64_t> m_maxWaitUs[kPriorityCount] = {};
     std::atomic<uint64_t> m_helperMaxWaitUs{0}, m_helpers{0};
+    /// Frame-priority items waiting in the queue: lower-priority `parallelFor` helpers yield to them (see `parallelFor`).
+    std::atomic<size_t>   m_frameQueued{0};
 
     mutable std::mutex                m_mainMutex;
     std::vector<std::function<void()>> m_main;

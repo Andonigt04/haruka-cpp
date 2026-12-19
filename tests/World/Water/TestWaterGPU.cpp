@@ -1,4 +1,5 @@
 #include "RHI/Common/RHITestCommon.h"
+#include "Haruka/World/Terrain/TerrainPadObject.h"   // padsFromSceneFile: las plataformas reales de la capital (banco de coste)
 
 // ────────────────────────────────────────────────────────────────────────────────────────────────
 // ATRIBUTO DE VÉRTICE QUE NO ES LA POSICIÓN
@@ -1248,4 +1249,253 @@ void testLakeShoreline()
     scene("outlet", 1.5, 3.0, true);      // past the rim the ground falls: no slab, no wall (cause 4)
     scene("terraces", -0.4, 0.5, false, 4.0);   // a lake 4 m higher past the rim: no ramp between them (cause 5)
     g_dev->destroy(bakeTex); g_dev->destroy(cubeTex); g_dev->destroy(rectUBO); g_dev->destroy(oceanUBO);
+}
+
+// ── LO QUE CUESTA EL PASE DE AGUA SOBRE NODOS, A 1080p, EN LA CAPITAL ─────────────────────────
+//
+// Las capturas del juego en la capital (18-12) dan al pase `v5.agua` 85-167 ms de GPU por frame,
+// contra ~12 ms del pase de terreno sobre los MISMOS nodos. Este banco mide el agua ENCENDIDA contra
+// APAGADA con los DATOS REALES: el bake de altura del juego (Survival/build/bin/bakes) y las 3 300
+// plataformas de la capital (Survival/assets/settlements/capital/objects.json), con el ojo en la
+// capital a 40 m sobre sus plataformas mirando en cuatro rumbos. Sin esos ficheros se salta.
+void testNodeWaterCost()
+{
+    BEGIN("agua: coste del pase de nodos a 1080p en la capital (encendida contra apagada)");
+
+    namespace fs = std::filesystem;
+    using namespace Haruka::World::Terrain;
+    const fs::path root = (fs::path(__FILE__).parent_path() / "../../../../Survival").lexically_normal();
+    const fs::path objFile = root / "assets/settlements/capital/objects.json";
+    std::string hf;
+    if (fs::exists(root / "build/bin/bakes")) {
+        fs::file_time_type best = fs::file_time_type::min();
+        for (const auto& e : fs::directory_iterator(root / "build/bin/bakes"))
+            if (e.path().string().ends_with("_height.hfield") && e.last_write_time() > best) { best = e.last_write_time(); hf = e.path().string(); }
+    }
+    if (!fs::exists(objFile) || hf.empty()) { std::printf("    (sin capital o sin bake: se salta)\n"); return; }
+
+    // El planeta donde lo pone la escena del juego (main.scene: Earth).
+    const glm::dvec3 PC(149597872.0, 0.0, 10000.0);
+    int32_t hw = 0, hh = 0; float baseR = 0.0f;
+    std::vector<float> height;
+    {
+        std::ifstream f(hf, std::ios::binary);
+        char magic[4]; int32_t ver = 0;
+        f.read(magic, 4); f.read((char*)&ver, 4); f.read((char*)&hw, 4); f.read((char*)&hh, 4); f.read((char*)&baseR, 4);
+        height.resize((size_t)std::max(hw, 0) * (size_t)std::max(hh, 0));
+        f.read((char*)height.data(), (std::streamsize)(height.size() * sizeof(float)));
+        CHECK(f.good() && hw > 0 && hh > 0, "el bake del juego carga");
+        if (!f.good()) return;
+    }
+    const double R = (double)baseR;
+    const glm::dvec3 pc(0.0);
+    std::vector<TerrainPad> padList;
+    std::string err;
+    padsFromSceneFile(objFile.string(), PC, padList, &err);
+    CHECK(padList.size() > 1000, "las plataformas de la capital cargan");
+    if (padList.empty()) { std::printf("    %s\n", err.c_str()); return; }
+    TerrainPads pads; pads.setRadius(R); pads.addGroup(padList);
+    glm::dvec3 up0(0.0); double padTop = -1e9;
+    for (const auto& p : padList) { up0 += p.center; padTop = std::max(padTop, p.heightM); }
+    up0 = glm::normalize(up0);
+    double padMean = 0.0;
+    for (const auto& p : padList) padMean += p.heightM;
+    padMean /= (double)padList.size();
+
+    TerrainNodeRenderer r;
+    if (!r.init(g_dev, Haruka::Renderer::Shader::baseDir() + "shaders/", 2048)) {
+        CHECK(false, "init del pase"); return;
+    }
+    const int w = 1920, h = 1080;
+    RenderTargetDesc rtd;
+    rtd.width = (uint32_t)w; rtd.height = (uint32_t)h;
+    rtd.colorFormats = { Format::RGBA8 };
+    rtd.hasDepth = true;
+    RenderPassHandle rt = g_dev->createRenderTarget(rtd);
+    CHECK(valid(rt), "render target de 1920x1080 creado");
+    if (!valid(rt)) { r.shutdown(); return; }
+
+    // El MISMO bake para terreno y agua, como en el juego (`Planet.cpp`: los dos atan `m_heightTex`).
+    TextureDesc td; td.width = (uint32_t)hw; td.height = (uint32_t)hh; td.format = Format::R32F;
+    td.filter = Filter::Linear; td.wrap = Wrap::ClampToEdge; td.mipmaps = false;
+    td.initialData = height.data();
+    TextureHandle hTex = g_dev->createTexture(td);
+    r.setHeightTex(hTex);
+    r.setPads(&pads);
+
+    Haruka::World::Water::OceanState st = Haruka::World::Water::oceanDefaultState();
+    st.seaLevelM = 0.0f;
+    BufferHandle oceanUBO = makeOceanStateUBO(st);
+
+    const double fovY = 60.0 * 3.14159265358979 / 180.0;
+    const double radPerPx = fovY / (double)h;
+    const double cone = nodeFrustumConeHalfAngle(fovY, (double)w / (double)h);
+    const glm::dvec3 cam = pc + up0 * (R + padMean + 40.0);
+    glm::dvec3 e0, n0; tangentFrame(up0, e0, n0);
+    const glm::mat4 proj = Haruka::Core::Camera(Haruka::Tools::WorldPos(0.0, 0.0, 0.0))
+                               .getProjectionMatrix((float)w / (float)h);
+    std::printf("    %zu plataformas · bake %dx%d · ojo a %.0f m (plataformas: media %.0f, max %.0f)\n",
+                padList.size(), hw, hh, padMean + 40.0, padMean, padTop);
+    double worst = 0.0;
+    bool vsyncBound = false;
+    size_t waterSeen = 0;
+    for (int head = 0; head < 4; ++head) {
+        const double az = head * 1.5707963267948966;
+        const glm::dvec3 hor = e0 * std::cos(az) + n0 * std::sin(az);
+        const glm::dvec3 fwd = glm::normalize(hor * std::cos(0.09) - up0 * std::sin(0.09));   // 5° abajo
+        const glm::mat4 mvp = proj * glm::mat4(glm::mat3(glm::lookAt(glm::vec3(0.0f), glm::vec3(fwd),
+                                                                     glm::vec3(up0))));
+        auto runFrames = [&](bool waterOn, int frames) {
+            TerrainNodeRenderer::Water wc;
+            wc.heightTex = hTex; wc.oceanParams = oceanUBO; wc.on = waterOn;
+            r.setWater(wc);
+            const auto t0 = std::chrono::high_resolution_clock::now();
+            for (int f = 0; f < frames; ++f) {
+                Context* ctx = g_dev->beginFrame();
+                if (!ctx) break;
+                r.prepare(ctx, cam, pc, R, fwd, radPerPx, cone);
+                ClearValues cv; cv.clearColor = true; cv.clearDepth = true;
+                cv.color[0] = cv.color[1] = cv.color[2] = 0.0f; cv.color[3] = 1.0f; cv.depth = 0.0f;
+                ctx->beginRenderPass(rt, cv);
+                r.draw(ctx, cam, pc, R, mvp);
+                ctx->endRenderPass();
+                g_dev->endFrame();
+                pumpWindowEvents();
+            }
+            return std::chrono::duration<double, std::milli>(
+                       std::chrono::high_resolution_clock::now() - t0).count() / std::max(frames, 1);
+        };
+        runFrames(true, 40);                     // calentar: pool lleno, pipelines compilados
+        const double off1 = runFrames(false, 30);
+        const double on1  = runFrames(true, 30);
+        const auto stOn = r.stats();
+        const double off2 = runFrames(false, 30);
+        const double on2  = runFrames(true, 30);
+        const double off = std::min(off1, off2), on = std::min(on1, on2);
+        waterSeen += stOn.waterNodes;
+        std::printf("    rumbo %3d°: %zu nodos · agua %zu nodos, %.2f M tris · sin agua %6.2f ms · con agua %6.2f ms  ->  agua %.2f ms\n",
+                    head * 90, stOn.drawn, stOn.waterNodes, (double)stOn.waterTris / 1e6, off, on, on - off);
+        worst = std::max(worst, on - off);
+        for (int mult = 1; mult <= 4; ++mult)
+            if (std::fabs(off - 16.667 * mult) < 16.667 * mult * 0.03) vsyncBound = true;
+    }
+    if (vsyncBound) std::printf("    ⚠ MEDIDA INVALIDA: periodo del VSYNC. Reejecutar con HARUKA_NO_VSYNC=1.\n");
+    CHECK(waterSeen > 0, "el agua se dibuja en la escena del banco");
+    baselineMetric("agua.capital_1080p_ms", worst, 0.30, true, true, !vsyncBound);
+    g_dev->destroy(hTex);
+    r.shutdown();
+}
+
+// ── LA GENERACIÓN DE NODOS EN LA CAPITAL: CON SUS PLATAFORMAS CONTRA SIN ELLAS ──────────────────
+//
+// Partida en la capital (18-12, HARUKA_GPU_SPIKE_MS): los frames de 100-120 ms eran GPU, y de ella
+// `frame.compute.prepare` (la generación de nodos, `terrain_node.comp`) se comía 25-88 ms. El
+// compute evalúa `harukaTerrainPads` en cada texel de cada nodo nuevo. Aquí el ojo VUELA sobre la
+// capital (40 m/frame, así siempre hay nodos que generar) y se mide la GPU del `prepare` por frame
+// con las 3 300 plataformas reales y con el índice vacío, mismo recorrido, mismo bake.
+void testTerrainGenPadsCost()
+{
+    BEGIN("terreno: coste GPU de generar nodos en la capital (plataformas reales contra ninguna)");
+
+    namespace fs = std::filesystem;
+    using namespace Haruka::World::Terrain;
+    const fs::path root = (fs::path(__FILE__).parent_path() / "../../../../Survival").lexically_normal();
+    const fs::path objFile = root / "assets/settlements/capital/objects.json";
+    std::string hf;
+    if (fs::exists(root / "build/bin/bakes")) {
+        fs::file_time_type best = fs::file_time_type::min();
+        for (const auto& e : fs::directory_iterator(root / "build/bin/bakes"))
+            if (e.path().string().ends_with("_height.hfield") && e.last_write_time() > best) { best = e.last_write_time(); hf = e.path().string(); }
+    }
+    if (!fs::exists(objFile) || hf.empty()) { std::printf("    (sin capital o sin bake: se salta)\n"); return; }
+    const glm::dvec3 PC(149597872.0, 0.0, 10000.0);
+    int32_t hw = 0, hh = 0; float baseR = 0.0f;
+    std::vector<float> height;
+    {
+        std::ifstream f(hf, std::ios::binary);
+        char magic[4]; int32_t ver = 0;
+        f.read(magic, 4); f.read((char*)&ver, 4); f.read((char*)&hw, 4); f.read((char*)&hh, 4); f.read((char*)&baseR, 4);
+        height.resize((size_t)std::max(hw, 0) * (size_t)std::max(hh, 0));
+        f.read((char*)height.data(), (std::streamsize)(height.size() * sizeof(float)));
+        if (!f.good()) { CHECK(false, "el bake del juego carga"); return; }
+    }
+    const double R = (double)baseR;
+    const glm::dvec3 pc(0.0);
+    std::vector<TerrainPad> padList;
+    padsFromSceneFile(objFile.string(), PC, padList);
+    CHECK(padList.size() > 1000, "las plataformas de la capital cargan");
+    glm::dvec3 up0(0.0); double padMean = 0.0;
+    for (const auto& p : padList) { up0 += p.center; padMean += p.heightM; }
+    up0 = glm::normalize(up0); padMean /= (double)std::max<size_t>(padList.size(), 1);
+    glm::dvec3 e0, n0; tangentFrame(up0, e0, n0);
+
+    TextureDesc td; td.width = (uint32_t)hw; td.height = (uint32_t)hh; td.format = Format::R32F;
+    td.filter = Filter::Linear; td.wrap = Wrap::ClampToEdge; td.mipmaps = false;
+    td.initialData = height.data();
+    TextureHandle hTex = g_dev->createTexture(td);
+    RenderTargetDesc rtd; rtd.width = 1920; rtd.height = 1080; rtd.colorFormats = { Format::RGBA8 }; rtd.hasDepth = true;
+    RenderPassHandle rt = g_dev->createRenderTarget(rtd);
+    const double fovY = 60.0 * 3.14159265358979 / 180.0;
+    const double radPerPx = fovY / 1080.0;
+    const double cone = nodeFrustumConeHalfAngle(fovY, 1920.0 / 1080.0);
+    const glm::mat4 proj = Haruka::Core::Camera(Haruka::Tools::WorldPos(0.0, 0.0, 0.0)).getProjectionMatrix(1920.0f / 1080.0f);
+
+    struct Res { double mean = 0, p95 = 0, max = 0; size_t gen = 0; };
+    auto run = [&](bool withPads) {
+        TerrainPads pads; pads.setRadius(R);
+        if (withPads) pads.addGroup(padList);
+        TerrainNodeRenderer r;
+        Res res;
+        if (!r.init(g_dev, Haruka::Renderer::Shader::baseDir() + "shaders/", 2048)) { CHECK(false, "init del pase"); return res; }
+        r.setHeightTex(hTex);
+        r.setPads(&pads);
+        std::vector<double> ms;
+        uint64_t lastF = g_dev->gpuScopesFrame();
+        const int frames = 160;
+        for (int f = 0; f < frames + 8; ++f) {
+            // Vuelo recto de 3,2 km a través de la capital, 40 m por frame, 60 m sobre las plataformas.
+            const double s = -1600.0 + 20.0 * f;
+            const glm::dvec3 pos = up0 * R + e0 * s;
+            const glm::dvec3 up = glm::normalize(pos);
+            const glm::dvec3 cam = pc + up * (R + padMean + 60.0);
+            const glm::dvec3 fwd = glm::normalize(e0 - up * glm::dot(e0, up) - up * 0.09);
+            const glm::mat4 mvp = proj * glm::mat4(glm::mat3(glm::lookAt(glm::vec3(0.0f), glm::vec3(fwd), glm::vec3(up))));
+            Context* ctx = g_dev->beginFrame();
+            if (!ctx) break;
+            {
+                HARUKA_GPU_SCOPE("bench.prepare");
+                r.prepare(ctx, cam, pc, R, fwd, radPerPx, cone);
+            }
+            ClearValues cv; cv.clearColor = true; cv.clearDepth = true; cv.depth = 0.0f;
+            ctx->beginRenderPass(rt, cv);
+            r.draw(ctx, cam, pc, R, mvp);
+            ctx->endRenderPass();
+            g_dev->endFrame();
+            pumpWindowEvents();
+            res.gen += r.stats().generated;
+            if (g_dev->gpuScopesFrame() != lastF) {
+                lastF = g_dev->gpuScopesFrame();
+                for (const auto& sc : g_dev->gpuScopes()) if (sc.name == "bench.prepare" && f >= 8) ms.push_back(sc.ms);
+            }
+        }
+        r.shutdown();
+        if (!ms.empty()) {
+            std::sort(ms.begin(), ms.end());
+            for (double v : ms) res.mean += v;
+            res.mean /= (double)ms.size();
+            res.p95 = ms[(size_t)(0.95 * (double)(ms.size() - 1))];
+            res.max = ms.back();
+        }
+        return res;
+    };
+    const Res none = run(false), with = run(true);
+    std::printf("    %zu plataformas · vuelo de 3,2 km a 60 m, 1080p\n", padList.size());
+    std::printf("    sin plataformas: GPU prepare media %6.2f · p95 %6.2f · peor %6.2f ms · %zu nodos generados\n",
+                none.mean, none.p95, none.max, none.gen);
+    std::printf("    con plataformas: GPU prepare media %6.2f · p95 %6.2f · peor %6.2f ms · %zu nodos generados\n",
+                with.mean, with.p95, with.max, with.gen);
+    CHECK(with.gen > 0, "hay nodos generados");
+    if (none.mean > 0.0) baselineMetric("terreno.gen_capital_p95_ms", with.p95, 0.30, true, true);
+    else std::printf("    (este backend no da tramos de GPU: sin medida)\n");
+    g_dev->destroy(hTex);
 }

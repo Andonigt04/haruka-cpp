@@ -59,6 +59,7 @@ void VoxWorld::configure(uint32_t seed, double planetRadiusM, const std::string&
                          const std::string& saveDir, VoxElevFn elev) {
     m_seed = seed; m_radius = planetRadiusM; m_bakes = bakesDir; m_save = saveDir; m_elev = std::move(elev);
     m_chunksPerFace = std::max(1, (int)std::lround((3.14159265358979 * 0.5) / (kVoxChunkM / planetRadiusM)));
+    ++m_strokesEpoch;
     m_chunks.clear(); m_strokes.clear(); m_caves.clear(); m_caveDefs.clear(); m_placedBoxes.clear();
     m_craterCols.clear(); m_craterCount = 0; ++m_craterVersion;
     m_islands.clear(); m_islandDefs.clear(); m_placedIslandBoxes.clear();
@@ -71,8 +72,9 @@ void VoxWorld::setSaveDir(const std::string& dir) {
     // Los trazos de la partida anterior (si la hubo) se van: se tiran los chunks y se recargan con
     // los de ésta. Las cuevas e islas son de la ESCENA, no de la partida: se quedan.
     std::unique_lock<std::shared_mutex> lk(m_mx);
-    m_chunks.clear(); m_strokes.clear(); m_craterCols.clear(); m_craterCount = 0; ++m_craterVersion;
+    m_chunks.clear(); m_strokes.clear(); m_craterCols.clear(); m_craterCount = 0; ++m_craterVersion; ++m_strokesEpoch;
     ++m_version;
+    m_groundVersion.fetch_add(1, std::memory_order_relaxed);
 }
 
 void VoxWorld::setDesignerDir(const std::string& dir) {
@@ -80,8 +82,9 @@ void VoxWorld::setDesignerDir(const std::string& dir) {
     m_designerDir = dir;
     if (!configured()) return;
     std::unique_lock<std::shared_mutex> lk(m_mx);
-    m_chunks.clear(); m_strokes.clear(); m_craterCols.clear(); m_craterCount = 0; ++m_craterVersion;
+    m_chunks.clear(); m_strokes.clear(); m_craterCols.clear(); m_craterCount = 0; ++m_craterVersion; ++m_strokesEpoch;
     ++m_version;
+    m_groundVersion.fetch_add(1, std::memory_order_relaxed);
 }
 
 // ── Cuevas e islas: objetos de la escena ────────────────────────────────────────────────────────
@@ -102,11 +105,11 @@ CaveBox VoxWorld::boxFor(const CaveDef& d) const {
 IslandBox VoxWorld::boxFor(const IslandDef& d) const {
     return islandBoxFromDef(d, m_radius, elevThunk, (void*)&m_elev);
 }
-const CaveDef* VoxWorld::caveDefById(uint32_t id) const {
+const CaveDef* VoxWorld::caveDefById(uint64_t id) const {
     for (const CaveDef& d : m_caveDefs) if (caveIdFromName(d.name) == id) return &d;
     return nullptr;
 }
-const IslandDef* VoxWorld::islandDefById(uint32_t id) const {
+const IslandDef* VoxWorld::islandDefById(uint64_t id) const {
     for (const IslandDef& d : m_islandDefs) if (caveIdFromName(d.name) == id) return &d;
     return nullptr;
 }
@@ -122,6 +125,7 @@ void VoxWorld::dropChunksNearNoLock(const glm::dvec3& dir, double radiusM) {
         if (ang * m_radius < radiusM) rebakeNoLock(kv.second, kv.first);
     }
     ++m_version;
+    m_groundVersion.fetch_add(1, std::memory_order_relaxed);
 }
 
 void VoxWorld::setCaves(const std::vector<CaveDef>& defs) {
@@ -136,6 +140,7 @@ void VoxWorld::setCaves(const std::vector<CaveDef>& defs) {
         dropChunksNearNoLock(m_placedBoxes.back().centerDir, (double)m_placedBoxes.back().radiusM + 450.0);
     }
     ++m_version;
+    m_groundVersion.fetch_add(1, std::memory_order_relaxed);
 }
 
 void VoxWorld::setIslands(const std::vector<IslandDef>& defs) {
@@ -150,6 +155,7 @@ void VoxWorld::setIslands(const std::vector<IslandDef>& defs) {
         dropChunksNearNoLock(m_placedIslandBoxes.back().centerDir, (double)m_placedIslandBoxes.back().radiusM + 450.0);
     }
     ++m_version;
+    m_groundVersion.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool VoxWorld::placeCave(const CaveDef& def) {
@@ -559,6 +565,7 @@ int VoxWorld::pollCaveJobs() {
         // desaparece antes de que exista la de la cueva.
         for (auto& kv : m_chunks) if (kv.second.pendingCave) rebakeNoLock(kv.second, kv.first);
         ++m_version;
+        m_groundVersion.fetch_add(1, std::memory_order_relaxed);
         HARUKA_LOGI("Vox", "%d cueva(s) horneadas en hilo recogidas: los chunks provisionales se rehacen", llegaron);
     }
     return llegaron;
@@ -577,7 +584,8 @@ bool VoxWorld::cavesPending() const {
 }
 
 void VoxWorld::bake(VoxChunk& c) {
-    ++c.revision;
+    c.wholeRevision = ++c.revision;
+    c.touches.clear();
     c.d.clear();   // roca maciza: sin reservar hasta que una cueva o un trazo escriban algo
     // The caves and shafts it is baked with are cleared HERE, not after the "no caves" early return,
     // or a chunk rebaked without a cave kept the old ones and `fieldAt` still saw them.
@@ -776,6 +784,8 @@ VoxChunk& VoxWorld::ensureNoLock(const VoxKey& key) {
     c.dirty = true;
     markNeighboursDirty(key);
     ++m_version;
+    // Roca maciza (sin hueco ni añadido) no cambia la superficie: solo la malla/streaming (ver `groundVersion`).
+    if (!c.d.empty() || !c.a.empty()) m_groundVersion.fetch_add(1, std::memory_order_relaxed);
     return c;
 }
 
@@ -858,14 +868,14 @@ VoxWorld::Stroke VoxWorld::strokeFrom(const CaveStroke& s, bool designer) {
     st.local = s.centerLocal; st.r = s.radiusM; st.remove = s.remove; st.designer = designer;
     st.shape = s.shape; st.halfM = s.halfM; st.seq = 0;
     st.op = s.op; st.amount = s.amountM; st.hardness = s.hardness; st.localB = s.endLocal;
-    st.falloff = s.falloff; st.pattern = s.pattern; st.sides = s.sides; st.patternM = s.patternM;
+    st.falloff = s.falloff; st.pattern = s.pattern; st.sides = s.sides; st.patternM = s.patternM; st.id = s.id;
     return st;
 }
 CaveStroke VoxWorld::caveStrokeFrom(const Stroke& s) {
     CaveStroke c;
     c.centerLocal = s.local; c.radiusM = s.r; c.remove = s.remove; c.shape = s.shape; c.halfM = s.halfM;
     c.op = s.op; c.amountM = s.amount; c.hardness = s.hardness; c.endLocal = s.localB;
-    c.falloff = s.falloff; c.pattern = s.pattern; c.sides = s.sides; c.patternM = s.patternM;
+    c.falloff = s.falloff; c.pattern = s.pattern; c.sides = s.sides; c.patternM = s.patternM; c.id = s.id;
     return c;
 }
 
@@ -1062,6 +1072,18 @@ int VoxWorld::applyLocal(VoxChunk& c, const Stroke& st) {
     ++c.revision;
     const StrokeFrame f = frameOf(c, st);
     const Brush::Op op = f.op;
+    if ((op == Brush::Op::Remove || op == Brush::Op::Add) && f.shape != Brush::Shape::Capsule) {
+        // Half a metre of margin: a wall of ANOTHER hole next to the shape moves by what interpolates with it.
+        const double reach = std::hypot((double)f.reach, f.shape == Brush::Shape::Sphere ? 0.0 : (double)std::max(st.halfM, st.r)) + 0.5;
+        if (c.touches.size() >= VoxChunk::kTouchKeep) {   // the oldest is forgotten: whoever is older than it rebuilds
+            c.wholeRevision = std::max(c.wholeRevision, c.touches.front().revision);
+            c.touches.erase(c.touches.begin());
+        }
+        c.touches.push_back({ f.centerW, reach, c.revision });
+    } else {
+        c.wholeRevision = c.revision;
+        c.touches.clear();
+    }
     int x0, x1, y0, y1, z0, z1;
     f.bounds(c, x0, x1, y0, y1, z0, z1);
 
@@ -1147,9 +1169,67 @@ void VoxWorld::finePartsNoLock(const glm::dvec3& p, const VoxChunk* hint, float&
 }
 
 struct VoxWorld::FrameCache {
-    const VoxChunk* chunk = nullptr;
     struct Entry { StrokeFrame f; int x0, x1, y0, y1, z0, z1; };
-    std::vector<Entry> entries;
+    struct Chunk { const VoxChunk* chunk = nullptr; std::vector<Entry> entries; };
+    /// One per chunk met: samples along a chunk's face alternate between two, and with a single slot each change
+    /// rebuilt every frame.
+    std::vector<Chunk> chunks;
+    /// The strokes that matter inside a ball (`cull`), in order; only for samples of `culledFor` inside it.
+    std::vector<const Entry*> active;
+    const VoxChunk* culledFor = nullptr;
+
+    /**
+     * KEEPS ONLY THE STROKES THAT CAN DECIDE inside a ball of `r` around `centre`. Exact, not a LOD: consecutive
+     * Remove (or Add) strokes only take the minimum of their distances, and a distance changes at most one metre per
+     * metre — so inside the ball, a stroke whose distance at the centre exceeds the smallest one by more than 2r can
+     * never be that minimum.
+     *
+     * And where the whole ball is further than `kFarM` from every wall of the run, the minimum's exact value does not
+     * matter to anyone who looks for walls (the mesh interpolates over one 12 cm cell, the volume reads the sign): one
+     * stroke that keeps the sign is enough. Not if the chunk has strokes that read the field itself (Sculpt, Raise...).
+     */
+    static constexpr double kFarM = 0.5;
+    void cull(const VoxChunk& c, const glm::dvec3& centre, double r) {
+        active.clear(); culledFor = nullptr;
+        const Chunk* own = nullptr;
+        for (const Chunk& k : chunks) if (k.chunk == &c) own = &k;
+        if (!own) return;
+        culledFor = &c;
+        const glm::dvec3 g = c.gridOf(centre);
+        const glm::vec3 mpv = c.metresPerVoxel();
+        // The grid's axes are not exactly square to each other: a voxel fraction of margin on the box tests.
+        const glm::dvec3 gr = glm::dvec3(r) / glm::dvec3(mpv) * 1.5 + 0.01;
+        auto shape = [](const Entry& e) { return e.f.op == Brush::Op::Remove || e.f.op == Brush::Op::Add; };
+        const bool onlyShapes = std::all_of(own->entries.begin(), own->entries.end(), shape);
+        for (size_t i = 0; i < own->entries.size();) {
+            const Entry& e = own->entries[i];
+            if (!shape(e)) { active.push_back(&e); ++i; continue; }
+            size_t end = i;
+            double best = 1e300;
+            m_dist.clear();
+            for (; end < own->entries.size() && own->entries[end].f.op == e.f.op; ++end) {
+                const Entry& q = own->entries[end];
+                const bool out = g.x < q.x0 - gr.x || g.x > q.x1 + gr.x || g.y < q.y0 - gr.y || g.y > q.y1 + gr.y || g.z < q.z0 - gr.z || g.z > q.z1 + gr.z;
+                const double s = out ? 1e300 : (double)q.f.sdf(centre);
+                m_dist.push_back(s);
+                // Only a stroke that exists in the WHOLE ball (its node box covers it) can rule out others.
+                if (!out && g.x >= q.x0 + gr.x && g.x <= q.x1 - gr.x && g.y >= q.y0 + gr.y && g.y <= q.y1 - gr.y && g.z >= q.z0 + gr.z && g.z <= q.z1 - gr.z)
+                    best = std::min(best, s);
+            }
+            if (onlyShapes) {
+                const size_t k = (size_t)(std::min_element(m_dist.begin(), m_dist.end()) - m_dist.begin());
+                // All outside every shape of the run, or all inside one that exists in the whole ball.
+                if (m_dist[k] < 1e300 && (m_dist[k] - r > kFarM || (best == m_dist[k] && best + r < -kFarM))) {
+                    active.push_back(&own->entries[i + k]); i = end; continue;
+                }
+            }
+            for (size_t k = i; k < end; ++k)
+                if (m_dist[k - i] < 1e300 && m_dist[k - i] <= best + 2.0 * r + 1e-3) active.push_back(&own->entries[k]);
+            i = end;
+        }
+    }
+private:
+    std::vector<double> m_dist;
 };
 
 void VoxWorld::finePartsCached(const glm::dvec3& p, const VoxChunk* hint, FrameCache& cache, float& dc, float& da) const {
@@ -1158,9 +1238,12 @@ void VoxWorld::finePartsCached(const glm::dvec3& p, const VoxChunk* hint, FrameC
     const VoxKey ck = c ? key : (hint ? hint->key : key);
     if (!c) c = hint;
     if (!c) { dc = kVoxRockM; da = -kVoxRockM; return; }
-    if (cache.chunk != c) {   // another chunk: its frames, once
-        cache.chunk = c;
-        cache.entries.clear();
+    FrameCache::Chunk* own = nullptr;
+    for (FrameCache::Chunk& k : cache.chunks) if (k.chunk == c) { own = &k; break; }
+    if (!own) {   // another chunk: its frames, once
+        cache.active.clear(); cache.culledFor = nullptr;   // they point into `chunks`, which may move
+        cache.chunks.push_back({ c, {} });
+        own = &cache.chunks.back();
         auto it = m_strokes.find(ck);
         if (it != m_strokes.end())
             for (const Stroke& st : it->second) {
@@ -1168,18 +1251,20 @@ void VoxWorld::finePartsCached(const glm::dvec3& p, const VoxChunk* hint, FrameC
                 if (op == Brush::Op::Crater || op == Brush::Op::Smooth) continue;
                 FrameCache::Entry e{ frameOf(*c, st), 0, 0, 0, 0, 0, 0 };
                 e.f.bounds(*c, e.x0, e.x1, e.y0, e.y1, e.z0, e.z1);
-                cache.entries.push_back(e);
+                own->entries.push_back(e);
             }
     }
     dc = bakedFieldNoLock(*c, p);
     da = bakedAddedNoLock(*c, p);
-    if (cache.entries.empty()) return;
+    if (own->entries.empty()) return;
     const glm::dvec3 g = c->gridOf(p);
     constexpr double tol = 1e-3;
-    for (const FrameCache::Entry& e : cache.entries) {
-        if (g.x < e.x0 - tol || g.x > e.x1 + tol || g.y < e.y0 - tol || g.y > e.y1 + tol || g.z < e.z0 - tol || g.z > e.z1 + tol) continue;
+    auto apply = [&](const FrameCache::Entry& e) {
+        if (g.x < e.x0 - tol || g.x > e.x1 + tol || g.y < e.y0 - tol || g.y > e.y1 + tol || g.z < e.z0 - tol || g.z > e.z1 + tol) return;
         e.f.apply(p, &dc, &da, m_radius, m_elev);
-    }
+    };
+    if (cache.culledFor == c) for (const FrameCache::Entry* e : cache.active) apply(*e);
+    else                      for (const FrameCache::Entry& e : own->entries) apply(e);
 }
 
 void VoxWorld::surfaceCutFineMany(const std::vector<glm::dvec3>& dirs, std::vector<float>& out) const {
@@ -1230,6 +1315,14 @@ float VoxWorld::floorDepthM(const glm::dvec3& dir, float maxM) const {
         }
     }
     return maxM;
+}
+
+float VoxWorld::fieldCached(const glm::dvec3& p, FrameCache& cache) const {
+    const float t = terrainDensity(p);
+    if (!findNoLock(keyAt(p))) return t;
+    float d, a;
+    finePartsCached(p, nullptr, cache, d, a);
+    return std::max(std::min(d, t), a);
 }
 
 float VoxWorld::fieldAt(const glm::dvec3& p) const {
@@ -1321,9 +1414,18 @@ void VoxWorld::buildFineMesh(const VoxKey& key, const glm::ivec3& cell, int S, C
         }
     auto nodeWorld = [&](double x, double y, double z) { return c->worldOfGrid(cell.x + x * inv - inv, cell.y + y * inv - inv, cell.z + z * inv - inv); };
     FrameCache cache;
-    for (int z = 0; z < n; ++z)
-        for (int y = 0; y < n; ++y)
-            for (int x = 0; x < n; ++x) {
+    { float dc, da; finePartsCached(nodeWorld(1, 1, 1), c, cache, dc, da); }   // the chunk's frames, before culling
+    // In blocks of 5³ nodes: each one keeps only the strokes that can decide inside it (`FrameCache::cull`).
+    constexpr int B = 5;
+    for (int bz = 0; bz < n; bz += B) for (int by = 0; by < n; by += B) for (int bx = 0; bx < n; bx += B) {
+    const int ex = std::min(bx + B, n) - 1, ey = std::min(by + B, n) - 1, ez = std::min(bz + B, n) - 1;
+    const glm::dvec3 mid = nodeWorld(0.5 * (bx + ex), 0.5 * (by + ey), 0.5 * (bz + ez));
+    double half = 0.0;
+    for (int k = 0; k < 8; ++k) half = std::max(half, glm::length(nodeWorld(k & 1 ? ex : bx, k & 2 ? ey : by, k & 4 ? ez : bz) - mid));
+    cache.cull(*c, mid, half + 1e-3);
+    for (int z = bz; z <= ez; ++z)
+        for (int y = by; y <= ey; ++y)
+            for (int x = bx; x <= ex; ++x) {
                 const glm::dvec3 p = nodeWorld(x, y, z);
                 float dc, da;
                 finePartsCached(p, c, cache, dc, da);
@@ -1337,6 +1439,7 @@ void VoxWorld::buildFineMesh(const VoxKey& key, const glm::ivec3& cell, int S, C
                 const float band = (float)std::min(0.5, 0.5 * glm::length(nodeWorld(1, 0, 0) - nodeWorld(0, 0, 0)));
                 own[(size_t)z * n * n + (size_t)y * n + x] = (uint8_t)(((dc <= dt) ? 1u : 0u) | ((dt >= -band || added) ? 2u : 0u) | (added ? 4u : 0u));
             }
+    }
     harukaSurfaceNets(n, f.data(), [&](float x, float y, float z) {
         return glm::vec3(nodeWorld(x, y, z) - out.origin);
     }, out, maxTris, own.data());
@@ -1381,6 +1484,7 @@ void VoxWorld::buildFineMesh(const VoxKey& key, const glm::ivec3& cell, int S, C
         const glm::dvec3 up = glm::normalize(p);
         const glm::dvec3 ref = (std::fabs(up.y) < 0.99) ? glm::dvec3(0, 1, 0) : glm::dvec3(1, 0, 0);
         const glm::dvec3 e1 = glm::normalize(glm::cross(ref, up)), e2 = glm::cross(up, e1);
+        cache.cull(*c, p, h + 1e-3);
         const glm::vec3 gr((F(p + e1 * h) - F(p - e1 * h)) / (2.0f * (float)h),
                            (F(p + e2 * h) - F(p - e2 * h)) / (2.0f * (float)h),
                            (F(p + up * h) - F(p - up * h)) / (2.0f * (float)h));
@@ -1415,6 +1519,43 @@ void VoxWorld::groundEditsSince(uint64_t since, std::vector<GroundEdit>& out, ui
 }
 
 int VoxWorld::stroke(const glm::dvec3& worldPos, const Brush& brush) {
+    bool fresh = false;
+    return strokeWith(worldPos, brush, 0, true, fresh);
+}
+
+bool VoxWorld::strokeShared(const glm::dvec3& worldPos, const Brush& brush, uint64_t id, bool mine) {
+    bool fresh = false;
+    strokeWith(worldPos, brush, id, mine, fresh);
+    return fresh;
+}
+
+bool VoxWorld::retract(uint64_t id) {
+    if (!id) return false;
+    std::unique_lock<std::shared_mutex> lk(m_mx);
+    bool found = false;
+    uint64_t seq = 0;
+    for (auto& [k, v] : m_strokes) {
+        const auto it = std::find_if(v.begin(), v.end(), [&](const Stroke& s) { return s.id == id; });
+        if (it == v.end()) continue;
+        const Stroke st = *it;
+        seq = st.seq;
+        v.erase(it);
+        found = true;
+        if (VoxChunk* c = const_cast<VoxChunk*>(findNoLock(k))) {
+            rebakeNoLock(*c, k);
+            Brush b; b.radiusM = st.r; b.amountM = st.amount;
+            noteGroundEditNoLock(c->worldOfGrid(st.local.x, st.local.y, st.local.z), b);
+        } else saveChunkStrokes(k);
+        reindexCratersNoLock(k);
+    }
+    if (seq) m_history.erase(std::remove_if(m_history.begin(), m_history.end(), [&](const HistoryEntry& h) { return h.seq == seq; }), m_history.end());
+    return found;
+}
+
+int VoxWorld::strokeWith(const glm::dvec3& worldPos, const Brush& brush, uint64_t id, bool history, bool& fresh) {
+    const auto known = [&](const std::vector<Stroke>& v) {
+        return id != 0 && std::any_of(v.begin(), v.end(), [&](const Stroke& s) { return s.id == id; });
+    };
     if (!configured() || brush.radiusM <= 0.0f) return 0;
     if (brush.op == Brush::Op::Crater) {
         // UN trazo, en el chunk del centro: la huella la resuelve el índice por columna, no los
@@ -1423,11 +1564,13 @@ int VoxWorld::stroke(const glm::dvec3& worldPos, const Brush& brush) {
         const uint64_t seq = ++m_seq;
         const VoxKey k = keyAt(worldPos);
         VoxChunk& c = ensureNoLock(k);
+        if (known(m_strokes[k])) return 0;
+        fresh = true;
         m_strokes[k].push_back(strokeFrom(c, worldPos, brush, m_designerMode, seq));
+        m_strokes[k].back().id = id;
         c.edited = true;
         reindexCratersNoLock(k);
-        m_history.push_back({ worldPos, brush, false, m_designerMode, seq, { k } });
-        m_redo.clear();
+        if (history) { m_history.push_back({ worldPos, brush, false, m_designerMode, seq, { k } }); m_redo.clear(); }
         noteGroundEditNoLock(worldPos, brush);
         return 0;
     }
@@ -1463,7 +1606,10 @@ int VoxWorld::stroke(const glm::dvec3& worldPos, const Brush& brush) {
     const uint64_t seq = ++m_seq;
     for (const VoxKey& k : keys) {
         VoxChunk& c = ensureNoLock(k);
-        const Stroke st = strokeFrom(c, worldPos, brush, m_designerMode, seq);
+        if (known(m_strokes[k])) continue;
+        fresh = true;
+        Stroke st = strokeFrom(c, worldPos, brush, m_designerMode, seq);
+        st.id = id;
         const int n = applyLocal(c, st);
         // Se registra aunque no cambie ningún vóxel: el signo del campo puede no cambiar y aun así
         // haberse movido la pared unos centímetros — y eso también hay que reproducirlo al cargar.
@@ -1472,9 +1618,10 @@ int VoxWorld::stroke(const glm::dvec3& worldPos, const Brush& brush) {
         markNeighboursDirty(k);
         total += n;
         ++m_version;
+        m_groundVersion.fetch_add(1, std::memory_order_relaxed);
     }
-    m_history.push_back({ worldPos, brush, brush.op == Brush::Op::Remove, m_designerMode, seq, keys });
-    m_redo.clear();
+    if (!fresh) return 0;
+    if (history) { m_history.push_back({ worldPos, brush, brush.op == Brush::Op::Remove, m_designerMode, seq, keys }); m_redo.clear(); }
     noteGroundEditNoLock(worldPos, brush);
     return total;
 }
@@ -1488,6 +1635,7 @@ void VoxWorld::rebakeNoLock(VoxChunk& c, const VoxKey& key) {
     c.dirty = true;
     markNeighboursDirty(key);
     ++m_version;
+    m_groundVersion.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool VoxWorld::undo() {
@@ -1528,10 +1676,37 @@ bool VoxWorld::redo() {
     return true;
 }
 
-bool VoxWorld::raycast(const glm::dvec3& o, const glm::dvec3& dirIn, double maxM, glm::dvec3& outHit) const {
+double VoxWorld::volumeIn(const glm::dvec3& center, double radiusM, bool solid) const {
+    if (!configured() || radiusM <= 0.0) return 0.0;
+    constexpr int n = 12;   // per axis: 12³ cells, ~52 % of them inside the ball
+    const double h = 2.0 * radiusM / n;
+    int in = 0, hit = 0;
+    std::shared_lock<std::shared_mutex> lk(m_mx);
+    FrameCache cache;
+    if (const VoxChunk* c = findNoLock(keyAt(center))) { fieldCached(center, cache); cache.cull(*c, center, radiusM + 1e-3); }
+    for (int z = 0; z < n; ++z)
+        for (int y = 0; y < n; ++y)
+            for (int x = 0; x < n; ++x) {
+                const glm::dvec3 d = (glm::dvec3(x, y, z) + 0.5) * h - glm::dvec3(radiusM);
+                if (glm::dot(d, d) > radiusM * radiusM) continue;
+                ++in;
+                if ((fieldCached(center + d, cache) >= 0.0f) == solid) ++hit;
+            }
+    // The exact volume of the ball times the fraction: the lattice's own rounding of the ball cancels.
+    return in ? 4.0 / 3.0 * 3.14159265358979323846 * radiusM * radiusM * radiusM * (double)hit / (double)in : 0.0;
+}
+
+bool VoxWorld::raycast(const glm::dvec3& o, const glm::dvec3& dirIn, double maxM, glm::dvec3& outHit, bool fine) const {
     if (!configured() || maxM <= 0.0) return false;
     const glm::dvec3 dir = glm::normalize(dirIn);
-    if (density(o) >= 0.0f) return false;
+    // Fine: one lock and one frame cache for the whole ray (`density` takes its own lock: never both).
+    std::shared_lock<std::shared_mutex> lk(m_mx, std::defer_lock);
+    if (fine) lk.lock();
+    FrameCache cache;
+    auto field = [&](const glm::dvec3& p) { return fine ? fieldCached(p, cache) : density(p); };
+    // Fine: the holes it has to see are decimetres, so the minimum step is 5 cm (25 cm on the grid).
+    const double minStep = fine ? 0.05 : 0.25;
+    if (field(o) >= 0.0f) return false;
     // Desde lejos (la cámara del editor a cientos de km) no se marcha el vacío: se salta a la
     // entrada en la esfera de "todo lo que puede haber" (R + 12 km: montañas + islas) y se marcha
     // desde ahí. Sin esto, 100 km a pasos de 2 m eran 50 000 muestras por frame.
@@ -1554,16 +1729,16 @@ bool VoxWorld::raycast(const glm::dvec3& o, const glm::dvec3& dirIn, double maxM
     // aporta la distancia VERTICAL, no la euclídea: se avanza la mitad, que cubre pendientes de
     // hasta 60°. Luego bisección a 1 cm.
     double t = tPrev;
-    float dPrev = density(o + dir * t);
+    float dPrev = field(o + dir * t);
     for (int guard = 0; guard < 400000 && t < maxM; ++guard) {
-        const double step = std::clamp(0.5 * (double)(-dPrev), 0.25, 8.0);
+        const double step = std::clamp(0.5 * (double)(-dPrev), minStep, 8.0);
         const double tc = std::min(t + step, maxM);
-        const float dc = density(o + dir * tc);
+        const float dc = field(o + dir * tc);
         if (dc >= 0.0f) {
             double a = t, b = tc;
             for (int i = 0; i < 12; ++i) {
                 const double m = 0.5 * (a + b);
-                (density(o + dir * m) >= 0.0f ? b : a) = m;
+                (field(o + dir * m) >= 0.0f ? b : a) = m;
             }
             outHit = o + dir * b;
             return true;
@@ -1573,9 +1748,29 @@ bool VoxWorld::raycast(const glm::dvec3& o, const glm::dvec3& dirIn, double maxM
     return false;
 }
 
+std::shared_ptr<const std::unordered_set<VoxKey, VoxKeyHash>> VoxWorld::cutColumnsNow() const {
+    const uint64_t v = groundVersion();
+    std::lock_guard<std::mutex> lk(m_cutColsMx);
+    if (!m_cutCols || m_cutColsVersion.load(std::memory_order_relaxed) != v) {
+        m_cutCols = std::make_shared<const std::unordered_set<VoxKey, VoxKeyHash>>(loadedCutColumns());
+        m_cutColsVersion.store(v, std::memory_order_relaxed);
+    }
+    return m_cutCols;
+}
+
 float VoxWorld::surfaceCut(const glm::dvec3& dir) const {
     if (!configured()) return 0.0f;
     const glm::dvec3 d = glm::normalize(dir);
+    // ⚠️ THE COLUMN FIRST, THEN THE GROUND'S HEIGHT (18-12). `m_elev` is the planet's `sampleHeight` (bake + detail +
+    // the PADS), and the collision ring paid it a SECOND time per sample just to learn that the ground is not cut —
+    // which is every sample outside a cave mouth. A cut needs a chunk with `d` in this point's COLUMN (exact: see
+    // `loadedCutColumns`; the column depends only on the direction), so with none the answer is 0 without the height.
+    {
+        VoxKey col = keyAt(d * m_radius);
+        col.k = 0;
+        const auto cols = cutColumnsNow();
+        if (!cols->count(col)) return 0.0f;
+    }
     const double elev = m_elev ? (double)m_elev(d) : 0.0;
     // ⚠️ A 0,75 m, no a 3: el recorte del suelo tiene que empezar donde la PARED de la cueva llega
     // a la superficie, y la pared llega hasta donde hay aire justo bajo el suelo. A 3 m el terreno
@@ -1752,8 +1947,10 @@ void VoxWorld::unloadFar(const glm::dvec3& nearDir, double keepRadiusM) {
         const double ang = std::acos(std::clamp(glm::dot(it->second.centerDir, nd), -1.0, 1.0));
         if (ang * m_radius <= keepRadiusM) { ++it; continue; }
         if (it->second.edited) saveChunkStrokes(it->first);
+        const bool shapesGround = !it->second.d.empty() || !it->second.a.empty();   // ver `groundVersion`
         it = m_chunks.erase(it);
         ++m_version;
+        if (shapesGround) m_groundVersion.fetch_add(1, std::memory_order_relaxed);
     }
 }
 

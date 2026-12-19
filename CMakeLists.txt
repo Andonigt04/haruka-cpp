@@ -100,6 +100,9 @@ set_target_properties(HarukaEngine PROPERTIES INSTALL_RPATH "$ORIGIN")
 # (Global DATA still needs dllimport on the consumer side: see Haruka/Core/Export.h, HARUKA_API.)
 if(WIN32)
     set_target_properties(HarukaEngine PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    if(MINGW)   # that property is MSVC's; the same thing for MinGW: every symbol of our own objects
+        target_link_options(HarukaEngine PRIVATE "LINKER:--export-all-symbols" "LINKER:--exclude-libs,ALL")
+    endif()
     target_compile_definitions(HarukaEngine PRIVATE HARUKA_ENGINE_BUILD)
     # ImGui and glad are compiled INTO the engine DLL and the game / editor backend use them from there:
     # their globals (ImGui's GImGui context, glad's gl* function-pointer table) are DATA and need
@@ -186,6 +189,7 @@ if(HARUKA_NETWORK)
             GIT_TAG        ${DGS_GIT_TAG}
         )
     endif()
+    haruka_dependencies(OPENSSL)   # before dgs: it takes ours instead of looking for the system's (Windows has none)
     FetchContent_MakeAvailable(dgs)
 
     target_compile_definitions(HarukaEngine PUBLIC HARUKA_NETWORK)
@@ -193,8 +197,8 @@ if(HARUKA_NETWORK)
     # hace `include_directories(.)` en su propio CMake. PUBLIC para que el juego lo herede al linkar
     # el motor y el .so de reglas (dlopen) lo use.
     target_include_directories(HarukaEngine PUBLIC "${dgs_SOURCE_DIR}")
-    haruka_dependencies(OPENSSL)
-    target_link_libraries(HarukaEngine PRIVATE dgs_client OpenSSL::SSL)
+    target_link_libraries(HarukaEngine PRIVATE dgs_client)
+    target_link_libraries(HarukaEngine PUBLIC OpenSSL::SSL)   # Application.h -> dgs/ticket.h includes its headers
 endif()
 
 # --- 6. Install Rules ---

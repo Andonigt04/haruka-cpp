@@ -101,6 +101,9 @@ public:
     const std::vector<uint64_t>& fasteners(uint64_t pieceId) const;
     /** @brief ¿La pieza toca el TERRENO directamente? (raíz del soporte). */
     bool grounded(uint64_t pieceId) const { return m_grounded.count(pieceId) != 0; }
+    /** @brief States that the piece touches the ground, without asking the world: restoring a saved piece, which was
+     *  accepted on the ground it had then (the ground may have been dug or levelled since). */
+    void setGrounded(uint64_t pieceId) { if (m_pieces.count(pieceId)) m_grounded.insert(pieceId); }
     // ── MECANISMOS, MASA y DISTANCIA ────────────────────────────────────────────────────────────
     // Lo que un VEHÍCULO necesita por encima de un edificio. No hace falta un tipo "vehículo": un
     // vehículo es una estructura NO anclada con un propulsor, y eso lo decide el proyecto. Aquí solo
@@ -177,6 +180,9 @@ public:
 
     // Tolerancias (m). Públicas para que el test y el cliente compartan los mismos umbrales.
     static constexpr double kAnchorGap = 0.30;  // hueco máximo para considerarse "apoyado/tocando"
+    /// A piece that rests on ANOTHER piece only counts as touching the ground too if it really does. `kAnchorGap` forgives
+    /// 30 cm of aim, more than a floor slab is thick: a wall on it was "on the ground" and floated when the slab went.
+    static constexpr double kTouchGap  = 0.05;
     static constexpr double kFlatTol   = 0.30;  // desnivel máx del terreno bajo la huella para ser "llano"
 
     /// Hueco con el que dos piezas quedan FIJADAS entre sí. Por defecto `kAnchorGap`.

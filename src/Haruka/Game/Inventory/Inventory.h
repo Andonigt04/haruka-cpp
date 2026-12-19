@@ -104,9 +104,10 @@ struct ItemStack {
     std::string id;
     int count  = 0;
     int quality = 600;   // escala del juego (1..10000). 600 = común corriente
+    int used    = 0;     ///< usos gastados (desgaste). Cuántos aguanta lo dice el juego; lo gastado no se apila con lo nuevo
 
     bool empty() const { return id.empty() || count <= 0; }
-    void clear() { id.clear(); count = 0; quality = 600; }
+    void clear() { id.clear(); count = 0; quality = 600; used = 0; }
 };
 
 /**
@@ -125,7 +126,7 @@ public:
     ItemStack&       slot(int i)       { return m_slots[i]; }
 
     /** @brief Adds `count` de `id` con `quality`; devuelve lo que NO cupo. Apila según la política. */
-    int add(const std::string& id, int count, int quality = 600);
+    int add(const std::string& id, int count, int quality = 600, int used = 0);
 
     /** @brief Regla de APILADO por calidad. `nullptr` = solo apila lo exactamente igual.
      *  El juego instala aquí su criterio de bandas; el motor no sabe qué es "raro". */

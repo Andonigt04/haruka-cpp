@@ -95,6 +95,7 @@ set_target_properties(${PROJECT_NAME}Lib PROPERTIES
     OUTPUT_NAME              "${PROJECT_NAME}"
     LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/bin>"
     RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/bin>")
+haruka_game_plugin(${PROJECT_NAME}Lib)   # Windows: shares its name with the .exe
 
 # --- Ejecutable standalone ---
 add_executable(${PROJECT_NAME}Exe main.cpp ${GAME_SOURCES})

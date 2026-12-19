@@ -268,6 +268,35 @@ void test_jobs_contention() {
 }
 
 // Registro: el grupo sale de la carpeta de este archivo (ver Common/TestCommon.h).
+/// 7. A background `parallelFor` YIELDS to frame work between indices (18-12: the collision rings held every worker to
+///    the end of their range and the frame's own work waited). 4 workers busy on a Streaming range of 40 × 20 ms (from
+///    a submitted job, like the ground rebuild); a Frame job queued then must start within ~one index, not after the
+///    range (~200 ms). CONTRAPRUEBA: the same range at Frame priority does not yield (the frame job waits it out).
+void test_jobs_background_yields() {
+    beginTest("jobs: un parallelFor de fondo cede ante el trabajo del frame entre indices");
+    auto run = [](Priority rangePrio) {
+        JobSystem js(4);
+        std::atomic<int> started{0}, doneIdx{0};
+        auto bg = js.submit(Priority::Streaming, [&] {
+            js.parallelFor(0, 40, [&](size_t) { started.fetch_add(1); std::this_thread::sleep_for(20ms); doneIdx.fetch_add(1); }, rangePrio);
+        });
+        while (started.load() < 4) std::this_thread::sleep_for(1ms);   // the pool is busy with the range
+        const auto t0 = std::chrono::steady_clock::now();
+        auto fr = js.submit(Priority::Frame, [&] { return std::chrono::steady_clock::now(); });
+        const double waitMs = std::chrono::duration<double, std::milli>(fr.get() - t0).count();
+        bg.get();
+        return std::make_pair(waitMs, doneIdx.load());
+    };
+    const auto [yWait, yDone] = run(Priority::Streaming);
+    const auto [fWait, fDone] = run(Priority::Frame);
+    std::printf("    frame job waits: background range %.1f ms (all %d indices done) · frame-priority range %.1f ms (%d)\n",
+                yWait, yDone, fWait, fDone);
+    CHECK(yDone == 40 && fDone == 40, "every index of the range runs, yielding or not");
+    CHECK(yWait < 45.0, "behind a background range the frame job starts within about one index (20 ms)");
+    CHECK(fWait > 60.0, "CONTRAPRUEBA: a frame-priority range does not yield, the frame job waits for it");
+}
+
 HARUKA_REGISTER_TESTS(
     { "jobs_pool", test_jobs_pool },
-    { "jobs_contention", test_jobs_contention });
+    { "jobs_contention", test_jobs_contention },
+    { "jobs_background_yields", test_jobs_background_yields });

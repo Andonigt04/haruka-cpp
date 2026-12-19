@@ -163,10 +163,7 @@ void PlanetarySystem::editTerrain(const glm::dvec3& worldPos, double radius, dou
                 // El centro de la esfera va `step` por debajo (picar) o por encima (construir) del
                 // punto apuntado, para que la mitad de la bola no se pierda en el aire.
                 const glm::dvec3 c = worldPos + up * (dig ? -step : step) * 0.5;
-                const int n = tp->vox().stroke(c - pc, (float)radius, dig);
-                static int s_log = 0;
-                if ((s_log++ % 20) == 0)
-                    HARUKA_LOGDIAG("Vox", "trazo %s r=%.1f m: %d voxeles cambian", dig ? "PICAR" : "CONSTRUIR", radius, n);
+                shareAndApply({ dig ? GroundStroke::Op::Remove : GroundStroke::Op::Add, c, (float)radius, 0.0f });
                 return;
             }
         }
@@ -180,31 +177,37 @@ void PlanetarySystem::editTerrain(const glm::dvec3& worldPos, double radius, dou
     rebuildPlanetMeshes();
 }
 
+void PlanetarySystem::shareAndApply(GroundStroke s) {
+    m_lastGroundId = m_groundShare ? m_groundShare(s) : 0;
+    applyGroundStroke(s, m_lastGroundId, /*mine*/true);
+}
+
 void PlanetarySystem::craterTerrain(const glm::dvec3& worldPos, double radiusM, double depthM) {
     if (radiusM <= 0.0 || depthM <= 0.0) return;
     auto* tp = activeTerrestrialMut();
     glm::dvec3 pc; double pr = 0.0;
     if (!tp || !getActivePlanet(pc, pr) || pr <= 0.0) return;
-    Vox::VoxWorld::Brush b;
-    b.op = Vox::VoxWorld::Brush::Op::Crater;
-    b.radiusM = (float)radiusM; b.amountM = (float)depthM;
-    tp->vox().stroke(worldPos - pc, b);
+    shareAndApply({ GroundStroke::Op::Crater, worldPos, (float)radiusM, (float)depthM });
     HARUKA_LOGDIAG("Vox", "crater r=%.2f m, hondo %.2f m", radiusM, depthM);
+}
+
+double PlanetarySystem::carveTerrain(const glm::dvec3& worldPos, double radiusM, bool dig) {
+    auto* tp = activeTerrestrialMut();
+    glm::dvec3 pc; double pr = 0.0;
+    if (!tp || radiusM <= 0.0 || !getActivePlanet(pc, pr) || pr <= 0.0) return 0.0;
+    const double m3 = tp->vox().volumeIn(worldPos - pc, radiusM, dig);   // BEFORE: rock to take out, or air to fill
+    if (m3 <= 0.0) return 0.0;
+    shareAndApply({ dig ? GroundStroke::Op::Remove : GroundStroke::Op::Add, worldPos, (float)radiusM, 0.0f });
+    return m3;
 }
 
 // Allanar = una PLATAFORMA (`Terrain::TerrainPads`): un octógono de `radius` a `targetHeight` (m sobre
 // el radio base, la misma cota que `sampleHeight`) que se funde con el terreno en `radius/2`. La leen el
 // render (pase de nodos) y la física (`sampleHeight`) del mismo buffer; ya no pasa por la malla que el
 // bake tapaba. Cada llamada es un grupo nuevo: lo último manda.
-void PlanetarySystem::levelTerrain(const glm::dvec3& worldPos, double radius, double targetHeight) {
-    TerrestrialPlanet* tp = activeTerrestrialMut();
-    glm::dvec3 pc; double pr = 0.0;
-    if (!tp || !getActivePlanet(pc, pr) || pr <= 0.0 || radius <= 0.0) return;
-    const glm::dvec3 rel = worldPos - pc;
-    const double len = glm::length(rel);
-    if (!(len > 1e-9)) return;
+static Terrain::TerrainPad levelPad(const glm::dvec3& dir, double radius, double targetHeight) {
     Terrain::TerrainPad pad;
-    pad.center = rel / len;
+    pad.center = dir;
     Terrain::tangentFrame(pad.center, pad.east, pad.north);
     pad.count = 8;
     for (int i = 0; i < 8; ++i) {
@@ -213,9 +216,74 @@ void PlanetarySystem::levelTerrain(const glm::dvec3& worldPos, double radius, do
     }
     pad.heightM = targetHeight;
     pad.marginM = std::max(radius * 0.5, 1.0);
-    tp->terrainPads().addGroup({ pad });
+    return pad;
+}
+
+bool PlanetarySystem::applyGroundStroke(const GroundStroke& s, uint64_t id, bool mine) {
+    TerrestrialPlanet* tp = activeTerrestrialMut();
+    glm::dvec3 pc; double pr = 0.0;
+    if (!tp || !getActivePlanet(pc, pr) || pr <= 0.0 || !(s.radiusM > 0.0f)) return false;
+    const glm::dvec3 rel = s.pos - pc;
+    if (!(glm::length(rel) > 1e-9)) return false;
+    if (s.op == GroundStroke::Op::Level) {
+        if (m_levelPlanet != tp) { m_levelPlanet = tp; m_levelGroups.clear(); }
+        if (id && m_levelGroups.count(id)) return false;
+        const int g = tp->terrainPads().addGroup({ levelPad(glm::normalize(rel), s.radiusM, s.amountM) });
+        if (id) m_levelGroups[id] = g;
+        return true;
+    }
+    Vox::VoxWorld::Brush b;
+    b.op = (Vox::VoxWorld::Brush::Op)s.op;
+    b.radiusM = s.radiusM;
+    if (s.op == GroundStroke::Op::Crater) b.amountM = s.amountM;
+    if (id) return tp->vox().strokeShared(rel, b, id, mine);
+    tp->vox().stroke(rel, b);
+    return true;
+}
+
+bool PlanetarySystem::retractGroundStroke(uint64_t id) {
+    TerrestrialPlanet* tp = activeTerrestrialMut();
+    if (!tp || !id) return false;
+    if (auto it = m_levelGroups.find(id); it != m_levelGroups.end() && m_levelPlanet == tp) {
+        tp->terrainPads().removeGroup(it->second);
+        m_levelGroups.erase(it);
+        return true;
+    }
+    return tp->vox().retract(id);
+}
+
+void PlanetarySystem::levelTerrain(const glm::dvec3& worldPos, double radius, double targetHeight) {
+    TerrestrialPlanet* tp = activeTerrestrialMut();
+    glm::dvec3 pc; double pr = 0.0;
+    if (!tp || !getActivePlanet(pc, pr) || pr <= 0.0 || radius <= 0.0) return;
+    const glm::dvec3 rel = worldPos - pc;
+    const double len = glm::length(rel);
+    if (!(len > 1e-9)) return;
+    shareAndApply({ GroundStroke::Op::Level, worldPos, (float)radius, (float)targetHeight });
     HARUKA_LOGDIAG("Terrain", "allanado r=%.1f m a %.2f m (%zu plataformas)", radius, targetHeight,
                    tp->terrainPads().padCount());
+}
+
+void PlanetarySystem::levelVolume(const glm::dvec3& worldPos, double radius, double targetHeight, double& cutM3, double& fillM3) const {
+    cutM3 = fillM3 = 0.0;
+    glm::dvec3 pc; double pr = 0.0;
+    if (!getActivePlanet(pc, pr) || pr <= 0.0 || radius <= 0.0) return;
+    const glm::dvec3 rel = worldPos - pc;
+    const double len = glm::length(rel);
+    if (!(len > 1e-9)) return;
+    const Terrain::TerrainPad pad = levelPad(rel / len, radius, targetHeight);
+    Terrain::TerrainPads one;   // the same platform, alone, over the ground there is now
+    one.setRadius(pr);
+    one.addGroup({ pad });
+    constexpr int n = 16;
+    const double side = radius + pad.marginM, h = 2.0 * side / n;
+    for (int y = 0; y < n; ++y)
+        for (int x = 0; x < n; ++x) {
+            const glm::dvec3 dir = glm::normalize(pad.center * pr + pad.east * ((x + 0.5) * h - side) + pad.north * ((y + 0.5) * h - side));
+            const float now = (float)sampleTerrainHeight(pc + dir * (pr + targetHeight));
+            const double dv = ((double)one.apply(dir, pr, now) - (double)now) * h * h;
+            (dv > 0.0 ? fillM3 : cutM3) += std::fabs(dv);
+        }
 }
 
 // ⚠️ LA DEFORMACIÓN DEL TERRENO NO LLEGA A LA SUPERFICIE. Aviso una vez, porque fallar en silencio

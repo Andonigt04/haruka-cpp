@@ -423,6 +423,17 @@ public:
     void craterTerrain(const glm::dvec3& worldPos, double radiusM, double depthM) {
         if (_planetarySystem) _planetarySystem->craterTerrain(worldPos, radiusM, depthM);
     }
+    /// Digs or fills a ball and returns the m³ that really changed. See `PlanetarySystem::carveTerrain`.
+    double carveTerrain(const glm::dvec3& worldPos, double radiusM, bool dig) {
+        return _planetarySystem ? _planetarySystem->carveTerrain(worldPos, radiusM, dig) : 0.0;
+    }
+    /// Identity with which the last ground edit was shared, 0 = only here. See `PlanetarySystem::lastGroundStrokeId`.
+    uint64_t lastGroundStrokeId() const { return _planetarySystem ? _planetarySystem->lastGroundStrokeId() : 0; }
+    /// m³ of rock (`solid`) or air in a ball, now: what `carveTerrain` would change. See `VoxWorld::volumeIn`.
+    double terrainVolume(const glm::dvec3& worldPos, double radiusM, bool solid) const {
+        const auto* tp = _planetarySystem ? _planetarySystem->activeTerrestrial() : nullptr;
+        return tp ? tp->vox().volumeIn(worldPos - tp->position(), radiusM, solid) : 0.0;
+    }
     /// Flatten terrain to target height.
     /** @brief EL CAMPO del mundo en un punto: > 0 roca, < 0 aire (m). Es `min(terreno, cueva)`:
      *  el heightfield más todo lo picado/construido. Lo que apunta el pico se busca contra ESTO,
@@ -434,13 +445,14 @@ public:
         return (double)tp->vox().density(worldPos - tp->position());
     }
     /** @brief Rayo contra el campo del mundo (la misma marcha que usa el editor: `VoxWorld::raycast`).
-     *  Coordenadas de mundo. @return false sin planeta, desde dentro de la roca, o sin impacto. */
-    bool worldRaycast(const glm::dvec3& o, const glm::dvec3& dir, double maxM, glm::dvec3& outHit) const {
+     *  Coordenadas de mundo. `fine`: contra el campo analítico, que ve los hoyos menores que el vóxel (alcances cortos).
+     *  @return false sin planeta, desde dentro de la roca, o sin impacto. */
+    bool worldRaycast(const glm::dvec3& o, const glm::dvec3& dir, double maxM, glm::dvec3& outHit, bool fine = false) const {
         if (!_planetarySystem) return false;
         const auto* tp = _planetarySystem->activeTerrestrial();
         if (!tp) return false;
         glm::dvec3 h;
-        if (!tp->vox().raycast(o - tp->position(), dir, maxM, h)) return false;
+        if (!tp->vox().raycast(o - tp->position(), dir, maxM, h, fine)) return false;
         outHit = h + tp->position();
         return true;
     }
@@ -461,6 +473,12 @@ public:
     }
     void levelTerrain(const glm::dvec3& worldPos, double radius, double targetHeight) {
         if (_planetarySystem) _planetarySystem->levelTerrain(worldPos, radius, targetHeight);
+    }
+
+    /// The m³ that `levelTerrain` would cut and fill. See `PlanetarySystem::levelVolume`.
+    void levelVolume(const glm::dvec3& worldPos, double radius, double targetHeight, double& cutM3, double& fillM3) const {
+        cutM3 = fillM3 = 0.0;
+        if (_planetarySystem) _planetarySystem->levelVolume(worldPos, radius, targetHeight, cutM3, fillM3);
     }
 
     /** @brief Cota del agua (m sobre el radio del planeta), o `PlanetarySystem::kNoWater` si aquí
@@ -537,7 +555,8 @@ public:
     /// planetary simulation is DRIVEN by it instead of accumulating the local frame delta, which is
     /// what puts every player in the same day and the same storm.
     /// Pide al cluster colocar una pieza (ver `Haruka::Network::sendPlacePiece`).
-    void sendPlacePiece(uint32_t actor, uint16_t typeId,
+    /// @return el `requestId` con el que reconocer el veredicto, o 0 si no se pudo pedir.
+    uint32_t sendPlacePiece(uint32_t actor, uint16_t typeId,
                         const Tools::WorldPos& pos, const glm::dquat& orient);
     /// Pide al cluster tirar un objeto al mundo (ver `Haruka::Network::sendDropItem`).
     /// @return el `requestId` con el que reconocer el veredicto, o 0 si no se pudo pedir.
@@ -573,6 +592,11 @@ public:
     /// Se llama con el uuid que trae el acuse de la acción; si la entidad ya había llegado antes
     /// que el acuse, retira la copia que se creó.
 #ifdef HARUKA_NETWORK
+    /// Asks the cluster to destroy a world object, and stops showing it meanwhile.
+    uint32_t sendRemoveObject(uint32_t uuid);
+    /// Edits of the ground (`lastGroundStrokeId`) that the server refused, already taken back here.
+    std::vector<uint64_t> takeRejectedGround() { return m_digSync.takeRejected(); }
+    std::vector<Network::PlacedPiece> pollPlacedPieces() { return m_entitySync.pollPieces(); }
     void adoptWorldObject(uint32_t uuid) { m_entitySync.adoptWorldObject(uuid, _currentScene); }
 #endif
 
@@ -585,6 +609,11 @@ public:
     void sendPlayerChat(uint32_t uuid, const std::string& username, const std::string& text,
                         uint8_t channel = DGS::CHAT_GLOBAL);
     std::vector<DGS::ChatMessage> pollPlayerChats();
+    /// THE SOCIAL PLANE (DGS social_graph.h / law.h): friends, guilds, contracts. A request is a
+    /// question to the social node (returns its id, 0 = no network); `pollSocial` is everything it
+    /// sent back that is not chat — replies, notices, deltas, guild names, contracts, templates.
+    uint32_t sendSocialRequest(const DGS::Social::Request& r) { return m_dgs.isConnected() ? m_dgs.sendSocialRequest(r) : 0u; }
+    std::vector<DGS::Packet> pollSocial() { return m_dgs.pollSocial(); }
     /// Lo que el personaje solo OYE (DGS perception.h): puntos anónimos, el último conjunto entero.
     std::vector<DGS::SoundPoint> networkSoundPoints() { return m_dgs.soundPoints(); }
     bool connectDGS(const std::string& headHost, int headPort,
@@ -654,6 +683,11 @@ private:
     DGS::Client m_dgs;
     /// Las entidades remotas en la escena (crear/mover/caducar): Network/EntitySync.h.
     Haruka::Network::EntitySync m_entitySync;
+    Haruka::Network::DigSync    m_digSync;          ///< the dug ground, shared
+    std::vector<DGS::ActionAck> m_gameAcks;         ///< verdicts that are the game's (not of digging)
+    uint64_t                    m_groundEpoch = 0;  ///< `VoxWorld::strokesEpoch` the received digging was applied on
+    /// Once per frame, before drawing: entities, dug ground, verdicts.
+    void syncNetwork();
     std::vector<Scene::SceneObject> m_ghostObjects;
     std::unique_ptr<Haruka::Network::DebugClient> m_debugClient;   ///< --debug-client (null = juego normal)
     /// Regenera el planeta hogar con la descripción del world_node (ApplicationNetwork.cpp).

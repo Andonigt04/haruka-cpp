@@ -442,7 +442,7 @@ void PropSystemBase::refreshScatter(Core::Camera* camera, Planet::PlanetarySyste
                 if (res && m_scatterPlanet == pname && pname == m_planet) {
                     ApplyContext ac{ planetC, planetR, camera, physics, planet };
                     applyScatter(std::move(res), ac);
-                    m_voxVersion = planet->vox().version() + planet->vox().craterVersion();   // ACK del campo (y cráteres)
+                    m_voxVersion = planet->vox().groundVersion() + planet->vox().craterVersion();   // ACK del campo (y cráteres)
                     m_lastCam    = camPos;                    // ACK: RE-ANCLA el tramo a la cámara ACTUAL
                 }
                 // Velocidad fresca: si la cámara ya cruzó OTRO tramo durante el vuelo, relanzar ahora.
@@ -476,7 +476,9 @@ void PropSystemBase::refreshScatter(Core::Camera* camera, Planet::PlanetarySyste
         const double refreshM = std::max(30.0, speed * 1.5);
         const bool tooSoon = elapsed < 0.5;
         // + cráteres: uno nuevo tiene que despejar lo que haya dentro (las dos versiones sólo crecen).
-        const bool campoCambio = planet->vox().version() + planet->vox().craterVersion() != m_voxVersion;
+        // ⚠️ `groundVersion`, no `version`: el streaming de chunks de roca maciza no cambia el suelo y con
+        // `version` re-sembraba cada 0,5 s al moverse (perf 16-12, ver `VoxWorld::groundVersion`).
+        const bool campoCambio = planet->vox().groundVersion() + planet->vox().craterVersion() != m_voxVersion;
         if ((distCam < refreshM || tooSoon) && !campoCambio && !m_rescatter && !m_planet.empty())
             return;
     }

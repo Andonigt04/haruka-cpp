@@ -13,6 +13,8 @@
 #include <vector>
 
 #include "include/dgs/client.h"
+#include "Haruka/Network/DigSync.h"
+#include "Haruka/Network/PlacedPiece.h"
 
 namespace Haruka::Core::Scene { class SceneManager; }
 
@@ -29,8 +31,13 @@ public:
     void setLocalUuid(uint32_t uuid) { m_localUuid = uuid; }
     /// Un objeto del mundo que ESTE cliente ya dibuja por su cuenta (lo pidio el): no se duplica.
     void adoptWorldObject(uint32_t uuid, Core::Scene::SceneManager* scene);
+    /// Este cliente ha pedido quitar ese objeto: deja de ser suyo, y el feed no lo resucita mientras el servidor contesta.
+    void releaseWorldObject(uint32_t uuid);
+    /// Piezas de construcción que han aparecido o desaparecido. Las dibuja el JUEGO, que es quien tiene el catálogo.
+    std::vector<PlacedPiece> pollPieces() { std::vector<PlacedPiece> out; out.swap(m_pieceEvents); return out; }
     /// Cada frame de simulacion (antes de dibujar): la llaman el bucle del juego Y `renderFrame()`.
-    void sync(DGS::Client& dgs, Core::Scene::SceneManager* scene);
+    /// Los registros de suelo cavado no son objetos: van a `digs`.
+    void sync(DGS::Client& dgs, Core::Scene::SceneManager* scene, DigSync& digs);
     /// Lo que hay AHORA en la escena venido del feed, por tipo (para el panel de depuracion).
     struct Counts { int players = 0, npcs = 0, worldObjects = 0; };
     Counts counts() const;
@@ -48,10 +55,15 @@ private:
     std::map<uint32_t, double> m_lastSeen;    // uuid → cuando se oyo por ultima vez (TTL)
     std::map<uint32_t, uint8_t> m_kind;       // uuid → 0 jugador · 1 npc · 2 objeto del mundo
     std::unordered_set<uint32_t> m_locallyOwnedWorld;
+    std::unordered_map<uint32_t, double> m_released;   // uuid → hasta cuándo se ignora (petición de quitar en vuelo)
+    std::unordered_set<uint32_t> m_pieces;             // los que son piezas: sin objeto propio en la escena
+    std::vector<PlacedPiece> m_pieceEvents;
+    static constexpr double kReleaseS = 3.0;
     double m_lastHeardSelfAt = 0.0;           // wall (steady) s del ultimo eco propio; 0 = nunca
     static constexpr double kTtlS = 5.0;
     std::unordered_map<uint32_t, std::vector<Sample>> m_hist;   // uuid → historia de snapshots
 
+    void drop(uint32_t uuid, Core::Scene::SceneManager* scene);   // fuera de la escena (o aviso, si es pieza)
     void pushSample(uint32_t uuid, double t, double x, double y, double z, double yawRad);
     void interpolateAll(Core::Scene::SceneManager* scene, double nowSeconds);
 };

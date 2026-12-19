@@ -1,9 +1,12 @@
 #pragma once
 #ifdef HARUKA_NETWORK
 
+#include "Haruka/Network/PlacedPiece.h"
 #include "Haruka/Tools/MathTypes.h"
 #include "include/dgs/types.h"
 #include "include/dgs/perception.h"   // SoundPoint
+#include "include/dgs/social_graph.h" // Social::Request (amigos, gremios, la Law)
+#include "include/dgs/packet.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -29,6 +32,12 @@ namespace Haruka::Network {
                   uint8_t channel = DGS::CHAT_GLOBAL);
     
     std::vector<DGS::ChatMessage> pollChats();
+
+    /// EL PLANO SOCIAL (DGS social_graph.h / law.h): amistades, gremios y contratos. Una petición es
+    /// una PREGUNTA al nodo social (devuelve su id; 0 = sin red); su respuesta y todo lo demás que el
+    /// nodo cuente (avisos, cambios, contratos, plantillas) llega por `pollSocial`, en orden.
+    uint32_t sendSocialRequest(const DGS::Social::Request& r);
+    std::vector<DGS::Packet> pollSocial();
 
     /// WHAT YOUR CHARACTER ONLY HEARS. With a perception rule the zone does not send what you cannot
     /// see (a player behind a wall, a ship you have not detected); if you can hear it, you get an
@@ -85,8 +94,15 @@ namespace Haruka::Network {
     /// solape que comprobar, y el catalogo es lo que le da ese tamano al servidor.
     ///
     /// Sin modulo de reglas en el validador esto se RECHAZA, y esa es la conducta correcta.
-    void sendPlacePiece(uint32_t actor, uint16_t typeId,
-                        const Tools::WorldPos& pos, const glm::dquat& orient);
+    /// @return el `requestId` con el que reconocer el veredicto, o 0 si no se pudo pedir.
+    uint32_t sendPlacePiece(uint32_t actor, uint16_t typeId,
+                            const Tools::WorldPos& pos, const glm::dquat& orient);
+    /// PIDE destruir un objeto del MUNDO (lo que colocaste y el servidor aceptó con ese uuid).
+    uint32_t sendRemoveObject(uint32_t uuid);
+    /// Piezas de construcción del mundo que han aparecido o desaparecido desde la última vez.
+    std::vector<PlacedPiece> pollPlacedPieces();
+    /// Cambios del suelo que el servidor no ha aceptado (ya deshechos aquí): el juego devuelve lo que movieron.
+    std::vector<uint64_t> takeRejectedGround();
 
     /// PIDE tirar un objeto: sale de tu inventario y se convierte en objeto del MUNDO — lo ven los
     /// demas y sobrevive al reinicio. `kind` es su modelo, para que el vecino sepa que es.

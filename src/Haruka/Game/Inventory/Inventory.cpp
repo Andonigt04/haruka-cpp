@@ -11,7 +11,7 @@ static Inventory::StackPolicy g_stackPolicy = nullptr;
 void Inventory::setStackPolicy(StackPolicy p) { g_stackPolicy = p; }
 bool Inventory::sameStack(int a, int b) { return g_stackPolicy ? g_stackPolicy(a, b) : a == b; }
 
-int Inventory::add(const std::string& id, int count, int quality) {
+int Inventory::add(const std::string& id, int count, int quality, int used) {
     if (id.empty() || count <= 0) return count;
     if (quality < 1) quality = 1; if (quality > 10000) quality = 10000;
     const int maxStack = ItemRegistry::get().maxStack(id);
@@ -19,7 +19,7 @@ int Inventory::add(const std::string& id, int count, int quality) {
     // 1) Rellena stacks existentes del MISMO item y calidad COMPATIBLE (ver sameStack).
     for (auto& s : m_slots) {
         if (count <= 0) break;
-        if (s.id == id && sameStack(s.quality, quality) && s.count < maxStack) {
+        if (s.id == id && s.used == used && sameStack(s.quality, quality) && s.count < maxStack) {
             int space = maxStack - s.count;
             int put = std::min(space, count);
             // MEDIA PONDERADA: juntar 1 mena mala con 99 buenas no puede hundir las 100. La calidad
@@ -34,7 +34,7 @@ int Inventory::add(const std::string& id, int count, int quality) {
         if (count <= 0) break;
         if (s.empty()) {
             int put = std::min(maxStack, count);
-            s.id = id; s.count = put; s.quality = quality;
+            s.id = id; s.count = put; s.quality = quality; s.used = used;
             count -= put;
         }
     }
@@ -80,7 +80,7 @@ void Inventory::moveSlot(int from, int to) {
     if (b.empty()) {              // move into empty
         b = a; a.clear(); return;
     }
-    if (a.id == b.id && sameStack(a.quality, b.quality)) { // funde si la politica lo permite
+    if (a.id == b.id && a.used == b.used && sameStack(a.quality, b.quality)) { // funde si la politica lo permite
         int maxStack = ItemRegistry::get().maxStack(a.id);
         int space = maxStack - b.count;
         int move = std::min(space, a.count);

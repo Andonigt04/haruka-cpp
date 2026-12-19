@@ -26,6 +26,10 @@ OBB makeOBB(const glm::dvec3& pos, const glm::dquat& q, const glm::dvec3& half) 
 // SAT OBB-OBB (Ericson, Real-Time Collision Detection). `expand` infla B (para el test de anclaje: un
 // pequeño hueco cuenta como "tocando"). Devuelve true si se solapan. Determinista (sin orden dependiente).
 bool obbOverlap(const OBB& a, const OBB& b, double expand) {
+    // Sus esferas no se tocan: fuera sin los 15 ejes (casi todos los pares, con un edificio entero en la lista).
+    const glm::dvec3 d0 = b.c - a.c;
+    const double reach = glm::length(a.h) + glm::length(b.h + glm::dvec3(expand));
+    if (glm::dot(d0, d0) > reach * reach * (1.0 + 1e-9)) return false;
     double R[3][3], AbsR[3][3];
     const double EPS = 1e-9;   // evita divisiones por ~0 con ejes casi paralelos
     for (int i = 0; i < 3; ++i)
@@ -172,7 +176,6 @@ uint64_t ConstructionState::add(uint16_t typeId, const glm::dvec3& pos, const gl
     // F2: al colocar, marca si toca el suelo y teje las FIJACIONES (aristas) con las piezas que roza.
     if (const PieceType* pt = type(typeId)) {
         const OBB box = makeOBB(p.position, p.orientation, pt->halfExtents);
-        if (terrainContact(box, world).maxPen >= -kAnchorGap) m_grounded.insert(p.id);   // apoya en el suelo
         for (const auto& kv : m_pieces) {
             const PieceType* ot = type(kv.second.typeId);
             if (!ot) continue;
@@ -182,6 +185,8 @@ uint64_t ConstructionState::add(uint16_t typeId, const glm::dvec3& pos, const gl
                 m_adj[kv.first].push_back(p.id);
             }
         }
+        const double gap = m_adj.count(p.id) ? kTouchGap : kAnchorGap;
+        if (terrainContact(box, world).maxPen >= -gap) m_grounded.insert(p.id);   // apoya en el suelo
     }
     m_pieces.emplace(p.id, p);
     ++m_revision;

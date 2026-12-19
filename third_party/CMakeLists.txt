@@ -12,8 +12,11 @@ set(IMGUI_SOURCES
     ${THIRD_PARTY_DIR}/imgui/imgui_demo.cpp
     ${THIRD_PARTY_DIR}/imgui/backends/imgui_impl_sdl3.cpp
     ${THIRD_PARTY_DIR}/imgui/backends/imgui_impl_opengl3.cpp
-    ${THIRD_PARTY_DIR}/imgui/backends/imgui_impl_vulkan.cpp
 )
+find_package(Vulkan QUIET)
+if(Vulkan_INCLUDE_DIR)   # optional, like the engine's Vulkan backend: without its headers there is neither
+    list(APPEND IMGUI_SOURCES ${THIRD_PARTY_DIR}/imgui/backends/imgui_impl_vulkan.cpp)
+endif()
 
 target_sources(HarukaEngine PRIVATE ${GLAD_SOURCE} ${IMGUI_SOURCES})
 

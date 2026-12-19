@@ -75,6 +75,12 @@ PreviewGeo previewPrefabGeo(const Game::Prefab::Prefab& pf, const PreviewGeoOf& 
  */
 uint64_t previewTexture(const std::string& key, const std::function<PreviewGeo()>& make, int px);
 
+/** @brief La MISMA miniatura (misma caché, mismo render), como handle del RHI (`TextureHandle::id`,
+ *  0 = aún no / no se pudo) en vez de id de ImGui. Para quien pinta con el RHI directamente —los
+ *  paneles en el mundo (UI/WorldPanels.h), cuyo ImGui toma el TexID como handle del RHI— y no por el
+ *  backend de ImGui de la ventana (que en Vulkan quiere un descriptor set). */
+uint32_t previewTextureHandle(const std::string& key, const std::function<PreviewGeo()>& make, int px);
+
 /** @brief ¿Llega a pintar algo en esta máquina? Si el pipeline no se pudo crear, no tiene sentido
  *  pagar un render target por objeto para no ver nada: la UI debe degradar a un icono plano. */
 bool previewWorks();

@@ -20,6 +20,7 @@
 #include "Haruka/Core/Scene/SceneManager.h"
 #include "Haruka/World/Terrain/TerrainSample.h"     // WorldGenParams
 #include "Haruka/World/WeatherSystem.h"              // WeatherSystem
+#include "Haruka/World/GroundStroke.h"               // an edit of the ground, as it is shared
 #include "Haruka/World/GroundLayer.h"                // GroundMaterial
 #include "Haruka/World/Vox/CaveSystem.h"
 #include "Haruka/World/Vox/IslandSystem.h"
@@ -434,13 +435,30 @@ public:
     double sampleTerrainHeight(const glm::dvec3& worldPos, float minFeatureM) const;
     bool groundHeightKmAtDir(const glm::dvec3& dir, float& outElevKm) const;
 
+    /// EVERY EDIT BELOW GOES THROUGH HERE when there is somebody to share it with (the network). Empty = only this machine.
+    void setGroundShare(GroundShare share) { m_groundShare = std::move(share); }
+    /// Does what `s` says. `id` != 0: an edit that other machines have too, done once however often it arrives.
+    /// `mine`: given by this player. @return false if it was already there (or there is no planet).
+    bool applyGroundStroke(const GroundStroke& s, uint64_t id, bool mine);
+    /// Takes back the edit with that `id`. @return false if it is not here.
+    bool retractGroundStroke(uint64_t id);
+    /// Identity of the last edit made here, 0 if it was not shared.
+    uint64_t lastGroundStrokeId() const { return m_lastGroundId; }
+
     /// Dynamic terrain editing: add/subtract height within a radius (meters)
     void editTerrain(const glm::dvec3& worldPos, double radius, double step, bool dig);
     /** @brief Un CRÁTER (cuenco) de `radiusM` y `depthM` centrado en `worldPos` (sobre el suelo):
      *  explosiones, impactos. Del tamaño pedido desde decímetros; ver `VoxWorld::surfaceDeltaM`. */
     void craterTerrain(const glm::dvec3& worldPos, double radiusM, double depthM);
+    /** @brief THE MEASURED EDIT: removes (`dig`) or puts ground in a ball of `radiusM` at `worldPos` and returns the m³
+     *  that really changed (what was already air, or already rock, does not count). For whoever has to account for the
+     *  material. Nothing to change = no stroke is recorded, returns 0. */
+    double carveTerrain(const glm::dvec3& worldPos, double radiusM, bool dig);
     /// Flatten terrain to a target height (meters) within a radius
     void levelTerrain(const glm::dvec3& worldPos, double radius, double targetHeight);
+    /** @brief What that `levelTerrain` would move, in m³: ground it takes away (`cutM3`) and ground it puts (`fillM3`),
+     *  the blend around it included. It asks the same platform, without placing it. */
+    void levelVolume(const glm::dvec3& worldPos, double radius, double targetHeight, double& cutM3, double& fillM3) const;
 
     /** @brief Muestrea la superficie (altura, normal, material) en un punto del mundo. */
     Terrain::TerrainSample sampleSurface(const glm::dvec3& worldPos) const;
@@ -540,6 +558,11 @@ private:
 
     // Alturas editadas (deformación dinámica del terreno)
     // Key = hash de la dirección del punto, Value = offset en metros sobre la altura base
+    void shareAndApply(GroundStroke s);
+    GroundShare m_groundShare;
+    uint64_t    m_lastGroundId = 0;
+    std::unordered_map<uint64_t, int> m_levelGroups;   ///< shared levellings: id → its group of `TerrainPads`
+    const void* m_levelPlanet = nullptr;               ///< …of this planet
     mutable std::unordered_map<uint64_t, float> m_heightEdits;
     /// Computes a spatial key for a direction (face + grid coords at reference resolution)
     static uint64_t dirToHeightKey(const glm::dvec3& dir, int refLod, int chunkSize);

@@ -10,6 +10,7 @@
 #include "include/dgs/game_module.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <memory>
 
@@ -32,9 +33,9 @@ void Application::sendPlayerState(uint32_t uuid, const Haruka::Tools::WorldPos& 
 
 
 
-void Application::sendPlacePiece(uint32_t actor, uint16_t typeId,
+uint32_t Application::sendPlacePiece(uint32_t actor, uint16_t typeId,
                                 const Haruka::Tools::WorldPos& pos, const glm::dquat& orient) {
-    if (!m_dgs.isConnected()) return;
+    if (!m_dgs.isConnected()) return 0;
 
     // El payload que el modulo espera detras de la cabecera: `PlaceAction`. Posicion GLOBAL en
     // doubles y cuaternion, que es como el cliente valida su propia colocacion — el servidor corre
@@ -53,7 +54,7 @@ void Application::sendPlacePiece(uint32_t actor, uint16_t typeId,
         (float)(pos.z - cz * Haruka::Tools::Units::KM)
     };
 
-    m_dgs.sendAction(actor, DGS::ACTION_PLACE, /*target*/0, cx, cy, cz, local, 0,
+    return m_dgs.sendAction(actor, DGS::ACTION_PLACE, /*target*/0, cx, cy, cz, local, 0,
                      (const uint8_t*)&pa, (uint16_t)sizeof(pa));
 }
 
@@ -81,8 +82,43 @@ uint32_t Application::sendEntityAction(uint16_t action, uint32_t target, uint32_
                             other ? (const uint8_t*)&other : nullptr, other ? (uint16_t)sizeof(other) : (uint16_t)0);
 }
 
+uint32_t Application::sendRemoveObject(uint32_t uuid) {
+    const uint32_t req = sendEntityAction(DGS::ACTION_REMOVE, uuid, 0);
+    if (req) m_entitySync.releaseWorldObject(uuid);
+    return req;
+}
+
 std::vector<DGS::ActionAck> Application::pollActionResults() {
-    return m_dgs.pollActionResults();
+    std::vector<DGS::ActionAck> out;
+    out.swap(m_gameAcks);
+    return out;
+}
+
+void Application::syncNetwork() {
+    m_entitySync.sync(m_dgs, _currentScene, m_digSync);
+
+    const auto retract = [this](uint64_t id) { if (_planetarySystem) _planetarySystem->retractGroundStroke(id); };
+    for (const auto& ack : m_dgs.pollActionResults())
+        if (!m_digSync.onAck(ack.requestId, ack.accepted != 0, retract) && m_gameAcks.size() < 1024) m_gameAcks.push_back(ack);
+
+    const bool online = m_dgs.isConnected();
+    if (!_planetarySystem) return;
+    if (!online) {
+        _planetarySystem->setGroundShare({});
+        m_digSync.clear();
+        return;
+    }
+    _planetarySystem->setGroundShare([this](World::GroundStroke& s) { return m_digSync.submit(s); });
+
+    auto* tp = _planetarySystem->activeTerrestrialMut();
+    if (!tp || !tp->vox().configured()) return;
+    if (const uint64_t e = tp->vox().strokesEpoch(); e != m_groundEpoch) { m_groundEpoch = e; m_digSync.groundReset(); }
+    m_digSync.pump(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+                   [this](const Network::DigSync::Request& q) {
+                       return m_dgs.sendAction(m_dgs.sessionId(), DGS::ACTION_APPEND, 0, q.chunk[0], q.chunk[1], q.chunk[2], q.pos, 0, q.data, q.size);
+                   }, retract);
+    // Arriving where much has been dug is thousands of strokes: a slice per frame, not a stall.
+    m_digSync.apply(2.0, [this](const World::GroundStroke& s, uint64_t id) { _planetarySystem->applyGroundStroke(s, id, /*mine*/false); });
 }
 
 uint32_t Application::networkSessionUuid() const {

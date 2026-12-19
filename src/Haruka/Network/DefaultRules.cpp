@@ -6,6 +6,8 @@
 // headless. Un PROYECTO puede sustituirlo con reglas propias (un script del juego) vía GAME_MODULE_SO;
 // si no, se usa ESTE. La MISMA física servirá al cliente para predicción.
 // ================================================================================================
+#include "Haruka/Network/DigRecord.h"
+#include "Haruka/Network/PlacedPiece.h"
 #include "include/dgs/game_module.h"
 #include "include/dgs/perception.h"
 #include "Haruka/Core/MassLaw.h"          // la MISMA ley de masas que el motor (Core/Propagation)
@@ -114,6 +116,8 @@ namespace
         static constexpr size_t kMaxCells = 1u << 16;  // techo de memoria (~1 MB); al llenarse se vacía
 
         std::unordered_map<uint64_t, float> cells;
+        /// Cells where somebody has dug → the lowest point of it. Apart from `cells`: that one is a cache and is emptied.
+        std::unordered_map<uint64_t, float> dug;
         static double cellM(double R) { return R * kCellFrac; }
 
         // Clave: el punto de superficie cuantizado a la rejilla 3D de la celda. Estable y sin
@@ -134,8 +138,10 @@ namespace
         double minElevM(const glm::dvec3& dir, const Haruka::World::Terrain::WorldGenParams& W, double R,
                         const std::shared_ptr<const Haruka::Network::HeightField>& f) {
             const uint64_t k = key(dir, R);
+            double pit = 1e30;
+            if (!dug.empty()) if (auto d = dug.find(k); d != dug.end()) pit = (double)d->second;
             auto it = cells.find(k);
-            if (it != cells.end()) return (double)it->second;
+            if (it != cells.end()) return std::min(pit, (double)it->second);
 
             glm::dvec3 t1 = glm::normalize(glm::cross(dir, std::abs(dir.y) < 0.99 ? glm::dvec3(0,1,0)
                                                                                   : glm::dvec3(1,0,0)));
@@ -148,7 +154,22 @@ namespace
             }
             if (cells.size() >= kMaxCells) cells.clear();      // techo duro: un jugador que recorre el
             cells.emplace(k, (float)lo);                       // planeta no puede hacerla crecer sin fin
-            return lo;
+            return std::min(pit, lo);
+        }
+
+        /// SOMEBODY DUG HERE: from now on being down there is not going through the ground. `rel`: from the planet's centre.
+        void lower(const glm::dvec3& rel, double reachM, double bottomElevM, double R) {
+            const double s = cellM(R), len = glm::length(rel);
+            if (!(len > 1.0)) return;
+            const glm::dvec3 p = rel / len * R;
+            const int n = (int)std::ceil((reachM + s) / s);
+            for (int x = -n; x <= n; ++x) for (int y = -n; y <= n; ++y) for (int z = -n; z <= n; ++z) {
+                const glm::dvec3 q = p + glm::dvec3(x, y, z) * s;
+                if (std::fabs(glm::length(q) - R) > 2.0 * s) continue;   // off the sphere: nobody asks for it
+                // `key` of the cell `q` is in, WITHOUT projecting: a neighbour just off the sphere is also a surface cell.
+                auto [it, fresh] = dug.try_emplace(key(q / R, R), (float)bottomElevM);
+                if (!fresh) it->second = std::min(it->second, (float)bottomElevM);
+            }
         }
     };
 
@@ -284,6 +305,70 @@ namespace
         return 1;
     }
 
+    /// DESTROYING a piece frees its place. Without this the module kept every piece ever accepted, and rebuilding where
+    /// something had been removed was rejected for overlapping a piece nobody could see. The payload is the entity's own
+    /// (the zone's copy, not what the client says). Not a piece, or not one of ours: nothing to free, and still admissible.
+    void forgetPiece(Zone* z, const uint8_t* payload, size_t n)
+    {
+        Haruka::Network::PlacedPiece p;
+        if (!z || !Haruka::Network::parsePlacedPiece(payload, n, p)) return;
+        std::lock_guard<std::mutex> lk(z->mx);
+        for (const auto& [id, pc] : z->build.pieces())
+            if (pc.typeId == p.typeId && glm::length(pc.position - p.position) < 1e-3) { z->build.erasePiece(id); return; }
+    }
+
+    /// The lowest ground a stroke leaves, if it digs. Caller holds `z->mx`.
+    void noteDig(Zone* z, const Haruka::World::GroundStroke& s, const DGS::WorldQuery* w)
+    {
+        using Op = Haruka::World::GroundStroke::Op;
+        if (s.op == Op::Add) return;
+        const glm::dvec3 rel = s.pos - glm::dvec3(w->planetCenter[0], w->planetCenter[1], w->planetCenter[2]);
+        const double elev = glm::length(rel) - w->planetRadius;
+        const double low  = s.op == Op::Level ? (double)s.amountM : elev - (s.op == Op::Crater ? s.amountM : s.radiusM);
+        z->floor.lower(rel, s.op == Op::Level ? 1.5 * s.radiusM + 1.0 : s.radiusM, low, w->planetRadius);
+    }
+
+    /// APPEND / RESTORE of a log of dug ground (DigRecord.h). `ask`: one record, judged; otherwise the whole log, taken in.
+    /// `at` is a float in world metres: good enough to know the chunk, whose cell centres are far from its faces.
+    int digLog(Zone* z, const DGS::ActionHeader& h, const uint8_t* payload, size_t n, const DGS::WorldQuery* w, bool ask)
+    {
+        DGS::LogView v;
+        if (!DGS::parseLog(payload, n, v)) return 0;
+        if (!Haruka::Network::isDigLog(v)) return 1;   // another log, of the game: well formed
+        if (!w || !(w->planetRadius > 1.0) || !(w->chunkSizeX > 0.0f)) return ask ? 0 : 1;
+        const double chunkM = w->chunkSizeX;
+        int32_t chunk[3];
+        for (int i = 0; i < 3; ++i) chunk[i] = (int32_t)std::floor((double)h.at[i] / chunkM);
+        for (size_t i = 0; i < v.count; ++i) {
+            Haruka::Network::DigRecord r;
+            std::memcpy(&r, v.record(i), sizeof(r));
+            Haruka::World::GroundStroke s;
+            if (!Haruka::Network::decodeDig(r, chunk, chunkM, s)) { if (ask) return 0; continue; }
+            if (ask) {   // in the cell whose log it wants to write in
+                const auto c = Haruka::Network::digCellOf(s.pos, chunkM);
+                for (int k = 0; k < 3; ++k) if (c.chunk[k] != chunk[k] || c.cell[k] != v.key[1 + k]) return 0;
+            }
+            if (!z) continue;
+            std::lock_guard<std::mutex> lk(z->mx);
+            noteDig(z, s, w);
+        }
+        return 1;
+    }
+
+    /// A piece that was already in the world when this module started: it occupies its place and holds others up. Not
+    /// judged again: it was, and the ground or its neighbours may have changed since.
+    void restorePiece(Zone* z, const uint8_t* payload, size_t n, const DGS::WorldQuery* w)
+    {
+        Haruka::Network::PlacedPiece p;
+        if (!z || !w || !Haruka::Network::parsePlacedPiece(payload, n, p)) return;
+        RulesWorld world(*w);
+        std::lock_guard<std::mutex> lk(z->mx);
+        if (!z->build.type(p.typeId)) return;
+        for (const auto& [id, pc] : z->build.pieces())
+            if (pc.typeId == p.typeId && glm::length(pc.position - p.position) < 1e-3) return;
+        z->build.add(p.typeId, p.position, p.orientation, world);
+    }
+
     // ── THE CEILING OF LEGITIMATE DIVERGENCE ─────────────────────────────────────────────────────
     // A SUM OF MEASURED TERMS, each with its test:
     //   · ANCHOR (`kAnchorM`) — client and server build their collision mesh under THEIR player
@@ -409,6 +494,17 @@ namespace
         // COLOCAR es el único verbo que este módulo entiende A FONDO: es geometría del MOTOR
         // (HarukaConstruction), no semántica de un juego. Se valida con el mismo núcleo que el cliente.
         if (h.verb == DGS::ACT_PLACE) return validatePlace(asZone(zh), h, blob, n, w);
+
+        if (h.verb == DGS::ACT_DESTROY) { forgetPiece(asZone(zh), blob + sizeof(h), n - sizeof(h)); return 1; }
+
+        // DUG GROUND. What is checked is that the stroke is sane and belongs to the place it says; whether the player
+        // had the tool and was within reach is the game's, like the inventory below.
+        if (h.verb == DGS::ACT_APPEND)  return digLog(asZone(zh), h, blob + sizeof(h), n - sizeof(h), w, true);
+        if (h.verb == DGS::ACT_RESTORE) {
+            if (DGS::isLog(blob + sizeof(h), n - sizeof(h))) digLog(asZone(zh), h, blob + sizeof(h), n - sizeof(h), w, false);
+            else restorePiece(asZone(zh), blob + sizeof(h), n - sizeof(h), w);
+            return 1;
+        }
 
         // TIRAR algo no es COLOCAR una pieza: no hay catalogo, ni encaje, ni apoyo que comprobar. Lo
         // que habria que comprobar —que el objeto estuviera de verdad en tu inventario— es semantica

@@ -132,8 +132,11 @@ function(_haruka_dep_zstd)
     set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
     set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(ZSTD_MULTITHREAD_SUPPORT ON CACHE BOOL "" FORCE)
-    FetchContent_Declare(zstd URL "${HARUKA_DEP_ZSTD_URL}" DOWNLOAD_EXTRACT_TIMESTAMP ON SOURCE_SUBDIR build/cmake)
+    FetchContent_Declare(zstd URL "${HARUKA_DEP_ZSTD_URL}" DOWNLOAD_EXTRACT_TIMESTAMP ON SOURCE_SUBDIR haruka-added-below)
     FetchContent_MakeAvailable(zstd)
+    # zstd has no option to turn its install rules off: added outside "all" they stay out of our packages (they put its
+    # headers and zstdConfig.cmake in /usr, where the rpm clashed with the system's libzstd-devel).
+    add_subdirectory("${zstd_SOURCE_DIR}/build/cmake" "${zstd_BINARY_DIR}" EXCLUDE_FROM_ALL)
     add_library(haruka_zstd INTERFACE)
     target_link_libraries(haruka_zstd INTERFACE libzstd_static)
     target_include_directories(haruka_zstd SYSTEM INTERFACE "${zstd_SOURCE_DIR}/lib")

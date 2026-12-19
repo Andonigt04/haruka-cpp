@@ -256,6 +256,7 @@ void copyThenWait(Haruka::RHI::BufferHandle src, Haruka::RHI::BufferHandle dst,
 void testTextureFormats();
 void testBuffers();
 void testRenderTargets();
+void testWorldPanels();
 void testArrayAndCube();
 void testFrameCycle();
 void testBindingPersistence();
@@ -324,6 +325,8 @@ void testVoxNoCrack();
 void testWaterFieldParity();
 void testNodeWaterDraws();
 void testNodeWaterCrater();
+void testNodeWaterCost();
+void testTerrainGenPadsCost();
 void testLakeShoreline();
 void testApicFluidStill();
 void testHosGpuStep();
