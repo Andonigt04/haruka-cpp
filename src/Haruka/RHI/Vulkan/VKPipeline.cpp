@@ -6,6 +6,8 @@
 
 #if defined(HARUKA_RHI_HAS_VULKAN)
 
+#include <filesystem>
+#include "Haruka/RHI/ShaderCompiler.h"
 #include "Haruka/RHI/Vulkan/VKPipeline.h"
 
 #include <algorithm>
@@ -147,59 +149,46 @@ namespace Haruka::RHI::Vulkan
         static std::map<uint64_t, std::vector<uint32_t>> cache;
         if (auto it = cache.find(hash); it != cache.end()) return it->second;
 
-        const char* tmp = std::getenv("TMPDIR");
-        if (!tmp || !*tmp) tmp = "/tmp";
-        const std::string inPath  = std::string(tmp) + "/haruka_" + std::to_string(hash) + ".glsl";
-        const std::string outPath = std::string(tmp) + "/haruka_" + std::to_string(hash) + ".spv";
-
         // ── THE .spv IS REUSED BETWEEN RUNS ─────────────────────────────────────────────────────────
-        // Translating a shader forks `glslangValidator`, so the SPIR-V is cached on disk, keyed by source.
-        // SPIR-V is vendor-independent: the cache survives GPU changes. See docs/history/2026-09-01-spirv-cache-per-run.md
-        if (std::vector<uint32_t> pre = readSpv(outPath); !pre.empty()) {
-            cache.emplace(hash, pre);
-            return pre;
-        }
+        // Cached on disk, keyed by source + options, in the OS temporary folder (shaderCacheDir: TMPDIR on
+        // Linux, %TEMP% on Windows). SPIR-V is vendor-independent: the cache survives GPU changes.
+        // See docs/history/2026-09-01-spirv-cache-per-run.md
+        const std::filesystem::path& dir = Haruka::RHI::shaderCacheDir();
+        const std::string outPath = dir.empty() ? std::string()
+                                                : (dir / ("vk_" + std::to_string(hash) + ".spv")).string();
+        if (!outPath.empty())
+            if (std::vector<uint32_t> pre = readSpv(outPath); !pre.empty()) {
+                cache.emplace(hash, pre);
+                return pre;
+            }
 
+        // Compiled IN-PROCESS (ShaderCompiler.cpp, glslang as a library): what `glslangValidator -V
+        // --auto-map-locations --shift-ssbo-binding / --shift-combined-sampler-binding / --shift-texture-binding`
+        // did, with the SAME constants of VKCommon.h (§4.3). If they change here, uboSlotToBinding /
+        // ssboSlotToBinding / textureSlotToBinding change too.
+        std::vector<uint32_t> spv;
+        std::string log;
+        const Haruka::RHI::SpvShifts shifts{ (int)kSsboBindingBase, (int)kTextureBindingBase, (int)kTextureBindingBase };
+        if (!Haruka::RHI::compileGlslToSpirv(vulkanizeGlsl(source), s, Haruka::RHI::SpvTarget::Vulkan, shifts, spv, log))
         {
-            std::ofstream f(inPath);
-            if (!f.is_open()) { HARUKA_LOGE("RHI/VK", "compileGlslToSpv: no se pudo escribir %s", inPath.c_str()); return {}; }
-            f << vulkanizeGlsl(source);
-        }
-
-        // Shifts por tipo: separan UBO/SSBO/textura en el espacio de binding ÚNICO de Vulkan,
-        // con las MISMAS constantes de VKCommon.h (§4.3). Si cambian aquí, cambian también los
-        // helpers uboSlotToBinding/ssboSlotToBinding/textureSlotToBinding.
-        const std::string errPath = std::string(tmp) + "/haruka_" + std::to_string(hash) + ".err";
-        const std::string cmd =
-            "glslangValidator -V -S " + std::string(s) +
-            " --auto-map-locations" +
-            " --shift-ssbo-binding " + std::to_string(kSsboBindingBase) +
-            " --shift-combined-sampler-binding " + std::to_string(kTextureBindingBase) +
-            " --shift-texture-binding " + std::to_string(kTextureBindingBase) +
-            " \"" + inPath + "\" -o \"" + outPath + "\" 2>\"" + errPath + "\"";
-
-        const int rc = std::system(cmd.c_str());
-        std::vector<uint32_t> spv = readSpv(outPath);
-        std::remove(inPath.c_str());
-        // ⚠️ EL .spv NO SE BORRA: es la cache entre ejecuciones (ver arriba). Solo se limpia si la
-        // compilacion fallo, para no dejar un fichero vacio que luego se lea como valido.
-        if (spv.empty()) std::remove(outPath.c_str());
-
-        if (rc != 0 || spv.empty())
-        {
-            // La primera vez de cada fuente, volcamos el error REAL de glslang (si no, es un misterio
-            // cuál shader/pipeline falla). Deduplicado por hash de fuente.
+            // The first time of each source, glslang's REAL error (otherwise which shader/pipeline fails is a
+            // mystery). Deduplicated by source hash.
             static std::set<uint64_t> reported;
-            std::ifstream ef(errPath);
-            std::string err((std::istreambuf_iterator<char>(ef)), std::istreambuf_iterator<char>());
-            std::remove(errPath.c_str());
-            if (!err.empty() && reported.insert(hash).second)
-                HARUKA_LOGE("RHI/VK", "glslang falló (etapa %s):\n%s", s, err.c_str());
-            else
-                HARUKA_LOGW("RHI/VK", "glslangValidator falló o no generó SPIR-V (etapa %s) — shader omitido.", s);
+            if (reported.insert(hash).second)
+                HARUKA_LOGE("RHI/VK", "glslang falló (etapa %s):\n%s", s, log.c_str());
             return {};
         }
-        std::remove(errPath.c_str());
+        if (!outPath.empty())
+        {
+            // Written whole or not at all (a half-written file would read as valid next run).
+            const std::string part = outPath + ".part";
+            std::ofstream f(part, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(spv.data()), (std::streamsize)(spv.size() * sizeof(uint32_t)));
+            f.close();
+            std::error_code ec;
+            if (f) std::filesystem::rename(part, outPath, ec);
+            if (!f || ec) std::filesystem::remove(part, ec);
+        }
 
         cache[hash] = spv;
         return spv;

@@ -102,6 +102,11 @@ if(WIN32)
     set_target_properties(HarukaEngine PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
     if(MINGW)   # that property is MSVC's; the same thing for MinGW: every symbol of our own objects
         target_link_options(HarukaEngine PRIVATE "LINKER:--export-all-symbols" "LINKER:--exclude-libs,ALL")
+        # ⚠️ --exclude-libs,ALL hides what comes from ANY archive, and the Makefile generator hands MinGW the engine's own
+        # objects packed in one (objects.a): the DLL went out with 2021 symbols and nothing linked. Build it with Ninja.
+        if(CMAKE_GENERATOR MATCHES "Makefiles")
+            message(FATAL_ERROR "MinGW: build with -G Ninja (the Makefile generator packs the engine's objects in an archive, and --exclude-libs hides them)")
+        endif()
     endif()
     target_compile_definitions(HarukaEngine PRIVATE HARUKA_ENGINE_BUILD)
     # ImGui and glad are compiled INTO the engine DLL and the game / editor backend use them from there:
@@ -130,6 +135,8 @@ target_link_libraries(HarukaEngine PUBLIC
     meshoptimizer::meshoptimizer   # clusters of any mesh (Renderer/MeshClusters)
     ${CMAKE_DL_LIBS}
 )
+# Shaders compiled at run time, in-process (RHI/ShaderCompiler.cpp): nothing to install, no /tmp.
+target_link_libraries(HarukaEngine PRIVATE glslang::glslang glslang::glslang-default-resource-limits)
 
 # Vulkan (backend VK, OPCIONAL): el código se compila bajo `#if __has_include(<vulkan/vulkan.h>)`
 # (HARUKA_RHI_HAS_VULKAN). Si hay SDK, hay que enlazar también el loader (libvulkan): la .so

@@ -96,6 +96,15 @@ if(NOT MSVC)
     # que el suelo que se dibuja y el que se pisa sigan siendo el mismo en la build que juega el
     # usuario — que es la propiedad central del proyecto, no un detalle.
     set(CMAKE_CXX_FLAGS_RELEASE "-O3 -flto")
+    if(MINGW)   # GCC 16.2 for Windows breaks in the link-time step (internal compiler error in binds_to_current_def_p)
+        set(CMAKE_CXX_FLAGS_RELEASE "-O3")
+        set(INTERPROCEDURAL_OPTIMIZATION OFF CACHE BOOL "" FORCE)   # Jolt's own switch
+    endif()
+    if(MINGW)   # GCC for Windows does not align the stack to 32 bytes for AVX spills (GCC bug 54412), so an
+        # aligned `vmovdqa ymm, [rsp+..]` faults at random (seen in Jolt's step under Wine, 21-12). The
+        # assembler swaps every aligned vector move for its unaligned twin: same speed on aligned data.
+        add_compile_options(-Wa,-muse-unaligned-vector-move)
+    endif()
     add_compile_options(-ffp-contract=off)
 
     # ── PARA QUÉ CPU SE COMPILA ─────────────────────────────────────────────────────────────────

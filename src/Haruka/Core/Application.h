@@ -619,6 +619,9 @@ public:
     bool connectDGS(const std::string& headHost, int headPort,
                     const std::string& email,    const std::string& password,
                     const std::string& apiHost = "", int apiPort = 0);
+    /// The cluster client itself, for what a GAME says to its own cluster (`setProfile`, before `connectDGS`)
+    /// and the engine has no opinion about: such things get no function or parameter of their own here.
+    DGS::Client& dgs() { return m_dgs; }
     bool isNetworkConnected() const;
     int  getGhostCount()      const;
     /// ⚠️ "DOES THE ZONE HEAR ME?" (see `EntitySync::selfEchoAgeS`): age in seconds of the last echo the

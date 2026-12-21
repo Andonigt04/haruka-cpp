@@ -2,6 +2,8 @@
  * @file GLDevice.cpp
  * @brief Implementación OpenGL de RHI::Device: crea el contexto GL y gestiona recursos GPU.
  */
+#include <filesystem>
+#include "Haruka/RHI/ShaderCompiler.h"
 #include "Haruka/RHI/OpenGL/GLDevice.h"
 
 #include <cstdio>
@@ -87,7 +89,7 @@ namespace Haruka::RHI::OpenGL
     }
 
     // ------------------------------------------------------------------------------------------
-    // Compila GLSL→SPIR-V (GL_ARB_gl_spirv) con glslangValidator, target OPENGL (-G).
+    // Compila GLSL→SPIR-V (GL_ARB_gl_spirv) con glslang (en el proceso, RHI/ShaderCompiler), target OPENGL (-G).
     //
     // POR QUÉ: GL y Vulkan deben apuntarnos al MISMO shader. Si GL compila con el compilador GLSL
     // del driver y Vulkan con glslang, los dos pueden divergir (el clipmap fino no se ve en GL).
@@ -107,13 +109,13 @@ namespace Haruka::RHI::OpenGL
         static std::unordered_map<uint64_t, std::vector<uint8_t>> cache;
         if (auto it = cache.find(hash); it != cache.end()) return it->second;
 
-        const char* tmp = std::getenv("TMPDIR");
-        if (!tmp || !*tmp) tmp = "/tmp";
-        const std::string inPath  = std::string(tmp) + "/haruka_" + std::to_string(hash) + ".glsl";
-        const std::string outPath = std::string(tmp) + "/haruka_gl_" + std::to_string(hash) + ".spv";
-
-        // The .spv is reused between runs (see VKPipeline.cpp). Named `gl_` because this uses `-G` (SPIR-V
-        // for OpenGL) and Vulkan `-V`: same source hash, NOT the same binary. See docs/history/2026-09-01-spirv-cache-per-run.md
+        // The .spv is reused between runs (see VKPipeline.cpp), in the OS temporary folder. Named `gl_`
+        // because this is SPIR-V for OpenGL (-G) and Vulkan's is -V: same source hash, NOT the same binary.
+        // See docs/history/2026-09-01-spirv-cache-per-run.md
+        const std::filesystem::path& dir = Haruka::RHI::shaderCacheDir();
+        const std::string outPath = dir.empty() ? std::string()
+                                                : (dir / ("gl_" + std::to_string(hash) + ".spv")).string();
+        if (!outPath.empty())
         {
             std::ifstream f(outPath, std::ios::binary | std::ios::ate);
             if (f) {
@@ -128,48 +130,28 @@ namespace Haruka::RHI::OpenGL
             }
         }
 
+        // Compiled IN-PROCESS (ShaderCompiler.cpp): what `glslangValidator -G --auto-map-locations` did,
+        // literal bindings (no shifts, see backend.glsl).
+        std::vector<uint32_t> words;
+        std::string log;
+        if (!Haruka::RHI::compileGlslToSpirv(src, stageSuffix, Haruka::RHI::SpvTarget::OpenGL, {}, words, log))
         {
-            std::ofstream f(inPath);
-            if (!f.is_open()) return {};
-            f << src;
-        }
-
-        const std::string errPath = std::string(tmp) + "/haruka_" + std::to_string(hash) + ".err";
-        // OJO: algunos builds de glslangValidator escriben los errores en STDOUT (no stderr).
-        // Se redirigen AMBOS al mismo fichero para no perder el diagnóstico del fallo.
-        const std::string cmd =
-            "glslangValidator -G -S " + std::string(stageSuffix) +
-            " --auto-map-locations \"" + inPath + "\" -o \"" + outPath + "\" >\"" + errPath + "\" 2>&1";
-
-        const int rc = std::system(cmd.c_str());
-        std::vector<uint8_t> spv;
-        if (rc == 0)
-        {
-            std::ifstream f(outPath, std::ios::binary | std::ios::ate);
-            if (f) {
-                auto n = (std::streamsize)f.tellg(); f.seekg(0);
-                spv.resize((size_t)n); f.read(reinterpret_cast<char*>(spv.data()), n);
-            }
-        }
-        if (rc != 0 || spv.empty()) {
-            // Conserva el .err y el .glsl en disco (hash conocido) para que puedas
-            // reproducir el fallo a mano: glslangValidator -G -S <etapa> /tmp/haruka_<hash>.glsl
-            std::vector<uint8_t> err;
-            std::ifstream ef(errPath, std::ios::binary | std::ios::ate);
-            if (ef) { auto n = ef.tellg(); ef.seekg(0); err.resize((size_t)n);
-                      ef.read(reinterpret_cast<char*>(err.data()), n); }
-            if (!err.empty())
-                HARUKA_LOGE("RHI/GL", "glslang -G falló (rc=%d, etapa %s, input %s):\n%s",
-                            rc, stageSuffix, inPath.c_str(), err.data());
-            else
-                HARUKA_LOGE("RHI/GL", "glslang -G falló (rc=%d, etapa %s, input %s) sin mensaje.",
-                            rc, stageSuffix, inPath.c_str());
+            HARUKA_LOGE("RHI/GL", "glslang -G falló (etapa %s, hash %llu):\n%s",
+                        stageSuffix, (unsigned long long)hash, log.c_str());
             return {};
         }
-        std::remove(inPath.c_str());
-        std::remove(errPath.c_str());
-        // ⚠️ `outPath` NO se borra: es la cache entre ejecuciones. Aqui solo se llega si `rc == 0` y
-        // el .spv no estaba vacio, asi que lo que queda en disco es valido por construccion.
+        std::vector<uint8_t> spv(words.size() * sizeof(uint32_t));
+        std::memcpy(spv.data(), words.data(), spv.size());
+        if (!outPath.empty())
+        {
+            const std::string part = outPath + ".part";   // whole or not at all
+            std::ofstream f(part, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(spv.data()), (std::streamsize)spv.size());
+            f.close();
+            std::error_code ec;
+            if (f) std::filesystem::rename(part, outPath, ec);
+            if (!f || ec) std::filesystem::remove(part, ec);
+        }
         cache[hash] = std::move(spv);
         return cache[hash];
     }

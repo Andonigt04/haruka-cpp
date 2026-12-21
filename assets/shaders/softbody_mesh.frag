@@ -1,7 +1,9 @@
 /**
  * @file softbody_mesh.frag
- * @brief La piel de autor: color base = textura (si hay) x color por vértice x tinte, con la misma luz
- *        que `softbody.frag` y que los props: `harukaToonShade` (low-poly sin costuras), de dos caras.
+ * @brief Una malla de autor que se mueve vértice a vértice (la piel de una criatura, una tela): color base =
+ *        color por vértice x tinte x textura de color, relieve por normal map y rugosidad, con los slots y el
+ *        muestreo de material de todo el motor (`lib/material_tex.glsl`) y la misma luz que los props
+ *        (`harukaToonShade`), de dos caras.
  */
 #version 450 core
 #extension GL_GOOGLE_include_directive : require
@@ -14,18 +16,17 @@ layout(location = 2) in vec2 UV;
 layout(location = 3) in vec3 Color;
 
 layout(std140, binding = 6) uniform SoftbodyMeshParams {
-    vec3  u_tint;
-    float u_hasTexture;   // 1 = muestrear uBaseColor; 0 = sólo color por vértice
+    vec4 u_tint;   // rgb · w sin usar
+    vec4 u_pbr;    // metallic, roughness, ao (por defecto) · w = qué mapas hay (bits de material_tex)
 };
-layout(binding = 1) uniform sampler2D uBaseColor;
 
-#include "lib/toon_shade.glsl"   // + frame_ubo (PerFrameData, binding 0)
+#include "lib/toon_shade.glsl"     // + frame_ubo + surface_shade
+#include "lib/material_tex.glsl"
 
 void main() {
-    vec3 albedo = Color * u_tint;
     // glTF/Blender ponen la V de las UV hacia ABAJO respecto a la imagen; el exportador ya la invierte
     // (ver tools/blender_haruka.py), así que aquí se muestrea tal cual.
-    if (u_hasTexture > 0.5) albedo *= texture(uBaseColor, UV).rgb;
+    vec3 albedo = harukaMatAlbedo(u_pbr, Color * u_tint.rgb, UV);
 
     // Dos caras: la normal suave se gira hacia la cámara; la de cara ya se orienta sola hacia `V`.
     vec3 V = normalize(-FragPos);
@@ -34,8 +35,8 @@ void main() {
     vec3 L = normalize(sunDirection);
 
     HarukaToonParams tp = harukaToonDefaults();
-    vec3 N = harukaLightingNormal(smoothN, FragPos, V, tp.facet);
-    // Sin material PBR: dieléctrico de rugosidad media (el brillo de 48 que tenía) y sin oclusión.
-    vec3 color = harukaToonShade(albedo, N, smoothN, L, V, 0.0, 0.55, 1.0, tp, FragPos);
+    vec3 N = harukaMatNormal(u_pbr, harukaLightingNormal(smoothN, FragPos, V, tp.facet), FragPos, UV);
+    vec3 mra = harukaMatMRA(u_pbr, UV);
+    vec3 color = harukaToonShade(albedo, N, smoothN, L, V, mra.x, mra.y, mra.z, tp, FragPos);
     FragColor = vec4(harukaOutputTonemap(color), 1.0);
 }

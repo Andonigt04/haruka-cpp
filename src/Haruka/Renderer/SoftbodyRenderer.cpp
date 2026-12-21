@@ -155,16 +155,20 @@ void SoftBodyRenderer::render(const Tools::WorldPos& cameraPos) {
 
     // ── las MALLAS DE AUTOR (addMesh): su propio pipeline, con uv, color y textura ──
     bool anyMesh = false;
-    for (const auto& e : m_entries) anyMesh |= (e.mesh && e.initialized && e.solver);
+    for (const auto& e : m_entries) anyMesh |= (e.mesh && drawable(e));
     if (!anyMesh) return;
     ensureMeshPSO();
     if (!RHI::valid(m_psoMesh)) return;
     ctx->bindPipeline(m_psoMesh);
     for (auto& e : m_entries) {
-        if (!e.mesh || !e.initialized || !e.solver) continue;
+        if (!e.mesh || !drawable(e)) continue;
         uploadMesh(e, cameraPos);
         ctx->bindUniformBuffer(6, e.hParams);
-        ctx->bindTexture(1, RHI::valid(e.tex) ? e.tex : m_white);
+        ctx->bindTexture(0, RHI::valid(e.tex) ? e.tex : m_white);          // lib/material_tex.glsl
+        ctx->bindTexture(1, RHI::valid(e.texNormal) ? e.texNormal : m_white);
+        ctx->bindTexture(2, m_white);
+        ctx->bindTexture(3, RHI::valid(e.texRough) ? e.texRough : m_white);
+        ctx->bindTexture(4, m_white);
         ctx->bindVertexBuffer(e.hVbo, 0);
         ctx->bindIndexBuffer(e.hEbo);
         ctx->drawIndexed((uint32_t)e.md.indices.size());
@@ -200,6 +204,22 @@ void SoftBodyRenderer::ensureMeshPSO() {
     }
 }
 
+namespace {
+/// Un PNG de la malla: la ruta llega del JSON (relativa al proyecto); se prueban las mismas raíces que los materiales.
+RHI::TextureHandle loadMeshTexture(RHI::Device* dev, const std::string& path) {
+    if (path.empty()) return {};
+    const std::string cands[] = { path, Core::AssetPaths::projectRoot() + path, Core::AssetPaths::assetsDir() + path };
+    int w = 0, h = 0, n = 0; unsigned char* px = nullptr;
+    for (const auto& c : cands) { if (!c.empty() && (px = stbi_load(c.c_str(), &w, &h, &n, 4))) break; }
+    if (!px) { HARUKA_LOGW("SoftBody", "textura de la malla no encontrada: %s", path.c_str()); return {}; }
+    RHI::TextureDesc td; td.width = w; td.height = h; td.format = RHI::Format::RGBA8;
+    td.filter = RHI::Filter::Linear; td.wrap = RHI::Wrap::Repeat; td.mipmaps = true; td.initialData = px;
+    RHI::TextureHandle t = dev->createTexture(td);
+    stbi_image_free(px);
+    return t;
+}
+} // namespace
+
 int SoftBodyRenderer::addMesh(const MeshDraw& md, Physics::XPBD::XPBDSolver* solver) {
     RHI::Device* dev = RHI::device();
     if (!dev || md.indices.empty() || md.vertexParticle.empty()) return 0;
@@ -211,25 +231,12 @@ int SoftBodyRenderer::addMesh(const MeshDraw& md, Physics::XPBD::XPBDSolver* sol
     e.color = md.tint;
     e.hEbo = dev->createBuffer(RHI::BufferUsage::Index, md.indices.size() * sizeof(uint32_t), md.indices.data());
     e.hVbo = dev->createBuffer(RHI::BufferUsage::Vertex, 0, nullptr, RHI::BufferMemory::Stream);
-    // Textura: la ruta llega del JSON (relativa al proyecto); se prueban las mismas raíces que los materiales.
-    bool hasTex = false;
-    if (!md.texture.empty()) {
-        const std::string cands[] = { md.texture, Core::AssetPaths::projectRoot() + md.texture,
-                                      Core::AssetPaths::assetsDir() + md.texture };
-        int w = 0, h = 0, n = 0; unsigned char* px = nullptr;
-        for (const auto& c : cands) { if (!c.empty() && (px = stbi_load(c.c_str(), &w, &h, &n, 4))) break; }
-        if (px) {
-            RHI::TextureDesc td; td.width = w; td.height = h; td.format = RHI::Format::RGBA8;
-            td.filter = RHI::Filter::Linear; td.wrap = RHI::Wrap::Repeat; td.mipmaps = true; td.initialData = px;
-            e.tex = dev->createTexture(td);
-            stbi_image_free(px);
-            hasTex = RHI::valid(e.tex);
-        } else {
-            HARUKA_LOGW("SoftBody", "textura de la piel no encontrada: %s (se dibuja con su color)", md.texture.c_str());
-        }
-    }
-    // vec3 tint + float hasTexture (std140, 16 B): `softbody_mesh.frag`
-    const float params[4] = { md.tint.x, md.tint.y, md.tint.z, hasTex ? 1.0f : 0.0f };
+    e.tex = loadMeshTexture(dev, md.texture);
+    e.texNormal = loadMeshTexture(dev, md.normalMap);
+    e.texRough = loadMeshTexture(dev, md.roughnessMap);
+    // vec4 tint + vec4 pbr (metallic, roughness, ao, which maps there are): lib/material_tex.glsl, softbody_mesh.frag
+    const int mask = (RHI::valid(e.tex) ? 1 : 0) | (RHI::valid(e.texNormal) ? 2 : 0) | (RHI::valid(e.texRough) ? 8 : 0);
+    const float params[8] = { md.tint.x, md.tint.y, md.tint.z, 1.0f, 0.0f, 0.55f, 1.0f, (float)mask };
     e.hParams = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(params), params, RHI::BufferMemory::Dynamic);
     e.initialized = true;
     const int id = e.id;
@@ -237,15 +244,21 @@ int SoftBodyRenderer::addMesh(const MeshDraw& md, Physics::XPBD::XPBDSolver* sol
     return id;
 }
 
+int SoftBodyRenderer::addMesh(const MeshDraw& md, const std::vector<glm::dvec3>* points) {
+    const int id = addMesh(md, (Physics::XPBD::XPBDSolver*)nullptr);
+    if (id) m_entries.back().points = points;
+    return id;
+}
+
 void SoftBodyRenderer::uploadMesh(Entry& e, const Tools::WorldPos& cameraPos) {
-    const auto& ps = e.solver->particles;
     const auto& md = e.md;
-    const int np = ps.count();
+    const int np = e.points ? (int)e.points->size() : e.solver->particles.count();
+    auto worldOf = [&](int p) { return e.points ? (*e.points)[(size_t)p] : e.solver->particles.worldPos(p); };
     // Normales por PARTÍCULA (no por vértice de dibujo): así una costura de UV no parte el sombreado.
     std::vector<glm::vec3> pos((size_t)np), nrm((size_t)np, glm::vec3(0.0f));
     std::vector<char> used((size_t)np, 0);
     for (int p : md.vertexParticle) if (p >= 0 && p < np) used[(size_t)p] = 1;
-    for (int p = 0; p < np; ++p) if (used[(size_t)p]) pos[(size_t)p] = glm::vec3(ps.worldPos(p) - glm::dvec3(cameraPos));
+    for (int p = 0; p < np; ++p) if (used[(size_t)p]) pos[(size_t)p] = glm::vec3(worldOf(p) - glm::dvec3(cameraPos));
     for (size_t t = 0; t + 2 < md.indices.size(); t += 3) {
         const int a = md.vertexParticle[md.indices[t]], b = md.vertexParticle[md.indices[t + 1]],
                   c = md.vertexParticle[md.indices[t + 2]];

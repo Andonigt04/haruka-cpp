@@ -43,9 +43,14 @@ public:
         std::vector<glm::vec3> color;            ///< por vértice de dibujo (vacío = blanco)
         std::vector<uint32_t>  indices;          ///< triángulos sobre los vértices de dibujo
         std::string            texture;          ///< PNG del color base (vacío = sólo color por vértice)
+        std::string            normalMap;        ///< PNG del relieve, espacio tangente (vacío = sin relieve)
+        std::string            roughnessMap;     ///< PNG de la rugosidad, canal R (vacío = 0,55)
         glm::vec3              tint{1.0f};
     };
     int  addMesh(const MeshDraw& md, Physics::XPBD::XPBDSolver* solver);
+    /** @brief La misma malla, con las posiciones (mundo) de quien la mueve: una piel pegada a sus huesos.
+     *  `points` debe vivir mientras se dibuje; `vertexParticle` indexa en él. */
+    int  addMesh(const MeshDraw& md, const std::vector<glm::dvec3>* points);
     /** @brief Deja de dibujarlo y libera sus buffers (lo que dibuja una criatura muere con ella). */
     void remove(int id);
 
@@ -68,7 +73,8 @@ private:
         // ── modo MALLA (addMesh) ──
         bool                     mesh = false;
         MeshDraw                 md;
-        Haruka::RHI::TextureHandle tex;         ///< la textura de `md.texture` (o el blanco de 1x1)
+        Haruka::RHI::TextureHandle tex, texNormal, texRough;   ///< las de `md` (las que falten: un blanco de 1x1)
+        const std::vector<glm::dvec3>* points = nullptr;      ///< posiciones de fuera (addMesh con puntos)
     };
     std::vector<Entry> m_entries;
     Haruka::RHI::PipelineHandle m_pso;
@@ -81,6 +87,7 @@ private:
     void ensureMeshPSO();
     void uploadEntry(Entry& e, const Tools::WorldPos& cameraPos);
     void uploadMesh(Entry& e, const Tools::WorldPos& cameraPos);
+    bool drawable(const Entry& e) const { return e.initialized && (e.solver || e.points); }
 };
 
 } // namespace Haruka::Renderer

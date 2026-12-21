@@ -63,7 +63,7 @@ endfunction()
 function(haruka_game_link_dir TARGET SRC LINK)
     file(TO_NATIVE_PATH "${SRC}" _src_native)
     file(TO_NATIVE_PATH "${LINK}" _link_native)
-    if(WIN32)
+    if(CMAKE_HOST_WIN32)
         add_custom_command(TARGET ${TARGET} POST_BUILD
             COMMAND cmd /c if exist "${_link_native}" rmdir "${_link_native}"
             COMMAND cmd /c mklink /J "${_link_native}" "${_src_native}" >nul
@@ -101,6 +101,12 @@ function(haruka_game_installer)
         # vcruntime140.dll & co. next to the game: the player does not need the VC++ redistributable.
         set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION ".")
         include(InstallRequiredSystemLibraries)
+        if(MINGW)   # the same for GCC's: shared, because exceptions and std types cross from one DLL to another
+            foreach(_dll libstdc++-6 libgcc_s_seh-1 libwinpthread-1)
+                find_file(HARUKA_RT_${_dll} ${_dll}.dll PATHS /bin /lib REQUIRED)   # inside CMAKE_FIND_ROOT_PATH
+                install(FILES "${HARUKA_RT_${_dll}}" DESTINATION .)
+            endforeach()
+        endif()
     endif()
 
     set(CPACK_PACKAGE_NAME "${G_NAME}" PARENT_SCOPE)
