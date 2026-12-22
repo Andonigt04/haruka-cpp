@@ -80,6 +80,7 @@
 #include "Haruka/Renderer/IBL.h"
 #include "Haruka/Renderer/PointShadow.h"
 #include "Haruka/Renderer/PrecipitationRenderer.h"  // lluvia/nieve EN EL MUNDO (con depth)
+#include "Haruka/Renderer/GroundField.h"   // lo que pisa el suelo (empuje: dobla toda planta)
 #include "Haruka/World/Lightning.h"                 // los rayos: canal, descargas, trueno
 #include "Haruka/World/SceneBodies.h"   // colisión y bisagras de los objetos de la escena que las declaran
 #include "Haruka/World/GroundLayer.h"                // la capa granular en sí (GL-free)
@@ -98,7 +99,6 @@
 #include "Haruka/Core/GameInterface.h"
 #include "Haruka/World/Props/InstancedObject.h"
 #include "Haruka/World/Props/PropSystem.h"
-#include "Haruka/World/Props/GrassSystem.h"   // la hierba: sistema hermano de los props
 
 namespace Haruka { namespace Renderer { class MotorInstance; } }
 namespace Haruka { namespace Renderer { class Model; class RenderTarget; } }
@@ -189,6 +189,14 @@ public:
     using PropHit = World::Props::PropSystem::Hit;
     /** @brief Rompe la parte de prop mas cercana al golpe. La dispara el JUEGO (el hachazo). */
     PropHit breakPropAt(const glm::dvec3& center, double radius);
+    using PropStrike = World::Props::PropSystem::Strike;
+    /** @brief UN GOLPE con capacidad sobre el prop o trozo más cercano (`PropSystem::strikeAt`): `energyJ` julios con la
+     *  herramienta `tool`. Qué material es la madera y qué la roca lo dice el juego desde su tabla (`materials().find`). */
+    PropStrike strikeProp(const glm::dvec3& center, double radius, const glm::dvec3& dir, double energyJ, const std::string& tool,
+                          uint32_t seed, World::Materials::MaterialId woodMat, World::Materials::MaterialId rockMat) {
+        return m_props.strikeAt(center, radius, dir, energyJ, tool, seed, woodMat, rockMat, _camera.get(),
+                                _planetarySystem.get(), getPhysicsEngineOrNull(), &m_materials);
+    }
     /** @brief Partes de props cerca, sin romperlas; y romper una concreta sin rehacer colliders (ver
      *  `PropSystem::partsNear/breakPart`). Tras romper varias, `refreshPropColliders()` una vez. */
     std::vector<World::Props::PropSystem::NearPart> propPartsNear(const glm::dvec3& center, double radius) const {
@@ -203,25 +211,18 @@ public:
     }
     const World::Props::InstancedObjectRegistry& propRegistry() const { return m_props.registry(); }
     World::Props::PropSystem& props() { return m_props; }
-    /// La hierba (y flores, líquenes): SISTEMA PROPIO, hermano de los props (ver GrassSystem.h).
-    /// El juego la pisa (`flattenNear`) y la destruye por zona o por mata desde aquí.
-    World::Props::GrassSystem& grass() { return m_grass; }
     /// La vista de ESTE frame: cámara, cono, rad/px y recortes. La hace el render una vez; quien
     /// recorte algo la lee de aquí en vez de montarse la suya (ver `World/ViewCull.h`).
     const World::ViewCull& frameView() const { return m_frameView; }
-    using GrassStateDelta = World::Props::GrassSystem::Delta;
-    std::vector<GrassStateDelta> serializeGrassState() const { return m_grass.serialize(); }
-    void restoreGrassState(const std::vector<GrassStateDelta>& deltas) { m_grass.restore(deltas); }
-    /// Las zonas donde la cubierta densa ya no crece (`GrassSystem::destroyAt`): se guardan aparte.
-    using GrassZone = World::Props::GrassSystem::Zone;
-    std::vector<GrassZone> serializeGrassZones() const { return m_grass.serializeZones(); }
-    void restoreGrassZones(const std::vector<GrassZone>& zones) { m_grass.restoreZones(zones); }
 
 
     using PropStateDelta = World::Props::PropSystem::StateDelta;
     /** @brief Todo lo que el jugador ha roto, para guardarlo en la partida (ver PropSystem). */
     std::vector<PropStateDelta> serializePropState() const { return m_props.serializeState(); }
     void restorePropState(const std::vector<PropStateDelta>& deltas) { m_props.restoreState(deltas); }
+    /// Los trozos sueltos (troncos talados, piedras partidas) para la partida: ver `PropSystem::savePieces/loadPieces`.
+    nlohmann::json savePropPieces() const { return m_props.savePieces(); }
+    bool loadPropPieces(const nlohmann::json& j) { return m_props.loadPieces(j, getPhysicsEngineOrNull(), &m_materials); }
     void setPropDebugEnabled(bool enabled) { m_props.setDebugEnabled(enabled); }
     bool isPropDebugEnabled() const { return m_props.debugEnabled(); }
     const std::vector<PropPrototypeDebug>& getPropScatterDebug() const { return m_props.scatterDebug(); }
@@ -230,6 +231,24 @@ public:
      *  collider puede pisar — el jugador por zancada, una criatura, una rueda; el motor solo necesita
      *  dónde y con qué huella. Ver `GroundLayer` para por qué esto NO pasa por `DeformationField`. */
     World::GroundLayer& getGroundLayer() { return m_groundLayer; }
+    /** @brief LA TABLA DE MATERIALES del mundo (docs/guides/MATERIALES.md). La carga el juego (sus datos); la capa
+     *  granular y quien pregunte de qué está hecho el suelo la leen de aquí. Vacía hasta que el juego la carga. */
+    World::Materials::MaterialTable& materials() { return m_materials; }
+    /// LO QUE UN JUGADOR LE HACE AL SUELO (prender fuego, echar material) en `worldPos`. Offline, al campo local;
+    /// conectado, como `ACTION_INTERACT` a la zona, que lo juzga y lo simula (Network/FieldEvent.h). `kind` =
+    /// `Network::FieldHeat` (amount °C) o `FieldDeposit` (amount m del `material`). true = aplicado o enviado.
+    bool groundEvent(const glm::dvec3& worldPos, uint8_t kind, World::Materials::MaterialId material, float amount);
+    const World::Materials::MaterialTable& materials() const { return m_materials; }
+    /** @brief PUENTE hasta el campo de suelo (docs/guides/MATERIALES.md, paso 3): qué materiales de la tabla son la capa
+     *  de nieve del clima y la del suelo árido (`PlanetarySystem::groundCoverAt`). Se guarda y se aplica también a cada
+     *  sistema planetario que se cree después (cambiar de escena lo rehace). */
+    void setCoverMaterials(World::GroundMaterial snow, World::GroundMaterial arid);
+    /** @brief EL CAMPO DE SUELO (`World/Materials/GroundField.h`): lo que hay encima del terreno, con la tabla de
+     *  `materials()`. El juego lo configura con su bloque `ground` (`configureGround`); el cielo es una copia del clima
+     *  del planeta puesta a la hora de cada paso, y el clima fijo el muestreador del terreno. Avanza cada frame con un
+     *  presupuesto de ms (`m_groundBudgetMs`). */
+    void configureGround(const World::Materials::GroundField::Config& c);
+    World::Materials::GroundField& groundField() { return m_groundField; }
     /** @brief Espesor de NIEVE acumulada [0,1] aquí y ahora. El juego lo usa para decidir si una
      *  pisada deja marca, cuánto te hundes y cuánto frena. */
     float getSnowAccum() const { return m_sky.weather().snowAccum; }
@@ -733,6 +752,11 @@ private:
     }();
     /** @brief Lluvia/nieve como GEOMETRÍA en el pase de escena (con depth), no como filtro de pantalla. */
     Renderer::PrecipitationRenderer m_precip;
+    /// LO QUE PISA EL SUELO: todo cuerpo de la física que lo toca estampa su peso (`World/Props/PlantBend.h`) y todo
+    /// prop lo lee y se dobla con su física. Se rellena en `passCompute` (`updatePushField`), antes de los props.
+    Renderer::GroundField m_pushField;
+    bool m_pushFieldInit = false;
+    void updatePushField(RHI::Context* ctx);
     World::Lightning m_lightning;   ///< (27-11) los rayos junto al jugador: canal, descargas, trueno (`World/Lightning.h`)
 
     /** @brief MÁSCARA DE EXPOSICIÓN AL CIELO: un shadow map con la "luz" en el CÉNIT → dice qué
@@ -744,7 +768,20 @@ private:
      *  sigue mojado tras la lluvia. Es, de hecho, el canal "mojado" de la capa granular. */
     /** @brief Las HUELLAS: la lista (GL-free, compartible con el servidor). Se pintan con el campo
      *  genérico de suelo (`ground_field.frag`: hundido + reborde, aditivo). */
-    World::GroundLayer         m_groundLayer;
+    World::Materials::MaterialTable m_materials;   // ANTES que la capa: la capa guarda un puntero a ella
+    World::GroundLayer         m_groundLayer{ &m_materials };
+    World::GroundMaterial      m_coverSnow = World::Materials::kNone, m_coverArid = World::Materials::kNone;
+    World::Materials::GroundField m_groundField;
+    float  m_groundBudgetMs = 0.5f;     ///< ms por frame para avanzar el campo de suelo (lazo cerrado sobre `m_groundSteps`)
+    size_t m_groundSteps = 256;         ///< pasos-de-celda por frame que caben en ese presupuesto (se ajusta solo)
+    void advanceGround();
+    /// ¿Manda este proceso en el campo? Offline sí; conectado a una zona, no: la simula el nodo y aquí se aplica lo que
+    /// manda (`PKT_FIELD_STATE`).
+    bool groundAuthority();
+    bool m_groundWasAuthority = true;   ///< para vaciar el campo al conectarse (ver `GroundField::clearCells`)
+    float  m_groundCellPx = 24.0f;      ///< se materializan las celdas que ocupan al menos estos píxeles; más lejos, la estimación
+    std::vector<uint32_t> m_groundPacked;   ///< el campo empaquetado para el terreno (`GroundField::packGpu`)
+    uint64_t m_groundPackedVersion = ~0ull;
     /// Las paredes del campo volumétrico → cuerpos de Jolt. Por frame, sólo lo que cambió de revisión.
     /// Las paredes del campo volumetrico → Jolt, y el anillo del suelo cercano: World/Vox/VoxSystem.h.
     World::Vox::VoxSystem m_vox;
@@ -869,7 +906,6 @@ private:
 
     /// LOS PROPS DEL MUNDO (scatter, registro, pase instanciado, sombras, colliders, rotura).
     World::Props::PropSystem  m_props;
-    World::Props::GrassSystem m_grass;   ///< hermano de m_props (los dos heredan de PropSystemBase)
     World::ViewCull m_frameView;         ///< ver frameView()
 #ifdef HARUKA_MOD_FLUIDS
     World::Water::LiquidSea   m_liquidSea;   ///< el mar como niveles anidados de líquido (de serie desde el 27-11)

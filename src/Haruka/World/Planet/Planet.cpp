@@ -1989,7 +1989,7 @@ bool TerrestrialPlanet::build(const TerrestrialPlanetConfig& cfg) {
     m_geology = generateGeology(geo);
     m_climate = ClimateOutput{};
     m_biomes = BiomesOutput{};
-    m_weather.configure((uint32_t)std::hash<std::string>{}(cfg.name));
+    m_weather.configure((uint32_t)std::hash<std::string>{}(cfg.name), cfg.radius);
     m_faceSubdiv = cfg.faceRes > 0 ? cfg.faceRes : 512;
     m_mapRes = cfg.surface.texRes > 0 ? cfg.surface.texRes : 512;
     m_macroRes = cfg.surface.macroRes > 0 ? cfg.surface.macroRes : 2048;
@@ -2937,6 +2937,7 @@ bool TerrestrialPlanet::groundView(const glm::dvec3& cameraPos, double radiusM, 
     // Las dos versiones solo crecen: la suma cambia cuando cambia cualquiera de las dos.
     out.cutVersion   = m_voxRenderer.cutVersion() + m_vox.craterVersion();
     craterListNear(cameraPos, 32, out.craterC, out.craterU);
+    out.groundCover  = m_groundCover;
     return true;
 }
 
@@ -3364,7 +3365,7 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
             // ⚠️ `g` es NUEVO y su gemelo GLSL (`TerrainMat`) tiene que crecer EN EL MISMO COMMIT:
             // el UBO es std140 y un vec4 de diferencia desalinea TODOS los materiales, no solo éste.
             // `g.w` = hierba del material (JSON `"grass"`): lo lee `harukaMaterialGrass`
-            // (`ground_scatter.comp` decide con él dónde crece la cubierta densa).
+            // (la cubierta del suelo lo podrá leer; el `ground_scatter.comp` que lo usaba se quitó el 22-12).
             table.mats[i].g = glm::vec4(m.depthMinKm, m.depthMaxKm, m.depthFeatherKm, m.grassAmount());
         }
         if (!RHI::valid(m_materialUBO)) {
@@ -3699,6 +3700,7 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
                     sh.cutFineSpace = m_voxRenderer.fineCutSpace(); sh.cutFineR = m_voxRenderer.fineRadius(); sh.cutAtlas = m_voxRenderer.cutAtlas();
                 }
                 craterListNear(cameraPos, Terrain::TerrainNodeRenderer::kMaxCraters, sh.craterC, sh.craterU);
+                sh.groundCover = m_groundCover;
                 m_nodeRenderer.setShade(sh);
                 // Las paredes del campo se pintan con la MISMA roca que el terreno.
                 m_voxRenderer.setRock(m_terrainAlbedoArray, m_materialTable.rockLayer(), m_tiling);

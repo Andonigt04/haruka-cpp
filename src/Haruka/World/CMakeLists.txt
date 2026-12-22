@@ -13,7 +13,8 @@ haruka_static_part_sources(HarukaPhysics Terrain/CubeSphere.cpp)
 # height bake, not a class returning constants.
 # THE WEATHER (deterministic fronts) is here, not only in the engine, for the same reason: the server has to see THE SAME
 # storm as the client to validate it. A pure function of (seed, time, direction): replicating it only takes sharing the clock.
-add_library(haruka_simbase STATIC Planet/PlanetGeology.cpp WeatherSystem.cpp NoiseGenerator.cpp)
+# THE MATERIALS TABLE (docs/guides/MATERIALES.md) too: the ground field it drives is simulated by the dgs module as well.
+add_library(haruka_simbase STATIC Planet/PlanetGeology.cpp WeatherSystem.cpp NoiseGenerator.cpp Materials/MaterialTable.cpp Materials/GroundField.cpp Materials/Fracture.cpp)
 target_include_directories(haruka_simbase PUBLIC "${HARUKA_SRC_DIR}")
 target_link_libraries(haruka_simbase PUBLIC glm::glm nlohmann_json::nlohmann_json)
 target_link_libraries(haruka_simbase PUBLIC HarukaPhysics HarukaConstruction)

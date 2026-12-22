@@ -13,7 +13,7 @@
  *
  * WHO USES IT: terrain and column water (`node`), props and grass sprouts (`Pyramid` + px,
  * `PropSystemBase::makeCull`), grass cover and cloud clusters on the GPU (`sidePlanes` →
- * `lib/view_cull.glsl`, `GroundScatter`/`ShellScatter`), vox (`Pyramid`, guarded by
+ * `lib/view_cull.glsl`, `ShellScatter`), vox (`Pyramid`, guarded by
  * `TerrestrialPlanet::prepare`) and scene objects (`sphereOutsideFrustum` + `sphereBelowHorizon` + px,
  * `ScenePass`). Lights (`FrameLights`) cull nothing.
  * OCCLUSION: the smooth planet (the horizon) and what COVERS THE SCENE: the drawn frame's distance

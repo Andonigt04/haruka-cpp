@@ -85,10 +85,6 @@ struct GraphicsSettings {
     // before upload; above Medium there is nothing to gain, rescaling never goes up). See docs/history/2026-08-17-terrain-texture-quality-medium.md
     TerrainQuality  terrainQuality  = TerrainQuality::Medium;
     FoliageQuality  foliageQuality  = FoliageQuality::Medium; // densidad/alcance de árboles/rocas
-    /// La HIERBA (`GrassSystem`: matas + cubierta densa en la GPU). Apagada por defecto (17-10): hoy
-    /// se apoya en el mapa fino del nodo y no en la superficie que se dibuja con zancada, así que
-    /// sobresale del terreno. Con ella apagada no se siembra, ni se prepara, ni se dibuja.
-    bool            grass           = false;
     /// El LÍQUIDO (`World/Water/LiquidSea`): el mar bajo la cámara como niveles anidados de líquido (es dueño de su sitio: no hay
     /// dos renders). Rollos, rompientes y espuma, dentro del presupuesto de ms de la calidad del agua. Apagado: solo el agua del planeta.
     bool            liquid          = true;    ///< de serie (14-11 la franja; desde el 27-11, `LiquidSea`)

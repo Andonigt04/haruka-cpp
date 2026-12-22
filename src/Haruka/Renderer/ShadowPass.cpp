@@ -29,7 +29,9 @@ void ShadowPass::draw(RHI::Context* ctx, const Frame& f) {
     glm::mat4& lightSpace = m_lightSpace;
     // Read the LIVE setting (config panel + save): 0=Off,1=Low,2=Medium,3=High.
     int sq = (int)Settings::SettingsManager::get().graphics().shadowQuality;
-    if (f.camera && f.onRenderShadow && sq > 0) {
+    // El pase es del MOTOR (sus props, su terreno); lo que el juego añada por `onRenderShadow` es opcional. Antes se
+    // exigía el gancho y un juego sin él se quedaba sin ninguna sombra.
+    if (f.camera && sq > 0) {
         unsigned res = (sq == 1) ? 1024u : (sq == 2) ? 2048u : 4096u; // resolution per quality
         if (!m_shadow || m_shadow->shadowWidth != res) m_shadow = std::make_unique<Shadow>(res, res);
         glm::vec3 sunDir = glm::normalize(f.sunDirection); // hacia el sol
@@ -45,7 +47,7 @@ void ShadowPass::draw(RHI::Context* ctx, const Frame& f) {
         shadowClear.clearColor = false; shadowClear.clearDepth = true; shadowClear.depth = 1.0f;
         { HARUKA_PROFILE("shadow.pass"); HARUKA_GPU_SCOPE("shadow.pass");
         ctx->beginRenderPass(m_shadow->pass(), shadowClear);
-        f.onRenderShadow(lightSpace, glm::vec3(f.camera->position));
+        if (f.onRenderShadow) f.onRenderShadow(lightSpace, glm::vec3(f.camera->position));
         f.props->drawShadows(ctx, lightSpace, f.camera, f.planets);   // los props del motor
         m_shadowsOn = true;
         ctx->endRenderPass();
@@ -63,7 +65,7 @@ void ShadowPass::draw(RHI::Context* ctx, const Frame& f) {
     // Se hace SOLO cuando precipita: sin lluvia ni nieve no la lee nadie y sería un pase de
     // profundidad regalado cada frame.
     m_skyMaskOn = false;
-    if (f.camera && f.onRenderShadow &&
+    if (f.camera &&
         (f.weather->rainAmount > 0.01f || f.weather->snowAmount > 0.01f || f.weather->groundWetness > 0.01f)) {
         if (!m_skyMask) m_skyMask = std::make_unique<Shadow>(kSkyMaskRes, kSkyMaskRes);
         const glm::dvec3 camD2 = glm::dvec3(f.camera->position);
@@ -88,7 +90,8 @@ void ShadowPass::draw(RHI::Context* ctx, const Frame& f) {
         maskClear.clearColor = false; maskClear.clearDepth = true; maskClear.depth = 1.0f;
         { HARUKA_PROFILE("skymask.pass"); HARUKA_GPU_SCOPE("skymask.pass");
         ctx->beginRenderPass(m_skyMask->pass(), maskClear);
-        f.onRenderShadow(m_skySpace, glm::vec3(f.camera->position));
+        if (f.onRenderShadow) f.onRenderShadow(m_skySpace, glm::vec3(f.camera->position));
+        f.props->drawShadows(ctx, m_skySpace, f.camera, f.planets);   // los mismos casters que el sol: árboles, rocas, trozos
         m_skyMaskOn = true;
         ctx->endRenderPass();
         }

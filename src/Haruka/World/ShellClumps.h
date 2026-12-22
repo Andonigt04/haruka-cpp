@@ -76,7 +76,7 @@ constexpr float kClumpBakeH       = 1.6f;
 constexpr float kClumpBaseJitterM = 80.0f;
 constexpr float kClumpDomeStep    = 0.001f;
 
-/// El hash entero de la siembra (el mismo de `ground_scatter.comp`): exacto en cualquier GPU.
+/// El hash entero de la siembra (el de la siembra en GPU): exacto en cualquier GPU.
 inline uint32_t clumpHash(uint32_t x) {
     x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
     return x;

@@ -359,10 +359,10 @@ void PlanetarySystem::update(double dt, const glm::dvec3& cameraPos) {
     // mueve. Va con `m_simulationTime` y no con un steady_clock a propósito: es el mismo número que
     // usan las órbitas, y es el que el servidor puede replicar para ver la misma tormenta.
     {
-        uint32_t pseed = 42;
+        uint32_t pseed = 42; double pradius = 0.0;
         for (const auto& p : m_planets)
-            if (p.isHome) { pseed = p.seed; break; }
-        m_weather.configure(pseed);
+            if (p.isHome) { pseed = p.seed; pradius = p.radius; break; }
+        m_weather.configure(pseed, pradius);
         m_weather.setTime(m_simulationTime);
     }
 
@@ -1140,10 +1140,38 @@ float PlanetarySystem::severityAt(const glm::dvec3& worldPos) const {
     return WeatherSystem::severityAt(weatherAt(worldPos));
 }
 
+Materials::GroundField::ClimateSample PlanetarySystem::groundClimateAt(const glm::dvec3& dir) const {
+    Materials::GroundField::ClimateSample c;
+    glm::dvec3 pc; double pr;
+    if (!getActivePlanet(pc, pr)) return c;
+    const Terrain::TerrainSample ts = sampleSurface(pc + glm::normalize(dir) * pr);
+    c.tempC = ts.tempC; c.humidity = ts.humidity;
+    c.groundM = std::max(ts.elevKm, 0.0f) * 1000.0f;
+    c.water = ts.waterType == Terrain::WaterType::Ocean ? 1.0f : 0.0f;
+    return c;
+}
+
 PlanetarySystem::GroundCover PlanetarySystem::groundCoverAt(const glm::dvec3& worldPos,
                                                            float snowAccum) const {
     GroundCover c;
-    if (snowAccum > 0.05f) { c.material = GroundMaterial::Snow; c.amount = snowAccum; return c; }
+    if (m_groundField && m_groundField->configured()) {
+        // Lo que hay ENCIMA lo dice el campo. Leer un sitio lo MATERIALIZA (y a sus vecinas, para interpolar): el campo
+        // vive donde alguien lo pisa o lo mira, no en un anillo fijo. Solo si este proceso MANDA en el campo: conectado,
+        // manda el nodo de la zona y aquí solo se lee lo recibido (y, donde no hay nada, la estimación de partida).
+        glm::dvec3 pc; double pr;
+        if (getActivePlanet(pc, pr)) {
+            const glm::dvec3 dir = glm::normalize(worldPos - pc);
+            const int64_t step = m_groundField->stepAt(m_simulationTime);
+            const double cellRad = 2.0 / double(1u << m_groundField->config().cellLevel);   // ~ tamaño de celda en la cara
+            const glm::dvec3 e = glm::normalize(glm::cross(dir, std::fabs(dir.y) < 0.9 ? glm::dvec3(0, 1, 0) : glm::dvec3(1, 0, 0)));
+            const glm::dvec3 n = glm::cross(dir, e);
+            if (m_groundAuthority) for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx)
+                m_groundField->touch(m_groundField->cellOf(dir + (e * double(dx) + n * double(dy)) * cellRad), step);
+            const auto cov = m_groundField->coverAt(dir);
+            if (cov.material != Materials::kNone && cov.amount > 0.0f) { c.material = cov.material; c.amount = cov.amount; return c; }
+        }
+    } else if (snowAccum > 0.05f && m_coverSnow != Materials::kNone) { c.material = m_coverSnow; c.amount = snowAccum; return c; }
+    if (m_coverArid == Materials::kNone) return c;
 
     constexpr double kFieldRefreshM = 500.0;
     if (glm::length(worldPos - m_weatherFieldPos) > kFieldRefreshM) {
@@ -1157,7 +1185,7 @@ PlanetarySystem::GroundCover PlanetarySystem::groundCoverAt(const glm::dvec3& wo
         m_weatherFieldPos   = worldPos;
     }
     const float arid = 1.0f - glm::smoothstep(0.08f, 0.26f, m_weatherFieldHumid);
-    if (arid > 0.15f) { c.material = GroundMaterial::Sand; c.amount = arid; }
+    if (arid > 0.15f) { c.material = m_coverArid; c.amount = arid; }
     return c;
 }
 

@@ -95,7 +95,7 @@ void test_weather_severe() {
     beginTest("weather_severe");
 
     WeatherSystem W;
-    W.configure(4242u);
+    W.configure(4242u, 6371000.0);
     const std::vector<glm::dvec3> dirs = sphereDirs(600);
 
     // ── 1. EL VIENTO DE FONDO ESTÁ ACOTADO ──────────────────────────────────────────────────────
@@ -315,8 +315,8 @@ void test_weather_severe() {
     // ── 6. DETERMINISMO ─────────────────────────────────────────────────────────────────────────
     {
         Vortex a[WeatherSystem::kMaxVortices], b[WeatherSystem::kMaxVortices];
-        WeatherSystem W2; W2.configure(4242u);
-        WeatherSystem W3; W3.configure(777u);
+        WeatherSystem W2; W2.configure(4242u, 6371000.0);
+        WeatherSystem W3; W3.configure(777u, 6371000.0);
         // Dos observadores DISTINTOS mirando la misma zona: tienen que ver el mismo embudo. Es lo que
         // de verdad exige el multijugador —dos jugadores separados 20 km en la misma tormenta— y no
         // lo comprobaría un test que preguntara siempre desde el mismo sitio.
@@ -579,7 +579,7 @@ void test_wind_pushes_character() {
 void test_sky_bake() {
     beginTest("sky_bake");
     WeatherSystem W;
-    W.configure(4242u);
+    W.configure(4242u, 6371000.0);
     W.setTime(9137.5);
 
     const int CW = 128, CH = 64;
@@ -668,7 +668,7 @@ void test_sky_bake() {
 void test_weather_water_cycle() {
     beginTest("clima: ciclo del agua (vapor sube con agua+sol, la lluvia lo consume, el frio no evapora)");
     Haruka::World::WeatherSystem w;
-    w.configure(7u);
+    w.configure(7u, 6371000.0);
     const int W = 32, H = 16;
     std::vector<float> temp((size_t)W * H, 25.0f), water((size_t)W * H, 0.0f);
     // Un "mar" en las columnas 0-7 de las filas 6-9; tierra en el resto. Filas 0-2 heladas.
@@ -697,7 +697,7 @@ void test_weather_water_cycle() {
     std::printf("    30 min de lluvia plena: vapor sobre el mar %.3f -> %.3f\n", vMar, trasLluvia);
     CHECK(trasLluvia < vMar * 0.3f, "la lluvia consume el vapor (despues del temporal viene el claro)");
     // (3) Tierra: llueve 20 min sobre tierra y luego sol 2 h: el suelo mojado evapora y el vapor sube.
-    Haruka::World::WeatherSystem w2; w2.configure(7u);
+    Haruka::World::WeatherSystem w2; w2.configure(7u, 6371000.0);
     std::vector<float> noWater((size_t)W * H, 0.0f);
     w2.setMoistureFields(temp.data(), noWater.data(), W, H);
     std::vector<float> rainLand((size_t)W * H * 4, 0.0f);
@@ -718,7 +718,7 @@ void test_weather_water_cycle() {
 void test_weather_lightning() {
     beginTest("weather_lightning");
     WeatherSystem W;
-    W.configure(4242u);
+    W.configure(4242u, 6371000.0);
     const std::vector<glm::dvec3> obs = sphereDirs(80);
     struct Fixed { float t, h; };
     auto probe = [](const glm::dvec3&, void* u, float& t, float& h, bool& w) { const Fixed* f = (const Fixed*)u; t = f->t; h = f->h; w = false; };

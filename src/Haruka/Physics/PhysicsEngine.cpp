@@ -39,6 +39,7 @@
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/TaperedCylinderShape.h>   // troncos y ramas: cono truncado
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>        // un trozo de roca: su casco
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>              // props con su malla exacta
 #include <Jolt/Physics/Collision/Shape/ScaledShape.h>            // escala por instancia
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
@@ -688,6 +689,16 @@ struct PhysicsEngine::JoltImpl {
         map.erase(it);
     }
 
+    // Cono truncado de Jolt (eje Y, top = +Y). El radio de convexidad tiene que caber en el radio menor (ver addCone).
+    static JPH::Ref<JPH::Shape> taperedCone(double halfHeight, double rTop, double rBottom) {
+        const double rMin = std::max(1e-3, std::min(rTop, rBottom));
+        const float conv = (float)std::min(0.05, std::max(5e-4, rMin * 0.9));
+        JPH::TaperedCylinderShapeSettings ts((float)halfHeight, (float)std::max(rTop, 1e-3), (float)std::max(rBottom, 1e-3), conv);
+        auto res = ts.Create();
+        if (res.IsValid()) return res.Get();
+        return new JPH::CylinderShape((float)halfHeight, (float)std::max(rTop, rBottom), conv);
+    }
+
     /** @brief La forma de Jolt de un cuerpo: sus volúmenes si los tiene, si no su compuesto de cajas,
      *  su caja o su esfera. Una sola función para crear y para rehacer (`setCollisionPrims`). */
     JPH::Ref<JPH::Shape> buildShape(const RigidBody* b) {
@@ -696,6 +707,14 @@ struct PhysicsEngine::JoltImpl {
             JPH::StaticCompoundShapeSettings cs;
             int n = 0;
             for (const auto& p : b->collisionPrims) {
+                if (p.hull.size() >= 4) {
+                    JPH::Array<JPH::Vec3> pts;
+                    for (const auto& v : p.hull) pts.push_back(JPH::Vec3((float)v.x, (float)v.y, (float)v.z));
+                    JPH::ConvexHullShapeSettings hs(pts, 0.005f);   // radio de convexo pequeño: la cara en V se queda plana
+                    auto res = hs.Create();
+                    if (res.IsValid()) { cs.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), res.Get()); ++n; }
+                    continue;
+                }
                 if (!(p.r > 1e-4)) continue;
                 const glm::dvec3 ab = p.b - p.a;
                 const double len = glm::length(ab);
@@ -713,7 +732,10 @@ struct PhysicsEngine::JoltImpl {
                                                   : glm::normalize(glm::dquat(1.0 + dd, glm::cross(y, d)));
                     cs.AddShape(JPH::Vec3((float)c.x, (float)c.y, (float)c.z),
                                 JPH::Quat((float)q.x, (float)q.y, (float)q.z, (float)q.w).Normalized(),
-                                p.cylinder
+                                (p.cylinder && p.rB >= 0.0)
+                                    // CONO TRUNCADO (un trozo de madera): Jolt lo pone a lo largo de su Y con la base (−Y) en a.
+                                    ? taperedCone(0.5 * len, p.rB, p.r).GetPtr()   // el Ref temporal vive hasta que AddShape guarda el suyo
+                                : p.cylinder
                                     // (29-11) UNA RUEDA: cilindro de Jolt (a lo largo de su Y, como la cápsula) con el HOMBRO REDONDEADO
                                     // —el perfil de un neumático—: radio de esquina el 80 % del medio ancho. Con el canto casi vivo (5 cm),
                                     // al ir la rueda apenas inclinada apoyaba en él, la normal se torcía y la rueda botaba a cada paso
@@ -747,6 +769,16 @@ struct PhysicsEngine::JoltImpl {
                             box);
             }
             auto res = cs.Create();
+            if (res.IsValid()) shape = res.Get();
+        }
+        if (!shape && b->shape == RigidBody::Shape::Box && b->points.size() >= 4) {
+            // Su forma REAL: el casco convexo de sus puntos (un trozo de roca partido no es una caja).
+            JPH::Array<JPH::Vec3> pts;
+            for (const auto& p : b->points) pts.push_back(JPH::Vec3((float)p.x, (float)p.y, (float)p.z));
+            const glm::dvec3 he = b->halfExtents;
+            const float rad = std::min(JPH::cDefaultConvexRadius, 0.5f * (float)std::min({ he.x, he.y, he.z }));
+            JPH::ConvexHullShapeSettings hs(pts, rad);
+            auto res = hs.Create();
             if (res.IsValid()) shape = res.Get();
         }
         if (!shape) {
@@ -787,6 +819,9 @@ struct PhysicsEngine::JoltImpl {
         JPH::BodyInterface& bi = system.GetBodyInterface();
         JPH::BodyID id = bi.CreateAndAddBody(s, JPH::EActivation::Activate);
         bi.SetLinearVelocity(id, JPH::Vec3((float)b->velocity.x, (float)b->velocity.y, (float)b->velocity.z));
+        // Y su giro: un cuerpo que nace de otro que giraba (un trozo de lo que se rompe) sigue girando con él.
+        if (!b->lockRotation && !b->anchored && finite3(b->angularVel))
+            bi.SetAngularVelocity(id, JPH::Vec3((float)b->angularVel.x, (float)b->angularVel.y, (float)b->angularVel.z));
         map[b] = id;
     }
     // --- Mundo ESTÁTICO en Jolt: props colocados, piezas de construcción y muros de edificio. ---

@@ -140,13 +140,21 @@ struct RigidBody {
     // caja que lo envuelve (un proyectil entre dos costillas no debe tocar nada). `compound` se queda
     // para lo que el juego calcula por su cuenta. Se cambia en caliente con `setCollisionPrims`.
     /// (29-11) `cylinder`: un CILINDRO de a a b y radio r (una RUEDA: rueda sobre su canto, no sobre una esfera).
-    struct CollisionPrim { bool capsule = false; glm::dvec3 a{0.0}, b{0.0}; double r = 0.0; bool cylinder = false; };
+    /// `rB ≥ 0` con `cylinder`: CONO TRUNCADO de radio `r` en a y `rB` en b (un tronco, una rama, un trozo de madera).
+    struct CollisionPrim {
+        bool capsule = false; glm::dvec3 a{0.0}, b{0.0}; double r = 0.0; bool cylinder = false; double rB = -1.0;
+        /// ≥ 4 puntos (marco del cuerpo): esta pieza es su CASCO CONVEXO y lo demás no cuenta (un tramo de madera con
+        /// el extremo cortado en V, que un cono no puede ser).
+        std::vector<glm::dvec3> hull;
+    };
     std::vector<CollisionPrim> collisionPrims;
 
     // Puntos de contacto LOCALES de la FORMA REAL del objeto (vértices del casco convexo). Si está
     // VACÍO y shape==Box, se usan las 8 esquinas de halfExtents. Rellénalo para que la colisión con el
     // terreno siga la forma REAL (no solo esfera/caja): cada vértice se prueba contra el suelo. Es el
     // primer paso de "colisión por la forma del objeto" — el modelo por-puntos de la dirección.
+    // Con shape==Box y ≥ 4 puntos, Jolt usa su CASCO CONVEXO como forma (un trozo de roca partido), y `halfExtents`
+    // debe ser su caja envolvente.
     std::vector<glm::dvec3> points;
 
     // ── EL VOLUMEN QUE DESPLAZA (opt-in): flotación con PAR ──────────────────────────────────────

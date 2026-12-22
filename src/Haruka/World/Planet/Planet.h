@@ -208,6 +208,8 @@ public:
     void prepare(const ViewCull& view);
 
     void render(const glm::dvec3& cameraPos, const glm::mat4& proj, const glm::mat4& view);
+    /// El campo de suelo empaquetado para el shader del terreno (`GroundField::packGpu`); nullptr = nada encima.
+    void setGroundCover(const std::vector<uint32_t>* packed) { m_groundCover = packed; }
 
     /**
      * @brief El dt del frame, EL MISMO que usan física, órbitas y clima.
@@ -422,6 +424,7 @@ public:
     const Props::PropLayerTable& propLayers() const { return m_propLayers; }
 
 private:
+    const std::vector<uint32_t>* m_groundCover = nullptr;   // ver setGroundCover
     TerrestrialPlanetConfig m_config;
     GeologyOutput m_geology;
     ClimateOutput m_climate;

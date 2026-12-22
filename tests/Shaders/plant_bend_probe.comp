@@ -1,0 +1,35 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+// SONDA DE LO QUE PISA EL SUELO: `lib/plant_bend.glsl`, lo que usa prop_inst.vert.
+//  · Modo 0 (flexión): 16 floats por punto (p xyz, raíz xyz, eje xyz, empuje xyz, F, H, r, E) → 4 (p doblado xyz, −).
+//  · Modo 1 (el campo): 4 floats por punto (p relativo a la cámara xyz, −) → 4 (dirección xyz, fuerza N) leídos del
+//    campo con `harukaPushFieldUv/At`, exactamente como el vertex shader de los props.
+// Entrada: [0] = n · [1] = modo · [4..15] = fieldO, fieldE, fieldN · luego los puntos.
+#include "lib/plant_bend.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) writeonly buffer Out { float uOut[]; };
+layout(std430, binding = 1) readonly  buffer In  { float uIn[];  };
+layout(binding = 21) uniform sampler2D u_pushField;
+void main()
+{
+    const uint i = gl_GlobalInvocationID.x;
+    const uint n = uint(uIn[0]);
+    if (i >= n) return;
+    const vec4 fO = vec4(uIn[4], uIn[5], uIn[6], uIn[7]);
+    const vec4 fE = vec4(uIn[8], uIn[9], uIn[10], uIn[11]);
+    const vec4 fN = vec4(uIn[12], uIn[13], uIn[14], uIn[15]);
+    if (uIn[1] < 0.5) {
+        const uint b = 16u + i * 16u;
+        const vec3 p = vec3(uIn[b], uIn[b + 1u], uIn[b + 2u]);
+        const vec3 root = vec3(uIn[b + 3u], uIn[b + 4u], uIn[b + 5u]);
+        const vec3 up = vec3(uIn[b + 6u], uIn[b + 7u], uIn[b + 8u]);
+        const vec3 dir = vec3(uIn[b + 9u], uIn[b + 10u], uIn[b + 11u]);
+        const vec3 q = harukaPlantBend(p, root, up, dir, uIn[b + 12u], uIn[b + 13u], uIn[b + 14u], uIn[b + 15u]);
+        uOut[i * 4u + 0u] = q.x; uOut[i * 4u + 1u] = q.y; uOut[i * 4u + 2u] = q.z; uOut[i * 4u + 3u] = 0.0;
+    } else {
+        const uint b = 16u + i * 4u;
+        const vec3 p = vec3(uIn[b], uIn[b + 1u], uIn[b + 2u]);
+        const vec4 f = harukaPushFieldAt(u_pushField, harukaPushFieldUv(p, fO, fE, fN), fE, fN);
+        uOut[i * 4u + 0u] = f.x; uOut[i * 4u + 1u] = f.y; uOut[i * 4u + 2u] = f.z; uOut[i * 4u + 3u] = f.w;
+    }
+}

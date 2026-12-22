@@ -36,6 +36,8 @@ layout(location = 11) in float vCrater;  // 0..1 cuenco de cráter (terrain_node
 #include "lib/vox_cut.glsl"             // harukaVoxCutLookup: coarse + fine cut windows
 #include "lib/sea_tint.glsl"           // harukaSeaTint — vista 15 (cota sobre el mar)
 #include "lib/lowpoly.glsl"            // harukaTerrainFacet + normal de cara: el estilo low-poly
+#include "lib/cube_face.glsl"          // harukaDirToCubeFace, para encontrar la celda del campo de suelo
+#include "lib/ground_cover.glsl"       // harukaGroundCover: lo que hay ENCIMA (nieve, ceniza…), SSBO 9
 
 layout(binding = 10) uniform sampler2D      uMacroVar;
 layout(binding = 11) uniform sampler2D      uBiomeMap;
@@ -276,6 +278,23 @@ void main() {
 
     // CRÁTER: la explosión levanta la capa de hierba/suelo — tierra removida, oscura, con la misma
     // variación de textura debajo (se conserva el grano del albedo, se le quita el color).
+    // ── LO QUE HAY ENCIMA (campo de suelo: World/Materials/GroundField.h) ─────────────────────────
+    // Cualquier material de la tabla, no solo nieve: su color tapa el suelo según su espesor, y no se queda en una
+    // pendiente más empinada que su ángulo de reposo (la nieve resbala de un cortado). Lo mojado oscurece. Lo de
+    // encima es liso: aplana el relieve fino de la normal.
+    {
+        const vec3 planetDir = vFragPos - uCenter.xyz - uCenterLo.xyz;   // del centro del planeta al píxel
+        const HarukaCover gc = harukaGroundCover(planetDir, vClimate.y, clamp(vClimate.z, 0.0, 1.0));
+        col *= 1.0 - 0.35 * gc.wet;
+        if (gc.material != 0u && gc.amount > 0.0) {
+            const float slopeDeg = degrees(acos(clamp(dot(nSmooth, normalize(vUp)), -1.0, 1.0)));
+            const float stays = 1.0 - smoothstep(gc.reposeDeg - 6.0, gc.reposeDeg + 6.0, slopeDeg);
+            const float cover = smoothstep(0.0, 1.0, gc.amount) * stays;
+            col = mix(col, gc.tint, cover);
+            n = normalize(mix(n, nSmooth, 0.7 * cover));
+        }
+    }
+
     if (vCrater > 0.0) {
         const float lum = dot(col, vec3(0.299, 0.587, 0.114));
         col = mix(col, vec3(0.20, 0.15, 0.11) * (0.6 + 0.8 * lum / max(dot(col, vec3(0.333)), 0.05)), vCrater * 0.85);

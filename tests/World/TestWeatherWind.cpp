@@ -28,7 +28,7 @@ const glm::dvec3 kNorthAxis(0.0, 1.0, 0.0);
 void test_weather_wind_climate() {
     beginTest("weather_wind_climate");
     Haruka::World::WeatherSystem w;
-    w.configure(7u);
+    w.configure(7u, 6371000.0);
     // Direcciones repartidas por igual en la esfera (Fibonacci) y 60 días cada 6 h.
     const int N = 2000;
     std::vector<glm::dvec3> dirs(N);

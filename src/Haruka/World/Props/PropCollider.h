@@ -94,6 +94,10 @@ struct PropTreeParams {
     float trunkR   = 0.35f;   ///< radio del tronco en la base (m)
     float canopy   = 1.0f;    ///< escala de la copa
     int   segments = 8;       ///< lados del cono a detalle 1
+    /// MÓDULO DE YOUNG del tallo/tronco (Pa): con la altura y el radio, cuánto lo dobla un peso (`PlantBend.h`). Madera
+    /// verde ~8 GPa; el tallo de una hierba ~1 GPa (pared celular, hueco y fino: lo que lo hace blando es el radio);
+    /// el tejido carnoso de un cactus ~0,03 GPa.
+    float youngPa  = 8.0e9f;
     Haruka::Tools::ProcGraph::TreeStyle style = Haruka::Tools::ProcGraph::TreeStyle::Broadleaf;
 };
 inline PropTreeParams propTreeParams(const std::string& protoName = {}) {
@@ -102,12 +106,12 @@ inline PropTreeParams propTreeParams(const std::string& protoName = {}) {
     p.style = protoName.empty() ? S::Broadleaf : propTreeStyle(protoName);
     switch (p.style) {
         case S::Conifer: p.height = 9.0f;  p.trunkR = 0.30f; p.canopy = 0.9f; break;
-        case S::Palm:    p.height = 8.0f;  p.trunkR = 0.28f; p.canopy = 1.0f; break;
-        case S::Shrub:   p.height = 1.6f;  p.trunkR = 0.12f; p.canopy = 1.2f; break;
-        case S::Dead:    p.height = 5.5f;  p.trunkR = 0.30f; p.canopy = 0.0f; break;
-        case S::Cactus:  p.height = 3.2f;  p.trunkR = 0.30f; p.canopy = 0.0f; p.segments = 10; break;
-        case S::Grass:   p.height = 1.2f;  p.trunkR = 0.02f; p.canopy = 0.0f; p.segments = 3; break;
-        case S::GrassPressed: p.height = 1.2f; p.trunkR = 0.02f; p.canopy = 0.0f; p.segments = 3; break;
+        case S::Palm:    p.height = 8.0f;  p.trunkR = 0.28f; p.canopy = 1.0f; p.youngPa = 5.0e9f; break;
+        case S::Shrub:   p.height = 1.6f;  p.trunkR = 0.12f; p.canopy = 1.2f; p.youngPa = 6.0e9f; break;
+        case S::Dead:    p.height = 5.5f;  p.trunkR = 0.30f; p.canopy = 0.0f; p.youngPa = 1.1e10f; break;
+        case S::Cactus:  p.height = 3.2f;  p.trunkR = 0.30f; p.canopy = 0.0f; p.segments = 10; p.youngPa = 3.0e7f; break;
+        case S::Grass:   p.height = 1.2f;  p.trunkR = 0.02f; p.canopy = 0.0f; p.segments = 3; p.youngPa = 1.0e9f; break;
+        case S::GrassPressed: p.height = 1.2f; p.trunkR = 0.02f; p.canopy = 0.0f; p.segments = 3; p.youngPa = 1.0e9f; break;
         default: break;
     }
     return p;

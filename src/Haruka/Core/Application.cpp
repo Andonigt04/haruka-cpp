@@ -15,6 +15,7 @@
  * - El backend sale del ajuste gráfico, y `HARUKA_BACKEND=vulkan|opengl` lo fuerza
  *   sin tocar el ajuste guardado.
  */
+#include "Haruka/Network/FieldEvent.h"
 #include "Haruka/UI/WorldPanels.h"
 #include "Application.h"
 #include "Haruka/Core/Modules.h"
@@ -142,10 +143,136 @@ void Application::setEditorViewportSize(int w, int h) {
     m_editorViewportH = h;
 }
 
+void Application::setCoverMaterials(World::GroundMaterial snow, World::GroundMaterial arid) {
+    m_coverSnow = snow; m_coverArid = arid;
+    if (_planetarySystem) _planetarySystem->setCoverMaterials(snow, arid);
+}
+
+void Application::configureGround(const World::Materials::GroundField::Config& c) {
+    // El CIELO del campo: el clima del planeta, copiado y puesto a la hora de cada paso (función pura de semilla y
+    // reloj: lo mismo que haría el nodo del dgs). Una copia por hilo para no tocar el clima que se dibuja.
+    auto sky = [this](const glm::dvec3& dir, double t, const World::Materials::GroundField::ClimateSample& cl) {
+        World::Materials::GroundField::SkySample s; s.tempC = cl.tempC;
+        if (!_planetarySystem) return s;
+        thread_local World::WeatherSystem w; thread_local uint32_t seed = 0; thread_local double at = -1e300;
+        const World::WeatherSystem& src = _planetarySystem->weather();
+        if (seed != src.seed() || !seed) { w = src; seed = src.seed(); at = -1e300; }
+        if (t != at) { w.setTime(t); at = t; }
+        const World::WeatherSample x = w.sampleAt(dir, cl.tempC, cl.humidity, cl.groundM, cl.water);
+        s.tempC = x.tempC; s.snow = x.snowAmount(); s.rain = x.rainAmount();
+        s.wind = x.wind;
+        return s;
+    };
+    auto climate = [this](const glm::dvec3& dir) {
+        return _planetarySystem ? _planetarySystem->groundClimateAt(dir) : World::Materials::GroundField::ClimateSample{};
+    };
+    World::Materials::GroundField::Config cfg = c;
+    glm::dvec3 pc; double pr;
+    if (_planetarySystem && _planetarySystem->getActivePlanet(pc, pr)) cfg.planetRadiusM = pr;   // tamaño de celda: pendientes
+    m_groundField.configure(cfg, &m_materials, sky, climate);
+    if (_planetarySystem) _planetarySystem->setGroundField(&m_groundField);
+}
+
+bool Application::groundAuthority() {
+#ifdef HARUKA_NETWORK
+    return !m_dgs.isConnected();
+#else
+    return true;
+#endif
+}
+
+bool Application::groundEvent(const glm::dvec3& worldPos, uint8_t kind, World::Materials::MaterialId material, float amount) {
+    if (!m_groundField.configured() || !_planetarySystem || !(amount > 0.0f)) return false;
+    Network::FieldEvent e; e.magic = Network::kFieldEventMagic; e.kind = kind; e.material = material; e.amount = amount;
+    if (kind != Network::FieldHeat && kind != Network::FieldDeposit) return false;
+#ifdef HARUKA_NETWORK
+    if (!groundAuthority()) {
+        const double km = Haruka::Tools::Units::KM;
+        const int32_t cx = (int32_t)std::floor(worldPos.x / km), cy = (int32_t)std::floor(worldPos.y / km), cz = (int32_t)std::floor(worldPos.z / km);
+        const float local[3] = { (float)(worldPos.x - cx * km), (float)(worldPos.y - cy * km), (float)(worldPos.z - cz * km) };
+        return m_dgs.sendAction(m_dgs.sessionId(), DGS::ACTION_INTERACT, 0, cx, cy, cz, local, 0, (const uint8_t*)&e, (uint16_t)sizeof e) != 0;
+    }
+#endif
+    glm::dvec3 pc; double pr;
+    if (!_planetarySystem->getActivePlanet(pc, pr)) return false;
+    const uint64_t cell = m_groundField.cellOf(worldPos - pc);
+    m_groundField.touch(cell, m_groundField.fieldStep() >= 0 ? m_groundField.fieldStep()
+                                                              : m_groundField.stepAt(_planetarySystem->simulationTime()));
+    if (kind == Network::FieldHeat) m_groundField.addHeat(cell, std::min(amount, Network::kFieldMaxHeatC));
+    else                            m_groundField.deposit(cell, material, std::min(amount, Network::kFieldMaxDepositM));
+    return true;
+}
+
+void Application::advanceGround() {
+    if (!m_groundField.configured() || !_planetarySystem) return;
+    const bool authority = groundAuthority();
+    _planetarySystem->setGroundAuthority(authority);
+    if (m_groundWasAuthority && !authority) m_groundField.clearCells();   // al conectarse: lo de la zona, no lo de aquí
+    m_groundWasAuthority = authority;
+#ifdef HARUKA_NETWORK
+    // CONECTADO: el campo lo simula el nodo de la zona. Aquí solo se aplica lo que manda, sin dar pasos ni crear celdas.
+    if (!authority) {
+        size_t bad = 0;
+        for (const auto& blob : m_dgs.takeFieldState()) if (!m_groundField.merge(blob.data(), blob.size())) ++bad;
+        static size_t s_said = 0;
+        if (bad && s_said++ < 4)
+            HARUKA_LOGW("Suelo", "%zu trozos del campo rechazados: ¿la tabla de materiales del servidor es otra? (huella %016llx)",
+                        bad, (unsigned long long)m_materials.fingerprint());
+        if (m_groundField.version() != m_groundPackedVersion) { m_groundField.packGpu(m_groundPacked); m_groundPackedVersion = m_groundField.version(); }
+        _planetarySystem->setGroundCoverData(&m_groundPacked);
+        return;
+    }
+#endif
+    // PRESUPUESTO EN MS, en lazo cerrado: cuántos pasos-de-celda caben se ajusta con lo medido. Lo que no cabe sigue
+    // el frame siguiente desde donde quedó (el resultado no cambia: cada paso usa el cielo de su instante).
+    const auto t0 = std::chrono::steady_clock::now();
+    // 1) LO QUE SE VE: se materializan las celdas que ocupan al menos `m_groundCellPx` píxeles (decide el tamaño en
+    //    pantalla, no un radio fijo). Más lejos el shader usa la estimación de partida, que es lo que tendría la celda
+    //    al crearse. De cerca hacia fuera; las nuevas cuestan una muestra del terreno, así que paran a medio presupuesto.
+    //    ⚠️ En red solo debe materializar quien manda (paso 5 de docs/guides/MATERIALES.md).
+    glm::dvec3 pc; double pr;
+    if (_camera && _planetarySystem->getActivePlanet(pc, pr)) {
+        const glm::dvec3 cam(_camera->position);
+        const glm::dvec3 up = glm::normalize(cam - pc);
+        const double alt = std::max(glm::length(cam - pc) - pr, 0.0);
+        const double cellM = pr * 1.5707963267948966 / double(1u << m_groundField.config().cellLevel);
+        const double maxD = cellM / (std::max((double)m_groundCellPx, 1.0) * std::max(m_frameView.radPerPx, 1e-9));
+        if (maxD > alt) {
+            const int rings = std::min(96, (int)std::ceil(std::sqrt(maxD * maxD - alt * alt) / cellM));
+            const glm::dvec3 e = glm::normalize(glm::cross(up, std::fabs(up.y) < 0.9 ? glm::dvec3(0, 1, 0) : glm::dvec3(1, 0, 0)));
+            const glm::dvec3 n = glm::cross(up, e);
+            const int64_t step = m_groundField.stepAt(_planetarySystem->simulationTime());
+            const double k = cellM / pr;
+            const size_t before = m_groundField.size();
+            for (int r = 0; r <= rings; ++r) {
+                for (int y = -r; y <= r; ++y) for (int x = -r; x <= r; ++x) {
+                    if (std::max(std::abs(x), std::abs(y)) != r) continue;   // solo el borde del cuadrado r
+                    m_groundField.touch(m_groundField.cellOf(up + (e * double(x) + n * double(y)) * k), step);
+                }
+                if (m_groundField.size() != before &&
+                    std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count() > m_groundBudgetMs * 0.5f) break;
+            }
+        }
+    }
+    // 2) Avanzar con lo que quede del presupuesto.
+    m_groundField.advance(_planetarySystem->simulationTime(), m_groundSteps);
+    const float ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (ms > m_groundBudgetMs * 1.2f && m_groundSteps > 16) m_groundSteps = m_groundSteps * 3 / 4;
+    else if (ms < m_groundBudgetMs * 0.6f && m_groundSteps < (1u << 20)) m_groundSteps = m_groundSteps * 5 / 4 + 1;
+    // 3) Para el terreno: se reempaqueta solo si algo cambió (la subida a la GPU es cada frame, en el renderizador).
+    if (m_groundField.version() != m_groundPackedVersion) {
+        m_groundField.packGpu(m_groundPacked);
+        m_groundPackedVersion = m_groundField.version();
+    }
+    _planetarySystem->setGroundCoverData(&m_groundPacked);
+}
+
 void Application::initPlanetarySystem() {
     if (!_currentScene) return;
 
     _planetarySystem = std::make_unique<World::Planet::PlanetarySystem>();
+    _planetarySystem->setCoverMaterials(m_coverSnow, m_coverArid);
+    _planetarySystem->setGroundField(m_groundField.configured() ? &m_groundField : nullptr);
     _planetarySystem->init();
 
     // Wire up planetary physics: la física solo conoce IWorldProvider (sin GL). Aquí se le inyecta
@@ -331,7 +458,6 @@ void Application::cleanup() {
     // `shutdown` waits for it. The device is still alive here, so releasing their GPU is fine too.
     // See docs/history/2026-07-17-shutdown-order.md
     m_props.shutdown();
-    m_grass.shutdown();   // idem: su re-siembra también lee el planeta
 
     // ⚠️ THE LIQUID HANDS THE WATER BACK BEFORE THE PLANET IS DESTROYED (`setWaterOwner({})`).
     // `disable` is idempotent; its buffers go further down.
@@ -357,6 +483,7 @@ void Application::cleanup() {
     _flatShader.reset();
     _cascadeShadowShader.reset();
     m_post.shutdown();    // bloom + present + target de escena (Renderer/PostPass.h)
+    m_pushField.shutdown(); m_pushFieldInit = false;   // el campo de empuje, con el RHI vivo
     m_depthPyramid.shutdown(); m_depthPyramidInit = false;   // la oclusión (Hi-Z): sus recursos GPU, con el RHI vivo
 
     // Render-pipeline objects with GL resources in their destructors
@@ -367,7 +494,6 @@ void Application::cleanup() {
     _pointShadow.reset();
     m_scene.shutdown();
     m_props.shutdown();   // (ya hecho antes del planeta; idempotente)
-    m_grass.shutdown();
     m_clouds.shutdown();  // idem las nubes (y espera al horneado del cielo si esta en vuelo)
 #ifdef HARUKA_MOD_FLUIDS
     m_liquidSea.shutdown();  // el líquido: sus buffers son del device, que se destruye abajo
@@ -1101,11 +1227,9 @@ void Application::run(const std::string& startScenePath, bool headless) {
                     }
                     fclose(f);
                 }
-                HARUKA_LOGI("Mem", "frame %d · RSS %.0f MB (pico %.0f MB) · VmData %.0f MB · props: %zu instancias, %.1f MB en CPU · hierba: %zu brotes (%llu matas), %.1f MB · GPU inst. arena %.1f MB",
+                HARUKA_LOGI("Mem", "frame %d · RSS %.0f MB (pico %.0f MB) · VmData %.0f MB · props: %zu instancias, %.1f MB en CPU · GPU inst. arena %.1f MB",
                             memFrame, rssKb / 1024.0, hwmKb / 1024.0, dataKb / 1024.0,
                             m_props.registry().instances().size(), m_props.hostBytes() / 1048576.0,
-                            m_grass.bursts().size(), (unsigned long long)m_grass.elementCount(),
-                            m_grass.hostBytes() / 1048576.0,
                             m_scene.hostBytes() / 1048576.0);
             }
         }

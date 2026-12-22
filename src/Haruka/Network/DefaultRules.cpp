@@ -19,6 +19,11 @@
 #include "Haruka/World/Planet/SOI.h"           // kEarthMeanDensity: la masa del planeta, igual que el motor
 #include "Haruka/World/Terrain/TerrainPadObject.h"   // the scene's terrain shapes over the field
 #include "Haruka/Network/HeightField.h"          // EL SUELO DE VERDAD: el bake que pisa el cliente, sin GL
+#include "Haruka/Network/ZoneGround.h"           // el campo de suelo (nieve, fuego…) que la zona simula y reparte
+#include "include/dgs/zone_field.h"              // su símbolo OPCIONAL del DGS
+#include <chrono>
+#include <fstream>
+#include <nlohmann/json.hpp>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -56,6 +61,13 @@ extern "C" HARUKA_RULES_API int haruka_rules_load_height_field(const char* path)
 // a un .so que se carga dentro de un nodo de produccion, para leer un fichero que genera una
 // herramienta nuestra.
 extern "C" HARUKA_RULES_API int haruka_rules_load_piece_catalog(const char* path);
+// LA TABLA DE MATERIALES del juego (su `materials.json`, con el bloque "ground"): datos de DESPLIEGUE como el catálogo,
+// los mismos que carga el cliente —la huella de la tabla tiene que coincidir o el cliente rechaza lo que se le manda—.
+// También por `HARUKA_RULES_MATERIALS=<ruta>`. Sin ella, la zona no simula el campo de suelo.
+extern "C" HARUKA_RULES_API int haruka_rules_load_materials(const char* path);
+static std::mutex g_matMx;
+static std::shared_ptr<const Haruka::World::Materials::MaterialTable> g_materials;
+static Haruka::World::Materials::GroundField::Config g_groundCfg;
 
 // El catalogo cargado de disco, si lo hay. Igual que el campo de altura: el host lo entrega UNA vez,
 // antes de crear zonas, y a partir de ahi solo se lee.
@@ -212,6 +224,11 @@ namespace
         /// la VELOCIDAD, que el transporte no lleva) vive aqui entre ticks.
         std::unordered_map<uint32_t, std::shared_ptr<Haruka::Physics::RigidBody>> bodies;
         double chunk[3] = { 0.0, 0.0, 0.0 };   // m por chunk, para des-cuantizar la posicion global
+        /// El campo de suelo de la zona (null = sin tabla de materiales). La tabla vive mientras la zona: el campo la
+        /// lee por puntero.
+        std::shared_ptr<const Haruka::World::Materials::MaterialTable> materials;
+        std::unique_ptr<Haruka::Network::ZoneGround> ground;
+        uint32_t seed = 0; double weatherScale = 0.0;   // el planeta con el que se hizo `world` (ver followWorld)
     };
     inline Zone* asZone(DGS::ZoneHandle z) { return static_cast<Zone*>(z); }
 
@@ -476,7 +493,7 @@ namespace
     // invariantes que no requieren estado de mundo — malformación o valores absurdos, que ningún juego
     // legítimo emite. La semántica con estado (¿posee el ítem?, ¿está en alcance?, ¿es el dueño del
     // inventario?) la resuelve el módulo del PROYECTO, que sí conoce la estructura. NULO → host acepta.
-    int validateAction(DGS::ZoneHandle zh, uint32_t /*actor*/, const uint8_t* blob, uint16_t n, const DGS::WorldQuery* w)
+    int validateAction(DGS::ZoneHandle zh, uint32_t actor, const uint8_t* blob, uint16_t n, const DGS::WorldQuery* w)
     {
         if (!blob || n < sizeof(DGS::ActionHeader)) return 0;   // sin encabezado válido → rechazo
 
@@ -486,6 +503,17 @@ namespace
         if (h.verb == DGS::ACT_NONE || h.verb >= DGS::ACT__COUNT) return 0;  // verbo desconocido
         if (h.flags != 0) return 0;                                          // bits reservados puestos
         if (!std::isfinite(h.amount) || h.amount < 0.0f) return 0;           // cantidad absurda
+        // Lo que un jugador le hace al CAMPO DE SUELO (Network/FieldEvent.h): prender fuego, echar material. Esto corre
+        // en el VALIDADOR, que no tiene el campo de la zona: se juzga sin estado. Aceptado, la zona lo aplica con
+        // `Field::fieldAction` (y ahí se mira el alcance). Sin tabla de materiales, falla cerrado.
+        if (h.verb == DGS::ACT_INTERACT) {
+            Haruka::Network::FieldEvent fe;
+            if (Haruka::Network::readFieldEvent(blob + sizeof(h), n - sizeof(h), fe)) {
+                (void)actor;
+                std::lock_guard<std::mutex> lk(g_matMx);
+                return g_materials && Haruka::Network::ZoneGround::sane(fe, *g_materials) ? 1 : 0;
+            }
+        }
         // Cotas de cordura por verbo (un cliente honesto nunca las cruza; un cheat sí).
         if (h.verb == DGS::ACT_DAMAGE   && h.amount > 1.0e6f)  return 0;     // daño imposible
         if (h.verb == DGS::ACT_TRANSFER && h.amount > 1.0e5f)  return 0;     // stack imposible
@@ -523,6 +551,53 @@ namespace
      * sesion, pero `RulesWorld` necesita los `WorldGenParams` derivados de la semilla y eso se hace
      * UNA vez, no por consulta. `deriveWorldParams` es el mismo camino que usa el cliente.
      */
+    /**
+     * @brief El mundo de la zona (suelo, gravedad, física) y su campo de suelo, para el planeta que dice el host.
+     *
+     * ⚠️ EL HOST CREA LA ZONA ANTES DE SABER EL PLANETA: el nodo del DGS llama a `createZone` al arrancar, y la
+     * semilla, el radio y el centro le llegan después, cuando contesta el world_node (`fillWorldQuery` en cada tick).
+     * Fijarlos en `createZone` dejaba la física de la zona sobre un planeta de radio 0 para siempre. Por eso
+     * `followWorld` lo rehace cuando el planeta cambia (en la práctica, una vez: al llegar la información del mundo).
+     * Los cuerpos se rehacen desde el siguiente `EntityTransfer` (como al entrar una entidad).
+     */
+    void buildWorld(Zone* z, const DGS::WorldQuery& w)
+    {
+        z->ground.reset();   // su suelo lee el mundo de antes: fuera primero
+        z->world = std::make_unique<RulesWorld>(w);
+        z->seed = w.seed; z->weatherScale = w.weatherTimeScale;
+        // ⚠️ LA SIMULACION SE MONTA AUNQUE NADIE LA USE TODAVIA, y es barato: `PhysicsEngine` no construye suelo hasta
+        // que hay un cuerpo dinamico (ver `near` en su update).
+        z->bodies.clear();
+        z->sim = std::make_unique<Haruka::Physics::PhysicsEngine>();
+        z->sim->setWorldProvider(z->world.get());
+        // EL CAMPO DE SUELO, si el despliegue dejó la tabla y ya hay planeta: mismo cielo (semilla y escala del mundo)
+        // y mismo suelo que el cliente (el bake de la zona).
+        Haruka::World::Materials::GroundField::Config cfg;
+        { std::lock_guard<std::mutex> lk(g_matMx); z->materials = g_materials; cfg = g_groundCfg; }
+        if (z->materials && z->world->radius > 1.0) {
+            Haruka::Network::ZoneGround::Setup gs;
+            gs.table = z->materials.get(); gs.cfg = cfg; gs.seed = w.seed;
+            gs.weatherTimeScale = w.weatherTimeScale > 0.0 ? w.weatherTimeScale : 1.0;
+            gs.center = z->world->center; gs.radius = z->world->radius;
+            RulesWorld* rw = z->world.get();   // vive mientras `z->ground`: se rehacen juntos, y el campo antes
+            gs.groundM = [rw](const glm::dvec3& dir) { return groundElevM(rw->field, dir, rw->params, rw->radius); };
+            z->ground = std::make_unique<Haruka::Network::ZoneGround>();
+            if (!z->ground->configure(gs)) z->ground.reset();
+        }
+    }
+
+    /// Con `z->mx` tomado. Rehace el mundo si el planeta del host ya no es aquel con el que se hizo.
+    void followWorld(Zone* z, const DGS::WorldQuery* w)
+    {
+        if (!z || !w || !(w->planetRadius > 1.0) || !z->world) return;
+        const RulesWorld& o = *z->world;
+        if (o.radius == w->planetRadius && z->seed == w->seed && z->weatherScale == w->weatherTimeScale &&
+            o.center == glm::dvec3(w->planetCenter[0], w->planetCenter[1], w->planetCenter[2])) return;
+        HARUKA_LOGI("Rules", "planeta del host: semilla %u, radio %.0f m (antes %.0f) -> se rehace el mundo de la zona",
+                    (unsigned)w->seed, w->planetRadius, o.radius);
+        buildWorld(z, *w);
+    }
+
     DGS::ZoneHandle createZone(const DGS::WorldQuery* w)
     {
         // La tercera via del campo de altura: un host que no conoce nuestros simbolos, pero un
@@ -554,6 +629,12 @@ namespace
             return true;
         }();
         (void)catOnce;
+        static const bool matOnce = [] {
+            bool have; { std::lock_guard<std::mutex> lk(g_matMx); have = (bool)g_materials; }
+            if (!have) if (const char* p = std::getenv("HARUKA_RULES_MATERIALS")) if (*p) haruka_rules_load_materials(p);
+            return true;
+        }();
+        (void)matOnce;
 
         Zone* z = new Zone();
         // Si el despliegue dejo un catalogo, la zona nace con el. Sin esto `validatePlace` juzga
@@ -563,16 +644,10 @@ namespace
             if (!g_catalog.empty()) z->build.setCatalog(g_catalog);
         }
         if (w) {
-            z->world = std::make_unique<RulesWorld>(*w);
             z->chunk[0] = (double)w->chunkSizeX;
             z->chunk[1] = (double)w->chunkSizeY;
             z->chunk[2] = (double)w->chunkSizeZ;
-            // ⚠️ LA SIMULACION SE MONTA AUNQUE NADIE LA USE TODAVIA, y es barato: `PhysicsEngine` no
-            // construye suelo hasta que hay un cuerpo dinamico (ver `near` en su update). Montarla
-            // aqui y no en el primer `step` evita tener que sincronizar la creacion perezosa con el
-            // mutex que el host ya usa desde varios hilos.
-            z->sim = std::make_unique<Haruka::Physics::PhysicsEngine>();
-            z->sim->setWorldProvider(z->world.get());
+            buildWorld(z, *w);
         }
         return z;
     }
@@ -603,12 +678,16 @@ namespace
         Zone* z = asZone(zh);
         if (!z || !e || !w || !z->sim || !z->world || dt <= 0.0f) return;
         std::lock_guard<std::mutex> lk(z->mx);
+        followWorld(z, w);
 
         // Posicion GLOBAL, con la MISMA des-cuantizacion que `validateMove`. Escribirla dos veces
         // seria abrir la puerta a que el validador y el simulador situaran la entidad en dos sitios.
         const glm::dvec3 g((double)e->chunkX * z->chunk[0] + (double)e->pos[0],
                            (double)e->chunkY * z->chunk[1] + (double)e->pos[1],
                            (double)e->chunkZ * z->chunk[2] + (double)e->pos[2]);
+        // El campo de suelo existe alrededor de los JUGADORES que esta zona avanza.
+        if (z->ground && e->type == DGS::ENT_PLAYER)
+            z->ground->seePlayer(e->uuid, g);
 
         auto it = z->bodies.find(e->uuid);
         if (it == z->bodies.end()) {
@@ -645,7 +724,9 @@ namespace
     struct BlobHead { uint32_t magic; uint16_t version; uint16_t pad; uint32_t count; };
     struct BlobPiece { uint16_t typeId; uint16_t pad; double pos[3]; double quat[4]; };
     constexpr uint32_t kBlobMagic = 0x48524750u;   // 'HRGP'
-    constexpr uint16_t kBlobVer   = 1;
+    // v2 = v1 (las piezas) + `uint32_t` bytes + las celdas del CAMPO DE SUELO de la región (GroundField::serialize).
+    // Se sigue aceptando v1 (sin campo): un nodo viejo puede ceder a uno nuevo.
+    constexpr uint16_t kBlobVer   = 2;
 
     bool inRegion(const glm::dvec3& p, const double c[3], double r)
     {
@@ -670,13 +751,19 @@ namespace
             b.quat[2] = pc.orientation.z; b.quat[3] = pc.orientation.w;
             sel.push_back(b);
         }
-        const size_t need = sizeof(BlobHead) + sel.size() * sizeof(BlobPiece);
+        const std::vector<uint8_t> field = z->ground ? z->ground->serializeRegion(glm::dvec3(center[0], center[1], center[2]), radius)
+                                                     : std::vector<uint8_t>{};
+        const size_t pieces = sizeof(BlobHead) + sel.size() * sizeof(BlobPiece);
+        const size_t need = pieces + sizeof(uint32_t) + field.size();
         if (!out || cap < need) return need;          // preguntar tamaño / buffer insuficiente
 
         BlobHead hd{ kBlobMagic, kBlobVer, 0, (uint32_t)sel.size() };
         std::memcpy(out, &hd, sizeof(hd));
         if (!sel.empty())
             std::memcpy(out + sizeof(hd), sel.data(), sel.size() * sizeof(BlobPiece));
+        const uint32_t fn = (uint32_t)field.size();
+        std::memcpy(out + pieces, &fn, sizeof fn);
+        if (fn) std::memcpy(out + pieces + sizeof fn, field.data(), fn);
         return need;
     }
 
@@ -686,10 +773,20 @@ namespace
         if (!z || !in || n < sizeof(BlobHead)) return 0;
         BlobHead hd{};
         std::memcpy(&hd, in, sizeof(hd));
-        if (hd.magic != kBlobMagic || hd.version != kBlobVer) return 0;   // formato ajeno o viejo
-        if (n < sizeof(BlobHead) + (size_t)hd.count * sizeof(BlobPiece)) return 0;
+        if (hd.magic != kBlobMagic || (hd.version != 1 && hd.version != kBlobVer)) return 0;   // formato ajeno
+        const size_t pieces = sizeof(BlobHead) + (size_t)hd.count * sizeof(BlobPiece);
+        if (n < pieces) return 0;
+        // v2: el campo. Se comprueba ENTERO antes de tocar nada: o entra todo (piezas y campo), o nada.
+        const uint8_t* field = nullptr; uint32_t fn = 0;
+        if (hd.version >= 2) {
+            if (n < pieces + sizeof fn) return 0;
+            std::memcpy(&fn, in + pieces, sizeof fn);
+            if (n != pieces + sizeof fn + fn) return 0;
+            field = in + pieces + sizeof fn;
+        }
 
         std::lock_guard<std::mutex> lk(z->mx);
+        if (fn && z->ground && !z->ground->mergeRegion(field, fn)) return 0;   // otra tabla de materiales: rechazo
         for (uint32_t i = 0; i < hd.count; ++i) {
             BlobPiece b{};
             std::memcpy(&b, in + sizeof(BlobHead) + (size_t)i * sizeof(BlobPiece), sizeof(b));
@@ -710,6 +807,7 @@ namespace
         for (const auto& [id, pc] : z->build.pieces())
             if (inRegion(pc.position, center, radius)) doomed.push_back(id);
         for (uint64_t id : doomed) z->build.erasePiece(id);
+        if (z->ground) z->ground->dropRegion(glm::dvec3(center[0], center[1], center[2]), radius);
     }
 
     // Self-check: al cargar el módulo, prueba que el sampler del motor está VIVO dentro del .so
@@ -941,6 +1039,50 @@ extern "C" HARUKA_RULES_API const DGS::GameModule* dgs_game_module_v1(void)
     return &g_module;
 }
 
+namespace Field
+{
+    // ── EL CAMPO DE SUELO, por el símbolo OPCIONAL `dgs_game_field_v1` (zone_field.h) ──────────────────────────
+    void stepField(DGS::ZoneHandle zh, const DGS::WorldQuery* w, uint64_t nowMs)
+    {
+        Zone* z = asZone(zh);
+        if (!z || !w || !w->worldTimeValid) return;   // sin reloj del mundo no hay "cuándo"
+        std::lock_guard<std::mutex> lk(z->mx);
+        followWorld(z, w);
+        if (!z->ground) return;
+        z->ground->step((double)w->worldTimeMs / 1000.0, nowMs);
+    }
+    size_t fieldFor(DGS::ZoneHandle zh, uint32_t observer, uint8_t* out, size_t cap)
+    {
+        Zone* z = asZone(zh);
+        if (!z || !z->ground || !out) return 0;
+        std::lock_guard<std::mutex> lk(z->mx);
+        return z->ground->nextFor(observer, out, std::min(cap, DGS::MAX_FIELD_BYTES));
+    }
+    int fieldAction(DGS::ZoneHandle zh, uint32_t actor, const double at[3], const uint8_t* payload, uint16_t n,
+                    const DGS::WorldQuery*)
+    {
+        Zone* z = asZone(zh);
+        Haruka::Network::FieldEvent fe;
+        if (!z || !z->ground || !at || !Haruka::Network::readFieldEvent(payload, n, fe)) return 0;
+        std::lock_guard<std::mutex> lk(z->mx);
+        return z->ground->event(actor, at, fe);
+    }
+    void playerJoined(DGS::ZoneHandle zh, uint32_t player)
+    {
+        Zone* z = asZone(zh);
+        if (!z) return;
+        std::lock_guard<std::mutex> lk(z->mx);
+        if (z->ground) z->ground->rejoin(player);
+    }
+    const DGS::ZoneField g_table = { DGS::ZONE_FIELD_ABI, &stepField, &fieldFor, &fieldAction, &playerJoined };
+}
+
+/// Símbolo OPCIONAL del DGS (zone_field.h): el campo de suelo que la zona simula y reparte.
+extern "C" HARUKA_RULES_API const DGS::ZoneField* dgs_game_field_v1(void)
+{
+    return &Field::g_table;
+}
+
 /// Símbolo OPCIONAL del DGS (perception.h): el host lo busca junto a `dgs_game_module_v1`.
 extern "C" HARUKA_RULES_API const DGS::PerceptionModule* dgs_game_perception_v1(void)
 {
@@ -1067,4 +1209,27 @@ extern "C" HARUKA_RULES_API int haruka_rules_load_height_field(const char* path)
         g_field = std::move(f);
     }
     return 1;
+}
+
+extern "C" HARUKA_RULES_API int haruka_rules_load_materials(const char* path)
+{
+    // La tabla y el bloque "ground" del MISMO fichero que carga el cliente. Todo o nada: con un error, no se instala.
+    if (!path || !*path) return 0;
+    std::ifstream in(path);
+    if (!in) { HARUKA_LOGW("Rules", "tabla de materiales: no se puede abrir %s", path); return 0; }
+    nlohmann::json j;
+    try { in >> j; } catch (...) { HARUKA_LOGW("Rules", "tabla de materiales: %s no es JSON", path); return 0; }
+    auto t = std::make_shared<Haruka::World::Materials::MaterialTable>();
+    std::vector<std::string> errors;
+    if (!t->load(j, errors) || !j.contains("ground")) {
+        HARUKA_LOGW("Rules", "tabla de materiales: %s rechazada (%zu errores%s)", path, errors.size(),
+                    j.contains("ground") ? "" : ", sin bloque ground");
+        return 0;
+    }
+    const auto cfg = Haruka::World::Materials::GroundField::Config::fromJson(j["ground"], *t, errors);
+    if (!errors.empty()) { HARUKA_LOGW("Rules", "tabla de materiales: bloque ground con %zu errores", errors.size()); return 0; }
+    std::lock_guard<std::mutex> lk(g_matMx);
+    g_materials = t; g_groundCfg = cfg;
+    HARUKA_LOGI("Rules", "tabla de materiales: %zu materiales, huella %016llx", t->size(), (unsigned long long)t->fingerprint());
+    return (int)t->size();
 }

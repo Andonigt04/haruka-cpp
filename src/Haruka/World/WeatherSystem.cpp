@@ -45,9 +45,11 @@ constexpr glm::dvec3 kNorth{0.0, 1.0, 0.0};
 
 } // namespace
 
-void WeatherSystem::configure(uint32_t seed) {
-    if (m_configured && m_seed == seed) return;   // idempotente: reconfigurar movería las tormentas
+void WeatherSystem::configure(uint32_t seed, double planetRadiusM) {
+    if (!(planetRadiusM > 0.0)) return;   // sin planeta no hay clima (los frentes avanzan en m/s sobre SU radio)
+    if (m_configured && m_seed == seed && m_radiusM == planetRadiusM) return;   // idempotente: reconfigurar movería las tormentas
     m_seed = seed;
+    m_radiusM = planetRadiusM;
     // Lo fijo de cada hueco: su vida y el desfase de su reloj, para que no nazcan todas a la vez.
     for (int i = 0; i < kFronts; ++i) {
         Slot& sl = m_slots[i];
@@ -79,7 +81,7 @@ WeatherSystem::Front WeatherSystem::liveFront(int i, double time, double leadS) 
     // Velocidad: unas más rápidas que otras y ~1/3 al revés → se alcanzan, se cruzan y se separan.
     const double rate = 0.55 + 0.9 * (double)hashf(gs, i, 4);
     const double sign = (hashf(gs, i, 5) < 0.35f) ? -1.0 : 1.0;
-    f.omega = sign * rate * 2.0 * glm::pi<double>() / kFrontRevolutionS;
+    f.omega = sign * rate * 2.0 * glm::pi<double>() / frontRevolutionS();
 
     // Tamaño y fuerza. ⚠️ Los radios 0,12-0,40 rad (760-2 500 km) son los del 18-10 (Andoni: "todavía demasiadas
     // nubes" con 0,25-0,72; y 0,32-0,89 cerraba el planeta: `weather_fronts` bajó a 111 despejadas de 9600).
@@ -111,7 +113,7 @@ WeatherSystem::Eddy WeatherSystem::liveEddy(int i, double time) const {
     // que el aire que lo lleva), hacia el este en los ponientes, hacia el oeste en los alisios.
     const double alat = std::abs(lat), sl = std::sin(lat), s2 = std::sin(2.0 * lat);
     const double zonal = -std::sin(6.0 * alat) * (6.0 + 4.0 * s2 * s2) * (1.0 - 0.5 * sl * sl * sl * sl);
-    const double lon = lon0 + 0.8 * zonal * (age - 0.5 * life) / (6371000.0 * std::max(std::cos(lat), 0.2));
+    const double lon = lon0 + 0.8 * zonal * (age - 0.5 * life) / (m_radiusM * std::max(std::cos(lat), 0.2));
     const double cl = std::cos(lat);
     e.center = glm::dvec3(cl * std::cos(lon), std::sin(lat), -cl * std::sin(lon));
     e.radius = 0.12 + 0.18 * (double)hashf(gs, i, 4);
@@ -162,8 +164,8 @@ void WeatherSystem::refreshLive() {
     }
     for (int i = 0; i < kFronts; ++i) {
         m_live[0][i] = liveFront(i, m_time);
-        m_live[1][i] = liveFront(i, m_time, +kCirrusLeadS);
-        m_live[2][i] = liveFront(i, m_time, -kMidLagS);
+        m_live[1][i] = liveFront(i, m_time, +cirrusLeadS());
+        m_live[2][i] = liveFront(i, m_time, -midLagS());
         m_cosOut[i]  = std::cos(m_live[0][i].radius) - 1e-9;
     }
 }
@@ -220,7 +222,7 @@ float WeatherSystem::bakeSky(const float* tempC, const float* humidity, int W, i
                              const float* groundM) const {
     float coverMax = 0.0f, baseMin = 1e9f, topMax = 0.0f;
     const double kPi = glm::pi<double>();
-    // Las capas altas, con el reloj desfasado (ver `kCirrusLeadS`). Copias: el sistema son 14
+    // Las capas altas, con el reloj desfasado (ver `cirrusLeadS`). Copias: el sistema son 14
     // frentes y un reloj, y así el horneado sigue siendo `const` y puro.
     for (int y = 0; y < H; ++y) {
         const double lat = (0.5 - ((double)y + 0.5) / H) * kPi;
@@ -872,7 +874,7 @@ void WeatherSystem::effectiveHumidityField(const float* staticHum, float* out, i
 }
 
 void WeatherSystem::addMoisture(const glm::dvec3& dir, double m3) {
-    if (m_moist.empty() || m3 <= 0.0) return;
+    if (m_moist.empty() || m3 <= 0.0 || !(m_radiusM > 0.0)) return;   // sin radio no hay área de celda
     float fx, fy;
     dirToEquirect(glm::normalize(dir), m_mW, m_mH, fx, fy);
     const int x = ((int)std::floor(fx) % m_mW + m_mW) % m_mW, y = glm::clamp((int)std::floor(fy), 0, m_mH - 1);
@@ -881,7 +883,7 @@ void WeatherSystem::addMoisture(const glm::dvec3& dir, double m3) {
     // conversión es honesta (m³ / área de la celda → metros de lámina → vapor con la misma
     // constante que la evaporación global). Lo que cierra el ciclo a lo grande es la evaporación
     // global del agua del mundo; esto es lo que hace que un charco que se seca cuente.
-    const double cellAreaM2 = (4.0 * 3.14159265358979 * 6371000.0 * 6371000.0) / ((double)m_mW * m_mH);
+    const double cellAreaM2 = (4.0 * 3.14159265358979 * m_radiusM * m_radiusM) / ((double)m_mW * m_mH);
     m_moist[(size_t)y * m_mW + x] = glm::clamp(m_moist[(size_t)y * m_mW + x] + (float)(m3 / cellAreaM2 * kLaminaToVapor), 0.0f, 1.0f);
 }
 

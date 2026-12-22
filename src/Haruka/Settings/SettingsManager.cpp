@@ -148,7 +148,7 @@ static void gsReadLine(ImGuiContext*, ImGuiSettingsHandler*, void*, const char* 
     else if (!strcmp(key, "RenderScale"))    g.renderScale    = (float)atof(val);
     else if (!strcmp(key, "VSync"))          g.vsync          = atoi(val) != 0;
     else if (!strcmp(key, "SSAO"))           g.ssao           = atoi(val) != 0;
-    else if (!strcmp(key, "Grass"))          g.grass          = atoi(val) != 0;
+    else if (!strcmp(key, "Grass"))          {}   // la hierba como sistema propio se quitó el 22-12: un ini viejo no falla
     else if (!strcmp(key, "Liquid"))         g.liquid         = atoi(val) != 0;
     else if (!strcmp(key, "Bloom"))          g.bloom          = atoi(val) != 0;
     else if (!strcmp(key, "HDR"))            g.hdr            = atoi(val) != 0;
@@ -194,7 +194,6 @@ static void gsWriteAll(ImGuiContext*, ImGuiSettingsHandler* h, ImGuiTextBuffer* 
     buf->appendf("RenderScale=%.2f\n",  g.renderScale);
     buf->appendf("VSync=%d\n",          g.vsync     ? 1 : 0);
     buf->appendf("SSAO=%d\n",           g.ssao      ? 1 : 0);
-    buf->appendf("Grass=%d\n",          g.grass     ? 1 : 0);
     buf->appendf("Liquid=%d\n",         g.liquid    ? 1 : 0);
     buf->appendf("HDR=%d\n",            g.hdr       ? 1 : 0);
     buf->appendf("Bloom=%d\n",          g.bloom     ? 1 : 0);

@@ -39,16 +39,13 @@
 #include <deque>
 #include <cstdint>
 
+#include "Haruka/World/Materials/MaterialTable.h"
+
 namespace Haruka::World {
 
-/** @brief De qué está hecha la capa. Gobierna look, vida de la huella, hundimiento y agarre. */
-enum class GroundMaterial : uint8_t {
-    None = 0,
-    Snow = 1,
-    Sand = 2,
-    Mud  = 3,
-    Ash  = 4,
-};
+/// De qué está hecha la capa: una fila de la tabla de materiales (`World/Materials/MaterialTable.h`). Antes era un
+/// `enum` con nieve/arena/barro/ceniza y sus cifras escritas aquí; desde el 22-12 las cifras son de la tabla.
+using GroundMaterial = Materials::MaterialId;
 
 class GroundLayer {
 public:
@@ -58,7 +55,7 @@ public:
         float      radius = 0.22f;  ///< radio en metros (un pie ≈ 0.22; una rueda, más)
         float      depth  = 1.0f;   ///< [0,1] cuánto hunde (masa del que pisa × blandura del material)
         double     bornAt = 0.0;    ///< reloj del mundo al pisar
-        GroundMaterial material = GroundMaterial::Snow;
+        GroundMaterial material = Materials::kNone;
     };
 
     /** @brief Máximo de huellas VIVAS. Acotado a propósito: es una cola, no un historial. 384 pisadas
@@ -69,12 +66,18 @@ public:
      *  huellas: es el mismo compromiso que la máscara cenital (resolución por metro vs alcance). */
     static constexpr double kWindowM = 24.0;
 
-    /** @brief Cuánto vive una huella, por material. La arena se desmorona; la nieve aguanta. */
-    static float lifetimeFor(GroundMaterial m);
-    /** @brief Cuánto te HUNDES (m) con la capa a espesor pleno. */
-    static float sinkDepthFor(GroundMaterial m);
-    /** @brief Multiplicador de velocidad al caminar por la capa a espesor pleno (1 = no estorba). */
-    static float speedFactorFor(GroundMaterial m);
+    /** @brief La tabla de la que salen las cifras de cada material (vida de la huella, cuánto se desmorona). Sin tabla
+     *  no se registra ninguna huella. La tabla es de quien la carga (el juego) y tiene que vivir más que esta capa. */
+    void setMaterials(const Materials::MaterialTable* t) { m_materials = t; }
+    explicit GroundLayer(const Materials::MaterialTable* t = nullptr) : m_materials(t) {}
+    const Materials::MaterialTable* materials() const { return m_materials; }
+
+    /** @brief Cuánto vive una huella en ese material (`markLifeS` de la tabla); 0 sin tabla o sin material. */
+    float lifetimeFor(GroundMaterial m) const;
+    /** @brief Cuánto te HUNDES (m) con la capa a espesor pleno (`sinkM`). */
+    float sinkDepthFor(GroundMaterial m) const;
+    /** @brief Multiplicador de velocidad al caminar por la capa a espesor pleno (`speed`; 1 = no estorba). */
+    float speedFactorFor(GroundMaterial m) const;
 
     /** @brief Registra una pisada. La usa CUALQUIER cosa con collider: el jugador por zancada, una
      *  criatura, una rueda. El motor no sabe quién pisa — solo dónde y con qué huella. */
@@ -91,12 +94,13 @@ public:
     size_t size() const { return m_stamps.size(); }
     void clear() { m_stamps.clear(); }
 
-    /** @brief [0,1] de una huella según su edad: plena al pisar, desvanecida al caducar. La NIEVE se
-     *  borra despacio y de golpe al final (la rellena la nevada); la ARENA se desmorona enseguida. */
-    static float fade(const Stamp& s, double now);
+    /** @brief [0,1] de una huella según su edad: plena al pisar, desvanecida al caducar. Lo COHESIVO (nieve, barro)
+     *  se borra despacio y de golpe al final; lo SUELTO (arena, ceniza: `cohesion` < 0,2) se desmorona enseguida. */
+    float fade(const Stamp& s, double now) const;
 
 private:
     std::deque<Stamp> m_stamps;
+    const Materials::MaterialTable* m_materials = nullptr;
 };
 
 } // namespace Haruka::World

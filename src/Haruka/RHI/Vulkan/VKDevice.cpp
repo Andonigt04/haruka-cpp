@@ -344,8 +344,8 @@ namespace Haruka::RHI::Vulkan
         // la validación lo verían). El GL fallback sigue disponible.
         VkPhysicalDeviceVulkan12Features v12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
         v12.descriptorBindingPartiallyBound = VK_TRUE;
-        // `gl_BaseInstanceARB` / `gl_DrawIDARB` (SPIR-V DrawParameters): la capa masiva identifica el
-        // brote por el firstInstance de su comando indirecto (prop_burst.vert). Core en 1.1 pero
+        // `gl_BaseInstanceARB` / `gl_DrawIDARB` (SPIR-V DrawParameters): para shaders que lean el
+        // firstInstance de su comando indirecto (lo hacía `prop_burst.vert`, quitado el 22-12). Core en 1.1 pero
         // OPCIONAL: se pide solo si el HW lo anuncia.
         VkPhysicalDeviceVulkan11Features v11{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
         {
@@ -355,7 +355,7 @@ namespace Haruka::RHI::Vulkan
             vkGetPhysicalDeviceFeatures2(m_physical, &q);
             v11.shaderDrawParameters = q11.shaderDrawParameters;
             if (!q11.shaderDrawParameters)
-                HARUKA_LOGW("RHI/VK", "shaderDrawParameters no soportado: la capa masiva (prop_burst) no se dibujara");
+                HARUKA_LOGW("RHI/VK", "shaderDrawParameters no soportado: gl_BaseInstanceARB / gl_DrawIDARB no valdran");
         }
         v11.pNext = &v12;
         v12.runtimeDescriptorArray = VK_TRUE;   // usado por los arrays de texturas del set compartido

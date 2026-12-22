@@ -2,7 +2,7 @@
 #include "Haruka/World/Props/PropCollider.h"
 /**
  * @file World/Props/PropSystem.h
- * @brief LOS PROPS DEL MUNDO como sistema (hereda de `PropSystemBase`, hermano de `GrassSystem`):
+ * @brief LOS PROPS DEL MUNDO como sistema (hereda de `PropSystemBase`):
  *        las capas que COLISIONAN o reclaman sitio —arboles/rocas/casas por celda del mundo—,
  *        registro de instancias, mallas y materiales de prototipo, pase instanciado de color y de
  *        sombra, colliders por parte, rotura (talar / arrancar una rama) y el estado persistente
@@ -27,7 +27,10 @@
 #include "Haruka/RHI/RHIResources.h"
 #include "Haruka/World/Props/InstancedObject.h"
 #include "Haruka/World/Props/PropScatter.h"   // ScatteredProp/PropScatterStats: el worker async del scatter
-#include "Haruka/World/Props/PropSystemBase.h" // la base: re-siembra, prototipos, cull (hermano: GrassSystem)
+#include "Haruka/World/Props/PropSystemBase.h" // la base: re-siembra, prototipos, cull
+#include "Haruka/World/Props/GroundCover.h"    // la cubierta del suelo (las capas de `isMassLayer`), sembrada en la GPU
+#include "Haruka/World/Props/PropPieces.h"
+#include <nlohmann/json.hpp>     // los trozos de lo que se rompe: cuerpos de la física, dibujados aquí
 #include "Haruka/Renderer/GPUInstancing.h"
 
 namespace Haruka { namespace Core { class Camera; } namespace Physics { class PhysicsEngine; } namespace RHI { class Context; } }
@@ -94,9 +97,52 @@ public:
     void beginFrame() override { if (m_instancing) m_instancing->beginFrame(); }
     /** @brief Pase instanciado de color. Dentro del render pass de escena. */
     void draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) override;
+    /** @brief LA CUBIERTA DEL SUELO (`GroundCover`): siembra en la GPU las capas finas de la tabla (las de
+     *  `isMassLayer`) sobre el suelo dibujado. FUERA de cualquier render pass y DESPUÉS de `prepare` del planeta (siembra
+     *  sobre los nodos de este frame). Se dibuja en `draw`, con su propio tiempo de GPU (`scene.ground.cover`). */
+    struct CoverFrame {
+        Core::Camera* camera = nullptr;
+        Planet::PlanetarySystem* planets = nullptr;
+        World::ViewCull view;
+        float dt = 0.016f;
+    };
+    void prepareCover(RHI::Context* ctx, const CoverFrame& f);
+    const GroundCover& cover() const { return m_cover; }
     /** @brief Solo profundidad, en el mapa de sombras (culling por la caja de la LUZ). */
     void drawShadows(RHI::Context* ctx, const glm::mat4& lightSpace, Core::Camera* camera,
                      Planet::PlanetarySystem* planets);
+
+    /** @brief LOS TROZOS de lo que se rompe (`PropPieces.h`). Viven en la física; se dibujan en `draw` y `drawShadows`
+     *  con la malla de su prototipo recortada por su rotura (`PieceMesh.h`), el mismo pipeline y el mismo material. */
+    PieceSet&       pieces()       { return m_pieces; }
+    /** @brief UN GOLPE con capacidad (Fracture.h): energía en julios y la herramienta. Da en el trozo o en el prop
+     *  sembrado cuya superficie esté más cerca de `center` (a menos de `radius`). Un prop sembrado se vuelve TROZO al
+     *  primer golpe (árbol: madera plantada con su esqueleto; roca: su envolvente de 26 caras, quieta mientras esté
+     *  entera) y deja de estar en el registro; desde ahí es la física la que lo lleva. Qué material es cada forma lo
+     *  dice el JUEGO (`woodMat`/`rockMat`, de su tabla): el motor no sabe de nombres de materiales. La casa y los
+     *  cúmulos de lejos no se rompen así. */
+    struct Strike {
+        bool     hit = false;        ///< dio en algo que esa herramienta puede romper
+        bool     broke = false;      ///< se separó en trozos (`created`)
+        bool     wood = false;       ///< madera (si no, roca)
+        uint32_t piece = 0;          ///< el trozo golpeado (ya no existe si `broke`)
+        std::vector<uint32_t> created;
+        glm::dvec3 point{0.0};       ///< dónde dio, en el mundo
+        double   removedM3 = 0.0;    ///< astillas / polvo de este golpe
+    };
+    /** @brief Los trozos para guardar con la partida (local; la red los replicará después): forma de rotura, material
+     *  y prototipo POR NOMBRE (los índices cambian entre versiones), marco y velocidad. `loadPieces` los vuelve a crear
+     *  como cuerpos (sin física o sin tabla no hace nada y devuelve false). */
+    nlohmann::json savePieces() const;
+    bool loadPieces(const nlohmann::json& j, Physics::PhysicsEngine* physics, const Materials::MaterialTable* mats);
+    Strike strikeAt(const glm::dvec3& center, double radius, const glm::dvec3& dir, double energyJ, const std::string& tool,
+                    uint32_t seed, Materials::MaterialId woodMat, Materials::MaterialId rockMat, Core::Camera* camera,
+                    Planet::PlanetarySystem* planets, Physics::PhysicsEngine* physics, const Materials::MaterialTable* mats);
+    /// Lo mismo con el planeta dado (centro y radio): lo que usan las pruebas y quien no tiene `PlanetarySystem`.
+    Strike strikeAt(const glm::dvec3& center, double radius, const glm::dvec3& dir, double energyJ, const std::string& tool,
+                    uint32_t seed, Materials::MaterialId woodMat, Materials::MaterialId rockMat, const glm::dvec3& planetC,
+                    double planetR, Core::Camera* camera, Physics::PhysicsEngine* physics, const Materials::MaterialTable* mats);
+    const PieceSet& pieces() const { return m_pieces; }
 
     // ── API del juego ──────────────────────────────────────────────────────────────────────────
     /** @brief Rompe la parte de prop mas cercana al golpe (esfera `center`+`radius`), si la hay.
@@ -132,7 +178,7 @@ public:
 
     /** @brief AVISO: algo de este sistema ha caído al suelo en `center` (un árbol talado, una roca
      *  partida, un cúmulo derribado) y aplasta lo que haya en `radius`. PropSystem no sabe qué hay
-     *  en el suelo —la hierba es de `GrassSystem`—: quien monta los sistemas (la app) lo conecta. */
+     *  en el suelo: quien monta los sistemas (la app) lo conecta (hoy nadie: la hierba se quitó el 22-12). */
     std::function<void(const glm::dvec3& center, double radius)> onGroundImpact;
     void restoreState(const std::vector<StateDelta>& deltas);
 
@@ -163,7 +209,7 @@ private:
     const std::vector<int>& meshShapesFor(int protoIdx, Physics::PhysicsEngine* physics);
     // ── Los huecos de la base ──
     const char* systemName() const override { return "PropSystem"; }
-    /// Las capas que NO son de la capa masiva: las que colisionan o reclaman sitio.
+    /// Las capas que NO son cubierta del suelo (`isMassLayer`): las que colisionan o reclaman sitio.
     bool ownsLayer(const PropLayer& L) const override { return !isMassLayer(L); }
     void configureScatter(PropScatterParams& params) override;
     /// Lo que devuelve el worker: las INSTANCIAS finales (prototipo, yaw determinista, estado
@@ -178,7 +224,9 @@ private:
     /// Parte FINAL de una re-siembra, en el hilo de render: sincroniza el estado roto, FILTRA las
     /// bocas contra el vox VIVIENTE y publica registro + GPU + colliders.
     void applyScatter(std::shared_ptr<ScatterOutput> out, const ApplyContext& ctx) override;
-    void onCleared() override { m_scatterDebug.clear(); }
+    void onCleared() override { m_scatterDebug.clear(); m_coverWant.clear(); m_coverSig.clear(); m_coverDirty = true; }
+    void onLayerTable(const PropLayerTable& table, uint32_t seed) override;
+    void drawCover(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats);
 
     /// Instancias YA TRANSFORMADAS (mismo indice que el registro), relativas a `m_origin`. Se
     /// construyen en el scatter, NO por frame: 180 000 matrices por frame costaban 31 ms.
@@ -192,6 +240,19 @@ private:
     /// caen en frames de gen, ya de por sí gigantescos); en juego estable jamás se reasigna.
     size_t m_arenaHiRing = 0;
     RHI::PipelineHandle m_instPSO{}, m_shadowPSO{};
+    // Los trozos: su malla recortada, una vez por trozo (un trozo no cambia de forma; romperlo da trozos nuevos).
+    struct PieceGpu { RHI::BufferHandle vbo{}, ebo{}; uint32_t indexCount = 0; };
+    PieceSet m_pieces;
+    std::unordered_map<uint32_t, PieceGpu> m_pieceGpu;
+    std::unordered_map<int, Haruka::Tools::ProcGraph::TreeMeshData> m_pieceSrcMesh;   ///< malla de nivel 0 por prototipo
+    const PieceGpu* pieceGpu(const Piece& p);
+    /// El prop sembrado `idx` como trozo (0 = esa forma no se rompe así). Lo quita del registro.
+    uint32_t pieceFromInstance(size_t idx, const glm::dvec3& planetC, double planetR, Materials::MaterialId woodMat,
+                               Materials::MaterialId rockMat, Core::Camera* camera, Physics::PhysicsEngine* physics);
+    const Haruka::Tools::ProcGraph::TreeMeshData& pieceSrcMesh(int proto);
+    /// Los que ya no existen sueltan su malla.
+    void sweepPieceGpu();
+    void drawPieces(RHI::Context* ctx, const DrawFrame& f, const glm::vec3& wind, float time, const glm::dvec3& camD, DrawStats& stats);
     RHI::BufferHandle   m_shadowUBO{};
     /// UNO POR PROTOTIPO: en Vulkan los draws se graban y se ejecutan despues; un buffer
     /// compartido hacia que todos leyeran el ultimo material escrito (props blancos).
@@ -246,6 +307,17 @@ private:
     std::vector<std::vector<uint32_t>> m_buckets, m_shadowBuckets;
     std::vector<int> m_aliveCounts, m_drawnCounts;
     bool m_debugEnabled = false;
+    // ── la cubierta del suelo ──
+    GroundCover m_cover;
+    bool        m_coverTried = false;          ///< init intentado (no reintentar cada frame)
+    std::vector<GroundCover::Kind> m_coverWant; ///< los tipos de la tabla actual (los aplica `prepareCover`)
+    std::vector<std::string> m_coverProtoNames; ///< prototipo de cada tipo de `m_cover` (el índice cambia al re-registrar)
+    std::string m_coverSig;                    ///< firma de las capas de cubierta (re-crear los tipos solo si cambian)
+    uint32_t    m_coverSeed = 1;
+    bool        m_coverDirty = true;
+    double      m_coverClock = 0.0;
+    RHI::PipelineHandle m_coverPSO{};
+    static constexpr int kCoverLod = 1;        ///< nivel de malla del prototipo para la cubierta
 };
 
 } // namespace Haruka::World::Props

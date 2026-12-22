@@ -22,6 +22,7 @@
 #include "Haruka/World/WeatherSystem.h"              // WeatherSystem
 #include "Haruka/World/GroundStroke.h"               // an edit of the ground, as it is shared
 #include "Haruka/World/GroundLayer.h"                // GroundMaterial
+#include "Haruka/World/Materials/GroundField.h"      // el campo de suelo que lee groundCoverAt
 #include "Haruka/World/Vox/CaveSystem.h"
 #include "Haruka/World/Vox/IslandSystem.h"
 #include "Haruka/World/Planet/Orbit.h"                // OrbitElements (Kepler con elementos precesantes)
@@ -216,12 +217,25 @@ public:
     /// Espuma (0..1) en la superficie del agua. Gemela de `sampleWaterVelocity`; ver `oceanFoam`.
     float      sampleWaterFoam(const glm::dvec3& worldPos) const;
 
-    /** @brief Cobertura de suelo en un punto. */
+    /** @brief Cobertura de suelo en un punto: un material de la tabla (`World/Materials/MaterialTable.h`) y cuánto. */
     struct GroundCover {
-        GroundMaterial material = GroundMaterial::None;
+        GroundMaterial material = Materials::kNone;
         float                  amount   = 0.0f;
     };
     GroundCover groundCoverAt(const glm::dvec3& worldPos, float snowAccum) const;
+    /** @brief PUENTE hasta que exista el campo de suelo (docs/guides/MATERIALES.md, paso 3): qué fila de la tabla es la
+     *  capa que deja la nieve del clima y cuál la del suelo árido. Lo dice el juego: el motor no conoce los nombres.
+     *  kNone (por defecto) = esa capa no existe. */
+    void setCoverMaterials(GroundMaterial snow, GroundMaterial arid) { m_coverSnow = snow; m_coverArid = arid; }
+    /** @brief EL CAMPO DE SUELO (`World/Materials/GroundField.h`): si está, `groundCoverAt` lee de él lo que hay encima
+     *  (nieve que cae y se funde, ceniza…) en vez del escalar global de nieve. Quien lo posee (la app) lo pone aquí. */
+    void setGroundField(Materials::GroundField* f) { m_groundField = f; }
+    /// ¿Manda este proceso en el campo? (false = conectado: lo simula el nodo de la zona y aquí solo se lee)
+    void setGroundAuthority(bool a) { m_groundAuthority = a; }
+    /// El campo empaquetado para la GPU, al planeta activo (el del campo). Vive en quien lo empaqueta.
+    void setGroundCoverData(const std::vector<uint32_t>* packed) { if (auto* t = activeTerrestrialMut()) t->setGroundCover(packed); }
+    /// El clima FIJO de un sitio para el campo de suelo (temperatura media y humedad del muestreador del terreno).
+    Materials::GroundField::ClimateSample groundClimateAt(const glm::dvec3& dir) const;
 
     const std::vector<Planet>& getPlanets() const { return m_planets; }
           std::vector<Planet>& getPlanets()       { return m_planets; }
@@ -605,6 +619,9 @@ public:
      */
     int validateOrbits() const;
 private:
+    GroundMaterial m_coverSnow = Materials::kNone, m_coverArid = Materials::kNone;   // ver setCoverMaterials
+    Materials::GroundField* m_groundField = nullptr;                                  // ver setGroundField
+    bool m_groundAuthority = true;
 };
 
 } // namespace Haruka::World::Planet

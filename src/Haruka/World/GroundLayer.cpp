@@ -5,53 +5,39 @@
 
 namespace Haruka::World {
 
-float GroundLayer::lifetimeFor(GroundMaterial m) {
-    switch (m) {
-        case GroundMaterial::Snow: return 180.0f;  // aguanta: en nieve se ve tu camino de vuelta
-        case GroundMaterial::Mud:  return 120.0f;  // el barro conserva la forma hasta que se seca
-        case GroundMaterial::Sand: return 35.0f;   // el borde se desmorona solo
-        case GroundMaterial::Ash:  return 45.0f;
-        default:                   return 0.0f;
-    }
+float GroundLayer::lifetimeFor(GroundMaterial m) const {
+    const Materials::Material* x = m_materials ? m_materials->get(m) : nullptr;
+    return x ? (float)x->markLifeS : 0.0f;
 }
 
-float GroundLayer::sinkDepthFor(GroundMaterial m) {
-    switch (m) {
-        case GroundMaterial::Snow: return 0.14f;   // nieve profunda: hasta el tobillo largo
-        case GroundMaterial::Mud:  return 0.07f;
-        case GroundMaterial::Sand: return 0.05f;
-        case GroundMaterial::Ash:  return 0.06f;
-        default:                   return 0.0f;
-    }
+float GroundLayer::sinkDepthFor(GroundMaterial m) const {
+    const Materials::Material* x = m_materials ? m_materials->get(m) : nullptr;
+    return x ? (float)x->sinkM : 0.0f;
 }
 
-float GroundLayer::speedFactorFor(GroundMaterial m) {
-    switch (m) {
-        case GroundMaterial::Snow: return 0.62f;   // andar por nieve cuesta, y se nota
-        case GroundMaterial::Mud:  return 0.72f;
-        case GroundMaterial::Sand: return 0.80f;
-        case GroundMaterial::Ash:  return 0.85f;
-        default:                   return 1.0f;
-    }
+float GroundLayer::speedFactorFor(GroundMaterial m) const {
+    const Materials::Material* x = m_materials ? m_materials->get(m) : nullptr;
+    return x ? (float)x->speed : 1.0f;
 }
 
-float GroundLayer::fade(const Stamp& s, double now) {
-    const float life = lifetimeFor(s.material);
+float GroundLayer::fade(const Stamp& s, double now) const {
+    const Materials::Material* x = m_materials ? m_materials->get(s.material) : nullptr;
+    const float life = x ? (float)x->markLifeS : 0.0f;
     if (life <= 0.0f) return 0.0f;
     const float t = (float)((now - s.bornAt) / (double)life);
     if (t >= 1.0f) return 0.0f;
     if (t <= 0.0f) return s.depth;
-    // Curvas distintas por material, y se ven: la ARENA pierde la forma casi enseguida (el borde cae
-    // sobre la huella) mientras que la NIEVE se mantiene y desaparece al final, cuando la tapa lo que
-    // sigue cayendo. Una sola curva lineal haría que las dos se comportaran igual.
-    const float k = (s.material == GroundMaterial::Sand || s.material == GroundMaterial::Ash)
+    // Curvas distintas por material, y se ven: lo SUELTO (arena) pierde la forma casi enseguida (el borde cae
+    // sobre la huella) mientras que lo COHESIVO (nieve) se mantiene y desaparece al final, cuando la tapa lo que
+    // sigue cayendo. Una sola curva lineal haría que las dos se comportaran igual. Lo decide la cohesión de la tabla.
+    const float k = x->cohesion < 0.2
                   ? (1.0f - t) * (1.0f - t)          // desmoronamiento rápido
                   : 1.0f - t * t * t;                // persistente y luego cae
     return s.depth * std::max(0.0f, k);
 }
 
 void GroundLayer::stamp(const Stamp& s) {
-    if (s.material == GroundMaterial::None || s.depth <= 0.0f) return;
+    if (!m_materials || !m_materials->get(s.material) || s.depth <= 0.0f) return;
     m_stamps.push_back(s);
     // Cola acotada: la huella más vieja cede el sitio. Sin esto, cruzar el mundo andando haría crecer
     // la lista sin techo y el pase de huellas se volvería más caro cuanto más tiempo llevaras jugando.

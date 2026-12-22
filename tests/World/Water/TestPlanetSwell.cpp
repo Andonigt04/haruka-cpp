@@ -90,7 +90,7 @@ void test_planet_swell() {
         for (int i = 0; i < sw.model().nlon(); ++i) oceanCells += sw.model().isOcean(i, j) ? 1 : 0;
 
     Haruka::World::WeatherSystem wx;
-    wx.configure(0u);                         // la semilla del planeta del juego (`main.scene`)
+    wx.configure(0u, 6371000.0);                         // la semilla del planeta del juego (`main.scene`)
     const double t0 = 3.0 * 86400.0;          // hora del mundo a la que se mira
     sw.setTime(t0 - c.spinUpS);
     const auto a = std::chrono::steady_clock::now();

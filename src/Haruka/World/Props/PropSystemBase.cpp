@@ -1,4 +1,5 @@
 #include "Haruka/World/Props/PropSystemBase.h"
+#include "Haruka/World/Props/WindSway.h"
 
 #include "Haruka/Core/Camera.h"
 #include "Haruka/Core/Jobs/JobSystem.h"
@@ -218,6 +219,23 @@ bool PropSystemBase::propsDisabled() {
 
 // ── prototipos ────────────────────────────────────────────────────────────────────────────────
 
+std::vector<PropVertex> PropSystemBase::propVertices(const Haruka::Tools::ProcGraph::TreeMeshData& tm) {
+    std::vector<PropVertex> verts;
+    verts.reserve(tm.positions.size());
+    for (size_t vi = 0; vi < tm.positions.size(); ++vi) {
+        PropVertex pv;
+        pv.pos    = tm.positions[vi];
+        pv.normal = glm::packSnorm3x10_1x2(glm::vec4(
+            (vi < tm.normals.size()) ? tm.normals[vi] : glm::vec3(0, 1, 0), 0.0f));
+        pv.color  = packPropColor((vi < tm.colors.size()) ? tm.colors[vi] : glm::vec3(1.0f));
+        pv.uv     = (vi < tm.uvs.size())     ? tm.uvs[vi]     : glm::vec2(0.0f);
+        // Roca/casa no traen partId (sin esqueleto): parte 0, la que se lleva el prop entero.
+        pv.partId = (vi < tm.partId.size()) ? (float)tm.partId[vi] : 0.0f;
+        verts.push_back(pv);
+    }
+    return verts;
+}
+
 const PrototypeGpu* PropSystemBase::prototypeGpu(const InstancedPrototype& proto) {
     auto it = m_protoMesh.find(proto.name);
     if (it != m_protoMesh.end()) return &it->second;
@@ -235,19 +253,7 @@ const PrototypeGpu* PropSystemBase::prototypeGpu(const InstancedPrototype& proto
     for (int lod = 0; lod < PrototypeGpu::kLods; ++lod) {
         const Haruka::Tools::ProcGraph::TreeMeshData tm = bakePrototypeMesh(proto, kLodDetail[lod]);
         if (tm.positions.empty()) continue;
-        std::vector<PropVertex> verts;
-        verts.reserve(tm.positions.size());
-        for (size_t vi = 0; vi < tm.positions.size(); ++vi) {
-            PropVertex pv;
-            pv.pos    = tm.positions[vi];
-            pv.normal = glm::packSnorm3x10_1x2(glm::vec4(
-                (vi < tm.normals.size()) ? tm.normals[vi] : glm::vec3(0, 1, 0), 0.0f));
-            pv.color  = packPropColor((vi < tm.colors.size()) ? tm.colors[vi] : glm::vec3(1.0f));
-            pv.uv     = (vi < tm.uvs.size())     ? tm.uvs[vi]     : glm::vec2(0.0f);
-            // Roca/casa no traen partId (sin esqueleto): parte 0, la que se lleva el prop entero.
-            pv.partId = (vi < tm.partId.size()) ? (float)tm.partId[vi] : 0.0f;
-            verts.push_back(pv);
-        }
+        const std::vector<PropVertex> verts = propVertices(tm);
         pg.vbo[lod] = dev->createBuffer(RHI::BufferUsage::Vertex, verts.size() * sizeof(PropVertex), verts.data());
         pg.ebo[lod] = dev->createBuffer(RHI::BufferUsage::Index, tm.indices.size() * sizeof(unsigned int), tm.indices.data());
         pg.indexCount[lod]  = (uint32_t)tm.indices.size();
@@ -261,10 +267,22 @@ const PrototypeGpu* PropSystemBase::prototypeGpu(const InstancedPrototype& proto
     pg.albedo = pm.albedo; pg.normal = pm.normal; pg.metallic = pm.metallic;
     pg.roughness = pm.roughness; pg.ao = pm.ao;
     pg.metallicS = pm.metallicS; pg.roughnessS = pm.roughnessS; pg.aoS = pm.aoS; pg.mask = pm.mask;
+    // LA PLANTA COMO VIGA (`PlantBend.h`): los MISMOS números con que se horneó la malla. Lo que no crece (roca, casa)
+    // y los cúmulos de lejos (masa entera, fuera del campo) son rígidos.
+    // w = PLANTADO en el suelo (todo prop sembrado lo está: el viento mece sus hojas según su altura sobre el pie). Un trozo
+    // suelto de lo que se rompió no (`drawPieces` lo pone a 0).
+    pg.bend = glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
+    {
+        const PropShapeKind shape = propShapeKind(proto.name);
+        if (!isClumpProto(proto.name) && shape != PropShapeKind::Rock && shape != PropShapeKind::House) {
+            const PropTreeParams tp = propTreeParams(proto.name);
+            pg.bend = glm::vec4(tp.height, tp.trunkR, tp.youngPa, 1.0f);
+        }
+    }
     return &m_protoMesh.emplace(proto.name, pg).first->second;
 }
 
-void PropSystemBase::bindPrototypeMaterial(RHI::Context* ctx, const PrototypeGpu& pg) {
+void PropSystemBase::bindPrototypeMaterial(RHI::Context* ctx, const PrototypeGpu& pg) const {
     // ⚠️ SE ATAN LOS CINCO SLOTS SIEMPRE: en Vulkan un descriptor sin atar es basura (props GRISES,
     // visto en RenderDoc como `u_matMetallic` sin recurso). El relleno lo ignora el shader por la
     // mascara, asi que no cambia el resultado en GL.
@@ -273,6 +291,7 @@ void PropSystemBase::bindPrototypeMaterial(RHI::Context* ctx, const PrototypeGpu
     ctx->bindTexture(2, valid(pg.metallic)  ? pg.metallic  : fallbackTexture(FallbackTex::Metallic));
     ctx->bindTexture(3, valid(pg.roughness) ? pg.roughness : fallbackTexture(FallbackTex::White));
     ctx->bindTexture(4, valid(pg.ao)        ? pg.ao        : fallbackTexture(FallbackTex::White));
+    ctx->bindTexture(21, valid(m_pushTex)   ? m_pushTex    : fallbackTexture(FallbackTex::White));   // el shader no lo lee si `fieldE.w` = 0
 }
 
 RHI::BufferHandle PropSystemBase::paramsUBO(RHI::Device* dev, int proto) {
@@ -293,6 +312,23 @@ PropParams PropSystemBase::makeParams(const PrototypeGpu& pg, const glm::vec3& w
     pp.weather   = f.weather;
     const RHI::Device* dev = RHI::device();
     pp.flags     = glm::vec4(dev && dev->backend() == RHI::Backend::Vulkan ? 1.0f : 0.0f, 1.0f, 1.0f, 0.0f);
+    // El viento en el mundo: el campo de rachas anclado con la cámara en doble (`WindSway.h`).
+    if (f.camera) {
+        const glm::dvec3 cam(f.camera->position);
+        glm::dvec3 planetC(0.0); double planetR = 0.0;
+        const glm::dvec3 up = (f.planets && f.planets->getActivePlanet(planetC, planetR) && glm::length(cam - planetC) > 1.0)
+                                  ? glm::normalize(cam - planetC) : glm::dvec3(0.0, 1.0, 0.0);
+        const WindFrame w = windFrame(wind, cam, up, (double)time);
+        pp.gustDir  = glm::vec4(w.dir, w.offAlong);
+        pp.gustSide = glm::vec4(w.side, w.offSide);
+        // El campo de empuje: su marco, con el centro relativo a la cámara (en doble hasta aquí).
+        if (f.push.res > 0 && valid(f.pushTex)) {
+            pp.fieldO = glm::vec4(glm::vec3(f.push.anchor - cam), f.push.texelM);
+            pp.fieldE = glm::vec4(glm::vec3(f.push.east), (float)f.push.res);
+            pp.fieldN = glm::vec4(glm::vec3(f.push.north), 0.0f);
+        }
+    }
+    pp.bend = pg.bend;
     return pp;
 }
 
@@ -373,6 +409,27 @@ bool PropSystemBase::SurfaceFilter::removes(const glm::vec3& dir) const {
     // CRÁTERES: una explosión despeja lo que había dentro (tierra desnuda), y lo que quedara estaría
     // clavado a la cota de antes, flotando sobre el cuenco.
     return planet->vox().surfaceDeltaM(glm::dvec3(dir)) < -0.05f;
+}
+
+int PropSystemBase::ensurePrototype(const std::string& pn) {
+    for (int i = 0; i < m_registry.prototypeCount(); ++i)
+        if (m_registry.prototype(i).name == pn) return i;
+    InstancedPrototype p;
+    p.name = pn;
+    // `meshSeed` = hash32 de planeta+nombre: un árbol es SIEMPRE el mismo árbol.
+    uint32_t h = 2166136261u;
+    for (const char c : m_planet) h = (h ^ (uint8_t)c) * 16777619u;
+    for (const char c : pn)       h = (h ^ (uint8_t)c) * 16777619u;
+    p.meshSeed = Haruka::Tools::ProcGraph::hash32(h);
+    p.lodLevel = 0;
+    m_registry.addPrototype(p);
+    return m_registry.prototypeCount() - 1;
+}
+
+int PropSystemBase::findPrototype(const std::string& pn) const {
+    for (int i = 0; i < m_registry.prototypeCount(); ++i)
+        if (m_registry.prototype(i).name == pn) return i;
+    return -1;
 }
 
 // ── re-siembra ────────────────────────────────────────────────────────────────────────────────
@@ -495,18 +552,7 @@ void PropSystemBase::refreshScatter(Core::Camera* camera, Planet::PlanetarySyste
     // registra TAMBIÉN sus CÚMULOS (`clump#<proto>#k`): las celdas gruesas de lejanía instalan una
     // masa por celda en vez de individuos (la malla del cúmulo se hornea bajo este mismo nombre,
     // por forma: bosque, pedregal, aldea o pradera). Es DERIVADO (shouldClumpFar), no un flag.
-    auto registerProto = [&](const std::string& pn) {
-        for (int i = 0; i < m_registry.prototypeCount(); ++i)
-            if (m_registry.prototype(i).name == pn) return;
-        InstancedPrototype p;
-        p.name = pn;
-        uint32_t h = 2166136261u;
-        for (const char c : m_planet) h = (h ^ (uint8_t)c) * 16777619u;
-        for (const char c : pn)       h = (h ^ (uint8_t)c) * 16777619u;
-        p.meshSeed = Haruka::Tools::ProcGraph::hash32(h);
-        p.lodLevel = 0;
-        m_registry.addPrototype(p);
-    };
+    auto registerProto = [&](const std::string& pn) { ensurePrototype(pn); };
     // Solo las capas de ESTE sistema; el scatter salta el resto por índice (`layerOwned`).
     std::vector<uint8_t> owned(table.layers.size(), 0);
     for (size_t li = 0; li < table.layers.size(); ++li) {
@@ -520,6 +566,7 @@ void PropSystemBase::refreshScatter(Core::Camera* camera, Planet::PlanetarySyste
                     registerProto(clumpProtoName(pn, k));
         }
     }
+    onLayerTable(table, planet->config().seed ? planet->config().seed : 1u);   // lo que el sistema haga con el resto
     if (m_registry.prototypeCount() == 0) return;
 
     PropScatterParams params;

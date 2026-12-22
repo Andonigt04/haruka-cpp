@@ -32,7 +32,6 @@
 
 #include "Haruka/World/Props/PropLayer.h"        // PropLayerTable, PlacedProp
 #include "Haruka/World/Props/PropCollider.h"     // shouldClumpFar (toda capa se funde en masa de lejanía)
-#include "Haruka/World/Props/MassBurst.h"        // kMassMaxCount: el brote de la capa masiva
 #include "Haruka/World/Planet/Biomes.h"            // classifyBiome / biomeKey: la identidad `biome` del when
 #include "Haruka/World/Planet/PlanetFields.h"    // FieldSample
 #include "Haruka/World/Terrain/CubeSphere.h"      // cubeFaceToDir / dirToCubeFaceClosed: el cuantizador
@@ -197,36 +196,20 @@ struct PropScatterParams {
     float fadeInM = 0.0f;
     /// Scatter ANIDADO por píxeles (`pixPerRad` > 0): sustituye a las bandas (`lods[0]` da la celda fina).
     PropPixelLod pixelLod;
-    /// ── PRIMER PLANO DE HIERBA (dentro del instancing de props) ──────────────────────────────
-    /// La capa libre de HIERBA (`isGrassProp`, claimRadius == 0) multiplica su `perCell` hasta
-    /// `grassNearMul` x dentro de `grassNearM` m de la camara, y vuelve a x1 tras `grassNearFadeM`
-    /// m mas; el multiplicador sube TAMBIEN su probabilidad de ganar la celda (mas celdas herbosas
-    /// cerca, no solo mas matas en las mismas). Con 0 o 1 queda el scatter historico (los tests no
-    /// cambian); PropSystem lo enciende: la hierba densa que ANTES generaba el `GrassRenderer` con
-    /// su pase de GPU aparte sale de aqui — el mismo instancing, mas barato, y aplanable como estado
-    /// de props (`flattenNear`). Otras capas libres (arbusto, liquen) no se disparan. Solo sotobosque
-    /// de hierba: su recuento puede depender de donde esta la camara; las exclusivas (arbol/roca/
-    /// casa) siguen siendo f(celda, seed).
-    float grassNearM     = 0.0f;
-    float grassNearMul   = 1.0f;
-    float grassNearFadeM = 80.0f;
-    /// ── CAPA MASIVA (`MassBurst.h`) ──────────────────────────────────────────────────────────────
-    /// true = toda capa evaluada emite UN brote por celda (`burst` = cuántas matas) en vez de N
-    /// instancias (los cúmulos de lejanía siguen siendo uno por celda). Lo enciende `GrassSystem`. false = el scatter histórico, mata a mata (los
-    /// tests del scatter cuentan instancias y no cambian). PropSystem lo enciende.
-    bool  massBursts     = false;
     /// ── DE QUIÉN ES CADA CAPA ────────────────────────────────────────────────────────────────────
     /// Por ÍNDICE de capa: 1 = este scatter la evalúa, 0 = la salta (vacío = todas). Así dos
-    /// sistemas (`PropSystem` y `GrassSystem`) se reparten la tabla sin tocarla: los hashes usan el
+    /// sistemas se reparten la tabla sin tocarla: los hashes usan el
     /// índice de la capa como sal, y filtrar la tabla los cambiaría. Una capa saltada pesa 0, que es
     /// lo mismo que si no aceptara la celda, y las libres tiran su dado aparte: la unión de los dos
-    /// scatters es EXACTAMENTE el scatter de toda la tabla (lo fija `mass_scatter_equivalence`).
+    /// scatters es EXACTAMENTE el scatter de toda la tabla.
     std::vector<uint8_t> layerOwned;
 };
 
-/** @brief ¿Pertenece esta capa a la CAPA MASIVA (`GrassSystem`) y no a los props? Libre (no reclama
+/** @brief ¿Es esta capa CUBIERTA DEL SUELO (hierba, flores, líquenes) y no un prop? Libre (no reclama
  *  sitio) y SIN collider en ninguno de sus prototipos: la hierba se atraviesa; un arbusto o una
- *  flor con esqueleto colisionan, así que siguen siendo props aunque no reclamen sitio. */
+ *  flor con esqueleto colisionan, así que siguen siendo props aunque no reclamen sitio.
+ *  ⚠️ 22-12: el `GrassSystem` que las dibujaba se quitó; hasta que el sistema de cubierta nuevo (que lee el campo de suelo)
+ *  las coja, PropSystem las sigue saltando: dibujarlas como props sería millones de instancias. */
 inline bool isMassLayer(const PropLayer& L) {
     if (L.mesh.empty() || L.claimRadius > 0.0f) return false;
     for (const std::string& pn : L.prototypeNames())
@@ -246,11 +229,6 @@ struct ScatteredProp {
     float       scale      = 1.0f;              ///< escala de la capa × variación de celda
     glm::vec3   tint       = glm::vec3(1.0f);   ///< tinte por instancia (variedad sin geometría)
     uint32_t    state      = 0;                 ///< 0 = vivo · >0 = oculto/destruido (tocón)
-    /// BROTE de la capa masiva (`params.massBursts`): >0 = este registro son `burst` matas que la GPU
-    /// reconstruye (`MassBurst.h`), no una instancia. `scale` es entonces la escala MÍNIMA de la capa.
-    uint32_t    burst      = 0;
-    float       burstCellM = 0.0f;              ///< lado de la celda del brote (m)
-    float       burstScaleMax = 1.0f;           ///< escala MÁXIMA de la capa
     /// Normal del SUELO para apoyar la instancia (0 = la vertical `dir`). Solo el cúmulo de lejanía.
     glm::vec3   up         = glm::vec3(0.0f);
     /// Scatter ANIDADO (`params.pixelLod`): 1 = individuo, 2 = masa; 0 = scatter por bandas. Con el
@@ -496,16 +474,14 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                 // punto muestreado (con su cota exacta); las demás con otro jitter dentro de la MISMA
                 // celda y la cota de la primera (a 12 m la diferencia es la del quad; la hierba no la
                 // nota y así no se paga otro muestreo).
-                auto emit = [&](int li, float nearD = 1.0f) {
+                auto emit = [&](int li) {
                     const PropLayer& L = table.layers[li];
                     if (stats) {
                         ++stats->placed[(size_t)li];
                         if (biome != Planet::Biome::COUNT)
                             ++stats->placedByBiome[(size_t)li * (size_t)Planet::Biome::COUNT + (size_t)biome];
                     }
-                    // `nearD` > 1 = el halo de primer plano pide mas matas aqui (capa libre cerca de
-                    // la camara): mas individuos de un BROTE compartido, no mallas nuevas.
-                    const int nInst = std::max(1, (int)std::lround(L.perCell * std::max(nearD, 1.0f)));
+                    const int nInst = std::max(1, (int)std::lround(L.perCell));
                     // CÚMULO de lejanía: la capa YA pasó la ecología (coverage + variante + sorteo);
                     // si la celda es gruesa (nivel del cubo ≤ clumpLvlMax) se instala UNA MASA por
                     // celda en vez de los individuos — cualquier forma de la capa: el bake hornea
@@ -540,23 +516,6 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                         out.push_back(pr);
                         return;
                     }
-                    // CAPA MASIVA: la hierba NO es un prop → UN brote por celda, aunque sea de una
-                    // mata. La identidad mezcla la capa: dos capas en la misma celda son dos brotes.
-                    if (params.massBursts) {
-                        ScatteredProp pr;
-                        pr.mesh          = protoOf[li];
-                        pr.layerIndex    = li;
-                        pr.dir           = dir;
-                        pr.heightM       = hM;
-                        pr.cellSeed      = PG::hash32(hc ^ (uint32_t)(li * 0x85EBCA6Bu) ^ 0x6D2B79F5u);
-                        pr.scale         = L.scaleMin;
-                        pr.burstScaleMax = L.scaleMax;
-                        pr.burst         = (uint32_t)std::min(nInst, (int)kMassMaxCount);
-                        pr.burstCellM    = cell;
-                        pr.lodKind = tagKind; pr.lodLevel = (uint8_t)lvl;
-                        out.push_back(pr);
-                        return;
-                    }
                     for (int k = 0; k < nInst; ++k) {
                         const uint32_t hk = (k == 0) ? hc : PG::hash32(hc ^ (uint32_t)(k * 0x9E3779B9u) ^ (uint32_t)(li * 0x85EBCA6Bu));
                         glm::vec3 dk = dir;
@@ -583,29 +542,12 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                     }
                 };
 
-                // Capas LIBRES: dado propio, independiente. El `nearD` les da masa cerca de la camara
-                // (primer plano de hierba): rampa 1..grassNearMul dentro del halo, fundiendose a x1 en
-                // `grassNearFadeM`. Va por DISTANCIA a la camara porque es sotobosque (decorativo, no
-                // estado sincronizado); las capas EXCLUSIVAS siguen siendo f(celda, seed) a secas.
-                auto nearD = [&](int li, float d) -> float {
-                    if (params.grassNearM <= 0.0f || params.grassNearMul <= 1.0f) return 1.0f;
-                    // Solo ALTURA DE HIERBA/Hierba: el halo sustituye al renderer GPU de hierba del
-                    // primer plano; los arbustos/liquenes (otras capas libres) NO se disparan cerca.
-                    if (!isGrassProp(table.layers[li].mesh)) return 1.0f;
-                    const float t = (params.grassNearM - d) / std::max(params.grassNearFadeM, 1.0f);
-                    return 1.0f + (params.grassNearMul - 1.0f) * std::clamp(t, 0.0f, 1.0f);
-                };
+                // Capas LIBRES: dado propio, independiente (f(celda, seed), como las exclusivas).
                 for (int li = 0; li < nL; ++li) {
                     if (w[li] <= 0.0f || table.layers[li].claimRadius > 0.0f) continue;
-                    // El halo NO solo multiplica el recuento por celda: sube tambien la PROBABILIDAD
-                    // de que la celda lleve hierba (el dado se juega contra `w * nearD`). Sin esto,
-                    // cerca solo habria mas matas donde YA ganaba la capa (una pradera seguiria rala
-                    // con montones de matas en los mismos huecos). La ecologia (`coverage/density`)
-                    // sigue limitando cualitativamente donde crece.
-                    const float wEff = (w[li] > 0.0f) ? w[li] * nearD(li, d) : 0.0f;
                     const float rf = PG::WhiteNode::hashFloat((int)hc, 250 + li, 0, params.seed);
-                    if (rf > wEff) { if (stats) ++stats->noDensity[(size_t)li]; continue; }
-                    emit(li, nearD(li, d));
+                    if (rf > w[li]) { if (stats) ++stats->noDensity[(size_t)li]; continue; }
+                    emit(li);
                     if ((int)out.size() >= params.maxProps) return true;
                 }
                 if (total <= 0.0f) return false;

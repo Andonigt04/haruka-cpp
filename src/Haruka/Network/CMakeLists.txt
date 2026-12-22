@@ -12,7 +12,7 @@
 #
 # No test saw it: `tests/Network/TestDGS.cpp` dlopens from `haruka_tests`, which ALREADY links the engine, so the symbol
 # came in through the back door. `dgs_live_terrain` found it, loading the module from the real node.
-add_library(haruka_rules SHARED DefaultRules.cpp "${HARUKA_SRC_DIR}/Haruka/Core/Logger.cpp")
+add_library(haruka_rules SHARED DefaultRules.cpp ZoneGround.cpp "${HARUKA_SRC_DIR}/Haruka/Core/Logger.cpp")
 target_include_directories(haruka_rules PRIVATE
     "${HARUKA_SRC_DIR}" "${PROJECT_SOURCE_DIR}/external/dgs")
 target_link_libraries(haruka_rules PRIVATE glm::glm nlohmann_json::nlohmann_json)

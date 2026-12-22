@@ -30,6 +30,7 @@ Multijugador con un servidor **autoritativo** (DGS) que valida con el **mismo c�
 | Módulo `NETWORK` | Compila o no el cliente de red |
 | `HARUKA_RULES_HEIGHT_FIELD=<fichero>` | Campo de altura para el servidor |
 | `HARUKA_RULES_PIECE_CATALOG=<fichero>` | Catálogo de piezas para validar |
+| `HARUKA_RULES_MATERIALS=<fichero>` | Tabla de materiales del juego (su `materials.json`, con el bloque `ground`). Con ella la zona simula el campo de suelo (nieve, fuego, arena…) y lo reparte (`PKT_FIELD_STATE`); sin ella no hay campo en red. Tiene que ser EL MISMO fichero que el del cliente: si la huella no coincide, el cliente rechaza lo que recibe. Ver `docs/guides/MATERIALES.md` |
 
 ## Cómo usarlo
 

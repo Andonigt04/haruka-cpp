@@ -1,4 +1,5 @@
 #include "Haruka/World/Props/PropSystem.h"
+#include "Haruka/World/Props/PieceMesh.h"   // la malla de un trozo
 #include "Haruka/Settings/QualityBudget.h"   // la calidad como presupuesto de ms
 #include "Haruka/Core/Modules.h"   // HARUKA_MOD_PHYSICS: without it the colliders compiled to nothing
 #include "Haruka/Core/Jobs/JobSystem.h"
@@ -45,7 +46,7 @@ using Renderer::fallbackTexture;
 
 namespace {
 
-// `PropParams` (UBO binding 6) y `PropVertex` viven en PropGpu.h: la capa masiva usa los mismos.
+// `PropParams` (UBO binding 6) y `PropVertex` viven en PropGpu.h.
 /// UBO del pase de sombras de props: matriz de luz + el mismo origen relativo.
 struct PropShadowUBO {
     glm::mat4 lightSpace;
@@ -66,6 +67,13 @@ void PropSystem::shutdown() {
         if (valid(m_shadowPSO)) dev->destroy(m_shadowPSO);
     }
     m_shadowUBO = {}; m_instPSO = {}; m_shadowPSO = {};
+    if (RHI::Device* dev = RHI::device())
+        for (auto& [id, g] : m_pieceGpu) { if (valid(g.vbo)) dev->destroy(g.vbo); if (valid(g.ebo)) dev->destroy(g.ebo); }
+    m_pieceGpu.clear(); m_pieceSrcMesh.clear();
+    if (RHI::Device* dev = RHI::device(); dev && valid(m_coverPSO)) dev->destroy(m_coverPSO);
+    m_coverPSO = {};
+    m_cover.shutdown();
+    m_coverTried = false; m_coverDirty = true; m_coverProtoNames.clear();
     m_instancing.reset();
     PropSystemBase::shutdown();   // worker + mallas de prototipo + UBOs de parámetros
 }
@@ -348,6 +356,8 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
     if (propsDisabled() || !m_enabled || m_registry.prototypeCount() <= 0 || !ctx || !f.camera) return;
     RHI::Device* dev = RHI::device();
     if (!dev) return;
+    setPushField(f.push.res > 0 ? f.pushTex : RHI::TextureHandle{});   // lo que pisa el suelo: todo prop lo lee (binding 21)
+    drawCover(ctx, f, stats);   // la cubierta del suelo: su propio tiempo de GPU, antes del de los props
     HARUKA_PROFILE("scene.prop.instanced"); HARUKA_GPU_SCOPE("scene.prop.instanced");
 
     // ── ANIDADO: px/rad de la vista, alcance suave y los pesos que verá la GPU ──
@@ -364,11 +374,12 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
     }
     PropNestedLod nl;
     float lodDHi2[32], lodDLo2[32];   // tienda de la masa de nivel L: peso > 0 si dLo < d < dHi
-    const bool nested = nestedOn() && m_rangeAppliedM > 0.0f;
+    // Sin planeta conocido no hay niveles (dependen de su radio): bandas hasta que la re-siembra lo fije.
+    const bool nested = nestedOn() && m_rangeAppliedM > 0.0f && m_planetR > 0.0;
     if (nested) {
         PropPixelLod pl; pl.pixPerRad = m_pixPerRad; pl.clumpPx = kNestedClumpPx; pl.indPx = kNestedIndPx;
         pl.rangeM = m_rangeShownM;
-        nl = propNestedLod(pl, m_planetR > 0.0 ? m_planetR : 6371000.0, 12.0f);
+        nl = propNestedLod(pl, m_planetR, 12.0f);
         for (int L = 0; L < 32; ++L) {
             const double hi = (L <= nl.lTop) ? 1e30 : std::exp2(nl.k - (L - 1));
             const double lo = (L >= nl.lMax) ? 0.0  : std::exp2(nl.k - (L + 1));
@@ -515,8 +526,10 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
     const Cull propCull = makeCull(f, kLodPx0, kLodPx1);
 
     const glm::dvec3 camD = glm::dvec3(f.camera->position);
-    glm::dvec3 planetC; double planetR = 6371000.0;
-    if (!(f.planets && f.planets->getActivePlanet(planetC, planetR))) planetC = glm::dvec3(0.0);
+    // Los props viven sobre un planeta: sin planeta activo no hay nada que dibujar (antes seguía con centro 0 y el
+    // radio de la Tierra escrito a mano, y reconstruía las instancias con él).
+    glm::dvec3 planetC(0.0); double planetR = 0.0;
+    if (!(f.planets && f.planets->getActivePlanet(planetC, planetR)) || !(planetR > 0.0)) return;
     const int protoCount = m_registry.prototypeCount();
     const int kLods = PrototypeGpu::kLods;
     // Radio de cull por PROTOTIPO (a escala 1): constante por nombre (`propCullRadiusM`), así que es
@@ -725,7 +738,268 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
             }
         }
     }
+    drawPieces(ctx, f, windWorld, propTime, camD, stats);
     if (valid(f.scenePSO)) ctx->bindPipeline(f.scenePSO);   // restaura el PSO de escena (el cierre lo asume)
+}
+
+// ── los trozos de lo que se rompe ─────────────────────────────────────────────────────────────
+
+const PropSystem::PieceGpu* PropSystem::pieceGpu(const Piece& p) {
+    if (auto it = m_pieceGpu.find(p.id); it != m_pieceGpu.end()) return &it->second;
+    if (p.prototype < 0 || p.prototype >= m_registry.prototypeCount()) return nullptr;
+    RHI::Device* dev = RHI::device();
+    if (!dev) return nullptr;
+    const auto& srcMesh = pieceSrcMesh(p.prototype);
+    std::vector<int> keep; std::vector<ClipPlane> planes;
+    if (p.kind == Piece::Kind::Wood) woodPieceClip(p.wood, keep, planes); else rockPieceClip(p.rock, planes);
+    // La cara del corte: el color del material (la madera de dentro, la piedra de dentro).
+    glm::vec3 cap(0.6f);
+    if (const auto* mt = m_pieces.materials()) if (const auto* m = mt->get(p.material)) cap = glm::vec3(m->look.tint[0], m->look.tint[1], m->look.tint[2]);
+    const auto tm = slicePieceMesh(srcMesh, p.meshScale, keep, planes, cap);
+    PieceGpu g;
+    if (!tm.indices.empty()) {
+        const auto verts = propVertices(tm);
+        g.vbo = dev->createBuffer(RHI::BufferUsage::Vertex, verts.size() * sizeof(PropVertex), verts.data());
+        g.ebo = dev->createBuffer(RHI::BufferUsage::Index, tm.indices.size() * sizeof(unsigned int), tm.indices.data());
+        g.indexCount = (uint32_t)tm.indices.size();
+    }
+    return &m_pieceGpu.emplace(p.id, g).first->second;
+}
+
+const Haruka::Tools::ProcGraph::TreeMeshData& PropSystem::pieceSrcMesh(int proto) {
+    auto src = m_pieceSrcMesh.find(proto);
+    if (src == m_pieceSrcMesh.end()) src = m_pieceSrcMesh.emplace(proto, bakePrototypeMesh(m_registry.prototype(proto), 1.0f)).first;
+    return src->second;
+}
+
+uint32_t PropSystem::pieceFromInstance(size_t idx, const glm::dvec3& planetC, double planetR, Materials::MaterialId woodMat,
+                                       Materials::MaterialId rockMat, Core::Camera* camera, Physics::PhysicsEngine* physics) {
+    const auto& insts = m_registry.instances();
+    if (idx >= insts.size()) return 0;
+    const InstancedObject io = insts[idx];
+    if (io.prototype < 0 || io.prototype >= m_registry.prototypeCount()) return 0;
+    const InstancedPrototype& proto = m_registry.prototype(io.prototype);
+    if (isClumpProto(proto.name)) return 0;
+    const PropShapeKind kind = propShapeKind(proto.name);
+    if (kind == PropShapeKind::House) return 0;
+
+    // Su marco: el MISMO que el dibujo y los colliders (`propInstance` / `propInstanceBasis`), en doble.
+    const glm::dvec3 origin = planetC + glm::dvec3(io.dir) * (planetR + (double)io.heightM);
+    const glm::dvec3 upL(0.0, 1.0, 0.0);
+    const glm::dvec3 n = glm::normalize(glm::dvec3(glm::dot(io.up, io.up) > 0.0f ? io.up : io.dir));
+    const glm::dquat rot = glm::rotation(upL, n) * glm::angleAxis((double)io.yaw, upL);
+    const double sc = (double)io.scale;
+    const PieceSet::Look look{ io.prototype, glm::vec3(io.scale) };
+
+    uint32_t id = 0;
+    if (kind == PropShapeKind::Rock) {
+        std::vector<glm::dvec3> pts;
+        for (const auto& p : pieceSrcMesh(io.prototype).positions) pts.push_back(glm::dvec3(p) * sc);
+        if (pts.size() < 4) return 0;
+        id = m_pieces.addRock(Materials::convexFromPoints(pts), rockMat, origin, rot, glm::dvec3(0.0), glm::dvec3(0.0), look, /*anchored*/true);
+    } else {
+        // El esqueleto con el que se horneó la malla: cada parte es la del vértice (`partId`), las ya arrancadas no.
+        const PropTreeParams tp = propTreeParams(proto.name);
+        const auto sk = Haruka::Tools::ProcGraph::treeSkeleton((int)proto.meshSeed, tp.height, tp.trunkR, tp.style);
+        std::vector<glm::dvec3> a, b; std::vector<double> ra, rb; std::vector<int> ids;
+        for (size_t i = 0; i < sk.parts.size(); ++i) {
+            const auto& p = sk.parts[i];
+            if (p.length() < 1e-4f) continue;
+            if (i < 32 && (io.breakMask & (1u << i))) continue;
+            a.push_back(glm::dvec3(p.a) * sc); b.push_back(glm::dvec3(p.b) * sc);
+            ra.push_back(p.radiusA * sc); rb.push_back(p.radiusB * sc); ids.push_back((int)i);
+        }
+        if (a.empty() || ids[0] != 0) return 0;   // sin esqueleto (hierba) o sin tronco
+        id = m_pieces.addWood(Materials::woodFromCones(a, b, ra, rb, /*rooted*/true, &ids), woodMat, origin, rot,
+                              glm::dvec3(0.0), glm::dvec3(0.0), look);
+    }
+    if (!id) return 0;
+
+    // Fuera del registro (y guardado como tal): desde ahora lo dibuja y lo choca su trozo.
+    m_registry.setStateBySeed(io.seed, InstancedObjectState::Destroyed);
+    StateDelta& st = m_state[io.seed];
+    st.seed = io.seed; st.state = (uint32_t)InstancedObjectState::Destroyed;
+    refreshColliders(planetC, planetR, camera ? glm::dvec3(camera->position) : glm::dvec3(0.0), physics);
+    return id;
+}
+
+nlohmann::json PropSystem::savePieces() const {
+    nlohmann::json out = nlohmann::json::array();
+    const auto* mats = m_pieces.materials();
+    auto v3 = [](const glm::dvec3& v) { return nlohmann::json::array({ v.x, v.y, v.z }); };
+    for (const Piece& p : m_pieces.pieces()) {
+        if (!p.body || !mats) continue;
+        const auto* row = mats->get(p.material);
+        if (!row) continue;
+        const glm::dquat q = p.body->orientation;
+        const glm::dvec3 origin = p.body->position - q * p.centroid;   // el marco del trozo (lo que pide `add*`)
+        nlohmann::json e;
+        e["k"] = p.kind == Piece::Kind::Wood ? "wood" : "rock";
+        e["m"] = row->name;
+        e["proto"] = (p.prototype >= 0 && p.prototype < m_registry.prototypeCount()) ? m_registry.prototype(p.prototype).name : "";
+        e["sc"] = nlohmann::json::array({ p.meshScale.x, p.meshScale.y, p.meshScale.z });
+        e["o"] = v3(origin);
+        e["q"] = nlohmann::json::array({ q.w, q.x, q.y, q.z });
+        e["v"] = v3(p.body->velocity);
+        e["w"] = v3(p.body->angularVel);
+        e["an"] = p.body->anchored;
+        if (p.kind == Piece::Kind::Wood) {
+            nlohmann::json segs = nlohmann::json::array();
+            for (const auto& g : p.wood.segs)
+                segs.push_back({ g.partId, g.parent, g.attachT, v3(g.a), v3(g.b), g.ra, g.rb, g.t0, g.t1, v3(g.faceA), v3(g.faceB) });
+            nlohmann::json notches = nlohmann::json::array();
+            for (const auto& n : p.wood.notches) notches.push_back({ n.partId, n.t, n.removedM3, v3(n.side) });
+            e["segs"] = segs; e["notches"] = notches; e["rooted"] = p.wood.rooted;
+        } else {
+            nlohmann::json planes = nlohmann::json::array();
+            for (const auto& pl : p.rock.planes) planes.push_back({ pl.x, pl.y, pl.z, pl.w });
+            e["planes"] = planes; e["dmg"] = p.rock.damageJ;
+        }
+        out.push_back(std::move(e));
+    }
+    return out;
+}
+
+bool PropSystem::loadPieces(const nlohmann::json& j, Physics::PhysicsEngine* physics, const Materials::MaterialTable* mats) {
+    if (!physics || !mats || !j.is_array()) return false;
+    m_pieces.setPhysics(physics);
+    m_pieces.setMaterials(mats);
+    m_pieces.clear();
+    sweepPieceGpu();
+    auto v3 = [](const nlohmann::json& a) { return glm::dvec3(a.at(0).get<double>(), a.at(1).get<double>(), a.at(2).get<double>()); };
+    for (const auto& e : j) {
+        try {
+            const Materials::MaterialId mat = mats->find(e.at("m").get<std::string>());
+            if (mat == Materials::kNone) continue;   // la tabla ya no tiene ese material: el trozo no se puede rehacer
+            PieceSet::Look look;
+            look.prototype = findPrototype(e.value("proto", std::string()));
+            const auto& sc = e.at("sc");
+            look.meshScale = glm::vec3(sc.at(0).get<float>(), sc.at(1).get<float>(), sc.at(2).get<float>());
+            const auto& qa = e.at("q");
+            const glm::dquat q(qa.at(0).get<double>(), qa.at(1).get<double>(), qa.at(2).get<double>(), qa.at(3).get<double>());
+            const glm::dvec3 o = v3(e.at("o")), v = v3(e.at("v")), w = v3(e.at("w"));
+            if (e.at("k").get<std::string>() == "wood") {
+                Materials::WoodPiece wp;
+                wp.rooted = e.value("rooted", false);
+                for (const auto& g : e.at("segs")) {
+                    Materials::WoodSegment s;
+                    s.partId = g.at(0).get<int>(); s.parent = g.at(1).get<int>(); s.attachT = g.at(2).get<double>();
+                    s.a = v3(g.at(3)); s.b = v3(g.at(4)); s.ra = g.at(5).get<double>(); s.rb = g.at(6).get<double>();
+                    s.t0 = g.at(7).get<double>(); s.t1 = g.at(8).get<double>();
+                    if (g.size() > 10) { s.faceA = v3(g.at(9)); s.faceB = v3(g.at(10)); }
+                    wp.segs.push_back(s);
+                }
+                for (const auto& n : e.at("notches"))
+                    wp.notches.push_back({ n.at(0).get<int>(), n.at(1).get<double>(), n.at(2).get<double>(),
+                                           n.size() > 3 ? v3(n.at(3)) : glm::dvec3(0.0) });
+                m_pieces.addWood(wp, mat, o, q, v, w, look);
+            } else {
+                Materials::ConvexPiece cp;
+                for (const auto& pl : e.at("planes"))
+                    cp.planes.push_back(glm::dvec4(pl.at(0).get<double>(), pl.at(1).get<double>(), pl.at(2).get<double>(), pl.at(3).get<double>()));
+                cp.damageJ = e.value("dmg", 0.0);
+                m_pieces.addRock(cp, mat, o, q, v, w, look, e.value("an", false));
+            }
+        } catch (const std::exception&) {
+            // Un trozo mal escrito no tumba la partida: se pierde ese, los demás vuelven.
+        }
+    }
+    return true;
+}
+
+PropSystem::Strike PropSystem::strikeAt(const glm::dvec3& center, double radius, const glm::dvec3& dir, double energyJ,
+                                        const std::string& tool, uint32_t seed, Materials::MaterialId woodMat,
+                                        Materials::MaterialId rockMat, Core::Camera* camera, Planet::PlanetarySystem* planets,
+                                        Physics::PhysicsEngine* physics, const Materials::MaterialTable* mats) {
+    glm::dvec3 planetC(0.0); double planetR = 0.0;
+    if (!planets || !planets->getActivePlanet(planetC, planetR)) return Strike{};
+    return strikeAt(center, radius, dir, energyJ, tool, seed, woodMat, rockMat, planetC, planetR, camera, physics, mats);
+}
+
+PropSystem::Strike PropSystem::strikeAt(const glm::dvec3& center, double radius, const glm::dvec3& dir, double energyJ,
+                                        const std::string& tool, uint32_t seed, Materials::MaterialId woodMat,
+                                        Materials::MaterialId rockMat, const glm::dvec3& planetC, double planetR,
+                                        Core::Camera* camera, Physics::PhysicsEngine* physics, const Materials::MaterialTable* mats) {
+    Strike out;
+    if (!physics || !mats || !(planetR > 0.0)) return out;
+    m_pieces.setPhysics(physics);
+    m_pieces.setMaterials(mats);
+
+    // El prop sembrado más cercano (la misma prueba que la física: distancia a sus cajas).
+    auto distToOBB = [](const PropWorldOBB& o, const glm::dvec3& p) {
+        const glm::dvec3 d = p - o.center;
+        glm::dvec3 l(glm::dot(d, glm::dvec3(o.rot[0])), glm::dot(d, glm::dvec3(o.rot[1])), glm::dot(d, glm::dvec3(o.rot[2])));
+        return glm::length(l - glm::clamp(l, -o.halfExtents, o.halfExtents));
+    };
+    const int protoCount = m_registry.prototypeCount();
+    double instD = radius; size_t instIdx = (size_t)-1;
+    const auto& insts = m_registry.instances();
+    for (size_t ii = 0; ii < insts.size(); ++ii) {
+        const auto& io = insts[ii];
+        if (io.state != (uint32_t)InstancedObjectState::Alive || io.prototype < 0 || io.prototype >= protoCount) continue;
+        const glm::dvec3 wp = planetC + glm::dvec3(io.dir) * (planetR + (double)io.heightM);
+        if (glm::length(wp - center) > radius + 12.0 * (double)io.scale) continue;
+        const auto& proto = m_registry.prototype(io.prototype);
+        const auto parts = propColliderParts(proto.name, proto.meshSeed);
+        for (const auto& bx : propWorldColliders(parts, io.dir, io.heightM, io.scale, io.yaw, planetC, planetR, io.breakMask, io.up)) {
+            if (!bx.breakable) continue;
+            const double d = distToOBB(bx, center);
+            if (d < instD) { instD = d; instIdx = ii; }
+        }
+    }
+    glm::dvec3 pt; double pd = radius;
+    uint32_t pid = m_pieces.nearest(center, radius, pt, pd);
+    if (instIdx != (size_t)-1 && (!pid || instD < pd)) {
+        if (!pieceFromInstance(instIdx, planetC, planetR, woodMat, rockMat, camera, physics)) return out;
+        pid = m_pieces.nearest(center, radius + 1.0, pt, pd);   // ya es un trozo: su superficie exacta
+    }
+    if (!pid) return out;
+    const Piece* p = m_pieces.find(pid);
+    out.wood = p && p->kind == Piece::Kind::Wood;
+    const PieceSet::HitOutcome h = m_pieces.hit(pt, dir, energyJ, tool, seed);
+    out.hit = h.hit; out.broke = h.broke; out.piece = h.piece; out.created = h.created; out.point = pt; out.removedM3 = h.removedM3;
+    return out;
+}
+
+void PropSystem::sweepPieceGpu() {
+    RHI::Device* dev = RHI::device();
+    for (auto it = m_pieceGpu.begin(); it != m_pieceGpu.end();) {
+        if (m_pieces.find(it->first)) { ++it; continue; }
+        if (dev) { if (valid(it->second.vbo)) dev->destroy(it->second.vbo); if (valid(it->second.ebo)) dev->destroy(it->second.ebo); }
+        it = m_pieceGpu.erase(it);
+    }
+}
+
+void PropSystem::drawPieces(RHI::Context* ctx, const DrawFrame& f, const glm::vec3& wind, float time, const glm::dvec3& camD,
+                            DrawStats& stats) {
+    sweepPieceGpu();
+    if (m_pieces.pieces().empty() || !m_instancing || !valid(m_instPSO)) return;
+    RHI::Device* dev = RHI::device();
+    HARUKA_PROFILE("scene.prop.pieces");
+    const glm::vec3 originRel = glm::vec3(m_origin - camD);
+    for (const Piece& p : m_pieces.pieces()) {
+        if (!p.body || p.prototype < 0 || p.prototype >= m_registry.prototypeCount()) continue;
+        const PrototypeGpu* pgp = prototypeGpu(m_registry.prototype(p.prototype));
+        const PieceGpu* g = pieceGpu(p);
+        if (!pgp || !g || g->indexCount == 0) continue;
+        // El marco del trozo en el mundo sale de su CUERPO (la física es la verdad): origen = centro − giro·centroide.
+        const glm::dvec3 origin = p.body->position - p.body->orientation * p.centroid;
+        const glm::vec3 pos = glm::vec3(origin - m_origin);   // relativo al origen de las instancias, como las demás
+        m_instancing->setInstances({ Renderer::InstanceDataFloat::make(pos, glm::quat(p.body->orientation), glm::vec3(1.0f), glm::vec3(1.0f), 0.0f) });
+        PropParams pp = makeParams(*pgp, wind, time, originRel, f);
+        // Un trozo es RÍGIDO y no está plantado: ni se dobla con lo que pisa ni sus hojas ondean sobre un pie.
+        pp.bend = glm::vec4(0.0f);
+        ctx->bindPipeline(m_instPSO);
+        ctx->bindVertexBuffer(g->vbo, 0);
+        ctx->bindIndexBuffer(g->ebo);
+        bindPrototypeMaterial(ctx, *pgp);
+        // Un UBO de parámetros por TROZO (en Vulkan el draw se ejecuta después: uno compartido leería el último).
+        const RHI::BufferHandle ppUbo = paramsUBO(dev, m_registry.prototypeCount() + (int)(&p - m_pieces.pieces().data()));
+        if (valid(ppUbo)) { dev->updateBuffer(ppUbo, 0, sizeof(pp), &pp); ctx->bindUniformBuffer(6, ppUbo); }
+        m_instancing->render(ctx, g->indexCount, 1);
+        stats.renderedTriangles += (int)(g->indexCount / 3);
+        ++stats.renderedDrawCalls;
+    }
 }
 
 // ── sombras ───────────────────────────────────────────────────────────────────────────────────
@@ -818,6 +1092,20 @@ void PropSystem::drawShadows(RHI::Context* ctx, const glm::mat4& lightSpace, Cor
         ctx->bindIndexBuffer(pg.ebo[sl]);
         m_instancing->render(ctx, pg.indexCount[sl], 1);
     }
+    // Los trozos también proyectan, con su malla recortada (la caché es la del pase de color).
+    for (const Piece& p : m_pieces.pieces()) {
+        if (!p.body) continue;
+        const glm::dvec3 origin = p.body->position - p.body->orientation * p.centroid;
+        const glm::vec3 posF = glm::vec3(origin - camD);
+        if (glm::dot(posF, posF) > kBox2) continue;
+        const PieceGpu* g = pieceGpu(p);
+        if (!g || g->indexCount == 0) continue;
+        m_instancing->setInstances({ Renderer::InstanceDataFloat::make(glm::vec3(origin - m_origin), glm::quat(p.body->orientation),
+                                                                       glm::vec3(1.0f), glm::vec3(1.0f), 0.0f) });
+        ctx->bindVertexBuffer(g->vbo, 0);
+        ctx->bindIndexBuffer(g->ebo);
+        m_instancing->render(ctx, g->indexCount, 1);
+    }
 }
 
 // ── estado y rotura ───────────────────────────────────────────────────────────────────────────
@@ -838,7 +1126,7 @@ PropSystem::Hit PropSystem::breakAt(const glm::dvec3& center, double radius, Cor
                                     Planet::PlanetarySystem* planets, Physics::PhysicsEngine* physics) {
     Hit best;
     if (!planets) return best;
-    glm::dvec3 planetC; double planetR = 6371000.0;
+    glm::dvec3 planetC(0.0); double planetR = 0.0;
     if (!planets->getActivePlanet(planetC, planetR)) return best;
     const int protoCount = m_registry.prototypeCount();
     if (protoCount == 0) return best;
@@ -895,7 +1183,7 @@ PropSystem::Hit PropSystem::breakAt(const glm::dvec3& center, double radius, Cor
     else if (best.partId >= 0 && best.partId < 32) st.breakMask |= (1u << (uint32_t)best.partId);
 
     // Un prop DERRIBADO tumba la hierba a su alrededor: lo que cae aplasta donde cae. La hierba es
-    // de OTRO sistema (`GrassSystem`): aquí solo se avisa (`onGroundImpact`) y la app lo conecta.
+    // de OTRO sistema: aquí solo se avisa (`onGroundImpact`) y la app lo conecta.
     // Esto cubre arboles, rocas y cumulos al PARTIRSE en el sitio. Solo el derrumbe completo
     // (tronco, caja, cumulo): arrancar una rama no tumba nada al suelo.
     if (best.trunk) {
@@ -917,7 +1205,7 @@ std::vector<PropSystem::NearPart> PropSystem::partsNear(const glm::dvec3& center
                                                         Planet::PlanetarySystem* planets) const {
     std::vector<NearPart> out;
     if (!planets) return out;
-    glm::dvec3 planetC; double planetR = 6371000.0;
+    glm::dvec3 planetC(0.0); double planetR = 0.0;
     if (!planets->getActivePlanet(planetC, planetR)) return out;
     const int protoCount = m_registry.prototypeCount();
     if (protoCount == 0) return out;
@@ -962,7 +1250,7 @@ bool PropSystem::breakPart(uint32_t seed, int partId, bool trunk, const glm::dve
     if (trunk) st.state = (uint32_t)InstancedObjectState::Destroyed;
     else       st.breakMask |= (1u << (uint32_t)partId);
     if (trunk && planets) {
-        glm::dvec3 pc; double pr = 6371000.0;
+        glm::dvec3 pc(0.0); double pr = 0.0;
         if (planets->getActivePlanet(pc, pr)) {
             m_planetC = pc; m_planetR = pr;
             const float r = isClumpProto(prototype) ? 20.0f
@@ -975,7 +1263,7 @@ bool PropSystem::breakPart(uint32_t seed, int partId, bool trunk, const glm::dve
 
 void PropSystem::refreshCollidersAround(Core::Camera* camera, Planet::PlanetarySystem* planets,
                                         Physics::PhysicsEngine* physics) {
-    glm::dvec3 pc; double pr = 6371000.0;
+    glm::dvec3 pc(0.0); double pr = 0.0;
     if (!planets || !planets->getActivePlanet(pc, pr)) return;
     refreshColliders(pc, pr, camera ? glm::dvec3(camera->position) : glm::dvec3(0.0), physics);
 }
@@ -1113,6 +1401,140 @@ void PropSystem::refreshColliders(const glm::dvec3& planetC, double planetR, con
 #else
     (void)planetC; (void)planetR; (void)camPos; (void)phys;
 #endif
+}
+
+// ── la cubierta del suelo ─────────────────────────────────────────────────────────────────────
+
+void PropSystem::onLayerTable(const PropLayerTable& table, uint32_t seed) {
+    // Los tipos: cada capa de cubierta (`isMassLayer`) por cada uno de sus prototipos (variantes × semillas), que se
+    // reparten sus elementos. Se registran aquí, con la semilla de malla de siempre, para que `prototypeGpu` los hornee.
+    std::vector<GroundCover::Kind> want;
+    std::string sig = std::to_string(seed);
+    for (size_t li = 0; li < table.layers.size(); ++li) {
+        const PropLayer& L = table.layers[li];
+        if (!isMassLayer(L)) continue;
+        const std::vector<std::string> names = L.prototypeNames();
+        for (size_t v = 0; v < names.size(); ++v) {
+            ensurePrototype(names[v]);
+            GroundCover::Kind k;
+            k.layer = L; k.layerIndex = (int)li; k.variant = (uint32_t)v; k.variants = (uint32_t)names.size();
+            want.push_back(std::move(k));
+            sig += "|" + names[v];
+        }
+        // La firma lleva la capa entera: cambiar una banda en el editor re-crea los tipos.
+        PropLayerTable one; one.layers.push_back(L);
+        sig += one.toJSON().dump();
+    }
+    if (sig == m_coverSig) return;
+    m_coverSig = sig; m_coverSeed = seed;
+    m_coverWant = std::move(want);
+    m_coverDirty = true;
+}
+
+void PropSystem::prepareCover(RHI::Context* ctx, const CoverFrame& f) {
+    static const bool s_on = [] { const char* e = std::getenv("HARUKA_COVER"); return !(e && e[0] == '0'); }();
+    if (!s_on || propsDisabled() || !m_enabled || !ctx || !f.camera || !f.planets) return;
+    const Planet::TerrestrialPlanet* planet = f.planets->activeTerrestrial();
+    RHI::Device* dev = RHI::device();
+    if (!planet || !dev) return;
+    if (!m_coverTried) {
+        m_coverTried = true;
+        GroundCover::Config cc;
+        if (const char* e = std::getenv("HARUKA_COVER_DENSITY")) cc.elemPerM2 = std::clamp((float)std::atof(e), 0.5f, 400.0f);
+        m_cover.init(dev, cc);
+    }
+    if (!m_cover.ready()) return;
+    if (m_coverDirty) {
+        m_coverDirty = false;
+        m_coverProtoNames.clear();
+        for (const GroundCover::Kind& k : m_coverWant) m_coverProtoNames.push_back(k.layer.prototypeNames()[k.variant]);
+        m_cover.setKinds(m_coverWant, m_coverSeed);
+    }
+    if (m_cover.kindCount() == 0) return;
+    HARUKA_PROFILE("props.cubierta");
+    m_coverClock += std::max(f.dt, 0.0f);
+
+    const glm::dvec3 cam(f.camera->position);
+    const glm::dvec3 up = glm::normalize(cam - planet->config().position);
+    PxLod px; px.focalPx = (float)f.view.focalPx();
+    px.widthM = m_cover.config().widthM; px.thrPx = m_cover.thrPx(); px.widenMax = m_cover.config().widenMax;
+    Planet::GroundView gv;
+    if (!planet->groundView(cam, (double)pxReachM(px) + 8.0, gv)) return;   // bajo el agua o en el aire: nada que sembrar
+
+    GroundCover::Frame cf;
+    cf.view = f.view;
+    cf.groundM = planet->sampleHeight(up);
+    cf.ground = &gv;
+    cf.now = m_coverClock;
+    m_cover.dispatch(ctx, cf, [&](size_t i) -> uint32_t {
+        const int pi = i < m_coverProtoNames.size() ? findPrototype(m_coverProtoNames[i]) : -1;
+        const PrototypeGpu* pg = pi >= 0 ? prototypeGpu(m_registry.prototype(pi)) : nullptr;
+        return pg ? pg->indexCount[kCoverLod] : 0u;
+    });
+}
+
+void PropSystem::drawCover(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
+    if (!m_cover.ready() || m_cover.kindCount() == 0) return;
+    RHI::Device* dev = RHI::device();
+    if (!dev) return;
+    // El lazo de detalle: lo que costó la cubierta entera (compute + dibujo) el último frame medido.
+    {
+        double ms = 0.0;
+        for (const auto& s : dev->gpuScopes())
+            if (s.name == "ground.cover" || s.name == "scene.ground.cover") ms += s.ms;
+        m_cover.feedGpuMs(ms, m_coverClock);
+    }
+    bool any = false;
+    for (size_t i = 0; i < m_cover.kindCount(); ++i) any = any || m_cover.hasWork(i);
+    if (!any) return;
+    HARUKA_PROFILE("scene.ground.cover"); HARUKA_GPU_SCOPE("scene.ground.cover");
+    if (!valid(m_coverPSO)) {
+        const std::string vs = Renderer::Shader::baseDir() + "shaders/prop_inst.vert";
+        const std::string fs = Renderer::Shader::baseDir() + "shaders/prop_inst.frag";
+        RHI::PipelineDesc pd;
+        pd.vertexPath   = vs.c_str();
+        pd.fragmentPath = fs.c_str();
+        appendPropVertexLayout(pd.vertexLayout, /*withPart*/true);          // binding 0 = prototipo
+        Renderer::GPUInstancing::appendInstanceLayout(pd.vertexLayout, 1);  // binding 1 = lo que escribió el compute
+        pd.topology     = RHI::PrimitiveTopology::Triangles;
+        pd.depth.test   = true;  pd.depth.write = true;
+        pd.blend.enable = false;
+        pd.cull         = RHI::CullMode::Back;
+        m_coverPSO = dev->createPipeline(pd);
+        if (!valid(m_coverPSO)) { HARUKA_LOGE("PropSystem", "no se pudo crear el pipeline de la cubierta"); return; }
+    }
+    ctx->bindPipeline(m_coverPSO);
+    ctx->bindUniformBuffer(0, f.perFrameUBO);
+    uint64_t drawn = 0;
+    for (size_t i = 0; i < m_cover.kindCount(); ++i) {
+        if (!m_cover.hasWork(i) || i >= m_coverProtoNames.size()) continue;
+        const int pi = findPrototype(m_coverProtoNames[i]);
+        const PrototypeGpu* pg = pi >= 0 ? prototypeGpu(m_registry.prototype(pi)) : nullptr;
+        if (!pg || !valid(pg->vbo[kCoverLod]) || pg->indexCount[kCoverLod] == 0) continue;
+        // Las instancias van relativas a la cámara de ESTE frame (el compute corrió en `prepareCover`).
+        const PropParams pp = makeParams(*pg, frameWind(f), frameTime(), glm::vec3(0.0f), f);
+        const RHI::BufferHandle ubo = paramsUBO(dev, pi);
+        if (valid(ubo)) { dev->updateBuffer(ubo, 0, sizeof(pp), &pp); ctx->bindUniformBuffer(6, ubo); }
+        bindPrototypeMaterial(ctx, *pg);
+        ctx->bindVertexBuffer(pg->vbo[kCoverLod], 0);
+        ctx->bindVertexBuffer(m_cover.instances(i), 1);
+        ctx->bindIndexBuffer(pg->ebo[kCoverLod]);
+        ctx->drawIndexedIndirect(m_cover.command(i), 1, 20u, 0);
+        ++stats.renderedDrawCalls;
+        const uint64_t n = m_cover.lastCount(i);   // lectura atrasada: solo para las cifras
+        drawn += n;
+        stats.renderedVertices  += (int)std::min<uint64_t>((uint64_t)pg->vertexCount[kCoverLod] * n, 0x7fffffff);
+        stats.renderedTriangles += (int)std::min<uint64_t>((uint64_t)pg->indexCount[kCoverLod] / 3u * n, 0x7fffffff);
+    }
+    if (valid(f.scenePSO)) ctx->bindPipeline(f.scenePSO);
+
+    static double s_lastLog = -1e9;
+    if (f.diagClock - s_lastLog > 2.0) {
+        s_lastLog = f.diagClock;
+        HARUKA_LOGDIAG("PropSystem", "cubierta: %.2f ms GPU · detalle %.2f (%.2f px) · alcance %.0f m · %u grupos · %llu hilos · %llu instancias en %zu tipos",
+                       m_cover.gpuMs(), m_cover.detail(), m_cover.thrPx(), m_cover.reachM(), m_cover.lastGroups(),
+                       (unsigned long long)m_cover.lastThreads(), (unsigned long long)drawn, m_cover.kindCount());
+    }
 }
 
 } // namespace Haruka::World::Props

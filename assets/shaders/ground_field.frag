@@ -10,8 +10,10 @@
  * canales; aqui solo se desplaza, se decae y se estampa. Vertex: `fullscreen_tri.vert`.
  *
  * ── LOS CANALES (destino rgba16f) ────────────────────────────────────────────────────────────────
- *   rg = EMPUJE: direccion · fuerza (|rg| ≤ 1). Se queda el mas fuerte, no se suma: dos objetos no
- *        tumban el doble. Decae en magnitud y conserva la direccion.
+ *   rg = EMPUJE: direccion · FUERZA en kN (el peso de lo que pisa: `World/Props/PlantBend.h`). Se queda el mas
+ *        fuerte, no se suma: dos objetos no tumban el doble. Se OLVIDA EXPONENCIALMENTE (constante `uDecay.x`) y
+ *        conserva la direccion: cada lector decide con su propia rigidez cuando deja de notarlo (la hierba tumbada
+ *        tarda en levantarse; lo rigido vuelve enseguida) sin que el campo sepa quien lo lee.
  *   b  = MARCA / HUNDIDO 0..1, con el borde blando de `uShape.x`.
  *   a  = REBORDE 0..1: el anillo que levanta una pisada (el material desplazado tiene que ir a alguna
  *        parte). Es lo que hace que una huella se lea como huella y no como mancha: se ve por su
@@ -35,8 +37,8 @@
 // layout compartido: RADV se caía al crear el pipeline en vez de dar un error.
 layout(std140, binding = 0) uniform GroundField {
     vec4 uShift;         // xy = salto del ancla en texeles (nuevo − viejo) · z = texel (m) · w = lado (texeles)
-    vec4 uDecay;         // x = s en recuperar el EMPUJE · y = dt (s) · z = s en borrar MARCA y REBORDE · w = (libre)
-    vec4 uStamp[64];     // xy = centro (m, marco E/N del ancla NUEVA) · z = radio (m) · w = fuerza 0..1
+    vec4 uDecay;         // x = constante de tiempo del EMPUJE (s, exponencial) · y = dt (s) · z = s en borrar MARCA y REBORDE · w = (libre)
+    vec4 uStamp[64];     // xy = centro (m, marco E/N del ancla NUEVA) · z = radio (m) · w = FUERZA (kN)
     vec4 uStampDir[64];  // xy = avance (unitario, 0 = quieto) · z = peso en la MARCA 0..1 · w = 1 si activo
     vec4 uShape;         // x = borde blando (fraccion del radio) · y = cuanto abre hacia fuera el empuje ·
                          // z = ganancia del REBORDE · w = 1 acumular marca/reborde, 0 maximo
@@ -60,7 +62,8 @@ void main() {
 
     vec2  push = f.rg;
     const float m = length(push);
-    push = (m > 1e-4) ? push * (fade(m, uDecay.x, uDecay.y) / m) : vec2(0.0);
+    // Exponencial: la fuerza no tiene escala fija (de una brizna a un camion) y lo lineal la borraria a ritmos distintos.
+    push = (m > 1e-6 && uDecay.x > 0.0) ? push * exp(-uDecay.y / uDecay.x) : vec2(0.0);
     float mark = fade(f.b, uDecay.z, uDecay.y);
     float rim  = fade(f.a, uDecay.z, uDecay.y);
 
@@ -73,16 +76,22 @@ void main() {
         const float r = max(uStamp[i].z, 1e-4);
         const float t = length(d) / r;                     // 0 en el centro · 1 en el borde
         if (t >= 1.0) continue;
-        const float w = uStamp[i].w * (1.0 - smoothstep(1.0 - soft, 1.0, t));
-        // Bajo el objeto se empuja hacia donde va; en el borde, ademas, hacia fuera (la pisada abre).
-        const vec2 v = uStampDir[i].xy + normalize(d + vec2(1e-4)) * uShape.y;
+        const float fall = 1.0 - smoothstep(1.0 - soft, 1.0, t);   // borde blando
+        const float w = uStamp[i].w * fall;                        // kN aqui
+        // Bajo el objeto se empuja hacia donde va; hacia el BORDE, ademas, hacia fuera (la pisada abre): crece con t.
+        // ⚠️ ANTES el "hacia fuera" pesaba igual en el CENTRO, donde cambia de sentido de un texel al de al lado: al
+        // interpolar, los vecinos se anulaban y bajo el pie quedaba menos fuerza (744 N de 785, test `PlantBendParity`).
+        // Quieto y en el centro (sin avance ni borde), aplasta hacia fuera igualmente: algo pesa encima.
+        const vec2 outward = normalize(d + vec2(1e-4));
+        vec2 v = uStampDir[i].xy + outward * (uShape.y * t);
+        if (dot(v, v) < 1e-6) v = outward;
         if (w > 0.0 && dot(v, v) > 1e-8) {
             const vec2 cand = normalize(v) * w;
             if (dot(cand, cand) > dot(push, push)) push = cand;
         }
-        mark = combine(mark, w * uStampDir[i].z, add);
+        mark = combine(mark, fall * uStampDir[i].z, add);   // la marca es de su peso propio (0..1), no de la fuerza
         // El reborde: un anillo en 0,82 del radio, fuera del hueco.
-        const float ring = (1.0 - smoothstep(0.16, 0.42, abs(t - 0.82))) * uStamp[i].w * uStampDir[i].z;
+        const float ring = (1.0 - smoothstep(0.16, 0.42, abs(t - 0.82))) * uStampDir[i].z;
         rim  = combine(rim, ring * uShape.z, add);
     }
     outField = vec4(push, mark, rim);

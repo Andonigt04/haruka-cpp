@@ -2,13 +2,11 @@
 /**
  * @file PropGpu.h
  * @brief Lo que comparten en la GPU los dos pases de vegetación/objetos del scatter: `PropSystem`
- *        (instancias: árboles, rocas, casas, cúmulos) y `GrassSystem` (la hierba en masa: brotes de
- *        hierba, flores, líquenes). Mismo vértice de prototipo, mismo UBO, misma malla horneada.
+ *        (instancias: árboles, rocas, casas, cúmulos) y quien dibuje la cubierta del suelo con las
+ *        mismas mallas (el `GrassSystem` que lo hacía se quitó el 22-12). Mismo vértice, mismo UBO, misma malla horneada.
  *
- * Vivían dentro de PropSystem.cpp. La capa masiva NO es un prop —es otro sistema con su propio
- * dibujo y su propio estado— pero dibuja las MISMAS mallas de prototipo con el MISMO fragment
- * (`prop_inst.frag`), así que estos tipos tienen que ser uno solo: si el vértice de uno divergiera
- * del otro, la hierba leería la normal de los bytes del color.
+ * Vivían dentro de PropSystem.cpp. Quien dibuje las MISMAS mallas de prototipo con el MISMO fragment (`prop_inst.frag`)
+ * tiene que usar estos tipos: si su vértice divergiera, leería la normal de los bytes del color.
  */
 #include <cstddef>
 #include <cstdint>
@@ -31,14 +29,27 @@ struct PropParams {
     /// perspectiva aérea vieja (1/L, día), que ya nadie leía: el aire es físico (`lib/aerial.glsl`).
     glm::vec4 material{1.0f, 0.0f, 0.0f, 0.0f};
     glm::vec4 weather;                  // nieve acumulada · suelo mojado · lluvia · nevada
-    glm::vec4 flags;                    // x = 1 en Vulkan (prop_burst.vert: quién suma firstInstance) ·
+    glm::vec4 flags;                    // x = 1 en Vulkan (quién suma firstInstance; lo leía prop_burst.vert, quitado el 22-12) ·
                                         // y = rim · z = especular (prop_inst.frag; obra: 0,35 y 0)
     /// Fade by scatter LEVEL (`lib/instance_lod.glsl`): lodA = (k, ind0, ind1, range) ·
     /// lodB = (lTop, lMax, -, -). Zero = no fade (every pass without a nested scatter).
     glm::vec4 lodA{0.0f};
     glm::vec4 lodB{0.0f};
+    /// EL VIENTO EN EL MUNDO (`World/Props/WindSway.h` → `lib/wind_sway.glsl`): xyz = hacia dónde sopla / su
+    /// perpendicular en el suelo · w = dónde cae la cámara en el campo de rachas, a lo largo / de lado (módulo el periodo).
+    glm::vec4 gustDir{1.0f, 0.0f, 0.0f, 0.0f};
+    glm::vec4 gustSide{0.0f, 0.0f, 1.0f, 0.0f};
+    /// EL CAMPO DE EMPUJE (`Renderer::GroundField`, rg = dirección · fuerza en kN): fieldO = su centro relativo a la
+    /// cámara · w = metros por téxel; fieldE / fieldN = su marco Este/Norte · w (E) = lado en téxeles (0 = no hay campo).
+    glm::vec4 fieldO{0.0f};
+    glm::vec4 fieldE{0.0f};
+    glm::vec4 fieldN{0.0f};
+    /// LA PLANTA COMO VIGA (`World/Props/PlantBend.h`): x = altura (m, a escala 1) · y = radio del tallo/tronco (m) ·
+    /// z = módulo de Young (Pa; 0 = rígido: roca, casa) · w = plantado (1: el viento mece sus hojas sobre su pie; 0: un trozo
+    /// suelto). La instancia escala alto (y) y radio (x).
+    glm::vec4 bend{0.0f};
 };
-static_assert(sizeof(PropParams) == 128, "PropParams std140 size mismatch (gemelo: lib/prop_params.glsl)");
+static_assert(sizeof(PropParams) == 224, "PropParams std140 size mismatch (gemelo: lib/prop_params.glsl)");
 
 // Vertice del PROTOTIPO (binding 0): Pos(0)/Normal(1)/Color(2)/Uv(9)/Parte(11). El `Vertex` de
 // escena no tiene canal de color, asi que el prototipo usa su propio layout (el Uv a 9 no choca con
@@ -87,6 +98,7 @@ struct PrototypeGpu {
     RHI::TextureHandle albedo = {}, normal = {}, metallic = {}, roughness = {}, ao = {};
     float    metallicS  = 0.0f, roughnessS = 0.5f, aoS = 1.0f;
     uint32_t mask       = 0u;       ///< bits de texturas presentes (mismo esquema que prop_inst.frag)
+    glm::vec4 bend{0.0f};           ///< la planta como viga: altura, radio, módulo (0 = rígido) — ver `PropParams::bend`
 };
 
 } // namespace Haruka::World::Props

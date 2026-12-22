@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include <glm/glm.hpp>
 
@@ -176,6 +177,88 @@ inline Biome classifyBiome(const BiomeSample& s) {
         return Biome::Tundra;
     }
     return t > 15.0f ? Biome::Mediterranean : Biome::Shrubland;
+}
+
+/**
+ * @brief EL MISMO CLASIFICADOR, SUAVE: cuánto de cada bioma es el punto [0,1], sumando 1. Recorre el árbol de
+ *  `classifyBiome` con cada corte `x > c` convertido en una transición `smoothstep(c − f, c + f, x)`: a más de `f` de
+ *  cualquier umbral da 1 en el bioma de `classifyBiome` y 0 en el resto; cerca, un reparto continuo.
+ *
+ *  Para lo que tiene que ser CONTINUO en el espacio (la cubierta del suelo, `World/Props/GroundCover.h`): una capa con
+ *  `when: biome == pradera` pesa "cuánto de pradera es esto" y no se corta en una línea al cruzar el umbral.
+ *  ⚠️ GEMELO: `assets/shaders/lib/biome_soft.glsl` (mismo árbol, mismas anchuras). Si cambia `classifyBiome`, cambian
+ *  los dos; `biome_soft_matches_hard` lo vigila.
+ */
+struct BiomeFeather {
+    float tempC = 1.0f;      ///< °C
+    float humidity = 0.02f;
+    float slopeRad = 0.03f;
+    float seaM = 0.5f;       ///< cota del mar (0 m)
+    float beachM = 1.5f;     ///< cota de la playa (6 m)
+    float highM = 40.0f;     ///< cotas altas (−4000, 2000, 3000 m)
+};
+
+/// Suma de los pesos suaves de los biomas cuyo bit está en `mask` (bit = índice de `Biome`).
+inline float softBiomeWeight(const BiomeSample& s, uint32_t mask, const BiomeFeather& f = {}) {
+    auto S = [](float x, float c, float w) {   // cuánto pasa de `c`: smoothstep(c − w, c + w, x)
+        const float t = glm::clamp((x - (c - w)) / (2.0f * w), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
+    auto on = [mask](Biome b) { return (mask >> (uint32_t)b) & 1u ? 1.0f : 0.0f; };
+    const float e = s.elevM, sl = s.slopeRad, t = s.tempC, h = s.humidity;
+    float acc = 0.0f;
+    // mar
+    const float pSea = 1.0f - S(e, 0.0f, f.seaM);
+    const float pDeep = 1.0f - S(e, -4000.0f, f.highM);
+    acc += pSea * (pDeep * on(Biome::DeepOcean) + (1.0f - pDeep) * on(Biome::Ocean));
+    float r = 1.0f - pSea;
+    // acantilado
+    const float pCliff = S(sl, 0.55f, f.slopeRad);
+    acc += r * pCliff * on(Biome::Cliff);           r *= 1.0f - pCliff;
+    // hielo y nieve
+    const float pFrozen = 1.0f - S(t, -12.0f, f.tempC);
+    const float pIce = S(e, 2000.0f, f.highM);
+    acc += r * pFrozen * (pIce * on(Biome::Ice) + (1.0f - pIce) * on(Biome::Snow));   r *= 1.0f - pFrozen;
+    // playa
+    const float pBeach = (1.0f - S(e, 6.0f, f.beachM)) * (1.0f - S(sl, 0.25f, f.slopeRad));
+    acc += r * pBeach * on(Biome::Beach);           r *= 1.0f - pBeach;
+    // alpino
+    const float pAlp = S(e, 3000.0f, f.highM) * (1.0f - S(t, 5.0f, f.tempC));
+    acc += r * pAlp * on(Biome::AlpineTundra);      r *= 1.0f - pAlp;
+    // tundra por frío
+    const float pT0 = 1.0f - S(t, 0.0f, f.tempC);
+    acc += r * pT0 * on(Biome::Tundra);             r *= 1.0f - pT0;
+    // árido
+    const float pArid = 1.0f - S(h, 0.25f, f.humidity);
+    {
+        const float a = r * pArid, d = S(t, 15.0f, f.tempC), sh = S(t, 5.0f, f.tempC);
+        acc += a * (d * on(Biome::Desert) + (1.0f - d) * (sh * on(Biome::Shrubland) + (1.0f - sh) * on(Biome::Tundra)));
+    }
+    r *= 1.0f - pArid;
+    // muy húmedo
+    const float pWet = S(h, 0.75f, f.humidity);
+    {
+        const float a = r * pWet, tr = S(t, 18.0f, f.tempC), te = S(t, 11.0f, f.tempC);
+        acc += a * (tr * on(Biome::TropicalRainforest) + (1.0f - tr) * (te * on(Biome::TemperateRainforest) + (1.0f - te) * on(Biome::BorealForest)));
+    }
+    r *= 1.0f - pWet;
+    // húmedo (el corte green/taiga del terreno)
+    const float pMoist = S(h, 0.42f, f.humidity);
+    {
+        const float a = r * pMoist, tr = S(t, 18.0f, f.tempC), te = S(t, 11.0f, f.tempC);
+        acc += a * (tr * on(Biome::TropicalSeasonalForest) + (1.0f - tr) * (te * on(Biome::TemperateForest) + (1.0f - te) * on(Biome::Taiga)));
+    }
+    r *= 1.0f - pMoist;
+    // semiárido
+    const float pSemi = S(h, 0.32f, f.humidity);
+    {
+        const float a = r * pSemi, tr = S(t, 18.0f, f.tempC), te = S(t, 11.0f, f.tempC);
+        acc += a * (tr * on(Biome::Savanna) + (1.0f - tr) * (te * on(Biome::Grassland) + (1.0f - te) * on(Biome::Tundra)));
+    }
+    r *= 1.0f - pSemi;
+    const float med = S(t, 15.0f, f.tempC);
+    acc += r * (med * on(Biome::Mediterranean) + (1.0f - med) * on(Biome::Shrubland));
+    return acc;
 }
 
 inline const char* biomeName(Biome b) {

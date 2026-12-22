@@ -116,7 +116,7 @@ void test_cloud_formation() {
     // Fair-weather cover (by humidity, no front) is `kFairWeatherCover·H`, all cumulus; without a front there
     // is NO mid-level vapour. What a front adds is all convective.
     {
-        Haruka::World::WeatherSystem w; w.configure(1234u); w.setTime(30.0);
+        Haruka::World::WeatherSystem w; w.configure(1234u, 6371000.0); w.setTime(30.0);
         // Se buscan un punto SIN frente (cobertura == fondo) y el punto MAS cubierto (frente).
         const float hum = 0.5f, bg = Haruka::World::kFairWeatherCover * hum;
         Haruka::World::WeatherSample calm{}, storm{}; bool haveCalm = false; float bestCover = -1.0f;
@@ -355,7 +355,7 @@ void test_cloud_formation() {
         // (g) EL CLIMA DEL JUEGO (`WeatherSystem::sampleAt`) con el reloj del cielo: un punto del trópico FUERA de todo
         // frente, por la tarde y de madrugada, en tierra y en mar. Es el camino que hornea `CloudPass::bakeSky`.
         {
-            WeatherSystem W; W.configure(4242u);
+            WeatherSystem W; W.configure(4242u, 6371000.0);
             const Planet::SkyClock clk{};
             W.setSkyClock(clk); W.setTime(0.0);
             // Busca una hora de la tarde con el punto fuera de frentes (la cobertura = el fondo de humedad).

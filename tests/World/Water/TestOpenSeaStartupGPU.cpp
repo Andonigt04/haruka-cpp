@@ -62,7 +62,7 @@ void testOpenSeaStartup() {
     if (!in.good()) return;
 
     Haruka::World::WeatherSystem wx;
-    wx.configure(0u);                                   // la semilla del planeta del juego (`main.scene`)
+    wx.configure(0u, 6371000.0);                                   // la semilla del planeta del juego (`main.scene`)
     const double kPi = 3.14159265358979323846, la = 31.0899 * kPi / 180.0, lo = 126.0716 * kPi / 180.0;
     const glm::dvec3 dir(std::cos(la) * std::cos(lo), std::sin(la), std::cos(la) * std::sin(lo));
     const double R = baseR;

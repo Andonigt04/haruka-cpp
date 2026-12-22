@@ -73,7 +73,7 @@ void CloudPassBench::highLayers() {
             const int CW = 256, CH = 128;
             std::vector<float> tmp((size_t)CW * CH, 18.0f), hum((size_t)CW * CH, 0.12f), wat((size_t)CW * CH, 0.0f);
             std::vector<float> sky((size_t)CW * CH * 4), hi((size_t)CW * CH * 4);
-            Haruka::World::WeatherSystem wsys; wsys.configure(1234u); wsys.setTime(30.0);
+            Haruka::World::WeatherSystem wsys; wsys.configure(1234u, 6371000.0); wsys.setTime(30.0);
             float bMin = 0, tMax = 0;
             const float cmax = wsys.bakeSky(tmp.data(), hum.data(), CW, CH, sky.data(), &bMin, &tMax, wat.data(), hi.data());
             TextureDesc d; d.width = CW; d.height = CH; d.format = Format::RGBA32F;
@@ -162,7 +162,7 @@ void CloudPassBench::highLayers() {
         const float humB = std::getenv("HARUKA_BENCH_HUM") ? (float)std::atof(std::getenv("HARUKA_BENCH_HUM")) : 0.12f;
         std::vector<float> tmp((size_t)CW * CH, 18.0f), hum((size_t)CW * CH, humB), wat((size_t)CW * CH, 0.0f);
         std::vector<float> sky((size_t)CW * CH * 4), hi((size_t)CW * CH * 4);
-        Haruka::World::WeatherSystem wsys; wsys.configure(1234u); wsys.setTime(30.0);
+        Haruka::World::WeatherSystem wsys; wsys.configure(1234u, 6371000.0); wsys.setTime(30.0);
         float bMin = 0, tMax = 0;
         const float cmax = wsys.bakeSky(tmp.data(), hum.data(), CW, CH, sky.data(), &bMin, &tMax, wat.data(), hi.data());
         TextureDesc d; d.width = CW; d.height = CH; d.format = Format::RGBA32F;
@@ -513,7 +513,7 @@ void CloudPassBench::motion() {
     {
         const int CW = 256, CH = 128;
         std::vector<float> tmp((size_t)CW * CH, 18.0f), hum((size_t)CW * CH, 0.55f), wat((size_t)CW * CH, 0.0f);
-        Haruka::World::WeatherSystem wsys; wsys.configure(1234u);
+        Haruka::World::WeatherSystem wsys; wsys.configure(1234u, 6371000.0);
         std::vector<float> firstSky, firstHi;   // el primer horneado: dónde pone nube el tiempo (para apuntar la cámara)
         auto bake = [&](double tWorld, TextureHandle& sk, TextureHandle& hi, float& bMin, float& tMax) {
             std::vector<float> sky((size_t)CW * CH * 4), hiv((size_t)CW * CH * 4);

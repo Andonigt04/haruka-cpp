@@ -22,6 +22,7 @@ target_link_libraries(haruka_tests PRIVATE HarukaEngine)
 # TestDGS.cpp incluye el ABI del DGS (external/dgs/include/dgs/game_module.h). El include no siempre
 # se propaga desde HarukaEngine (solo con HARUKA_NETWORK), así que se lo damos al test directamente.
 target_include_directories(haruka_tests PRIVATE "${PROJECT_SOURCE_DIR}/external/dgs")
+# (Con HARUKA_NETWORK, el CMake raíz pone delante el dgs que trae el motor: ver "6b".)
 # El módulo de reglas que TestDGS carga con dlopen: se construye con el banco y se le pasa su ruta
 # absoluta, así el banco no depende del directorio desde el que se lance.
 add_dependencies(haruka_tests haruka_rules)

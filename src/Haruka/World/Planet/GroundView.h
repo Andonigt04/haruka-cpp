@@ -40,6 +40,9 @@ struct GroundView {
     uint64_t           cutVersion = 0;   ///< cambia cuando cambia la ventana o aparece un cráter
     /// Cráteres cercanos, relativos al OJO (centro + radio · vertical + hondo).
     std::vector<glm::vec4> craterC, craterU;
+    /// El CAMPO DE SUELO empaquetado (`GroundField::packGpu`, lo que lee `lib/ground_cover.glsl`): lo que hay encima del
+    /// suelo. nullptr = nada encima. Es el mismo vector que dibuja el terreno; vale este frame.
+    const std::vector<uint32_t>* groundCover = nullptr;
 };
 
 } // namespace Haruka::World::Planet

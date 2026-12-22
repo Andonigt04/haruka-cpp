@@ -206,6 +206,12 @@ if(HARUKA_NETWORK)
     target_include_directories(HarukaEngine PUBLIC "${dgs_SOURCE_DIR}")
     target_link_libraries(HarukaEngine PRIVATE dgs_client)
     target_link_libraries(HarukaEngine PUBLIC OpenSSL::SSL)   # Application.h -> dgs/ticket.h includes its headers
+    # El banco compila contra ESTE dgs, delante de la copia de `external/dgs` que le pone tests/CMakeLists.txt: es el
+    # que habla la app, y la copia va por detrás en los tipos del cable (PKT_*, ACTION_*). Un test de red contra otro
+    # dgs que el de la app probaría otra cosa. Aquí y no allí: los tests se configuran antes de traer el dgs.
+    if(TARGET haruka_tests)
+        target_include_directories(haruka_tests BEFORE PRIVATE "${dgs_SOURCE_DIR}")
+    endif()
 endif()
 
 # --- 6. Install Rules ---

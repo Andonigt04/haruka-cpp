@@ -1,0 +1,24 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+// SONDA DEL VIENTO SOBRE LA VEGETACIÓN: `lib/wind_sway.glsl` sobre puntos dados, para compararlo con su gemelo de CPU
+// (`World/Props/WindSway.h`) número a número. Entrada: [0] = n · [4..15] = viento (xyz,-), gustDir, gustSide ·
+// luego 8 por punto (raíz xyz, altura, vertical xyz, reloj). Salida: 4 por punto (desplazamiento xyz, racha).
+#include "lib/wind_sway.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) writeonly buffer Out { float uOut[]; };
+layout(std430, binding = 1) readonly  buffer In  { float uIn[];  };
+void main()
+{
+    const uint i = gl_GlobalInvocationID.x;
+    const uint n = uint(uIn[0]);
+    if (i >= n) return;
+    const vec3 wind = vec3(uIn[4], uIn[5], uIn[6]);
+    const vec4 gd = vec4(uIn[8], uIn[9], uIn[10], uIn[11]);
+    const vec4 gs = vec4(uIn[12], uIn[13], uIn[14], uIn[15]);
+    const uint b = 16u + i * 8u;
+    const vec3 root = vec3(uIn[b], uIn[b + 1u], uIn[b + 2u]);
+    const vec3 up = vec3(uIn[b + 4u], uIn[b + 5u], uIn[b + 6u]);
+    const vec3 d = harukaWindSway(wind, gd, gs, root, up, uIn[b + 3u], uIn[b + 7u]);
+    uOut[i * 4u + 0u] = d.x; uOut[i * 4u + 1u] = d.y; uOut[i * 4u + 2u] = d.z;
+    uOut[i * 4u + 3u] = harukaWindGust(gd, gs, root);
+}

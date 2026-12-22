@@ -130,6 +130,10 @@ struct PropLayer {
      *  (bosque con claros, pedregales en vez de piedras repartidas). 0 = apagado (ruido blanco, como
      *  siempre). `clumpAmount` [0,1] dice cuánto manda la mancha frente a la densidad plana. */
     float clumpM = 0.0f, clumpAmount = 1.0f;
+    /** @brief Cuánta capa AGUANTA ENCIMA (m): con este espesor del material de arriba del campo de suelo (nieve, arena,
+     *  ceniza, lava… `World/Materials/GroundField.h`) la capa ya no se ve; empieza a perderse a una cuarta parte. 0 = no
+     *  le afecta lo que haya encima (un árbol con 20 cm de nieve sigue ahí; la hierba no). Ver `InstanceDensity.h`. */
+    float buryM = 0.0f;
     /** @brief Instancias POR CELDA cuando la capa gana la celda (hierba: 5 matas en 12 m, no una).
      *  Cada una con su jitter, escala y giro por hash. Las bandas de LOD son globales al scatter,
      *  así que es la forma de que una capa sea más fina que la celda sin re-enumerar. */
@@ -277,6 +281,17 @@ struct PropLayer {
      *  siempre true. Un `when` mal
      *  escrito (que el SceneValidator debería haber cazado) se ignora a propósito: una capa no
      *  debe dejar de instalar por una expresión rota. El parseo se cachea en `m_when`. */
+    /** @brief El `when` como MÁSCARA DE BIOMAS (bit = índice de `Planet::Biome`): los biomas en que pasa. Para quien
+     *  evalúa la capa en la GPU con el clasificador suave (`Planet::softBiomeWeight`). Sin `when`, todos. `exact` = false
+     *  si el `when` mira también `layer` o `zone`, que la máscara no recoge (se evalúan vacíos). */
+    uint32_t biomeMask(bool* exact = nullptr) const {
+        if (exact) *exact = when.find("layer") == std::string::npos && when.find("zone") == std::string::npos;
+        uint32_t m = 0;
+        for (int b = 0; b < (int)Planet::Biome::COUNT; ++b)
+            if (whenAllowed({}, {}, Planet::biomeKey((Planet::Biome)b))) m |= 1u << b;
+        return m;
+    }
+
     bool whenAllowed(const std::string& layer, const std::string& zone,
                      const std::string& biome = {}) const {
         if (when.empty()) return true;
@@ -472,6 +487,7 @@ struct PropLayerTable {
                 {"feather", L.feather},
                 {"elevMinM", L.elevMinM}, {"elevMaxM", L.elevMaxM}, {"elevFeatherM", L.elevFeatherM},
                 {"clumpM", L.clumpM}, {"clumpAmount", L.clumpAmount},
+                {"buryM", L.buryM},
                 {"mapForcesBiome", L.mapForcesBiome},
                 {"perCell", L.perCell},
                 {"maxDistM", L.maxDistM}
@@ -524,6 +540,7 @@ struct PropLayerTable {
             L.elevFeatherM = jl.value("elevFeatherM", 60.0f);
             L.clumpM       = jl.value("clumpM", 0.0f);
             L.clumpAmount  = jl.value("clumpAmount", 1.0f);
+            L.buryM        = std::max(0.0f, jl.value("buryM", 0.0f));
             L.mapForcesBiome = jl.value("mapForcesBiome", false);
             L.perCell      = std::max(1, jl.value("perCell", 1));
             L.maxDistM     = jl.value("maxDistM", 0.0f);

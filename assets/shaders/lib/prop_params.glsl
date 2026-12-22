@@ -2,7 +2,7 @@
  * @file prop_params.glsl
  * @brief El UBO de los pases de malla instanciada (binding 6), compartido por
  *        `prop_inst.vert/.frag`, `prop_burst.vert` y `mesh_inst.vert`. Gemelo de `PropParams` en
- *        PropGpu.h (std140, 128 B): un campo de más o de menos no da error de compilación, desplaza
+ *        PropGpu.h (std140, 224 B): un campo de más o de menos no da error de compilación, desplaza
  *        todo lo que viene detrás.
  */
 #ifndef HARUKA_PROP_PARAMS_GLSL
@@ -26,6 +26,19 @@ layout(std140, binding = 6) uniform PropParams {
     // All zero = no fade (passes without a nested scatter).
     vec4  u_lodA;
     vec4  u_lodB;
+    // EL VIENTO EN EL MUNDO (`lib/wind_sway.glsl`, gemelo World/Props/WindSway.h): xyz = hacia dónde sopla / su
+    // perpendicular en el suelo · w = dónde cae la cámara en el campo de rachas (a lo largo / de lado, módulo el periodo).
+    vec4  u_gustDir;
+    vec4  u_gustSide;
+    // EL CAMPO DE EMPUJE (Renderer/GroundField, rg = dirección · fuerza en kN; textura en el binding 21):
+    // fieldO.xyz = su centro relativo a la cámara · w = m/téxel · fieldE/N.xyz = su marco Este/Norte · fieldE.w = lado
+    // en téxeles (0 = no hay campo).
+    vec4  u_fieldO;
+    vec4  u_fieldE;
+    vec4  u_fieldN;
+    // LA PLANTA COMO VIGA (lib/plant_bend.glsl): x = altura (m, escala 1) · y = radio del tallo · z = módulo (Pa; 0 = rígido)
+    // · w = plantado (1 = el viento mece sus hojas; 0 = un trozo suelto).
+    vec4  u_bend;
 };
 
 #endif // HARUKA_PROP_PARAMS_GLSL

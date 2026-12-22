@@ -2,7 +2,7 @@
 /**
  * @file PropSystemBase.h
  * @brief LA BASE de los sistemas que pueblan el planeta con el scatter: lo que tienen en común
- *        `PropSystem` (árboles, rocas, casas, cúmulos) y `GrassSystem` (hierba en masa).
+ *        `PropSystem` (árboles, rocas, casas, cúmulos) y la cubierta del suelo (el `GrassSystem` se quitó el 22-12).
  *
  * ── POR QUÉ HAY UNA BASE Y DOS SISTEMAS ──────────────────────────────────────────────────────────
  *
@@ -41,6 +41,7 @@
 
 #include "Haruka/RHI/RHITypes.h"
 #include "Haruka/RHI/RHIResources.h"
+#include "Haruka/Renderer/GroundField.h"
 #include "Haruka/World/Props/InstancedObject.h"
 #include "Haruka/World/Props/PropGpu.h"
 #include "Haruka/World/Props/PropScatter.h"
@@ -71,6 +72,10 @@ public:
         /// mojado · z = lluvia · w = nevada.
         glm::vec4                weather{0.0f};
         double                   diagClock = 0.0;       ///< para espaciar las sondas de coste
+        /// EL CAMPO DE EMPUJE (lo que pisa el suelo, `Renderer::GroundField`): todo prop lo lee y se dobla según su
+        /// física (`PlantBend.h`). `res == 0` = no hay campo.
+        Renderer::GroundField::View push;
+        RHI::TextureHandle       pushTex{};
     };
     /// Lo que suma el pase a las estadisticas del frame.
     struct DrawStats {
@@ -139,6 +144,12 @@ protected:
     virtual void onRefresh(Physics::PhysicsEngine* /*physics*/) {}
     /// El sistema se apagó o no hay planeta con superficie: soltar lo publicado.
     virtual void onCleared() {}
+    /// La tabla de capas, cada vez que se relanza la siembra (después de registrar las capas propias): para lo que el
+    /// sistema haga fuera del scatter de CPU (la cubierta del suelo de `PropSystem`). `seed` = la del scatter.
+    virtual void onLayerTable(const PropLayerTable& /*table*/, uint32_t /*seed*/) {}
+    /// El prototipo de ese nombre en el registro (lo registra si falta, con la semilla de malla de siempre).
+    int ensurePrototype(const std::string& name);
+    int findPrototype(const std::string& name) const;   ///< -1 si no está
 
     // ── Lo común ───────────────────────────────────────────────────────────────────────────────
     /// La malla horneada de un prototipo (la hornea la primera vez). nullptr si el bake falló.
@@ -146,8 +157,13 @@ protected:
     /// La malla CPU del prototipo a un detalle (1 = la de siempre). La misma que se sube a la GPU:
     /// quien necesite la geometría (los colliders de PropSystem) la pide aquí y no la rehornea distinta.
     static Haruka::Tools::ProcGraph::TreeMeshData bakePrototypeMesh(const InstancedPrototype& proto, float detail);
+    /// Una malla de CPU en el formato de vértice de los props (la del prototipo, la de un trozo).
+    static std::vector<PropVertex> propVertices(const Haruka::Tools::ProcGraph::TreeMeshData& tm);
     /// Ata los cinco slots de material (en Vulkan un slot sin atar es basura).
-    static void bindPrototypeMaterial(RHI::Context* ctx, const PrototypeGpu& pg);
+    /// Las texturas del prototipo (0-4) y el campo de empuje del frame (21; el de relleno si no hay: en Vulkan un
+    /// descriptor sin atar es basura). El campo lo fija `setPushField` al empezar el dibujo.
+    void bindPrototypeMaterial(RHI::Context* ctx, const PrototypeGpu& pg) const;
+    void setPushField(RHI::TextureHandle t) { m_pushTex = t; }
     /** @brief UBO de parámetros del prototipo `proto` (binding 6), uno por prototipo: en Vulkan los
      *  draws se graban y se ejecutan después, y un UBO compartido daría a todos el último material. */
     RHI::BufferHandle paramsUBO(RHI::Device* dev, int proto);
@@ -187,10 +203,11 @@ protected:
     // ── Estado común ───────────────────────────────────────────────────────────────────────────
     InstancedObjectRegistry m_registry;     ///< prototipos de SUS capas (e instancias, en PropSystem)
     std::unordered_map<std::string, PrototypeGpu> m_protoMesh;
+    RHI::TextureHandle m_pushTex{};   ///< el campo de empuje de este frame (binding 21)
     std::vector<RHI::BufferHandle> m_paramsUBOs;
     /// Anclaje del planeta: `dir + heightM` → mundo sin pedir el PlanetarySystem.
     glm::dvec3  m_planetC{0.0};
-    double      m_planetR = 6371000.0;
+    double      m_planetR = 0.0;   ///< el del planeta activo (0 = aún sin planeta)
     bool        m_enabled = true;
     /// El sistema pide re-sembrar aunque la cámara no se haya movido (p. ej. cambió su radio).
     bool        m_rescatter = false;

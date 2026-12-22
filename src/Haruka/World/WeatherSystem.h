@@ -98,9 +98,12 @@ public:
      *  comes from storms lasting days; a storm takes DAYS to pass. See docs/history/2026-08-17-weather-calibration.md */
     static constexpr double kFrontAdvanceMS = 12.0;
 
-    /** @brief Segundos que tarda un frente (a la velocidad media) en dar la vuelta al planeta: 2πR / avance,
-     *  con R el del planeta del juego (6 371 km) → ~38,6 días. Para depurar, `setTimeScale` lo acelera. */
-    static constexpr double kFrontRevolutionS = 2.0 * 3.14159265358979323846 * 6371000.0 / kFrontAdvanceMS;
+    /** @brief Segundos que tarda un frente (a la velocidad media) en dar la vuelta al planeta: 2πR / avance, con R el
+     *  del PLANETA de este clima (`configure`): en la Tierra (6 371 km) ~38,6 días; en uno más pequeño, menos, porque
+     *  el frente avanza a los mismos m/s. Antes era una constante con el radio de la Tierra escrito a mano, que en otro
+     *  planeta hacía ir los frentes a otra velocidad física. Para depurar, `setTimeScale` lo acelera. */
+    double frontRevolutionS() const { return 2.0 * 3.14159265358979323846 * m_radiusM / kFrontAdvanceMS; }
+    double planetRadiusM() const { return m_radiusM; }
 
     /** @brief Por debajo de esta temperatura lo que cae es NIEVE. */
     static constexpr float kSnowTempC = 1.0f;
@@ -118,7 +121,7 @@ public:
      *  hoy los vórtices, que se disparan con el viento) lo veía crudo.
      *
      *  El arreglo NO es escalar el factor: la velocidad del frente no debe decidir la del viento en
-     *  absoluto, porque el ritmo del clima es un mando de diseño (`kFrontRevolutionS`) y tocarlo no
+     *  absoluto, porque el ritmo del clima es un mando de diseño (`frontRevolutionS`) y tocarlo no
      *  puede convertir una brisa en un huracán. Lo que sí se conserva es el SIGNO (los frentes que
      *  van al revés soplan al revés) y el PESO (el viento arrecia hacia el núcleo), que es lo que se
      *  nota al jugar: primero cambia el viento, luego llega la nube. */
@@ -172,7 +175,8 @@ public:
     static constexpr float cloudWidthM() { return 1.0f / kFieldScale; }
 
     /** @brief Fija la seed del planeta y siembra los frentes. Idempotente para la misma seed. */
-    void configure(uint32_t seed);
+    /// Semilla y radio del planeta (m). Idempotente con los mismos dos: reconfigurar movería las tormentas.
+    void configure(uint32_t seed, double planetRadiusM);
 
     /** @brief Reloj del mundo (segundos de simulación; `PlanetarySystem::simulationTime()`).
      *  NO es un `steady_clock`: tiene que ser el mismo número en el cliente y en el servidor. */
@@ -190,7 +194,7 @@ public:
     double time() const { return m_time; }
     uint32_t seed() const { return m_seed; }
 
-    /** @brief Escala del ritmo del clima (1 = `kFrontRevolutionS`). >1 acelera (para depurar). */
+    /** @brief Escala del ritmo del clima (1 = `frontRevolutionS()`). >1 acelera (para depurar). */
     void setTimeScale(double s) { m_timeScale = (s > 0.0) ? s : 1.0; refreshLive(); }
     double timeScale() const { return m_timeScale; }
 
@@ -310,8 +314,8 @@ public:
      *  cirro se hornea con los frentes ADELANTADOS `kCirrusLeadS` y el nivel medio ATRASADO
      *  `kMidLagS`: 1/12 de vuelta (30° de planeta ≈ 3300 km) y 1/20 (18°). Van como FRACCIÓN de la
      *  vuelta para que cambiar el ritmo del clima no cambie la geometría de las capas. */
-    static constexpr double kCirrusLeadS = kFrontRevolutionS / 12.0;
-    static constexpr double kMidLagS     = kFrontRevolutionS / 20.0;
+    double cirrusLeadS() const { return frontRevolutionS() / 12.0; }
+    double midLagS() const     { return frontRevolutionS() / 20.0; }
 
     /** @brief Factor del viento a la altura de la nube respecto al de superficie. Las nubes van con
      *  el viento de su cota, no con el de los 10 m del suelo, y a 1-2 km sopla 2-3 veces más: con el
@@ -625,7 +629,7 @@ private:
     glm::dvec3 windAtWith(const glm::dvec3& dir, const Front* fr, const double* cosOut, float gust) const;
 
     Slot     m_slots[kFronts]{};
-    Front    m_live[3][kFronts]{};       ///< [0] ahora · [1] + kCirrusLeadS · [2] − kMidLagS
+    Front    m_live[3][kFronts]{};       ///< [0] ahora · [1] + cirrusLeadS() · [2] − midLagS()
     double   m_cosOut[kFronts]{};        ///< cos(radio) − margen de los de ahora (ver `windAtMany`)
     /// Los remolinos de ahora (ver `kEddies`): centro, radio (rad), giro con signo (+ ciclónico) y su coseno de corte.
     struct Eddy { glm::dvec3 center{ 1, 0, 0 }; double radius = 0.1, spin = 0.0, cosOut = 1.0; };
@@ -640,6 +644,7 @@ private:
     double   m_wobC = 1.0, m_wobS = 0.0;   ///< e^{−iφ} de la ondulación de las células, de ahora
     static int eddyCubeCell(const glm::dvec3& d);
     uint32_t m_seed = 0;
+    double   m_radiusM = 0.0;   ///< radio del planeta (m), de `configure` (sin él no hay clima: nada de suponer la Tierra)
     double   m_time = 0.0;
     double   m_timeScale = 1.0;
     bool     m_configured = false;

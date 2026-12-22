@@ -19,6 +19,7 @@
 #include "Haruka/World/Terrain/CubeSphere.h"
 #include "Haruka/World/WeatherSystem.h"
 #include "Haruka/World/GroundLayer.h"
+#include <nlohmann/json.hpp>
 #include "Haruka/World/Terrain/TerrainDetail.h"
 #include "Haruka/World/Terrain/TerrainLOD.h"
 
@@ -626,7 +627,7 @@ void test_cube_sphere_inverse() {
 void test_weather_fronts() {
     beginTest("weather_fronts");
     World::WeatherSystem W;
-    W.configure(4242u);
+    W.configure(4242u, 6371000.0);
 
     int  total = 0, wet = 0, snowy = 0, clear = 0;
     float maxCover = 0.0f;
@@ -711,14 +712,14 @@ void test_weather_fronts() {
         CHECK(sSelva > 0.25f && sSelva < 0.45f, "y con aire humedo hay cúmulo de buen tiempo, sin cerrar el cielo");
     }
 
-    World::WeatherSystem W2; W2.configure(4242u); W2.setTime(1000.0);
+    World::WeatherSystem W2; W2.configure(4242u, 6371000.0); W2.setTime(1000.0);
     W.setTime(1000.0);
     const glm::dvec3 probe = glm::normalize(glm::dvec3(0.3, 0.7, 0.5));
     const World::WeatherSample a = W.sampleAt(probe, 12.0f, 0.7f);
     const World::WeatherSample b = W2.sampleAt(probe, 12.0f, 0.7f);
     CHECK(a.cloudCover == b.cloudCover && a.precip == b.precip, "determinista: misma seed+tiempo = mismo clima");
 
-    World::WeatherSystem W3; W3.configure(99u); W3.setTime(1000.0);
+    World::WeatherSystem W3; W3.configure(99u, 6371000.0); W3.setTime(1000.0);
     float diff = 0.0f;
     for (int i = 0; i < 200; ++i) {
         const float z  = 1.0f - 2.0f * (i + 0.5f) / 200.0f;
@@ -745,35 +746,43 @@ void test_weather_fronts() {
 void test_ground_layer() {
     beginTest("ground_layer");
     using GL = World::GroundLayer;
-    using M  = World::GroundMaterial;
+    // Las cifras son de la TABLA de materiales (las que tenía el `enum` viejo); el motor no conoce los nombres.
+    World::Materials::MaterialTable T; std::vector<std::string> errs;
+    T.load(nlohmann::json::parse(R"({ "materials": {
+        "snow": { "phase": "granular", "densityKgM3": 300, "cohesion": 0.3, "sinkM": 0.14, "speed": 0.62, "markLifeS": 180 },
+        "sand": { "phase": "granular", "densityKgM3": 1600, "sinkM": 0.05, "speed": 0.8, "markLifeS": 35 },
+        "stone": { "densityKgM3": 2600 } } })"), errs);
+    CHECK(errs.empty(), "la tabla del test carga");
+    const auto Snow = T.find("snow"), Sand = T.find("sand"), None = World::Materials::kNone;
+    GL L0(&T);
 
-    CHECK(GL::lifetimeFor(M::Snow) > GL::lifetimeFor(M::Sand) * 3.0f,
+    CHECK(L0.lifetimeFor(Snow) > L0.lifetimeFor(Sand) * 3.0f,
           "la huella en NIEVE dura mucho más que en arena");
-    CHECK(GL::sinkDepthFor(M::Snow) > GL::sinkDepthFor(M::Sand),
+    CHECK(L0.sinkDepthFor(Snow) > L0.sinkDepthFor(Sand),
           "en nieve te hundes más que en arena");
-    CHECK(GL::speedFactorFor(M::Snow) < GL::speedFactorFor(M::Sand),
+    CHECK(L0.speedFactorFor(Snow) < L0.speedFactorFor(Sand),
           "la nieve frena más al andar que la arena");
-    CHECK(GL::speedFactorFor(M::None) == 1.0f, "sin capa NO se frena (suelo firme)");
+    CHECK(L0.speedFactorFor(None) == 1.0f && L0.sinkDepthFor(T.find("stone")) == 0.0f, "sin capa (o roca) NO se frena ni se hunde");
 
-    GL::Stamp snow; snow.material = M::Snow; snow.bornAt = 0.0; snow.depth = 1.0f;
-    GL::Stamp sand; sand.material = M::Sand; sand.bornAt = 0.0; sand.depth = 1.0f;
-    const float fSnow = GL::fade(snow, GL::lifetimeFor(M::Snow) * 0.5);
-    const float fSand = GL::fade(sand, GL::lifetimeFor(M::Sand) * 0.5);
+    GL::Stamp snow; snow.material = Snow; snow.bornAt = 0.0; snow.depth = 1.0f;
+    GL::Stamp sand; sand.material = Sand; sand.bornAt = 0.0; sand.depth = 1.0f;
+    const float fSnow = L0.fade(snow, L0.lifetimeFor(Snow) * 0.5);
+    const float fSand = L0.fade(sand, L0.lifetimeFor(Sand) * 0.5);
     std::printf("    a media vida: nieve %.2f · arena %.2f\n", fSnow, fSand);
-    CHECK(fSnow > 0.8f, "a media vida la huella en nieve sigue casi entera");
-    CHECK(fSand < 0.35f, "a media vida la huella en arena ya se ha desmoronado");
-    CHECK(GL::fade(snow, GL::lifetimeFor(M::Snow) + 1.0) == 0.0f, "pasada su vida, la huella no existe");
+    CHECK(fSnow > 0.8f, "a media vida la huella en nieve (cohesiva) sigue casi entera");
+    CHECK(fSand < 0.35f, "a media vida la huella en arena (suelta) ya se ha desmoronado");
+    CHECK(L0.fade(snow, L0.lifetimeFor(Snow) + 1.0) == 0.0f, "pasada su vida, la huella no existe");
 
-    World::GroundLayer L;
+    GL L(&T);
     const glm::dvec3 base(6371000.0, 0.0, 0.0);
     for (int i = 0; i < 5000; ++i) {
-        GL::Stamp s; s.pos = base + glm::dvec3(0, i * 0.85, 0); s.bornAt = 0.0; s.material = M::Snow;
+        GL::Stamp s; s.pos = base + glm::dvec3(0, i * 0.85, 0); s.bornAt = 0.0; s.material = Snow;
         L.stamp(s);
     }
     CHECK(L.size() == GL::kMaxStamps, "la lista de huellas está ACOTADA (es un rastro, no un historial)");
 
-    World::GroundLayer P;
-    GL::Stamp p; p.pos = base; p.radius = 0.25f; p.depth = 1.0f; p.bornAt = 0.0; p.material = M::Snow;
+    GL P(&T);
+    GL::Stamp p; p.pos = base; p.radius = 0.25f; p.depth = 1.0f; p.bornAt = 0.0; p.material = Snow;
     P.stamp(p);
     const float atCenter = P.trampledAt(base, 1.0);
     const float atEdge   = P.trampledAt(base + glm::dvec3(0.0, 0.24, 0.0), 1.0);
@@ -783,17 +792,20 @@ void test_ground_layer() {
     CHECK(atEdge < atCenter, "el borde de la pisada hunde menos que el centro");
     CHECK(outside == 0.0f, "fuera del radio la capa queda INTACTA (la huella no es global)");
 
-    P.update(GL::lifetimeFor(M::Snow) + 1.0);
+    P.update(P.lifetimeFor(Snow) + 1.0);
     CHECK(P.size() == 0, "update() retira las huellas caducadas");
 
-    World::GroundLayer N;
-    GL::Stamp none; none.material = M::None; none.pos = base; none.bornAt = 0.0;
+    GL N(&T);
+    GL::Stamp none; none.material = None; none.pos = base; none.bornAt = 0.0;
     N.stamp(none);
     CHECK(N.size() == 0, "sin capa que pisar no se registra huella");
+    GL noTable;
+    noTable.stamp(snow);
+    CHECK(noTable.size() == 0, "sin tabla de materiales no se registra huella (no hay cifras con que borrarla)");
 
-    World::GroundLayer B;
-    GL::Stamp sn; sn.pos = base;                          sn.bornAt = 0.0; sn.material = M::Snow; sn.radius = 0.25f;
-    GL::Stamp sa; sa.pos = base + glm::dvec3(0, 5.0, 0);  sa.bornAt = 0.0; sa.material = M::Sand; sa.radius = 0.25f;
+    GL B(&T);
+    GL::Stamp sn; sn.pos = base;                          sn.bornAt = 0.0; sn.material = Snow; sn.radius = 0.25f;
+    GL::Stamp sa; sa.pos = base + glm::dvec3(0, 5.0, 0);  sa.bornAt = 0.0; sa.material = Sand; sa.radius = 0.25f;
     B.stamp(sn); B.stamp(sa);
     B.update(60.0);
     CHECK(B.size() == 1, "a los 60 s solo sobrevive la huella de NIEVE (la de arena ya se desmoronó)");

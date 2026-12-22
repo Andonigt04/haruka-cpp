@@ -401,11 +401,14 @@ void test_dgs_wire_format() {
     beginTest("dgs_wire_format");
 
     // --- Constantes de cabecera (reemplazan los mágicos 16/4096, §4.6) ---------------------------
-    static_assert(DGS::MAX_ADDR_LEN     == 16,    "MAX_ADDR_LEN cambia el layout de addr[]");
+    // 256 desde el 21-12 (nombres DNS "nombre,ip" en dgs/include/dgs/host.h); en el cable las direcciones van como
+    // cadenas con su longitud delante, así que el límite no cambia lo que viaja. Este test compilaba contra la copia
+    // vieja de external/dgs y no lo vio.
+    static_assert(DGS::MAX_ADDR_LEN     == 256,   "MAX_ADDR_LEN cambia el layout de addr[]");
     static_assert(DGS::MAX_ENTITY_DATA  == 4096,  "MAX_ENTITY_DATA debe seguir en 4096");
     static_assert(DGS::MAX_PACKET_SIZE  == 65536, "cap de paquete sigue en 64 KiB (bug 6)");
     static_assert(DGS::DEFAULT_LEASE_MS == 30000, "lease por defecto");
-    CHECK(DGS::MAX_ADDR_LEN == 16 && DGS::MAX_ENTITY_DATA == 4096,
+    CHECK(DGS::MAX_ADDR_LEN == 256 && DGS::MAX_ENTITY_DATA == 4096,
           "constantes de layout coherentes (mágicos extraídos)");
 
     // --- ZoneInfo : ZoneInfoPublic: añadir `fd` heredando NO debe desplazar el layout de red ------
@@ -1183,7 +1186,7 @@ void test_weather_replicated() {
     const double   tB   = tA;       // player B, who logged in much later, gets the SAME number
 
     Haruka::World::WeatherSystem a, b;
-    a.configure(seed); b.configure(seed);
+    a.configure(seed, 6371000.0); b.configure(seed, 6371000.0);
     a.setTime(tA);     b.setTime(tB);
 
     int differing = 0;
@@ -1205,7 +1208,7 @@ void test_weather_replicated() {
 
     // Reconfiguring must not move anything either: `configure` is idempotent, and a client that
     // reloads its planet must not end up in a different storm from the one next to it.
-    b.configure(seed);
+    b.configure(seed, 6371000.0);
     b.setTime(tB);
     int afterReconfigure = 0;
     for (const auto& d : dirs)
@@ -1224,7 +1227,7 @@ void test_weather_replicated() {
 
     // And a different world (another seed) must be a different world, or the seed does nothing.
     Haruka::World::WeatherSystem other;
-    other.configure(seed + 1);
+    other.configure(seed + 1, 6371000.0);
     other.setTime(tA);
     int otherWorld = 0;
     for (const auto& d : dirs)

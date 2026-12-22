@@ -428,6 +428,7 @@ public:
         if (!m_dev) return;
         if (RHI::valid(m_ubo)) { m_dev->destroy(m_ubo); m_ubo = {}; }
         if (RHI::valid(m_voxCutUBO)) { m_dev->destroy(m_voxCutUBO); m_voxCutUBO = {}; }
+        if (RHI::valid(m_coverSSBO)) { m_dev->destroy(m_coverSSBO); m_coverSSBO = {}; m_coverCap = 0; }
         if (RHI::valid(m_craterUBO)) { m_dev->destroy(m_craterUBO); m_craterUBO = {}; }
         if (RHI::valid(m_waterDrawUBO)) { m_dev->destroy(m_waterDrawUBO); m_waterDrawUBO = {}; }
         for (uint32_t k = 0; k < kStrides; ++k) {
@@ -575,6 +576,9 @@ public:
         /// RELATIVO AL OJO (m) + radio en w · u = vertical del cráter + hondo en w. El vértice evalúa
         /// la misma suma de cuencos que la física, a su propia resolución.
         std::vector<glm::vec4> craterC, craterU;
+        /// EL CAMPO DE SUELO empaquetado (`GroundField::packGpu`): lo que hay encima, para `lib/ground_cover.glsl`
+        /// (SSBO 9). nullptr o vacío = nada encima. Lo posee quien lo empaqueta (la app) y vive hasta el siguiente frame.
+        const std::vector<uint32_t>* groundCover = nullptr;
     };
     static constexpr int kMaxCraters = 64;
     void setShade(const Shade& sh) { m_shade = sh; }
@@ -1353,6 +1357,20 @@ m_dev->updateBuffer(m_instWaterSSBO[k], 0, needB, m_instWater.data() + m_groupWa
             ctx->bindUniformBuffer(3, m_voxCutUBO);
             ctx->bindTexture(17, haveCut ? m_shade.cutTex : m_lakeDummy);
         }
+        // El campo de suelo (SSBO 9): SIEMPRE atado; vacío = cabecera a ceros (nada encima). Se sube CADA frame: un
+        // buffer Dynamic subido solo cuando cambia deja viejas las otras copias en vuelo en Vulkan.
+        {
+            static const std::vector<uint32_t> s_empty(16, 0u);
+            const std::vector<uint32_t>& gc = (m_shade.groundCover && !m_shade.groundCover->empty()) ? *m_shade.groundCover : s_empty;
+            const size_t bytes = gc.size() * sizeof(uint32_t);
+            if (bytes > m_coverCap || !RHI::valid(m_coverSSBO)) {
+                if (RHI::valid(m_coverSSBO)) m_dev->destroy(m_coverSSBO);
+                m_coverCap = std::max<size_t>(bytes * 2, 4096);
+                m_coverSSBO = m_dev->createBuffer(RHI::BufferUsage::Storage, m_coverCap, nullptr, RHI::BufferMemory::Dynamic);
+            }
+            m_dev->updateBuffer(m_coverSSBO, 0, bytes, gc.data());
+            ctx->bindStorageBuffer(9, m_coverSSBO);
+        }
         // Los cráteres: SIEMPRE atado (mismo motivo); `info.x = 0` = ninguno.
         {
             CraterUBO cu{};
@@ -1564,6 +1582,8 @@ private:
     /// Gemelo del bloque `NodeDraw` de `terrain_node.vert`. std140: mat4 + 4 vec4 de 16 B.
     struct VoxCutUBO { glm::mat4 space{1.0f}; glm::vec4 info{0.0f}; glm::mat4 fine{1.0f}; glm::vec4 atlas{0.0f}; };   // = VoxCut in terrain_node.frag / _water.vert
     RHI::BufferHandle m_voxCutUBO{};
+    RHI::BufferHandle m_coverSSBO{};   // el campo de suelo empaquetado (SSBO 9, lib/ground_cover.glsl)
+    size_t m_coverCap = 0;
     /// Gemelo de `SurfaceBowls` (binding 4) de `lib/surface_bowls.glsl` (terreno y agua). std140.
     struct CraterUBO { int32_t info[4]{}; glm::vec4 c[kMaxCraters]{}; glm::vec4 u[kMaxCraters]{}; };
     RHI::BufferHandle m_craterUBO{};

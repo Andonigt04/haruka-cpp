@@ -30,6 +30,7 @@
 #include "Haruka/RHI/RHIContext.h"   // ruta PSO: comandos de dibujo del frame (bloom migrado)
 
 #include <algorithm>
+#include "Haruka/World/Props/PlantBend.h"   // quién pisa el suelo y con cuánto peso
 
 #include "Haruka/Core/Logger.h"
 #include "Haruka/Core/ProgressHook.h"
@@ -179,7 +180,6 @@ void Application::renderFrameContent() {
 #endif
     m_scene.beginFrame();
     m_props.beginFrame();
-    m_grass.beginFrame();
     // SERVICIOS CENTRALES, al empezar el frame: lo que los trabajos de fondo dejaron para el hilo
     // principal, y la GPU que ya no está en ningún frame en vuelo.
     Haruka::Core::Jobs::jobs().drainMain();
@@ -356,13 +356,6 @@ void Application::frameBegin(RenderFrame& f) {
     // Debe correr ANTES del render pass de escena, donde el pase instanciado lee el registro.
     { HARUKA_PROFILE("prop.scatter(re-siembra)");
       m_props.refreshScatter(_camera.get(), _planetarySystem.get(), getPhysicsEngineOrNull()); }
-    // La hierba solo si el ajuste la enciende (`GraphicsSettings::grass`, apagada por defecto).
-    const bool grassOn = Settings::SettingsManager::get().graphics().grass;
-    if (grassOn) { HARUKA_PROFILE("grass.scatter(re-siembra)");
-      // Lo que derriba PropSystem aplasta la hierba de GrassSystem: dos sistemas, un evento.
-      if (!m_props.onGroundImpact)
-          m_props.onGroundImpact = [this](const glm::dvec3& c, double r) { m_grass.flattenNear(c, r); };
-      m_grass.refreshScatter(_camera.get(), _planetarySystem.get(), getPhysicsEngineOrNull()); }
 
     // Cielo atmosférico: color por elevación solar + altitud (azul de día → cálido al
     // amanecer/atardecer → oscuro de noche → negro en el espacio). Fallback oscuro.
@@ -453,16 +446,19 @@ void Application::passCompute(RenderFrame& f) {
         }
         { HARUKA_GPU_SCOPE("compute.planets"); _planetarySystem->prepareSimplePlanets(m_frameView); }
 
-        // LA CUBIERTA DENSA DE HIERBA: campo de suelo + siembra en la GPU. Aquí y no en el pase de
-        // escena por lo mismo que lo de arriba (un dispatch dentro de un render pass es ilegal en
-        // Vulkan), y DESPUÉS de `prepare`: siembra sobre los nodos que este frame se dibujan.
-        World::Props::GrassSystem::GpuFrame gf;
-        gf.camera = _camera.get(); gf.planets = _planetarySystem.get();
-        gf.view = m_frameView;
-        gf.snow = m_sky.weather().snowAccum;
-        gf.dt = deltaTime > 0.0f ? (float)deltaTime : 0.016f;
-        if (Settings::SettingsManager::get().graphics().grass)
-            if (RHI::Device* d = RHI::device()) { HARUKA_GPU_SCOPE("compute.grass"); m_grass.prepareGpu(d->beginFrame(), gf); }
+        // LO QUE PISA EL SUELO, antes que la cubierta y los props que lo leen (un pase propio, fuera de todo render pass).
+        if (RHI::Device* d = RHI::device()) updatePushField(d->beginFrame());
+
+        // LA CUBIERTA DEL SUELO (las capas finas de la tabla, sembradas en la GPU sobre el campo de suelo). Aquí y no
+        // en el pase de escena por lo mismo que lo de arriba (un dispatch dentro de un render pass es ilegal en Vulkan),
+        // y DESPUÉS de `prepare`: siembra sobre los nodos que este frame se dibujan.
+        {
+            World::Props::PropSystem::CoverFrame cf;
+            cf.camera = _camera.get(); cf.planets = _planetarySystem.get();
+            cf.view = m_frameView;
+            cf.dt = deltaTime > 0.0f ? (float)deltaTime : 0.016f;
+            if (RHI::Device* d = RHI::device()) { HARUKA_GPU_SCOPE("compute.cover"); m_props.prepareCover(d->beginFrame(), cf); }
+        }
 
         // EL LÍQUIDO 3D: colocar, empujar (viento, cuerpos), avanzar y extraer su superficie. Compute,
         // así que aquí y no en el pase de escena.
@@ -486,6 +482,49 @@ void Application::passCompute(RenderFrame& f) {
             if (RHI::Device* d = RHI::device()) { HARUKA_GPU_SCOPE("compute.clumps"); m_clouds.prepareClumps(d->beginFrame(), cf); }
         }
     }
+}
+
+void Application::updatePushField(RHI::Context* ctx) {
+    // `HARUKA_PUSH=0` lo apaga (A/B).
+    static const bool s_off = [] { const char* e = std::getenv("HARUKA_PUSH"); return e && e[0] == '0'; }();
+    glm::dvec3 pc(0.0); double pr = 0.0;
+    if (s_off || !ctx || !_camera || !_planetarySystem || !_planetarySystem->getActivePlanet(pc, pr) || !(pr > 0.0)) return;
+    if (!m_pushFieldInit) {
+        m_pushFieldInit = true;
+        Renderer::GroundField::Config c;   // 512 × 0,25 m = 128 m alrededor de la cámara; olvido con τ = 5 s
+        if (!m_pushField.init(RHI::device(), c)) std::fprintf(stderr, "[Push] el campo de empuje no arrancó: las plantas no se doblarán al pisarlas\n");
+    }
+    if (!m_pushField.ready()) return;
+    const glm::dvec3 cam(_camera->position);
+    const glm::dvec3 up = glm::normalize(cam - pc);
+    // TODO CUERPO QUE TOQUE EL SUELO, sin lista de "pisadores": personaje, criatura, rueda, piedra. Su peso con la
+    // gravedad de ese punto (`PhysicsEngine::gravityAt`), su huella y hacia dónde va. Los del campo (≤ 64 m), los más
+    // cercanos primero si hay más de los que caben en un frame.
+    if (Physics::PhysicsEngine* ph = getPhysicsEngineOrNull()) {
+        struct Cand { double d2; World::Props::GroundPush p; };
+        std::vector<Cand> cands;
+        const double reach = 0.5 * 512 * 0.25 + 4.0;
+        for (const auto& b : ph->getBodies()) {
+            if (!b || b->anchored || b->radius <= 0.0 || !b->hullPanels.empty()) continue;   // un casco flota: no pisa
+            const double d2 = glm::dot(b->position - cam, b->position - cam);
+            if (d2 > reach * reach) continue;
+            const glm::dvec3 bu = glm::normalize(b->position - pc);
+            const double ground = _planetarySystem->sampleTerrainHeight(b->position);
+            if (!std::isfinite(ground)) continue;
+            World::Props::GroundPush gp;
+            const bool touches = World::Props::groundPushFromBody(
+                (int)b->shape, b->isCharacter, b->radius, b->characterRadius, b->halfExtents, b->orientation,
+                b->position, b->velocity, b->mass, bu, glm::length(ph->gravityAt(b->position)), ground,
+                [&](const glm::dvec3& p) { return glm::length(p - pc) - pr; }, gp);
+            if (touches) cands.push_back({ d2, gp });
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.d2 < b.d2; });
+        for (const Cand& c : cands) {
+            if (m_pushField.pendingStamps() >= (size_t)Renderer::GroundField::kMaxStamps) break;
+            m_pushField.stamp(c.p.pos, c.p.radiusM, c.p.velocity, c.p.forceN * 1e-3f, 0.0f);
+        }
+    }
+    m_pushField.update(ctx, cam, up, deltaTime > 0.0f ? (float)deltaTime : 0.016f);
 }
 
 #ifdef HARUKA_MOD_FLUIDS
@@ -660,12 +699,11 @@ void Application::passProps(RenderFrame& f) {
         pf.camera = _camera.get(); pf.planets = _planetarySystem.get(); pf.world = _worldSystem.get();
         pf.perFrameUBO = m_uboPerFrameH; pf.scenePSO = m_scene.pso();
         pf.view = m_frameView; pf.aerial = m_sky.weather().aerial; pf.diagClock = m_diagClock;
-        { const auto& wx = m_sky.weather();   // el clima que aplasta y blanquea la capa masiva
+        pf.push = m_pushField.view(); pf.pushTex = m_pushField.texture();
+        { const auto& wx = m_sky.weather();   // el clima que dobla y blanquea la vegetación
           pf.weather = glm::vec4(wx.snowAccum, wx.groundWetness, wx.rainAmount, wx.snowAmount); }
         World::Props::PropSystem::DrawStats ps;
         m_props.draw(f.sceneCtx, pf, ps);
-        if (Settings::SettingsManager::get().graphics().grass)
-            m_grass.draw(f.sceneCtx, pf, ps);   // la hierba: su propio sistema, el mismo frame
         // Los cúmulos de malla: geometría opaca de la escena, con su depth (Renderer/CloudPass.h).
         m_clouds.drawClumps(f.sceneCtx, m_uboPerFrameH, m_scene.pso(), 0.0f);   // sin balanceo: una nube no es una hoja
         f.renderedDrawCalls += ps.renderedDrawCalls; f.renderedVertices += ps.renderedVertices; f.renderedTriangles += ps.renderedTriangles;
@@ -699,6 +737,7 @@ void Application::passPlanetUpdate(RenderFrame& f) {
         _planetarySystem->setWaterAuthoritySeaState(m_dgs.isConnected());
 #endif
         _planetarySystem->update(deltaTime > 0.0f ? deltaTime : 0.016, glm::dvec3(_camera->position));
+        advanceGround();   // el campo de suelo, al reloj del mundo y con su presupuesto de ms
     }
 }
 

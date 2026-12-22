@@ -28,8 +28,12 @@ layout(location = 11) in float aPart;      // parte del esqueleto de ESTE vérti
 #include "lib/aerial.glsl"        // el aire, por vértice
 
 #include "lib/prop_params.glsl"   // PropParams (binding 6)
-#include "lib/prop_sway.glsl"
-#include "lib/instance_lod.glsl"  // harukaInstanceLodFade: fade by scatter level     // harukaPropSway: el viento, el mismo que la capa masiva
+#include "lib/wind_sway.glsl"   // el viento en el mundo, con rachas (gemelo World/Props/WindSway.h)
+#include "lib/plant_bend.glsl"  // lo que pisa el suelo dobla la planta como una viga (gemelo World/Props/PlantBend.h)
+
+// EL CAMPO DE EMPUJE (Renderer/GroundField): rg = dirección (Este, Norte) · fuerza en kN. Ver `u_fieldO/E/N`.
+layout(binding = 21) uniform sampler2D u_pushField;
+#include "lib/instance_lod.glsl"  // harukaInstanceLodFade: fade by scatter level
 
 layout(location = 0) out vec3 Normal;
 layout(location = 1) out vec3 FragPos;
@@ -59,17 +63,33 @@ void main() {
         return;
     }
 
-    // VIENTO: solo las HOJAS (verde) ondean, más cuanto más alto en el prototipo (aPos.y = arriba
-    // local). Fase por posición del prop (su traslación) → no van todas a la vez.
-    vec3  pos  = aPos;
-    float leaf = (aColor.g > aColor.r + 0.02 && aColor.g > aColor.b + 0.02) ? 1.0 : 0.0;
-    float h    = clamp(aPos.y, 0.0, 4.0);
-    float ph   = iPos.x * 0.15 + iPos.z * 0.15;
-    pos += leaf * harukaPropSway(u_wind, u_time, ph, h);
-    pos *= lodFade;
-
+    vec3 pos = aPos * lodFade;
     const vec4 q = harukaInstanceQuat();
     vec3 camRel = harukaInstancePoint(q, pos) + u_originRel.xyz;   // prototipo → origen → cámara
+
+    // LO QUE PISA EL SUELO: la fuerza que el campo guarda en la RAÍZ dobla la planta entera (tronco incluido) como una
+    // viga con SU altura, SU radio y SU material. Una sola regla: la hierba se tumba, el árbol ni se entera, la roca es
+    // rígida (`u_bend.z` = 0). `lib/plant_bend.glsl`.
+    if (u_fieldE.w > 0.0 && u_bend.z > 0.0) {
+        const vec3 rootRel = iPos + u_originRel.xyz;
+        const vec4 push = harukaPushFieldAt(u_pushField, harukaPushFieldUv(rootRel, u_fieldO, u_fieldE, u_fieldN), u_fieldE, u_fieldN);
+        if (push.w > 0.0) {
+            const vec3 up = harukaQuatRotate(q, vec3(0.0, 1.0, 0.0));
+            camRel = harukaPlantBend(camRel, rootRel, up, push.xyz, push.w,
+                                     u_bend.x * iScale.y * lodFade, u_bend.y * iScale.x, u_bend.z);
+        }
+    }
+
+    // VIENTO, EN EL MUNDO (`lib/wind_sway.glsl`): solo las HOJAS (verde) ondean, más cuanto más alto sobre el pie
+    // (aPos.y = arriba local, en metros con la escala de la instancia). Se doblan hacia donde sopla, con las rachas
+    // del campo anclado al mundo: la fase es de la RAÍZ en el mundo, no del origen de las instancias ni de la cámara.
+    const float leaf = (aColor.g > aColor.r + 0.02 && aColor.g > aColor.b + 0.02) ? 1.0 : 0.0;
+    if (leaf > 0.0 && u_bend.w > 0.0) {   // solo lo PLANTADO: un árbol talado en el suelo no tiene "arriba" sobre su pie
+        const vec3 rootRel = iPos + u_originRel.xyz;
+        const vec3 up = harukaQuatRotate(q, vec3(0.0, 1.0, 0.0));
+        const float hM = clamp(aPos.y, 0.0, 4.0) * iScale.y * lodFade;
+        camRel += harukaWindSway(u_wind, u_gustDir, u_gustSide, rootRel, up, hM, u_time);
+    }
     FragPos  = camRel;
     Normal   = harukaInstanceNormal(q, aNormal.xyz);   // R·(n/s): exacta con escala no uniforme, sin inverse()
     Color    = aColor * harukaInstanceTint();

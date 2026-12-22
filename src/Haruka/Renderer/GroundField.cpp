@@ -71,9 +71,9 @@ void GroundField::shutdown() {
 }
 
 void GroundField::stamp(const glm::dvec3& worldPos, float radiusM, const glm::vec3& velocity,
-                        float strength, float mark) {
+                        float forceKN, float mark) {
     if (m_stamps.size() >= (size_t)kMaxStamps || radiusM <= 0.0f) return;
-    m_stamps.push_back({ worldPos, radiusM, velocity, std::clamp(strength, 0.0f, 1.0f), std::clamp(mark, 0.0f, 1.0f) });
+    m_stamps.push_back({ worldPos, radiusM, velocity, std::clamp(forceKN, 0.0f, 60000.0f), std::clamp(mark, 0.0f, 1.0f) });   // RGBA16F llega a 65504
 }
 
 GroundField::View GroundField::view() const {

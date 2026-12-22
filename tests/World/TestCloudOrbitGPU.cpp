@@ -556,7 +556,7 @@ void CloudPassBench::orbitView() {
         // incluye la cobertura bajo la camara— pero cada muestra lee 0, el umbral se va a 0,58 y no
         // dibuja nada. Pase vivo, cielo vacio.
         Haruka::World::WeatherSystem wsys;
-        wsys.configure(1234u);
+        wsys.configure(1234u, 6371000.0);
         const double kPi2 = 3.14159265358979;
         float mn = 1.0f, mx = 0.0f; double acc = 0.0;
         for (int y = 0; y < CH; ++y) {

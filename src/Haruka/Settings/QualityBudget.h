@@ -10,7 +10,7 @@
  * nada; en una lenta baja solo. Medio = ×1 (los presupuestos de siempre: por defecto nada cambia).
  *
  * Quién lo usa: `waterQuality` → el agua (mar abierto `OpenSea`, el líquido `LiquidSea`);
- * `foliageQuality` → props (`PropSystem`) y cubierta de hierba (`GroundScatter`). Lo que es MEMORIA de vídeo (texturas del
+ * `foliageQuality` → props (`PropSystem`). Lo que es MEMORIA de vídeo (texturas del
  * terreno) sigue siendo un nivel. Las variables de entorno de cada sistema (`HARUKA_*_BUDGET_MS`) mandan sobre esto (medir).
  */
 #include <algorithm>
