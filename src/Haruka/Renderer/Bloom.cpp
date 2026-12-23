@@ -20,10 +20,6 @@ void Bloom::setupFramebuffer() {
     }
 }
 
-Bloom::~Bloom() {
-    if (RHI::valid(m_pass)) {
-        if (RHI::Device* dev = RHI::device()) dev->destroy(m_pass);
-    }
-}
+Bloom::~Bloom() = default;   // `m_pass` frees itself, and its textures with it
 
 }} // namespace Haruka::Renderer

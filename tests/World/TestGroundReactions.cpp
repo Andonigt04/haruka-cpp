@@ -62,7 +62,7 @@ struct Ground {
 
 GroundField make(const MaterialTable& t, Sky sky, Ground g = {}, double timeScale = 36.0) {
     GroundField f; GroundField::Config c;
-    c.cellLevel = kLevel; c.stepS = 60; c.timeScale = timeScale; c.snowMaterial = kNone;
+    c.planetRadiusM = 6371000.0; c.cellLevel = kLevel; c.stepS = 60; c.timeScale = timeScale; c.snowMaterial = kNone;
     f.configure(c, &t, sky, g);
     return f;
 }
@@ -129,7 +129,12 @@ void test_ground_reactions_wind() {
     run(1.0f, b1, a1, d1);
     std::printf("    seco: %lld µm antes, %lld después, %lld a sotavento · mojado: a sotavento %lld\n",
                 (long long)b0, (long long)a0, (long long)d0, (long long)d1);
-    CHECK(d0 > 100000, "el viento lleva la arena a sotavento");
+    // Lo que cruza el frente es un CAUDAL (kg por metro y segundo), no un espesor por hora: repartido en el ancho de la celda.
+    const GroundField::Config ref;
+    const double cell = 6371000.0 * 1.5707963267948966 / double(1u << kLevel);
+    const double want = 5.0 * ref.blowKgPerMPerSPerMs * (12.0 - 6.0) * (18 * 60 * 36.0) / cell / 1600.0 * 1e6;
+    std::printf("    a sotavento %lld µm; por el caudal, %.0f\n", (long long)d0, want);
+    CHECK(d0 > 0.8 * want && d0 < 1.25 * want, "el viento lleva la arena a sotavento, a su caudal");
     CHECK(a0 == b0, "sin crear ni perder un micrómetro: lo que iría a una celda que no existe se queda en el borde");
     CHECK(d1 == 0 && a1 == b1, "la arena mojada no vuela (el umbral sube con la humedad)");
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 #include <glm/glm.hpp>
 #include <string>
@@ -29,11 +30,12 @@ private:
     void renderCube(Haruka::RHI::Context& ctx);
     void renderFullscreen(Haruka::RHI::Context& ctx);
 
-    Haruka::RHI::TextureHandle hEnv, hIrradiance, hPrefilter, hBrdf;
-    Haruka::RHI::BufferHandle  m_cubeBuf;
-    Haruka::RHI::BufferHandle  m_matrixUBO, m_paramUBO;
-    Haruka::RHI::PipelineHandle m_equirectPipe, m_irradiancePipe, m_prefilterPipe, m_brdfPipe;
-    Haruka::RHI::RenderPassHandle m_brdfPass;
+    Haruka::RHI::OwnedTexture hEnv, hIrradiance, hPrefilter;
+    Haruka::RHI::TextureHandle hBrdf;   ///< it belongs to `m_brdfPass`
+    Haruka::RHI::OwnedBuffer  m_cubeBuf;
+    Haruka::RHI::OwnedBuffer  m_matrixUBO, m_paramUBO;
+    Haruka::RHI::OwnedPipeline m_equirectPipe, m_irradiancePipe, m_prefilterPipe, m_brdfPipe;
+    Haruka::RHI::OwnedRenderPass m_brdfPass;
 
     int m_cubeCount = 36;
 };

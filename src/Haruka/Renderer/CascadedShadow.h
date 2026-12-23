@@ -2,6 +2,7 @@
 
 #include <glm/glm.hpp>
 #include <vector>
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 
 namespace Haruka { namespace Renderer {
@@ -46,7 +47,7 @@ public:
     int getShadowMapResolution() const { return SHADOW_MAP_RESOLUTION; }
 
 private:
-    std::vector<Haruka::RHI::RenderPassHandle> m_passes;
+    std::vector<Haruka::RHI::OwnedRenderPass> m_passes;
     std::vector<Haruka::RHI::TextureHandle> m_depthTex;
     std::vector<CascadeInfo> cascades;
 

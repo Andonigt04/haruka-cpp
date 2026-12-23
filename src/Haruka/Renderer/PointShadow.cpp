@@ -32,10 +32,6 @@ void PointShadow::bindForReading(unsigned int textureUnit) {
     // RHI: caller should use Context::bindTexture(textureUnit, m_depthTex)
 }
 
-PointShadow::~PointShadow() {
-    if (RHI::valid(m_pass)) {
-        if (RHI::Device* dev = RHI::device()) dev->destroy(m_pass);
-    }
-}
+PointShadow::~PointShadow() = default;   // `m_pass` frees itself, and its textures with it
 
 }} // namespace Haruka::Renderer

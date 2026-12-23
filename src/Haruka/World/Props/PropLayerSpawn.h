@@ -9,11 +9,10 @@
  * Cada capa que instala deja sus CLAIMS (claimRadius por instancia). Las capas posteriores
  * DESCARTAN cualquier spot de Poisson que caiga dentro de un claim previo. Así:
  *
- *     capa 0 "house" — coloca casa y reclama su solar (radius 6 m)
- *     capa 1 "path"  — el camino no cruza el solar de la casa
- *     capa 2 "tree"  — un árbol cuyo spot cayó en el solar de la casa NO se instancia
+ *     capa 0 "tree"  — coloca el árbol y reclama su radio
+ *     capa 1 "rock"  — una roca cuyo spot cayó en ese radio NO se instancia
  *
- * Es la regla "se construyó una casa, se pusieron los caminos después, y el árbol o la roca
+ * Es la regla "se puso el árbol, y la roca
  * que tenían ese spot designado ya no se instancian" — propiedad del ORDEN, no un parche.
  *
  * Las posiciones salen del MISMO Poisson determinista de tree_prop (anclado a la celda), así
@@ -121,9 +120,7 @@ inline PropsPlaced placeProps(const PG::IPropField& field, const PG::PropGrid& g
                 pr.layerIndex = li;
                 pr.localPos   = glm::vec3(px, 0.0f, pz);
                 pr.heightM    = hM;
-                // Sumergido: solo las capas que lo declaran (`submerged`, la roca del lecho); el
-                // resto no se dibuja bajo el nivel del mar (misma regla que el scatter esférico).
-                if (pr.heightM < 0.0f && !L.submerged) continue;
+                if (!L.livesUnder(field.waterLevelAt(px, pz) - hM)) continue;   // se ahoga (misma regla que el scatter esférico)
                 pr.meshSeed   = pp.seed;
                 pr.seed       = pp.seed;
                 pr.scale      = L.scaleMin + (L.scaleMax - L.scaleMin) *

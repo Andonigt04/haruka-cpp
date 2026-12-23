@@ -35,12 +35,9 @@ bool DepthPyramid::init(RHI::Device* dev) {
 
 void DepthPyramid::shutdown() {
     if (!m_dev) return;
-    for (auto& s : m_slots) { if (RHI::valid(s.buf)) m_dev->destroy(s.buf); s = Slot{}; }
-    for (auto& u : m_ubo) { if (RHI::valid(u)) m_dev->destroy(u); u = {}; }
-    if (RHI::valid(m_pyr)) m_dev->destroy(m_pyr);
-    if (RHI::valid(m_depthRT)) m_dev->destroy(m_depthRT);
-    if (RHI::valid(m_pipe)) m_dev->destroy(m_pipe);
-    m_pyr = {}; m_depthRT = {}; m_pipe = {};
+    for (auto& s : m_slots) s = Slot{};
+    for (auto& u : m_ubo) u.reset();
+    m_pyr.reset(); m_depthRT.reset(); m_pipe.reset();
     m_srcW = m_srcH = m_levels = 0;
     m_map = World::OcclusionMap{};
     m_gpuView = GpuView{};
@@ -49,7 +46,7 @@ void DepthPyramid::shutdown() {
 
 bool DepthPyramid::resize(int w, int h) {
     // La copia de la profundidad, muestreable (sin `depthAsTexture` es un renderbuffer: ver CloudPass).
-    if (RHI::valid(m_depthRT)) m_dev->destroy(m_depthRT);
+    m_depthRT.reset();
     RHI::RenderTargetDesc dd;
     dd.width = (uint32_t)w; dd.height = (uint32_t)h;
     dd.colorFormats = { RHI::Format::R32F };   // no se usa; el target necesita un color
@@ -58,8 +55,7 @@ bool DepthPyramid::resize(int w, int h) {
     m_depthRT = m_dev->createRenderTarget(dd);
     if (!RHI::valid(m_depthRT) || !RHI::valid(m_dev->getDepthTexture(m_depthRT))) {
         HARUKA_LOGW("Oclusion", "la copia de profundidad no es muestreable: sin recorte por oclusion");
-        if (RHI::valid(m_depthRT)) m_dev->destroy(m_depthRT);
-        m_depthRT = {};
+        m_depthRT.reset();
         return false;
     }
     // Los niveles: la base a 1/kBaseDiv y luego a la mitad hasta 1×1 (o kMaxLevels).
@@ -74,11 +70,10 @@ bool DepthPyramid::resize(int w, int h) {
         lw = std::max(1, (lw + 1) / 2); lh = std::max(1, (lh + 1) / 2);
     }
     if (m_cpuLevel < 0) m_cpuLevel = m_levels - 1;
-    if (RHI::valid(m_pyr)) m_dev->destroy(m_pyr);
+    m_pyr.reset();
     m_pyr = m_dev->createBuffer(RHI::BufferUsage::Storage, (size_t)off * sizeof(float), nullptr, RHI::BufferMemory::Static);
     const size_t cpuBytes = (size_t)m_lw[m_cpuLevel] * m_lh[m_cpuLevel] * sizeof(float);
     for (auto& s : m_slots) {
-        if (RHI::valid(s.buf)) m_dev->destroy(s.buf);
         s = Slot{};
         s.buf = m_dev->createBuffer(RHI::BufferUsage::Storage, cpuBytes, nullptr, RHI::BufferMemory::Readback);
     }

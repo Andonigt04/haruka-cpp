@@ -2,7 +2,7 @@
 /**
  * @file PropSystemBase.h
  * @brief LA BASE de los sistemas que pueblan el planeta con el scatter: lo que tienen en común
- *        `PropSystem` (árboles, rocas, casas, cúmulos) y la cubierta del suelo (el `GrassSystem` se quitó el 22-12).
+ *        `PropSystem` (árboles, rocas, cúmulos) y la cubierta del suelo (el `GrassSystem` se quitó el 22-12).
  *
  * ── POR QUÉ HAY UNA BASE Y DOS SISTEMAS ──────────────────────────────────────────────────────────
  *
@@ -39,6 +39,7 @@
 #include <vector>
 #include <glm/glm.hpp>
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 #include "Haruka/RHI/RHIResources.h"
 #include "Haruka/Renderer/GroundField.h"
@@ -46,6 +47,7 @@
 #include "Haruka/World/Props/PropGpu.h"
 #include "Haruka/World/Props/PropScatter.h"
 #include "Haruka/World/Vox/VoxWorld.h"
+#include "Haruka/World/SolidFootprints.h"
 #include "Haruka/World/ViewCull.h"
 
 namespace Haruka { namespace RHI { class Context; class Device; } }
@@ -98,6 +100,8 @@ public:
     void refreshScatter(Core::Camera* camera, Planet::PlanetarySystem* planets, Physics::PhysicsEngine* physics);
     /** @brief El pase de color, dentro del render pass de escena. */
     virtual void draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) = 0;
+    /// Lo sólido que hay apoyado en el suelo (`SceneBodies::footprints`): ahí no se siembra. Tiene que vivir más que esto.
+    void setSolids(const SolidFootprints* s) { m_solids = s; }
 
     void setEnabled(bool on) { m_enabled = on; }
     bool enabled() const { return m_enabled; }
@@ -183,8 +187,16 @@ protected:
         glm::dvec3 cam{ 0.0 };                      ///< el ojo del frame (las posiciones van relativas a él)
         float pixPerM2 = 1.0f, near2 = 0.0f, lod02 = 1.0f, lod12 = 1.0f;
         int   forceLod = -1;
-        uint8_t operator()(const glm::vec3& posF, float radius, int& outLod) const;
+        /** @brief Lo que pide cada nivel de ESTA malla, para que un pino de 39 000 triángulos y un árbol de 464 se elijan con la
+         *  misma ley: los umbrales en píxeles son para la malla de referencia, y una con N veces más triángulos los tiene del
+         *  mismo tamaño en pantalla cuando mide √N veces más. */
+        struct LodCost {
+            float fine2[2]  = { 1.0f, 1.0f };   ///< (triángulos / los de referencia), nunca < 1
+            float minPx2[2] = { 0.0f, 0.0f };   ///< px² de tamaño por debajo de los que sus triángulos ya no llegan a un píxel
+        };
+        uint8_t operator()(const glm::vec3& posF, float radius, int& outLod, const LodCost& cost) const;
     };
+    static Cull::LodCost lodCost(const PrototypeGpu* pg);
     static Cull makeCull(const DrawFrame& f, float lodPx0, float lodPx1);
     static constexpr float kNearM = 45.0f;   ///< PRIORIDAD CERCANA: dentro, SIEMPRE nivel 0
 
@@ -204,13 +216,16 @@ protected:
     InstancedObjectRegistry m_registry;     ///< prototipos de SUS capas (e instancias, en PropSystem)
     std::unordered_map<std::string, PrototypeGpu> m_protoMesh;
     RHI::TextureHandle m_pushTex{};   ///< el campo de empuje de este frame (binding 21)
-    std::vector<RHI::BufferHandle> m_paramsUBOs;
+    std::vector<RHI::OwnedBuffer> m_paramsUBOs;
     /// Anclaje del planeta: `dir + heightM` → mundo sin pedir el PlanetarySystem.
     glm::dvec3  m_planetC{0.0};
     double      m_planetR = 0.0;   ///< el del planeta activo (0 = aún sin planeta)
     bool        m_enabled = true;
+    const SolidFootprints* m_solids = nullptr;   ///< lo sólido apoyado en el suelo (`setSolids`)
+    uint64_t solidsVersion() const { return m_solids ? m_solids->snapshot()->version : 0; }
     /// El sistema pide re-sembrar aunque la cámara no se haya movido (p. ej. cambió su radio).
     bool        m_rescatter = false;
+    bool scattering() const { return m_scatterBusy; }   ///< ¿hay una siembra en vuelo?
 
 private:
     // Re-siembra ASINCRONA (ver `refreshScatter`).
@@ -221,6 +236,7 @@ private:
     glm::dvec3  m_lastCam{1e300, 1e300, 1e300};
     std::string m_planet;
     uint64_t    m_voxVersion = 0;
+    uint64_t    m_scatterVersion = 0;         ///< la del suelo al LANZAR la siembra en vuelo
     std::chrono::steady_clock::time_point m_lastT = std::chrono::steady_clock::now();   ///< reloj del tramo adaptivo
 };
 

@@ -16,6 +16,7 @@
  *   · LA MAREA sale del propio líquido (`tideAccelAt`, el mismo potencial que `oceanTideAt`).
  *   · LA AUTORIDAD en red es el estado del mar (`PlanetarySystem::setWaterAuthoritySeaState`): esto es lo que se VE.
  */
+#include "Haruka/RHI/RHIOwned.h"
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -25,6 +26,8 @@
 #include "Haruka/Physics/Fluid/HullSolid.h"
 #include "Haruka/Physics/Fluid/SubcellSea.h"
 #include "Haruka/Renderer/IsoSurface.h"
+#include "Haruka/Renderer/ResourceStore.h"
+#include "Haruka/World/Water/DrawnWater.h"
 #include "Haruka/World/Water/WaterMaterial.h"
 
 namespace Haruka { namespace Core { class Camera; } }
@@ -97,15 +100,17 @@ private:
 
     Physics::Fluid::LiquidLevels m_levels;
     std::vector<std::unique_ptr<Renderer::IsoSurface>> m_iso;
-    std::vector<RHI::BufferHandle> m_drawUbo, m_subcellBuf;
+    std::vector<RHI::OwnedBuffer> m_drawUbo, m_subcellBuf;
     std::vector<int> m_subcellCount;
     std::vector<glm::vec2> m_subcellCut;   ///< por nivel: (λ de corte propio, celda del padre; 0 = raíz) — ver `uploadSubcell`
     std::vector<Physics::Fluid::SubcellWave> m_subcellWaves;
     std::vector<glm::vec4> m_subcellPacked;                     ///< la misma lista empaquetada (las olas que entran por los bordes)
     void uploadSubcell();   ///< las olas sub-celda (las mismas en todos los niveles), para la cota que se nada
-    RHI::PipelineHandle m_pipe{};
-    RHI::PipelineHandle m_hfPipe{};      ///< los niveles integrados: rejilla de alturas (`heightfield_mesh.vert`)
-    RHI::BufferHandle   m_zeroSeaUbo{};  ///< relleno del UBO del mar abierto sin mar abierto
+    RHI::OwnedPipeline m_pipe{};
+    RHI::OwnedPipeline m_hfPipe{};      ///< los niveles integrados: rejilla de alturas (`heightfield_mesh.vert`)
+    Renderer::ResourceId m_drawnId = 0;                      ///< dónde dibuja el líquido, para el pase de agua del terreno
+    std::shared_ptr<const DrawnWaterMap> m_drawnMap;         ///< la última publicada
+    RHI::OwnedBuffer   m_zeroSeaUbo{};  ///< relleno del UBO del mar abierto sin mar abierto
     RHI::BufferHandle zeroSeaUbo(RHI::Device* dev);
     bool m_gpuReady = false;
 

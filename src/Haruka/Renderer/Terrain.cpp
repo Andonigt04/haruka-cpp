@@ -10,16 +10,6 @@
 #include <algorithm>
 #include "stb_image.h"
 
-namespace {
-    void freePatchBuffers(Haruka::Renderer::TerrainPatch& p) {
-        using namespace Haruka;
-        if (Haruka::RHI::valid(p.hVbo)) {
-            if (Haruka::RHI::Device* dev = Haruka::RHI::device()) { dev->destroy(p.hVbo); dev->destroy(p.hEbo); }
-            p.hVbo = p.hEbo = {};
-        }
-    }
-}
-
 namespace Haruka::Renderer {
 
 Terrain::Terrain(int size, float scale)
@@ -30,14 +20,7 @@ Terrain::Terrain(int size, float scale)
     }
 }
 
-Terrain::~Terrain() {
-    for (auto& patch : patches) {
-        freePatchBuffers(patch);
-    }
-    if (RHI::valid(m_patchUBO)) {
-        if (RHI::Device* dev = RHI::device()) dev->destroy(m_patchUBO);
-    }
-}
+Terrain::~Terrain() = default;
 
 void Terrain::loadHeightmap(const std::string& filepath) {
     int width, height, channels;
@@ -231,7 +214,7 @@ void Terrain::createPatch(int startX, int startZ, int lod) {
     patch.hVbo = dev->createBuffer(RHI::BufferUsage::Vertex, vertices.size() * sizeof(float), vertices.data());
     patch.hEbo = dev->createBuffer(RHI::BufferUsage::Index, indices.size() * sizeof(unsigned int), indices.data());
 
-    patches.push_back(patch);
+    patches.push_back(std::move(patch));
 }
 
 int Terrain::calculateLOD(const glm::vec2& patchCenter, const glm::dvec3& cameraPos) {
@@ -262,10 +245,9 @@ void Terrain::render(Haruka::RHI::Context& ctx) {
     }
     for (auto& u : updates) {
         TerrainPatch& p = patches[u.idx];
-        freePatchBuffers(p);
         glm::vec2 off = p.offset;
         createPatch(off.x, off.y, u.newLod);
-        patches[u.idx] = patches.back();
+        patches[u.idx] = std::move(patches.back());
         patches.pop_back();
     }
 

@@ -64,22 +64,7 @@ IBL::IBL() {
     generateDefaultSky();
 }
 
-IBL::~IBL() {
-    if (RHI::Device* dev = RHI::device(); dev) {
-        if (RHI::valid(hEnv)) dev->destroy(hEnv);
-        if (RHI::valid(hIrradiance)) dev->destroy(hIrradiance);
-        if (RHI::valid(hPrefilter)) dev->destroy(hPrefilter);
-        if (RHI::valid(hBrdf)) dev->destroy(hBrdf);
-        if (RHI::valid(m_cubeBuf)) dev->destroy(m_cubeBuf);
-        if (RHI::valid(m_matrixUBO)) dev->destroy(m_matrixUBO);
-        if (RHI::valid(m_paramUBO)) dev->destroy(m_paramUBO);
-        if (RHI::valid(m_equirectPipe)) dev->destroy(m_equirectPipe);
-        if (RHI::valid(m_irradiancePipe)) dev->destroy(m_irradiancePipe);
-        if (RHI::valid(m_prefilterPipe)) dev->destroy(m_prefilterPipe);
-        if (RHI::valid(m_brdfPipe)) dev->destroy(m_brdfPipe);
-        if (RHI::valid(m_brdfPass)) dev->destroy(m_brdfPass);
-    }
-}
+IBL::~IBL() = default;
 
 void IBL::setupCubemap() {
     if (RHI::Device* dev = RHI::device()) {
@@ -145,7 +130,7 @@ void IBL::loadHDRI(const std::string& imagePath) {
     td.filter = RHI::Filter::Linear;
     td.wrap = RHI::Wrap::ClampToEdge;
     td.initialData = data;
-    RHI::TextureHandle ldrTex = dev->createTexture(td);
+    RHI::OwnedTexture ldrTex(dev->createTexture(td));
     stbi_image_free(data);
 
     if (!RHI::valid(ldrTex)) return;
@@ -184,7 +169,6 @@ void IBL::loadHDRI(const std::string& imagePath) {
     generatePrefilterMap();
     generateBRDFLUT();
 
-    dev->destroy(ldrTex);
 }
 
 void IBL::renderCube(RHI::Context& ctx) {

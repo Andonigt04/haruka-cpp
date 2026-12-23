@@ -226,20 +226,8 @@ bool ShellScatter::init(RHI::Device* dev, const Config& cfg) {
 }
 
 void ShellScatter::shutdown() {
-    if (m_dev) {
-        for (RHI::BufferHandle* b : { &m_ubo, &m_params, &m_work, &m_inst, &m_vol, &m_cmd, &m_readback })
-            if (valid(*b)) m_dev->destroy(*b);
-        for (int r = 0; r < kRegions; ++r) {
-            if (valid(m_vbo[r])) m_dev->destroy(m_vbo[r]);
-            if (valid(m_ebo[r])) m_dev->destroy(m_ebo[r]);
-        }
-        if (valid(m_dummy)) m_dev->destroy(m_dummy);
-        if (valid(m_pipe)) m_dev->destroy(m_pipe);
-        if (valid(m_drawPSO)) m_dev->destroy(m_drawPSO);
-    }
-    m_ubo = m_params = m_work = m_inst = m_vol = m_cmd = m_readback = {};
-    for (int r = 0; r < kRegions; ++r) { m_vbo[r] = {}; m_ebo[r] = {}; m_meshIdx[r] = 0; }
-    m_dummy = {}; m_pipe = {}; m_drawPSO = {};
+    m_ubo.reset(); m_params.reset(); m_work.reset(); m_inst.reset(); m_vol.reset(); m_cmd.reset(); m_readback.reset(); m_dummy.reset(); m_pipe.reset(); m_drawPSO.reset();
+    for (int r = 0; r < kRegions; ++r) { m_vbo[r].reset(); m_ebo[r].reset(); m_meshIdx[r] = 0; }
     m_workCap = 0;
     m_ready = false; m_dev = nullptr; m_lastWork = 0;
 }
@@ -305,7 +293,7 @@ bool ShellScatter::dispatch(RHI::Context* ctx, const Frame& f) {
     // ── LOS BUFFERS DEL FRAME ────────────────────────────────────────────────────────────────
     const size_t bytes = plan.work.size() * sizeof(ShellScatterBlock);
     if (m_workCap < bytes) {
-        if (valid(m_work)) m_dev->destroy(m_work);
+        m_work.reset();
         m_workCap = bytes + bytes / 2 + 1024;
         m_work = m_dev->createBuffer(RHI::BufferUsage::Storage, m_workCap, nullptr, RHI::BufferMemory::Dynamic);
     }
@@ -357,7 +345,7 @@ void ShellScatter::draw(RHI::Context* ctx, RHI::BufferHandle perFrameUBO, RHI::P
     pp.matPBR = glm::vec4(0.0f, 1.0f, 1.0f, 0.0f);           // mate, sin texturas
     pp.material = glm::vec4(m_cfg.opacity, m_cfg.translucency, m_cfg.multi, m_cfg.wrap);   // prop_vol.frag: opacidad · contraluz · múltiple · rodeo
     const RHI::Device* dev = RHI::device();
-    pp.flags = glm::vec4(dev && dev->backend() == RHI::Backend::Vulkan ? 1.0f : 0.0f, m_cfg.rim, m_cfg.paint, m_cfg.brushPx);
+    pp.flags = glm::vec4(0.0f, m_cfg.rim, m_cfg.paint, m_cfg.brushPx);
     pp.weather = glm::vec4(m_pixAngle, m_cfg.alpha, m_cfg.windStrokes ? 1.0f : 0.0f, 0.0f);   // prop_vol.frag: píxel · cuánto tapa · trazos con el viento
     pp.wind = m_windDir;
     m_dev->updateBuffer(m_params, 0, sizeof(pp), &pp);
@@ -400,11 +388,10 @@ uint32_t ShellScatter::readBack(std::vector<uint32_t>& cmdOut, std::vector<std::
         total += count;
         const uint32_t take = std::min({ count, maxPerRegion, m_cfg.capacity });
         if (take == 0) continue;
-        RHI::BufferHandle tmp = m_dev->createBuffer(RHI::BufferUsage::Storage, (size_t)take * kInstWords * 4u, nullptr, RHI::BufferMemory::Readback);
+        RHI::OwnedBuffer tmp(m_dev->createBuffer(RHI::BufferUsage::Storage, (size_t)take * kInstWords * 4u, nullptr, RHI::BufferMemory::Readback));
         if (!valid(tmp)) continue;
         copyAndWait(m_inst, tmp, (size_t)r * m_cfg.capacity * kInstWords * 4u, (size_t)take * kInstWords * 4u);
         if (const uint32_t* p = (const uint32_t*)m_dev->mappedData(tmp)) inst[r].assign(p, p + (size_t)take * kInstWords);
-        m_dev->destroy(tmp);
     }
     return total;
 }

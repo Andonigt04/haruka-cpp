@@ -131,16 +131,7 @@ ScenePass::~ScenePass() { shutdown(); }
 void ScenePass::shutdown() {
     m_clusterCull.reset();   // its GPU buffers, while the device lives
     m_gathered.reset();
-    if (RHI::Device* dev = RHI::device()) {
-        if (RHI::valid(m_scenePSO))       dev->destroy(m_scenePSO);
-        if (RHI::valid(m_skyBodyPSO))     dev->destroy(m_skyBodyPSO);
-        if (RHI::valid(m_glassPSO))       dev->destroy(m_glassPSO);
-        if (RHI::valid(m_perObjectUBO))   dev->destroy(m_perObjectUBO);
-        for (RHI::BufferHandle b : m_objectUBOs) if (RHI::valid(b)) dev->destroy(b);
-        if (RHI::valid(m_constInstPSO))   dev->destroy(m_constInstPSO);
-        if (RHI::valid(m_constParamsUBO)) dev->destroy(m_constParamsUBO);
-    }
-    m_scenePSO = m_constInstPSO = m_skyBodyPSO = m_glassPSO = {}; m_perObjectUBO = m_constParamsUBO = {};
+    m_scenePSO.reset(); m_skyBodyPSO.reset(); m_glassPSO.reset(); m_constInstPSO.reset(); m_perObjectUBO.reset(); m_constParamsUBO.reset();
     m_objectUBOs.clear();
     m_instancing.reset();
 }
@@ -159,7 +150,7 @@ RHI::BufferHandle ScenePass::objectUBO(size_t i) {
     while (m_objectUBOs.size() <= i) {
         RHI::Device* dev = RHI::device();
         if (!dev) return {};
-        m_objectUBOs.push_back(dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(PerObjectUBOData),
+        m_objectUBOs.emplace_back(dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(PerObjectUBOData),
                                                  nullptr, RHI::BufferMemory::Dynamic));
     }
     return m_objectUBOs[i];
@@ -173,7 +164,7 @@ void ScenePass::begin(RHI::Context* ctx, const Frame& f, bool useFinalLook) {
     // El pipeline hornea shader + layout `Vertex` + estado (depth on). Se recrea solo si
     // cambia la variante de fragment (final.frag <-> preview.frag).
     if (!RHI::valid(m_scenePSO) || m_scenePSOFinalLook != useFinalLook) {
-        if (RHI::valid(m_scenePSO)) dev->destroy(m_scenePSO);
+        m_scenePSO.reset();
         const std::string vsPath = Shader::baseDir() + "shaders/simple.vert";
         const std::string fsPath = Shader::baseDir() +
             (useFinalLook ? "shaders/final.frag" : "shaders/preview.frag");
@@ -196,13 +187,13 @@ void ScenePass::begin(RHI::Context* ctx, const Frame& f, bool useFinalLook) {
         m_scenePSO = dev->createPipeline(pd);
         // Cuerpos del cielo: la radiancia del disco se SUMA a la del aire de delante, sin tapar el
         // depth de nada cercano (estan a cientos de miles de km).
-        if (RHI::valid(m_skyBodyPSO)) dev->destroy(m_skyBodyPSO);
+        m_skyBodyPSO.reset();
         pd.depth.write  = false;
         pd.blend.enable = true; pd.blend.mode = RHI::BlendMode::Additive;
         m_skyBodyPSO = dev->createPipeline(pd);
         // (29-11) EL CRISTAL (un parabrisas, la cúpula de una nave): se mezcla con lo de detrás por su alfa (el `w` del color del
         // objeto), no escribe profundidad (lo de detrás sigue viéndose) y se ve por las dos caras. Va DESPUÉS de lo opaco, de lejos a cerca.
-        if (RHI::valid(m_glassPSO)) dev->destroy(m_glassPSO);
+        m_glassPSO.reset();
         pd.depth.write  = false;
         pd.blend.enable = true; pd.blend.mode = RHI::BlendMode::Alpha;
         pd.cull         = RHI::CullMode::None;

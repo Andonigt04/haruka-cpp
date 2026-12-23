@@ -18,13 +18,15 @@
  *     segmentos con radio en cada extremo.
  *
  * ── UNA SOLA FUENTE ───────────────────────────────────────────────────────────────────────
- * ⚠️ La clasificación del prototipo (¿árbol? ¿roca? ¿casa?) y los parámetros del árbol vivían
+ * ⚠️ La clasificación del prototipo (¿árbol? ¿roca?) y los parámetros del árbol vivían
  * ESCRITOS A MANO dentro del bake de la malla (`ApplicationRender.cpp`: `6.5f, 0.35f` y unos
  * `find("rock")`). Derivar el collider aparte habría creado una segunda copia de la misma
  * decisión, y dos copias divergen — es literalmente el fallo que costó la paridad del terreno.
  * Aquí están una vez y las consume tanto el bake como el collider.
  */
 #pragma once
+#include <cmath>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <algorithm>   // std::max
@@ -39,20 +41,20 @@
 #include <glm/gtx/quaternion.hpp>
 
 #include "Haruka/Tools/ProcGraph/TreeMesh.h"   // TreeSkeleton / treeSkeleton / TreePartKind
-#include "Haruka/Tools/ProcGraph/PropMesh.h"   // rockExtent / houseExtent (envolventes de la MALLA)
+#include "Haruka/Tools/ProcGraph/PropMesh.h"   // rockExtent (envolvente de la MALLA)
 #include "Haruka/Tools/ProcGraph/ClumpMesh.h"  // kClumpFootprintM (huella del cúmulo)
+#include "Haruka/World/Props/PropModel.h"     // la forma que es un archivo del juego manda sobre la generada
 
 namespace Haruka::World::Props { 
 
 /** @brief Qué clase de prop es un prototipo. Se decide por el NOMBRE porque es lo que el scatter
  *  conoce (la capa declara `mesh: "tree"`); el bake ya lo hacía así y esta es ahora la única copia. */
-enum class PropShapeKind { Tree, Rock, House };
+enum class PropShapeKind { Tree, Rock };
 
 inline PropShapeKind propShapeKind(const std::string& name) {
+    if (PropModel::find(name)) return PropShapeKind::Tree;   // los archivos de hoy son plantas (tronco y ramas)
     if (name.find("rock")  != std::string::npos ||
         name.find("roca")  != std::string::npos) return PropShapeKind::Rock;
-    if (name.find("house") != std::string::npos ||
-        name.find("casa")  != std::string::npos) return PropShapeKind::House;
     return PropShapeKind::Tree;
 }
 
@@ -63,9 +65,6 @@ inline PropShapeKind propShapeKind(const std::string& name) {
 inline Haruka::Tools::ProcGraph::TreeStyle propTreeStyle(const std::string& name) {
     using S = Haruka::Tools::ProcGraph::TreeStyle;
     auto has = [&](const char* w) { return name.find(w) != std::string::npos; };
-    // La PISADA de una mata (`nombre + "!flat"`, la variante que dibuja `flattenNear`) es su misma
-    // hierba TENDIDA: mismo estilo de familia, misma no-colision, malla tumbada en el bake.
-    if (has("!flat"))                                    return S::GrassPressed;
     if (has("conifer") || has("pino") || has("abeto"))  return S::Conifer;
     if (has("palm"))                                    return S::Palm;
     if (has("shrub") || has("arbusto"))                 return S::Shrub;
@@ -73,16 +72,6 @@ inline Haruka::Tools::ProcGraph::TreeStyle propTreeStyle(const std::string& name
     if (has("cactus"))                                  return S::Cactus;
     if (has("grass") || has("hierba"))                  return S::Grass;
     return S::Broadleaf;
-}
-
-/** @brief ¿Es una MATA de hierba suelta del scatter (no la masa decorativa `clump#…` ni un
- *  arbol)? Lo usa `PropSystem::flattenNear`: solo las matas individuales se aplastan; la masa de
- *  lejania es un bloque que no se pisa. */
-inline bool isGrassProp(const std::string& name) {
-    if (name.find("clump") != std::string::npos) return false;
-    const auto s = propTreeStyle(name);
-    return s == Haruka::Tools::ProcGraph::TreeStyle::Grass
-        || s == Haruka::Tools::ProcGraph::TreeStyle::GrassPressed;
 }
 
 /** @brief Parámetros con los que se hornea el árbol prototipo. Estaban sueltos en la llamada a
@@ -103,6 +92,7 @@ struct PropTreeParams {
 inline PropTreeParams propTreeParams(const std::string& protoName = {}) {
     using S = Haruka::Tools::ProcGraph::TreeStyle;
     PropTreeParams p;
+    if (const PropModel* m = PropModel::find(protoName)) { p.height = m->height; p.trunkR = m->trunkR; p.youngPa = m->youngPa; return p; }
     p.style = protoName.empty() ? S::Broadleaf : propTreeStyle(protoName);
     switch (p.style) {
         case S::Conifer: p.height = 9.0f;  p.trunkR = 0.30f; p.canopy = 0.9f; break;
@@ -111,10 +101,30 @@ inline PropTreeParams propTreeParams(const std::string& protoName = {}) {
         case S::Dead:    p.height = 5.5f;  p.trunkR = 0.30f; p.canopy = 0.0f; p.youngPa = 1.1e10f; break;
         case S::Cactus:  p.height = 3.2f;  p.trunkR = 0.30f; p.canopy = 0.0f; p.segments = 10; p.youngPa = 3.0e7f; break;
         case S::Grass:   p.height = 1.2f;  p.trunkR = 0.02f; p.canopy = 0.0f; p.segments = 3; p.youngPa = 1.0e9f; break;
-        case S::GrassPressed: p.height = 1.2f; p.trunkR = 0.02f; p.canopy = 0.0f; p.segments = 3; p.youngPa = 1.0e9f; break;
         default: break;
     }
+    // LA EDAD DE CADA FORMA: `conifer#3` es un árbol concreto y nace con SU altura (de joven a viejo), con el tronco en
+    // proporción (engorda algo más deprisa que crece) y su copa. Un árbol grande sale GENERADO grande, no estirado: el
+    // escalado del reparto queda para pequeñas diferencias. Sin `#k` (un nombre a secas) es el árbol nominal.
+    const size_t hashAt = protoName.find('#');
+    if (hashAt != std::string::npos && p.style != S::Grass) {
+        uint32_t h = 2166136261u;                                   // FNV-1a del nombre: el mismo en cliente y servidor
+        for (char c : protoName) { h ^= (uint8_t)c; h *= 16777619u; }
+        const float a = (float)(h & 0xFFFFu) / 65535.0f, b = (float)((h >> 16) & 0xFFFFu) / 65535.0f;
+        const bool tree = p.style == S::Broadleaf || p.style == S::Conifer || p.style == S::Palm || p.style == S::Dead;
+        const float hMul = tree ? 0.55f + 0.75f * a : 0.8f + 0.4f * a;   // árboles 0,55-1,3 × su altura; matas ±20 %
+        p.height *= hMul;
+        p.trunkR *= std::pow(hMul, 1.25f);
+        if (p.canopy > 0.0f) p.canopy *= 0.9f + 0.2f * b;
+    }
     return p;
+}
+
+/** @brief El esqueleto de un prototipo: el del ARCHIVO si lo tiene, o el generado con los mismos números que su malla. */
+inline Haruka::Tools::ProcGraph::TreeSkeleton propSkeleton(const std::string& protoName, uint32_t meshSeed) {
+    if (const PropModel* m = PropModel::find(protoName)) return m->skeleton;
+    const PropTreeParams tp = propTreeParams(protoName);
+    return Haruka::Tools::ProcGraph::treeSkeleton((int)meshSeed, tp.height, tp.trunkR, tp.style);
 }
 
 /**
@@ -129,7 +139,7 @@ struct PropColliderPart {
     int       partId = -1;             ///< índice en `TreeSkeleton::parts` (-1 = pieza sin identidad)
     bool      breakable = false;       ///< ¿se puede romper a hachazos por separado?
     /// true = el segmento es un CONO TRUNCADO (tronco/rama) y la física puede usar su forma real;
-    /// false = una caja basta (roca, casa).
+    /// false = una caja basta (roca).
     bool      isConeSegment = false;
     glm::vec3 center{0.0f};            ///< centro de la caja (local)
     glm::vec3 axis{0, 1, 0};           ///< eje del segmento (local, unitario)
@@ -144,14 +154,15 @@ struct PropColliderPart {
  *  Constante por NOMBRE → reproducible entre jugadores (contenido igual para todos). */
 inline float propCullRadiusM(const std::string& protoName) {
     if (protoName.rfind("clump#", 0) == 0)        return Haruka::Tools::ProcGraph::kClumpFootprintM;  // masa: su huella (30 m → ~46 km)
+    if (const PropModel* m = PropModel::find(protoName)) return std::max(8.0f, m->height);   // cabe entero: la esfera sale del pie
     if (propShapeKind(protoName) == PropShapeKind::Rock) return 18.0f;   // la roca lee hasta el borde del anillo (24 km)
-    return 8.0f;                                  // árbol/casa: ~1 px a 12 km (ya su límite natural)
+    return 8.0f;                                  // árbol: ~1 px a 12 km (ya su límite natural)
 }
 
 /** @brief ¿Esta capa se FUSIONA en masa de lejanía en celdas gruesas? DERIVADO, nada autorado en
- *  JSON: TODO prop que siembra el scatter — árbol (HIERBA INCLUIDA), roca y casa — se convierte en
+ *  JSON: TODO prop que siembra el scatter — árbol (HIERBA INCLUIDA) y roca — se convierte en
  *  una masa de su MISMO tipo cuando el cubo es grueso (el bake hornea la masa por forma: bosque,
- *  pedregal o aldea; la de hierba es decorativa, sin collider, ver `propColliderParts`). El
+ *  o pedregal; la de hierba es decorativa, sin collider, ver `propColliderParts`). El
  *  bioma/clima ya decidió DÓNDE lo hay (la capa pasó coverage/pickPrototype y ganó el sorteo de la
  *  celda); esto solo dice si sus individuos se empaquetan. Qué celda lo hace lo decide el nivel del
  *  cubo en el scatter (celdas gruesas ≥ ~40 m). Constante por nombre → reproducible. */
@@ -162,7 +173,7 @@ inline bool shouldClumpFar(const std::string& protoName) {
 
 /**
  * @brief Colliders locales de un prototipo. Para un árbol salen del esqueleto (tronco + ramas);
- *        para roca/casa es UNA caja, porque no tienen partes que romper por separado.
+ *        para la roca es UNA caja, porque no tiene partes que romper por separado.
  * @param protoName nombre del prototipo (el `mesh` de la capa).
  * @param meshSeed  semilla del bake — la misma que dibuja la malla, o el collider sería otro árbol.
  */
@@ -191,10 +202,8 @@ inline std::vector<PropColliderPart> propColliderParts(const std::string& protoN
     const PropShapeKind kind = propShapeKind(protoName);
 
     if (kind == PropShapeKind::Tree) {
-        const PropTreeParams tp = propTreeParams(protoName);
         // La hierba no tiene esqueleto (`treeSkeleton` devuelve 0 partes): se atraviesa.
-        const Haruka::Tools::ProcGraph::TreeSkeleton sk =
-            Haruka::Tools::ProcGraph::treeSkeleton((int)meshSeed, tp.height, tp.trunkR, tp.style);
+        const Haruka::Tools::ProcGraph::TreeSkeleton sk = propSkeleton(protoName, meshSeed);
         out.reserve(sk.parts.size());
         for (size_t i = 0; i < sk.parts.size(); ++i) {
             const auto& p = sk.parts[i];
@@ -220,19 +229,14 @@ inline std::vector<PropColliderPart> propColliderParts(const std::string& protoN
         return out;
     }
 
-    // Roca / casa: una sola caja, y sus medidas SALEN DEL MISMO SITIO QUE LA MALLA
-    // (`rockExtent`/`houseExtent` en PropMesh.h). Antes estaban escritas a mano aquí y NO
-    // coincidían: la roca se colisionaba con una caja de y=0 a y=1.44 mientras la malla va de
-    // -0,79 a +0,79 centrada en el origen — la caja flotaba entera por encima de la piedra. Y la
-    // casa usaba un cubo unidad cuando mide 3 m de ancho por 2,4 de muro.
-    const Haruka::Tools::ProcGraph::PropBoxExtent e =
-        (kind == PropShapeKind::Rock)
-            ? Haruka::Tools::ProcGraph::rockExtent()
-            : Haruka::Tools::ProcGraph::houseExtent((int)meshSeed);
+    // Roca: una sola caja, y sus medidas SALEN DEL MISMO SITIO QUE LA MALLA (`rockExtent` en PropMesh.h). Antes estaban
+    // escritas a mano aquí y NO coincidían: una caja de y=0 a y=1.44 mientras la malla va de -0,79 a +0,79 centrada en el
+    // origen — la caja flotaba entera por encima de la piedra.
+    const Haruka::Tools::ProcGraph::PropBoxExtent e = Haruka::Tools::ProcGraph::rockExtent();
 
     PropColliderPart c;
     c.partId    = 0;
-    c.breakable = (kind == PropShapeKind::Rock);   // la roca se pica; la casa no se rompe a hachazos
+    c.breakable = true;   // la roca se pica
     c.axis      = glm::vec3(0, 1, 0);
     c.center    = e.center;
     c.half      = e.half;

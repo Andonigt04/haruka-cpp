@@ -24,10 +24,6 @@ void GBuffer::setupFramebuffer() {
     }
 }
 
-GBuffer::~GBuffer() {
-    if (RHI::valid(m_pass)) {
-        if (RHI::Device* dev = RHI::device()) dev->destroy(m_pass);
-    }
-}
+GBuffer::~GBuffer() = default;   // `m_pass` frees itself, and its textures with it
 
 }} // namespace Haruka::Renderer

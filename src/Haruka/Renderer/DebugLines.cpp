@@ -13,17 +13,7 @@ namespace Haruka::Renderer {
 
 DebugLines::~DebugLines() { shutdown(); }
 
-void DebugLines::shutdown() {
-    if (RHI::Device* dev = RHI::device()) {
-        for (auto& [k, b] : m_batches) {
-            if (RHI::valid(b.vb))  dev->destroy(b.vb);
-            if (RHI::valid(b.ubo)) dev->destroy(b.ubo);
-        }
-        if (RHI::valid(m_pso)) dev->destroy(m_pso);
-    }
-    m_batches.clear();
-    m_pso = {};
-}
+void DebugLines::shutdown() { m_batches.clear(); m_pso.reset(); }
 
 DebugLines::ColorKey DebugLines::key(const glm::vec4& c) {
     auto q = [](float v) { return (uint32_t)std::clamp((int)std::lround(v * 255.0f), 0, 255); };

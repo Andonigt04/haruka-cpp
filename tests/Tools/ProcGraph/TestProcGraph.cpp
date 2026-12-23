@@ -694,19 +694,15 @@ void test_procgraph_prop_layer() {
 
     // --- defaults(): el espejo de TerrainMaterialTable::defaults() -------------
     Haruka::World::Props::PropLayerTable t = Haruka::World::Props::PropLayerTable::defaults();
-    CHECK(t.layers.size() >= 4, "default table declares build/path/tree/rock");
-    CHECK(t.layers[0].mesh == "house", "first layer (highest priority) is construction");
-    CHECK(t.layers[1].mesh == "path", "second layer is path");
-    CHECK(t.indexOfMesh("tree") > t.indexOfMesh("house"),
-          "tree is placed AFTER construction");
+    CHECK(t.layers.size() == 2, "default table declares tree/rock");
+    CHECK(t.layers[0].mesh == "tree", "first layer (highest priority) is tree");
     CHECK(t.indexOfMesh("rock") > t.indexOfMesh("tree"), "rock after tree");
 
     // --- el ORDEN de la lista = prioridad de construcción ---------------------
-    const int b = t.indexOfMesh("house");  // casas (nombre "build", instala "house")
-    const int p = t.indexOfMesh("path");   // caminos
-    const int e = t.indexOfMesh("tree");   // árboles
-    CHECK(b >= 0 && p >= 0 && e >= 0, "defaults expose build/path/tree indices");
-    CHECK(b < p && p < e, "construction < path < tree (order is build priority)");
+    const int e = t.indexOfMesh("tree");
+    const int k = t.indexOfMesh("rock");
+    CHECK(e >= 0 && k >= 0, "defaults expose tree/rock indices");
+    CHECK(e < k, "tree < rock (order is build priority)");
 
     // --- softBand: límites duros sin feather, degradado con feather ------------
     CHECK(Haruka::World::Props::softBand(0.50f, 0.0f, 1.0f, 0.0f) == 1.0f, "softBand no-feather inside → 1");
@@ -715,16 +711,16 @@ void test_procgraph_prop_layer() {
     CHECK(Haruka::World::Props::softBand(0.50f, 0.0f, 1.0f, 0.08f) == 1.0f, "softBand feather fully inside → 1");
 
     // --- coverage: un punto rescata la capa que le toca -------------------------
-    Haruka::World::Props::PropLayer& build = t.layers[(size_t)b];
+    Haruka::World::Props::PropLayer& tree = t.layers[(size_t)e];
     Haruka::World::Planet::FieldSample fs; fs.humidity = 0.60f; fs.tempC = 18.0f; fs.flow = 0.1f; fs.isLake = false;
-    CHECK(build.coverage(fs, 0.1f) > 0.0f, "habitable flat point covered by build layer");
-    CHECK(build.coverage(fs, 0.9f) <= 1e-6f, "steep slope not covered by build");
+    CHECK(tree.coverage(fs, 0.1f, 1.0f, "", "green") > 0.0f, "habitable flat point covered by tree layer");
+    CHECK(tree.coverage(fs, 0.9f, 1.0f, "", "green") <= 1e-6f, "steep slope not covered by tree");
     Haruka::World::Planet::FieldSample arid = fs; arid.humidity = 0.05f;
-    CHECK(build.coverage(arid, 0.1f) <= 1e-6f, "desert not covered by build");
+    CHECK(tree.coverage(arid, 0.1f, 1.0f, "", "green") <= 1e-6f, "desert not covered by tree");
 }
 
 // ---------------------------------------------------------------------------
-// PropPlacer: pase ORDENADO con claims — "la casa convierte al árbol"
+// PropPlacer: pase ORDENADO con claims — lo que se coloca antes reserva su sitio
 // ---------------------------------------------------------------------------
 namespace {
 // Campo PLANO para placeProps (IPropField ecológico, GL-free).
@@ -750,45 +746,47 @@ void test_procgraph_prop_placer() {
 
     PropGrid grid; grid.spanM = 512.0f; grid.cellsPerSide = 8; grid.seed = 1u;
 
-    // ESCENARIO A — sin claims (claimRadius 0): la casa y el árbol compiten a pleno.
+    // ESCENARIO A — sin claims (claimRadius 0): el árbol y la roca compiten a pleno.
     auto noClaims = Haruka::World::Props::PropLayerTable::defaults();
-    noClaims.layers[(size_t)noClaims.indexOfMesh("house")].density    = 1.0f;
+    // La roca por defecto no quiere suelo verde ni llano: aquí se le quita, para que las dos compitan en el mismo sitio.
+    auto rockHere = [](Haruka::World::Props::PropLayerTable& tb) {
+        auto& r = tb.layers[(size_t)tb.indexOfMesh("rock")]; r.when.clear(); r.slopeMin = 0.0f; r.density = 1.0f;
+    };
+    rockHere(noClaims);
     noClaims.layers[(size_t)noClaims.indexOfMesh("tree")].density     = 1.0f;
-    noClaims.layers[(size_t)noClaims.indexOfMesh("path")].density     = 0.0f;
-    noClaims.layers[(size_t)noClaims.indexOfMesh("house")].claimRadius = 0.0f;
+    noClaims.layers[(size_t)noClaims.indexOfMesh("tree")].claimRadius = 0.0f;
     Haruka::World::Props::PropsPlaced a = Haruka::World::Props::placeProps(f, grid, noClaims);
 
-    // ESCENARIO B — la casa reclama su solar (16 m): los árboles pierden los spots cercanos.
+    // ESCENARIO B — el árbol reclama 16 m: las rocas pierden los spots cercanos.
     auto withClaims = Haruka::World::Props::PropLayerTable::defaults();
-    withClaims.layers[(size_t)withClaims.indexOfMesh("house")].density    = 1.0f;
+    rockHere(withClaims);
     withClaims.layers[(size_t)withClaims.indexOfMesh("tree")].density     = 1.0f;
-    withClaims.layers[(size_t)withClaims.indexOfMesh("path")].density     = 0.0f;
-    withClaims.layers[(size_t)withClaims.indexOfMesh("house")].claimRadius = 16.0f;
+    withClaims.layers[(size_t)withClaims.indexOfMesh("tree")].claimRadius = 16.0f;
     Haruka::World::Props::PropsPlaced b = Haruka::World::Props::placeProps(f, grid, withClaims);
 
-    // Ambas colocan construcción (la capa manda en suelo habitable).
+    // Ambas colocan la primera capa.
     auto countMesh = [](const Haruka::World::Props::PropsPlaced& p, const char* mesh) {
         int n = 0; for (const auto& pr : p.props) if (pr.mesh == mesh) ++n; return n;
     };
-    CHECK(countMesh(a, "house") > 0, "construction layer places houses");
-    CHECK(countMesh(a, "tree") > 0, "trees exist when nothing claims territory");
+    CHECK(countMesh(a, "tree") > 0, "the first layer places its props");
+    CHECK(countMesh(a, "rock") > 0, "rocks exist when nothing claims territory");
 
-    // EL ORDEN: los claims de la casa RECORTAN los árboles (propiedad, no casualidad).
-    CHECK(countMesh(b, "tree") < countMesh(a, "tree"),
-          "house claims reduce the number of trees (order = priority)");
+    // EL ORDEN: los claims del árbol RECORTAN las rocas (propiedad, no casualidad).
+    CHECK(countMesh(b, "rock") < countMesh(a, "rock"),
+          "tree claims reduce the number of rocks (order = priority)");
 
-    // Y NINGÚN árbol queda dentro del radio de exclusión de una casa.
-    const int houseIdx = withClaims.indexOfMesh("house");
-    bool treeTrespassed = false;
+    // Y NINGUNA roca queda dentro del radio de exclusión de un árbol.
+    const int treeIdx = withClaims.indexOfMesh("tree");
+    bool rockTrespassed = false;
     for (const auto& pr : b.props) {
-        if (pr.mesh != "tree") continue;
+        if (pr.mesh != "rock") continue;
         for (const auto& c : b.claims) {
-            if (c.layer != houseIdx) continue;
+            if (c.layer != treeIdx) continue;
             const float dx = pr.localPos.x - c.pos.x, dz = pr.localPos.z - c.pos.y;
-            if (dx*dx + dz*dz <= c.radius * c.radius) treeTrespassed = true;
+            if (dx*dx + dz*dz <= c.radius * c.radius) rockTrespassed = true;
         }
     }
-    CHECK(!treeTrespassed, "no tree inside a house solar claim (order = priority)");
+    CHECK(!rockTrespassed, "no rock inside a tree claim (order = priority)");
 
     // Determinismo: misma semilla + campo → misma colocación exacta.
     Haruka::World::Props::PropsPlaced again = Haruka::World::Props::placeProps(f, grid, withClaims);
@@ -865,8 +863,6 @@ void test_procgraph_prop_assembler() {
 
     PropGrid grid; grid.spanM = 256.0f; grid.cellsPerSide = 4; grid.seed = 7u;
     auto table = Haruka::World::Props::PropLayerTable::defaults();
-    table.layers[(size_t)table.indexOfMesh("house")].density    = 0.0f;
-    table.layers[(size_t)table.indexOfMesh("path")].density     = 0.0f;
     table.layers[(size_t)table.indexOfMesh("tree")].density     = 1.0f;
 
     Haruka::World::Props::PropsPlaced placed = Haruka::World::Props::placeProps(f, grid, table);
@@ -929,21 +925,20 @@ void test_procgraph_prop_layer_json() {
     using namespace Haruka::World::Planet;
     using namespace Haruka::World::Props;
 
-    // Tabla con orden intencional: house < path < tree < rock (prioridad decreciente).
+    // Tabla con orden intencional: tree < rock (prioridad decreciente).
     auto table = Haruka::World::Props::PropLayerTable::defaults();
-    CHECK(table.layers.size() == 4, "defaults expose build/path/tree/rock layers");
-    CHECK(table.indexOfMesh("house") == 0 && table.indexOfMesh("path") == 1 &&
-          table.indexOfMesh("tree") == 2 && table.indexOfMesh("rock") == 3,
+    CHECK(table.layers.size() == 2, "defaults expose tree/rock layers");
+    CHECK(table.indexOfMesh("tree") == 0 && table.indexOfMesh("rock") == 1,
           "defaults order is construction priority");
 
     // Serializa → JSON del IDE (`surfaceConfig["propLayers"]`).
     nlohmann::json j = table.toJSON();
-    CHECK(j.is_array() && j.size() == 4, "toJSON emits one object per layer");
+    CHECK(j.is_array() && j.size() == 2, "toJSON emits one object per layer");
 
     // Round-trip: la tabla reconstruida conserva orden y valores.
     nlohmann::json wrapped; wrapped["propLayers"] = j;
     auto back = Haruka::World::Props::PropLayerTable::fromJSON(wrapped);
-    CHECK(back.layers.size() == 4, "fromJSON reads every layer");
+    CHECK(back.layers.size() == 2, "fromJSON reads every layer");
     bool order = true, fields = true;
     for (size_t i = 0; i < back.layers.size() && order; ++i)
         if (back.layers[i].mesh != table.layers[i].mesh ||
@@ -1016,12 +1011,13 @@ void test_procgraph_prop_layer_json() {
     nlohmann::json withBad = j;
     withBad.push_back(nlohmann::json::object({{"density", 0.5}}));
     nlohmann::json wbad; wbad["propLayers"] = withBad;
-    CHECK(Haruka::World::Props::PropLayerTable::fromJSON(wbad).layers.size() == 4,
+    CHECK(Haruka::World::Props::PropLayerTable::fromJSON(wbad).layers.size() == 2,
           "malformed layer entry is dropped");
 
     // ===== CONDICIÓN BOOLEANA `when`: `layer` (material) y `zone` (zona nombrada). =====
     Haruka::World::Props::PropLayer cond = Haruka::World::Props::PropLayerTable::defaults().layers[
-        (size_t)Haruka::World::Props::PropLayerTable::defaults().indexOfMesh("house")];
+        (size_t)Haruka::World::Props::PropLayerTable::defaults().indexOfMesh("tree")];
+    cond.when.clear();
     CHECK(cond.whenAllowed("sand", "oasis"), "no when → always allowed");
 
     // Parser: sintaxis válida.
@@ -1064,15 +1060,14 @@ void test_procgraph_prop_layer_json() {
 
     // `when` viaja por JSON (round-trip del inspector) y no rompe las capas sin él.
     nlohmann::json wj = j;
-    wj[(size_t)back.indexOfMesh("house")]["when"] = "zone == pueblo";
+    wj[(size_t)back.indexOfMesh("tree")]["when"] = "zone == pueblo";
     nlohmann::json wjraw; wjraw["propLayers"] = wj;
     auto backWhen = Haruka::World::Props::PropLayerTable::fromJSON(wjraw);
-    CHECK(backWhen.layers[(size_t)backWhen.indexOfMesh("house")].when == "zone == pueblo",
+    CHECK(backWhen.layers[(size_t)backWhen.indexOfMesh("tree")].when == "zone == pueblo",
           "fromJSON reads per-layer when");
-    // Las capas que no declaran `when` (aquí `path`) viajan vacías; las que sí (tree/rock en
-    // defaults()) conservan el suyo.
-    CHECK(backWhen.layers[(size_t)backWhen.indexOfMesh("path")].when.empty(),
-          "layers without when stay empty");
+    // Las demás conservan el suyo (la roca lo declara en defaults()).
+    CHECK(backWhen.layers[(size_t)backWhen.indexOfMesh("rock")].when == table.layers[1].when,
+          "the other layers keep their own when");
     // toJSON vuelve a emitir `when`.
     const nlohmann::json round = backWhen.toJSON();
     bool foundWhen = false;

@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHIResources.h"
 
 namespace Haruka { namespace RHI { class Context; class Device; } }
@@ -70,9 +71,9 @@ private:
     static constexpr int kMaxLevels = 16;
     struct PassUBO { int32_t op[4], dimF[4], dimC[4], per[4]; float misc[4]; int32_t lv[kMaxLevels][4]; int32_t pcg[4]; };
     enum { kPcgInit1 = 0, kPcgInit2, kPcgDot, kPcgPFirst, kPcgP, kPcgQ, kPcgX, kPcgFinal, kPcgRedRz, kPcgRedPq, kPcgUbos };
-    RHI::BufferHandle m_pcgUbo[kPcgUbos]{};
-    RHI::BufferHandle m_maskClearUbo{}, m_mask0Ubo{}, m_compactUbo{};   ///< los bloques dispersos (máscara por grupo de 128 celdas y nivel)
-    RHI::BufferHandle m_act{};   ///< sus listas por nivel + argumentos del dispatch indirecto (binding 3)
+    RHI::OwnedBuffer m_pcgUbo[kPcgUbos]{};
+    RHI::OwnedBuffer m_maskClearUbo{}, m_mask0Ubo{}, m_compactUbo{};   ///< los bloques dispersos (máscara por grupo de 128 celdas y nivel)
+    RHI::OwnedBuffer m_act{};   ///< sus listas por nivel + argumentos del dispatch indirecto (binding 3)
     void runLevel(RHI::Context* ctx, RHI::BufferHandle ubo, int level, uint32_t threads);   ///< con lista si hay bloques dispersos
     void bindAll(RHI::Context* ctx);
     bool sparseOn() const;
@@ -82,11 +83,11 @@ private:
     void cycle(RHI::Context* ctx, int l);
 
     RHI::Device*        m_dev = nullptr;
-    RHI::PipelineHandle m_pipe{};
-    RHI::BufferHandle   m_buf{};
-    RHI::BufferHandle   m_tailUbo{};
+    RHI::OwnedPipeline m_pipe{};
+    RHI::OwnedBuffer   m_buf{};
+    RHI::OwnedBuffer   m_tailUbo{};
     int                 m_tail = 0;   ///< nivel donde empieza la cola
-    std::vector<RHI::BufferHandle> m_ubo;        ///< kPerLevel por nivel (el último nivel no usa los suyos)
+    std::vector<RHI::OwnedBuffer> m_ubo;        ///< kPerLevel por nivel (el último nivel no usa los suyos)
     std::vector<int32_t> m_dims;                  ///< por nivel: nx, ny, nz, desplazamiento (de 4 en 4)
     Config m_cfg;
 };

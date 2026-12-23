@@ -34,10 +34,8 @@ bool GpuCellSort::init(RHI::Device* dev, const Config& cfg) {
 
 void GpuCellSort::shutdown() {
     if (!m_dev) return;
-    for (auto& b : m_ubo) { if (RHI::valid(b)) m_dev->destroy(b); b = {}; }
-    if (RHI::valid(m_bins)) m_dev->destroy(m_bins);
-    if (RHI::valid(m_pipe)) m_dev->destroy(m_pipe);
-    m_bins = {}; m_pipe = {};
+    for (auto& b : m_ubo) b.reset();
+    m_bins.reset(); m_pipe.reset();
     m_dev = nullptr;
 }
 

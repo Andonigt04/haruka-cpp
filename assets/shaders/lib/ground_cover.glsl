@@ -91,4 +91,12 @@ HarukaCover harukaGroundCover(vec3 dir, float climTempC, float climHumid) {
     return o;
 }
 
+// CUÁNTO DEJA CRECER el material `m` de la tabla (su `fertility`, 0..1): la tabla viaja en el mismo buffer
+// (`GroundField::packGpu`, palabra [9]). 0 = el propio terreno, sin tabla o un id que no está: 1 (no quita nada).
+float harukaMaterialFertility(uint m) {
+    const uint off = uCover[9];
+    if (m == 0u || off == 0u || m >= uCover[2]) return 1.0;
+    return uintBitsToFloat(uCover[off + m]);
+}
+
 #endif // HARUKA_GROUND_COVER_GLSL

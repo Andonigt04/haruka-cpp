@@ -37,6 +37,10 @@ Lo que se cierre se mueve a docs/history/ y desaparece de aquí.
 - [ ] **Tests que fallan (de antes del 27-11)**: `LiquidLevels3` (3), `LiquidLevelsMove` (2; 05-12 "sin burbujas" pasó en una regresión), `LiquidLevelsCost` (19 ms con
   tres niveles 3D finos en 5), `LiquidLevelsSeaWaves` hijo 3D a x+70 74 % (< 80: amortiguación de olas largas en niveles 3D,
   aceptado por Andoni 22-11), `ApicFluidEdgeDraw` contraprueba 121 filas (límite 122; deriva desde el 22-11, sin atribuir).
+- [ ] **`LiquidDrawnCoverage` en OpenGL** (visto 23-12, ya fallaba con el solver y el shader de antes): 150-200 de 47 104 píxeles de
+  agua salen 2 m hundidos. En Vulkan pasa.
+- [ ] **"El agua se corta" (23-12)**: el terreno ya solo cede el agua donde el líquido dibuja (`World/Water/DrawnWater.h`, test
+  `drawn_water`). Falta que Andoni lo confirme en el juego.
 - [ ] **Transitorio al nacer un nivel 3D**: una vez, `ola` bajo el jugador dio +24 m justo al crear un nivel 3D (sin aislar).
   05-12 ARREGLADA la cúpula sobre fondo hondo (el "tumulto" de la lancha): el emisor del borde (`P_EMIT`) llenaba las celdas solo
   rejilla en cada paso (35 000 partículas/s) y contaban doble en la compresión; + `openEdgeFill` desde el suelo de la banda y
@@ -270,7 +274,8 @@ Lo que se cierre se mueve a docs/history/ y desaparece de aquí.
   - Banco `ClusterCullUnionBench`: la Unión pasa de 3,5-4,4 ms a 1,4-2,0 ms (1080p). Los 50 ms del juego vienen de otra cosa: perfilar.
   - La sombra del sol no dibuja los objetos de escena (los edificios no proyectan sombra; solo props y recursos).
   - Las mallas propias (`MeshComponent`: barcos, vehículos) aún se dibujan enteras.
-  - Siguen: simplificación estocástica y luego impostores octaédricos.
+  - Siguen: simplificación estocástica. Los impostores (imágenes de lejos) se QUITARON del plan (22-12, decisión del usuario):
+    lo lejano será el volumen prefiltrado de `World/Props/PropVolume.h`, para cualquier prop.
 - [ ] **Tiempos de GPU por pase en el panel**: el RHI ya tiene timestamps (`RHIGPUScope`), pero falta comprobar
   que el panel los enseña y que no esconde todo en `present.swap`.
 - [ ] **Tope de zancada para los nodos lejanos**: quita triángulos donde no se notan. `VERTPX=8` los quita en todas partes.
@@ -475,6 +480,25 @@ Lo que se cierre se mueve a docs/history/ y desaparece de aquí.
 
 ## 5. Sin ver en pantalla (el autor mira; los tests ya están en verde)
 
+- **Lagos sin cortes rectos** (23-12): el relleno mira el suelo de los bordes de cada casilla (`FillPasses`, `WaterFill.h`). Mirar en juego la
+  orilla de cerca, los lagos de lejos (ahora salen del suelo real: están en otros sitios) y los ms. Los pequeños viven en tres
+  ventanas anidadas (16, 64 y 256 km: `kLakeWinHalfM`), cada una contorno de la siguiente, y la orilla la corta el píxel con su casilla, no los
+  triángulos (`terrain_node_water.*`). ¿Demasiados lagos en alta montaña? (29 % del suelo alrededor del Macizo Blanco, calculado.)
+- **Huellas (23-12)**: la lista de `GroundLayer` se repinta cada frame en una ventana de 30 m (`Application::updateGroundMarks`) y el terreno la lee
+  (`lib/ground_marks.glsl`): inclina la normal y oscurece, sin mover el suelo. Falta: criaturas y ruedas (solo las deja el jugador).
+- **Texturas sin repetición ni aspecto plano (23-12)**: `lib/untile.glsl` + relieve sacado de la propia textura. Falta medir sus ms.
+  `lib/triplanar.glsl` ya no lo usa nadie: decidir si se borra.
+- **El bosque no se vacía** (23-12): `PropThinLoop` solo quita props si lo de AHORA no cabe y quitar sirve; la GPU la lleva antes el detalle
+  de malla. Y el terreno pinta hasta 32 tipos de lejos (con 12 se quedaba sin pintar la hierba).
+- [ ] **Nada crece dentro de los lagos (23-12)**: la siembra solo miraba el mar. Cada capa dice cuánta agua aguanta (`waterMaxM`, m; 0 = se
+  ahoga; la escena de antes, `submerged: true`, = cualquiera) y la miran igual los árboles, la hierba de GPU y el verde pintado de lejos.
+  Al llegar o moverse la ventana fina de lagos se vuelve a sembrar. Tests `prop_scatter_water` y `GroundCover`.
+- [ ] **Montañas del plano (23-12)**: `island.plan` tiene una capa `Relief` con el Macizo Blanco (crestas, ramales y la Muralla Oeste) y el
+  terreno la sigue (`TerrainRelief`, guía TERRENO). Mirar en el juego la forma, la nieve y la roca, los lagos entre sierras y los ms de
+  `v5.gen`. Falta: poner cuevas en los cortados (el relieve ya está cuando se miden), la Muralla Oeste sale lisa, y el resto del planeta.
+- [ ] **Árboles a medio borrar (23-12)**: cada prop se va a su distancia y deprisa, no todos a la vez durante una duplicación de la distancia.
+- [ ] **Hierba azul y plantas que atraviesan muros** (23-12): lo que es lámina ya no lleva rim de cielo (`meshSheetFraction`) y no se siembra
+  donde se apoya algo sólido, tampoco lo que construye el jugador (`World/SolidFootprints.h`, `lib/solid_footprints.glsl`). Mirar en la capital y con una pared puesta.
 - [ ] **Cavar por capacidad** (18-12, Survival `scripts/Terrain/`, datos `assets/data/terrain/digging.json`): el clic ya no
   destruye terreno. Pala/pico en la mano + izquierdo mantenido = golpes; derecho con tierra/arena/piedra = ponerla; un
   impacto (`impactGround`: cuerpos que caen, consola `impacto [J] [radio]`) hace hoyo según energía y tamaño.
@@ -505,7 +529,11 @@ Lo que se cierre se mueve a docs/history/ y desaparece de aquí.
 - [ ] **Vulkan**:
   - El uso-después-de-liberar de `forgetBuffer`.
   - Las previews de iconos del inventario, ya portadas al RHI.
-- [ ] **Hierba en todo el suelo** (`GroundScatter`, apagado por defecto con `Grass=`): densidad y el verde pálido.
+- [ ] **Hierba hasta donde se distingue** (23-12, `PxLod.h`, `GroundCover`): ya no se corta a 60-80 m; quedan cada vez menos matas hasta
+  donde miden 1,5 px y el terreno pinta lo que falta. El lazo de ms recuerda el pico (`LoadController::costPerDetail`): girar la
+  cabeza no cambia la hierba. Mirar en un prado: los ms, el alcance del registro (`cubierta:`) y que de lejos no se lean como losas.
+- [ ] **Plantas de cada bioma como modelos** (23-12): palmera, cactus, arbusto, árbol muerto y de selva (`Survival/assets/models/props`).
+  Una forma por especie: sacar más. Mirar playa, desierto, matorral y selva.
 - [ ] **Props**:
   - Chocar con el tronco y pasar bajo las ramas.
   - Talar.

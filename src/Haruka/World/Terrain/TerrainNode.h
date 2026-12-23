@@ -416,7 +416,7 @@ inline void nodeFillHeights(const NodeId& n, double planetRadiusM, float* out,
                 h = terrainDetail(d, planetRadiusM, triM);
             }
             // Las plataformas, con el radio en FLOAT como el compute (`double(uMisc.x)`).
-            if (pads) h = pads->apply(d, (double)(float)planetRadiusM, h);
+            if (pads) h = pads->apply(d, (double)(float)planetRadiusM, h, triM);
             out[(size_t)v * TERRAIN_NODE_TEXELS + u] = h;
             rg.minM = std::min(rg.minM, h);
             rg.maxM = std::max(rg.maxM, h);

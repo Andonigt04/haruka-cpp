@@ -12,22 +12,8 @@ namespace Haruka::Renderer {
 SoftBodyRenderer::~SoftBodyRenderer() { clear(); }
 
 void SoftBodyRenderer::clear() {
-    RHI::Device* dev = RHI::device();
-    for (auto& e : m_entries) {
-        if (dev) {
-            if (RHI::valid(e.hVbo)) dev->destroy(e.hVbo);
-            if (RHI::valid(e.hEbo)) dev->destroy(e.hEbo);
-            if (RHI::valid(e.hParams)) dev->destroy(e.hParams);
-            if (RHI::valid(e.tex) && e.tex.id != m_white.id) dev->destroy(e.tex);
-        }
-    }
     m_entries.clear();
-    if (dev) {
-        if (RHI::valid(m_psoMesh))   { dev->destroy(m_psoMesh);   m_psoMesh   = {}; }
-        if (RHI::valid(m_white))     { dev->destroy(m_white);     m_white     = {}; }
-        if (RHI::valid(m_pso))       { dev->destroy(m_pso);       m_pso       = {}; }
-        if (RHI::valid(m_paramsUBO)) { dev->destroy(m_paramsUBO); m_paramsUBO = {}; }
-    }
+    m_psoMesh.reset(); m_white.reset(); m_pso.reset(); m_paramsUBO.reset();
 }
 
 void SoftBodyRenderer::ensurePSO() {
@@ -85,15 +71,8 @@ int SoftBodyRenderer::add(const Physics::XPBD::SoftBodyHandle& handle, Physics::
 }
 
 void SoftBodyRenderer::remove(int id) {
-    RHI::Device* dev = RHI::device();
     for (auto it = m_entries.begin(); it != m_entries.end(); ++it) {
         if (it->id != id) continue;
-        if (dev) {
-            if (RHI::valid(it->hVbo))    dev->destroy(it->hVbo);
-            if (RHI::valid(it->hEbo))    dev->destroy(it->hEbo);
-            if (RHI::valid(it->hParams)) dev->destroy(it->hParams);
-            if (RHI::valid(it->tex) && it->tex.id != m_white.id) dev->destroy(it->tex);
-        }
         m_entries.erase(it);
         return;
     }

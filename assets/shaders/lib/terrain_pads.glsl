@@ -90,4 +90,37 @@ float harukaTerrainPads(dvec3 dir, double radiusM, float h) {
     }
     return float(hd);
 }
+// EL MATERIAL DE ENCIMA en `dir` (id de la tabla de materiales; 0 = el terreno): el de la última plataforma, en el orden
+// de `harukaTerrainPads`, que lo tiene y cuyo polígono contiene el punto (sin margen). ⚠️ Gemelo de `TerrainPads::surfaceAt`.
+uint harukaPadSurface(uint P, dvec3 dir, double radiusM, uint cur) {
+    const uint s = harukaPadU(P + 15u);
+    if (s == 0u) return cur;
+    precise dvec3 q = dir - harukaPadD(P);
+    precise double lx = radiusM * (q.x * double(uPads[P + 6u]) + q.y * double(uPads[P + 7u]) + q.z * double(uPads[P + 8u]));
+    precise double ly = radiusM * (q.x * double(uPads[P + 9u]) + q.y * double(uPads[P + 10u]) + q.z * double(uPads[P + 11u]));
+    const uint n = harukaPadU(P + 14u);
+    for (uint i = 0u; i < n; ++i) {
+        const uint E = P + 18u + 5u * i;
+        precise double px = lx - double(uPads[E]);
+        precise double py = ly - double(uPads[E + 1u]);
+        precise double cr = double(uPads[E + 2u]) * py - double(uPads[E + 3u]) * px;
+        if (cr < 0.0LF) return cur;
+    }
+    return n >= 3u ? s : cur;
+}
+uint harukaTerrainSurface(dvec3 dir, double radiusM) {
+    if (uPads.length() < 4) return 0u;
+    const uint nz = harukaPadU(1u), zoneWord = harukaPadU(2u);
+    uint s = 0u;
+    for (uint z = 0u; z < nz; ++z) {
+        uint list, cnt;
+        if (!harukaPadCell(zoneWord + 20u * z, dir, radiusM, list, cnt)) continue;
+        for (uint k = 0u; k < cnt; ++k) {
+            uint gl, gc;
+            if (!harukaPadCell(4u + 20u * harukaPadU(list + k), dir, radiusM, gl, gc)) continue;
+            for (uint j = 0u; j < gc; ++j) s = harukaPadSurface(harukaPadU(gl + j), dir, radiusM, s);
+        }
+    }
+    return s;
+}
 #endif // HARUKA_TERRAIN_PADS_GLSL

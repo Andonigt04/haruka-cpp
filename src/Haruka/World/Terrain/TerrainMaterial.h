@@ -26,6 +26,10 @@ namespace Haruka::World::Terrain {
  *  CAPA del array de terreno, y la asigna el motor por posición en la tabla. */
 constexpr int kNoTerrainTile = -1;
 
+/** @brief Cada cuántas baldosas se cierra el dibujo sin repetición (`HARUKA_UNTILE_PERIOD`, lib/untile.glsl): el ancla de las
+ *  texturas se reduce módulo esto, no módulo una baldosa. */
+constexpr double kUntilePeriod = 64.0;
+
 /**
  * @brief Un material: dónde se aplica (rangos de clima/forma) y cómo se ve.
  *

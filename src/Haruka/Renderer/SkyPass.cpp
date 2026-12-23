@@ -45,13 +45,7 @@ static_assert(sizeof(SkyParams) == 160, "SkyParams std140 size mismatch");
 
 SkyPass::~SkyPass() { shutdown(); }
 
-void SkyPass::shutdown() {
-    if (RHI::Device* dev = RHI::device()) {
-        if (RHI::valid(m_skyPSO)) dev->destroy(m_skyPSO);
-        if (RHI::valid(m_skyUBO)) dev->destroy(m_skyUBO);
-    }
-    m_skyPSO = {}; m_skyUBO = {};
-}
+void SkyPass::shutdown() { m_skyPSO.reset(); m_skyUBO.reset(); }
 
 void SkyPass::draw(const Frame& f) {
     // Pase de cielo procedural (gradiente + sol + estrellas) como FONDO: triángulo

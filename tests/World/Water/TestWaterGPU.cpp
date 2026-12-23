@@ -1,3 +1,4 @@
+#include "Haruka/World/Water/DrawnWater.h"
 #include "RHI/Common/RHITestCommon.h"
 #include "Haruka/World/Terrain/TerrainPadObject.h"   // padsFromSceneFile: las plataformas reales de la capital (banco de coste)
 
@@ -118,7 +119,7 @@ void testWaterFieldParity()
     // de metros, el factor cae por debajo de 1 y la comparacion mide algo.
     const double kProbeRadius = 4000.0;
     const Haruka::World::Water::WaterFillResult fill =
-        Haruka::World::Water::waterFillEquirect(land.data(), W, H, 0.0f, kProbeRadius);
+        Haruka::World::Water::waterFillEquirect(land.data(), W, H, 0.0f);
     std::printf("    campo sintetico %dx%d: %zu texeles de mar · %zu de lago\n",
                 W, H, fill.seaCells, fill.lakeCells);
     CHECK(fill.lakeCells > 0, "el campo de prueba TIENE lago (si no, el careo no compara nada)");
@@ -194,7 +195,7 @@ void testWaterFieldParity()
     twd.format = Format::R32F; twd.filter = Filter::Nearest; twd.wrap = Wrap::ClampToEdge;
     twd.mipmaps = false; twd.initialData = win.levelM.data();
     TextureHandle winTex = g_dev->createTexture(twd);
-    const float rect[4] = { (float)lonW, (float)latW, (float)invLonW, (float)invLatW };
+    const float rect[12] = { (float)lonW, (float)latW, (float)invLonW, (float)invLatW };
     BufferHandle winUBO = g_dev->createBuffer(BufferUsage::Uniform, sizeof(rect), rect,
                                               BufferMemory::Static);
 
@@ -318,13 +319,28 @@ void testNodeWaterDraws()
     st.seaLevelM = 2000.0f;
     BufferHandle oceanUBO = makeOceanStateUBO(st);
 
-    auto waterPixels = [&](float floorM, size_t& sentinelOut) {
+    // `owned`: −1 nadie más dibuja agua; 0..1 = otro dueño en toda la vista que dibuja en esa fracción de ella (por x).
+    auto waterPixels = [&](float floorM, size_t& sentinelOut, float owned = -1.0f) {
         TextureHandle floorTex = makeFloor(floorM);
         Haruka::World::Terrain::TerrainNodeRenderer::Water wcfg;
         wcfg.heightTex   = floorTex;
         wcfg.oceanParams = oceanUBO;
         wcfg.on = true;
         wcfg.seaMarginM = 2000.0f + 15.0f;   // the sea is at +2000 m here: the renderer has to know (filter, LOD)
+        BufferHandle drawn{};
+        if (owned >= 0.0f) {
+            const float cell = 122.0f; const int n = 160;   // 19,5 km: más que la vista desde 5 km
+            std::vector<float> mask((size_t)n * n, 0.0f);
+            for (int k = 0; k < n; ++k) for (int i = 0; i < (int)std::lround(owned * n); ++i) mask[(size_t)k * n + i] = 1.0f;
+            Haruka::World::Water::DrawnWater d; d.add(0.5f * cell, 0.5f * cell, cell, n, n, 0.0f, mask);
+            const glm::dvec3 ax = glm::normalize(glm::cross(up0, glm::dvec3(0, 1, 0))), az = glm::cross(ax, up0);
+            const double half = 0.5 * n * cell;
+            wcfg.ownerOrigin = glm::vec4(glm::vec3(up0 * (-3000.0) - ax * half - az * half), 1.0f);   // la lámina, 3 km bajo el ojo
+            wcfg.ownerX = glm::vec4(glm::vec3(ax), (float)(2.0 * half)); wcfg.ownerZ = glm::vec4(glm::vec3(az), (float)(2.0 * half));
+            const std::vector<uint32_t> words = d.packed();
+            drawn = g_dev->createBuffer(BufferUsage::Storage, words.size() * sizeof(uint32_t), words.data(), BufferMemory::Static);
+            wcfg.ownerDrawn = drawn;
+        }
         r.setWater(wcfg);
 
         // ⚠️ AL NADIR Y DESDE ARRIBA, NO AL HORIZONTE. La primera version miraba a la tangente desde
@@ -386,6 +402,7 @@ void testNodeWaterDraws()
                     lit ? sb / lit : 0.0);
         sentinelOut = sentinel;
         g_dev->destroy(floorTex);
+        if (valid(drawn)) { wcfg.ownerOrigin.w = 0.0f; wcfg.ownerDrawn = {}; r.setWater(wcfg); g_dev->destroy(drawn); }
         return blue;
     };
 
@@ -402,6 +419,16 @@ void testNodeWaterDraws()
                 blueSea, 100.0 * (double)blueSea / (double)total, sSea);
     std::printf("    con TIERRA (fondo +5000 m): %zu px de agua (%.1f %%) · centinela %zu\n",
                 blueLand, 100.0 * (double)blueLand / (double)total, sLand);
+
+    // UN SOLO AGUA EN CADA SITIO, Y NINGUNO SIN ELLA (23-12, "el agua se corta"): el pase cede donde el otro dueño DIBUJA, no en toda su zona.
+    {
+        size_t s0 = 0;
+        const size_t none = waterPixels(-500.0f, s0, 0.0f), part = waterPixels(-500.0f, s0, 0.5f), all = waterPixels(-500.0f, s0, 1.0f);
+        std::printf("    con dueño: dibuja nada -> %zu px, media zona -> %zu, toda -> %zu (sin dueño %zu)\n", none, part, all, blueSea);
+        CHECK(all < blueSea / 100, "donde el otro dueño dibuja, este pase no");
+        CHECK(none == blueSea, "donde el otro dueño no dibuja, el agua sigue entera");
+        CHECK(part > blueSea * 4 / 10 && part < blueSea * 6 / 10, "y con media zona dibujada, la otra media");
+    }
 
     // ── ⚠️ STRIDE RINGS ON THE SEA ──────────────────────────────────────────────────────────────
     // Strides are CONCENTRIC bands around the camera, and the wave turns off each train below two quads
@@ -1049,7 +1076,7 @@ void testLakeShoreline()
         const double lat = std::asin(std::clamp(d.y, -1.0, 1.0)), lon = std::atan2(d.z, d.x);
         tx = ((lon - lonC) * invSpanLon + 0.5) * WN; ty = ((lat - latC) * invSpanLat + 0.5) * WN;
     };
-    const glm::vec4 rect((float)lonC, (float)latC, (float)invSpanLon, (float)invSpanLat);
+    const glm::vec4 rect[3] = { glm::vec4((float)lonC, (float)latC, (float)invSpanLon, (float)invSpanLat) };
     BufferHandle rectUBO = g_dev->createBuffer(BufferUsage::Uniform, sizeof(rect), &rect, BufferMemory::Dynamic);
     Water::OceanState st = Water::oceanDefaultState();   // agua quieta (sin olas escritas desde el 14-11)
     BufferHandle oceanUBO = makeOceanStateUBO(st);
@@ -1130,22 +1157,19 @@ void testLakeShoreline()
             TextureDesc td; td.width = WN; td.height = WN; td.format = Format::R32F; td.filter = Filter::Nearest;
             td.wrap = Wrap::ClampToEdge; td.mipmaps = false; td.initialData = rg.data();
             TextureHandle win = g_dev->createTexture(td);
-            // The node filter samples what the GPU draws, as the planet does (`lakeDrawnLevelAt`).
-            auto drawn = std::make_shared<Water::WaterWindowResult>();
-            drawn->w = drawn->h = WN; drawn->levelM.resize((size_t)WN * WN);
-            drawn->levelM = rg;
+            // The node filter reads what the GPU draws, as the planet does (`lakeMaxIn`).
+            auto drawn = std::make_shared<Water::LakeMaxMap>();
+            drawn->build(rg, WN, WN);
             TerrainNodeRenderer::Water wc; wc.heightTex = bakeTex; wc.oceanParams = oceanUBO; wc.on = true;
             wc.lakeWinTex = win; wc.lakeWinUBO = rectUBO;
             // Terraces: 16 m water quads, what the game draws a few hundred metres away (16 px a
             // vertex). A ramp between two levels spans one quad; with the 2-4 m quads of 60 m up it
             // was 1.4 % of the lake and hid under any threshold.
             if (upperM > 0.0) wc.waveQuadMinM = 16.0f;
-            wc.lakeLevelFn = [drawn, lonC, latC, invSpanLon, invSpanLat](const glm::dvec3& d) {
-                return Water::waterWindowLevelAt(*drawn, d, lonC, latC, invSpanLon, invSpanLat);
+            wc.lakeMaxFn = [drawn, lonC, latC, invSpanLon, invSpanLat](const glm::dvec4& lonLat) {
+                return Water::waterWindowMaxIn(*drawn, WN, WN, lonLat, lonC, latC, invSpanLon, invSpanLat);
             };
             wc.lakeEpoch = ++epoch;   // a new window: the filter's per-node cache must not answer
-            wc.lakeWindowRect = glm::vec4((float)(lonC - halfLon), (float)(latC - halfLat),
-                                          (float)(lonC + halfLon), (float)(latC + halfLat));
             r.setWater(wc);
             std::vector<uint8_t> px;
             drawFrame(px);

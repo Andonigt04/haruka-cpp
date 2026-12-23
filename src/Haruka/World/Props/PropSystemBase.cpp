@@ -58,6 +58,7 @@ struct PropMaterialBake {
     RHI::TextureHandle albedo = {}, normal = {}, metallic = {}, roughness = {}, ao = {};
     float metallicS = 0.0f, roughnessS = 0.5f, aoS = 1.0f;
     uint32_t mask = 0u;
+    PropMeanMaterial mean;   ///< las mismas texturas, promediadas como las lee el shader (albedo en lineal)
 };
 
 PropMaterialBake bakePropPrototypeMaterial(uint32_t seed, int size = 128) {
@@ -122,11 +123,24 @@ PropMaterialBake bakePropPrototypeMaterial(uint32_t seed, int size = 128) {
     if (valid(m.roughness)) m.mask |= kTexRoughness;
     if (valid(m.ao))        m.mask |= kTexAO;
     m.metallicS = 0.0f; m.roughnessS = rLo; m.aoS = 1.0f;
+    glm::dvec3 al(0.0); double aoM = 0.0, roM = 0.0;
+    const size_t npx = alb.pixels.size() / 4;
+    for (size_t i = 0; i < alb.pixels.size(); i += 4) {
+        for (int c = 0; c < 3; ++c) al[c] += std::pow(alb.pixels[i + (size_t)c] / 255.0, 2.2);
+        aoM += ao.pixels[i] / 255.0; roM += rough.pixels[i] / 255.0;
+    }
+    if (npx > 0) m.mean = PropMeanMaterial{ glm::vec3(al / (double)npx), m.metallicS, (float)(roM / (double)npx), (float)(aoM / (double)npx) };
     return m;
 }
 
 // El campo del planeta visto por el scatter: la MISMA ecologia/cota por direccion que pinta el
 // terreno (`TerrestrialPlanet`), redirigida por direccion.
+/// Lo que obliga a volver a sembrar sin haberse movido: el suelo (bocas, cráteres, plataformas) y los LAGOS (la ventana fina llega
+/// después de la primera siembra y se recentra cada 4 km). Todas solo crecen: la suma cambia cuando cambia cualquiera.
+uint64_t sowGroundVersion(const Planet::TerrestrialPlanet& p) {
+    return p.vox().groundVersion() + p.vox().craterVersion() + p.terrainPads().revision() + p.lakeEpoch();
+}
+
 struct PlanetSphereField : IPropSphereField {
     const Planet::TerrestrialPlanet* planet = nullptr;
 
@@ -136,6 +150,9 @@ struct PlanetSphereField : IPropSphereField {
     float heightAt(const glm::vec3& dir) const override {
         return planet ? (float)planet->sampleHeight(dir) : 0.0f;
     }
+    float waterLevelAt(const glm::vec3& dir) const override {   // el lago que se DIBUJA: donde se ve agua no crece nada que se ahogue
+        return planet ? std::max(0.0f, planet->lakeDrawnLevelAt(glm::dvec3(dir))) : 0.0f;
+    }
     float mapDensityAt(const glm::vec3& dir, const std::string& mapPath) const override {
         return planet ? planet->densityMapAt(mapPath, dir) : 1.0f;
     }
@@ -144,6 +161,34 @@ struct PlanetSphereField : IPropSphereField {
     }
     std::string layerAt(const glm::vec3& dir) const override {
         return planet ? planet->materialNameAt(dir) : std::string{};
+    }
+    // Las MISMAS plataformas y la MISMA tabla que la cubierta en GPU: una sola regla para todo lo que se siembra.
+    const Materials::MaterialTable* materials = nullptr;
+    float surfaceFertilityAt(const glm::vec3& dir) const override {
+        if (!planet) return 1.0f;
+        const uint32_t s = planet->terrainPads().surfaceAt(glm::normalize(glm::dvec3(dir)), planet->radius());
+        if (s == 0u || !materials) return 1.0f;
+        const Materials::Material* m = materials->get((Materials::MaterialId)s);
+        return m ? (float)m->fertility : 1.0f;
+    }
+    float freeRadiusAt(const glm::vec3& dir, float maxM) const override {
+        if (!planet || !materials) return maxM;
+        return (float)planet->terrainPads().surfacedDistance(glm::normalize(glm::dvec3(dir)), planet->radius(), (double)maxM, [&](uint32_t s) {
+            const Materials::Material* m = materials->get((Materials::MaterialId)s);
+            return m && m->fertility < 0.5;
+        });
+    }
+    std::shared_ptr<const SolidFootprints::Snapshot> solids;
+    bool fitsAt(const glm::vec3& dir, float groundM, const std::string& proto, float scale) const override {
+        if (!planet || !solids || solids->grid.empty()) return true;
+        const glm::dvec3 up = glm::normalize(glm::dvec3(dir));
+        const glm::dvec3 p = planet->config().position + up * (planet->radius() + (double)groundM);
+        if (!solids->anyNear(p)) return true;
+        if (propShapeKind(proto) == PropShapeKind::Rock) return !solids->blocked(p, up, scale, 0.0, scale);
+        const PropTreeParams tp = propTreeParams(proto);
+        const double h = (double)tp.height * scale;
+        // El tronco, contra todo; la copa, solo contra lo de la escena: poner una pared al lado de un árbol no lo borra.
+        return !solids->blocked(p, up, (double)tp.trunkR * scale, 0.0, h) && !solids->blocked(p, up, 0.22 * h, 0.35 * h, h, false);
     }
 };
 
@@ -161,18 +206,17 @@ Haruka::Tools::ProcGraph::TreeMeshData PropSystemBase::bakePrototypeMesh(const I
     // estira la celda por el ancho; si fuera alto también parecería un rascacielos).
     if (isClumpProto(proto.name)) {
         const PropTreeParams tp = propTreeParams(proto.name);
-        // La FORMA del prop base decide el tipo de masa (bosque/pedregal/aldea): el prefijo `clump#`
+        // La FORMA del prop base decide el tipo de masa (bosque/pedregal): el prefijo `clump#`
         // respeta el nombre, y `propShapeKind` lo clasifica por subcadena igual que su individuo.
         return Haruka::Tools::ProcGraph::bakeClumpMesh(
             proto.meshSeed, tp.style, tp.height, tp.trunkR, tp.canopy,
             Haruka::Tools::ProcGraph::kClumpFootprintM, detail,
             (int)propShapeKind(proto.name));
     }
+    if (const PropModel* m = PropModel::find(proto.name)) return m->mesh(detail >= 0.9f ? 0 : detail >= 0.5f ? 1 : 2);
     const PropShapeKind shape = propShapeKind(proto.name);
     if (shape == PropShapeKind::Rock) {
         tm = Haruka::Tools::ProcGraph::bakeRockMesh((int)proto.meshSeed, 1.0f, 0.72f);
-    } else if (shape == PropShapeKind::House) {
-        tm = Haruka::Tools::ProcGraph::bakeHouseMesh((int)proto.meshSeed, 1.0f);
     } else {
         const PropTreeParams tp = propTreeParams(proto.name);
         Haruka::Tools::ProcGraph::Graph g;
@@ -197,17 +241,6 @@ void PropSystemBase::shutdown() {
         m_scatterBusy = false;
         m_scatterFut  = {};
     }
-    if (RHI::Device* dev = RHI::device()) {
-        for (auto& [name, pg] : m_protoMesh) {
-            for (int l = 0; l < PrototypeGpu::kLods; ++l) {
-                if (valid(pg.vbo[l])) dev->destroy(pg.vbo[l]);
-                if (valid(pg.ebo[l])) dev->destroy(pg.ebo[l]);
-            }
-            for (RHI::TextureHandle* t : { &pg.albedo, &pg.normal, &pg.metallic, &pg.roughness, &pg.ao })
-                if (valid(*t)) dev->destroy(*t);
-        }
-        for (auto& b : m_paramsUBOs) if (valid(b)) dev->destroy(b);
-    }
     m_protoMesh.clear();
     m_paramsUBOs.clear();
 }
@@ -229,7 +262,7 @@ std::vector<PropVertex> PropSystemBase::propVertices(const Haruka::Tools::ProcGr
             (vi < tm.normals.size()) ? tm.normals[vi] : glm::vec3(0, 1, 0), 0.0f));
         pv.color  = packPropColor((vi < tm.colors.size()) ? tm.colors[vi] : glm::vec3(1.0f));
         pv.uv     = (vi < tm.uvs.size())     ? tm.uvs[vi]     : glm::vec2(0.0f);
-        // Roca/casa no traen partId (sin esqueleto): parte 0, la que se lleva el prop entero.
+        // La roca no trae partId (sin esqueleto): parte 0, la que se lleva el prop entero.
         pv.partId = (vi < tm.partId.size()) ? (float)tm.partId[vi] : 0.0f;
         verts.push_back(pv);
     }
@@ -241,11 +274,12 @@ const PrototypeGpu* PropSystemBase::prototypeGpu(const InstancedPrototype& proto
     if (it != m_protoMesh.end()) return &it->second;
     RHI::Device* dev = RHI::device();
     if (!dev) return nullptr;
+    if (const PropModel* m = PropModel::find(proto.name); m && !m->ready()) return nullptr;   // aún leyéndose: sin parar el frame
 
     // ESCALERA DE DETALLE. Los numeros salen de medir la malla, no a ojo:
     //   detalle 1.00 -> 464 triangulos (la de siempre) · 0.60 -> 130 · 0.45 -> 40
     // Con la distribucion real del scatter (casi todo esta lejos) esto lleva los 3,24 M de
-    // triangulos de arbol a ~0,27 M: -92 %. Roca y casa no tienen mando de detalle (126 y 22
+    // triangulos de arbol a ~0,27 M: -92 %. La roca no tiene mando de detalle (126
     // triangulos): sus tres niveles salen identicos y el camino de dibujo queda uniforme.
     static constexpr float kLodDetail[PrototypeGpu::kLods] = { 1.0f, 0.60f, 0.45f };
     PrototypeGpu pg;
@@ -267,19 +301,21 @@ const PrototypeGpu* PropSystemBase::prototypeGpu(const InstancedPrototype& proto
     pg.albedo = pm.albedo; pg.normal = pm.normal; pg.metallic = pm.metallic;
     pg.roughness = pm.roughness; pg.ao = pm.ao;
     pg.metallicS = pm.metallicS; pg.roughnessS = pm.roughnessS; pg.aoS = pm.aoS; pg.mask = pm.mask;
-    // LA PLANTA COMO VIGA (`PlantBend.h`): los MISMOS números con que se horneó la malla. Lo que no crece (roca, casa)
+    pg.mean = pm.mean;
+    // LA PLANTA COMO VIGA (`PlantBend.h`): los MISMOS números con que se horneó la malla. Lo que no crece (roca)
     // y los cúmulos de lejos (masa entera, fuera del campo) son rígidos.
     // w = PLANTADO en el suelo (todo prop sembrado lo está: el viento mece sus hojas según su altura sobre el pie). Un trozo
     // suelto de lo que se rompió no (`drawPieces` lo pone a 0).
+    pg.rim = 1.0f - meshSheetFraction(bakePrototypeMesh(proto, kLodDetail[PrototypeGpu::kLods - 1]));   // la malla ligera: la misma proporción
     pg.bend = glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
     {
         const PropShapeKind shape = propShapeKind(proto.name);
-        if (!isClumpProto(proto.name) && shape != PropShapeKind::Rock && shape != PropShapeKind::House) {
+        if (!isClumpProto(proto.name) && shape != PropShapeKind::Rock) {
             const PropTreeParams tp = propTreeParams(proto.name);
             pg.bend = glm::vec4(tp.height, tp.trunkR, tp.youngPa, 1.0f);
         }
     }
-    return &m_protoMesh.emplace(proto.name, pg).first->second;
+    return &m_protoMesh.emplace(proto.name, std::move(pg)).first->second;
 }
 
 void PropSystemBase::bindPrototypeMaterial(RHI::Context* ctx, const PrototypeGpu& pg) const {
@@ -297,7 +333,7 @@ void PropSystemBase::bindPrototypeMaterial(RHI::Context* ctx, const PrototypeGpu
 RHI::BufferHandle PropSystemBase::paramsUBO(RHI::Device* dev, int proto) {
     if (proto < 0 || !dev) return {};
     if ((int)m_paramsUBOs.size() <= proto) m_paramsUBOs.resize((size_t)proto + 1);
-    RHI::BufferHandle& b = m_paramsUBOs[(size_t)proto];
+    RHI::OwnedBuffer& b = m_paramsUBOs[(size_t)proto];
     if (!valid(b)) b = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(PropParams), nullptr, RHI::BufferMemory::Dynamic);
     return b;
 }
@@ -308,10 +344,10 @@ PropParams PropSystemBase::makeParams(const PrototypeGpu& pg, const glm::vec3& w
     pp.wind = wind; pp.time = time;
     pp.matPBR    = glm::vec4(pg.metallicS, pg.roughnessS, pg.aoS, (float)pg.mask);
     pp.originRel = glm::vec4(originRel, 0.0f);
-    pp.material  = glm::vec4(1.0f, 0.0f, 0.0f, 0.0f);   // facetado, sin contraluz (vegetación, rocas, casas)
+    pp.material  = glm::vec4(1.0f, 0.0f, 0.0f, 0.0f);   // facetado, sin contraluz (vegetación, rocas)
     pp.weather   = f.weather;
     const RHI::Device* dev = RHI::device();
-    pp.flags     = glm::vec4(dev && dev->backend() == RHI::Backend::Vulkan ? 1.0f : 0.0f, 1.0f, 1.0f, 0.0f);
+    pp.flags     = glm::vec4(0.0f, pg.rim, 1.0f, 0.0f);
     // El viento en el mundo: el campo de rachas anclado con la cámara en doble (`WindSway.h`).
     if (f.camera) {
         const glm::dvec3 cam(f.camera->position);
@@ -369,7 +405,20 @@ PropSystemBase::Cull PropSystemBase::makeCull(const DrawFrame& f, float lodPx0, 
     return c;
 }
 
-uint8_t PropSystemBase::Cull::operator()(const glm::vec3& posF, float radius, int& outLod) const {
+PropSystemBase::Cull::LodCost PropSystemBase::lodCost(const PrototypeGpu* pg) {
+    static constexpr float kRefTris[2] = { 464.0f, 130.0f };   // el árbol generado: para él se afinaron los umbrales
+    Cull::LodCost c;
+    if (!pg) return c;
+    for (int l = 0; l < 2; ++l) {
+        const float tris = (float)pg->indexCount[l] / 3.0f;
+        if (tris <= 2.0f * kRefTris[l]) continue;   // de ese orden: como siempre
+        c.fine2[l]  = tris / kRefTris[l];
+        c.minPx2[l] = 0.5f * tris;                  // la mitad mira para otro lado
+    }
+    return c;
+}
+
+uint8_t PropSystemBase::Cull::operator()(const glm::vec3& posF, float radius, int& outLod, const LodCost& cost) const {
     outLod = 0;
     const float d2 = glm::dot(posF, posF);
     if (d2 <= 1e-6f) return 0;
@@ -382,8 +431,10 @@ uint8_t PropSystemBase::Cull::operator()(const glm::vec3& posF, float radius, in
     // PRIORIDAD CERCANA: dentro de `kNearM` se dibuja SIEMPRE a nivel 0, haga lo que haga el
     // controlador de carga. Son pocos y baratos, y se ven de cerca: "lo mas cercano al 100 %" no se
     // negocia ni cuando el pase va sobre presupuesto.
-    if (d2 <= near2) { outLod = 0; return 0; }
-    outLod = (d2 <= r2 * lod02) ? 0 : (d2 <= r2 * lod12 ? 1 : 2);
+    if (d2 * cost.fine2[0] <= near2) { outLod = 0; return 0; }
+    // Un nivel vale mientras sus triángulos se vean: ni más juntos de lo que manda el detalle, ni de menos de un píxel.
+    auto fits = [&](float lodK2, int l) { return d2 * cost.fine2[l] <= r2 * lodK2 && d2 * cost.minPx2[l] <= r2 * pixPerM2; };
+    outLod = fits(lod02, 0) ? 0 : fits(lod12, 1) ? 1 : 2;
     if (forceLod >= 0) outLod = std::min(forceLod, PrototypeGpu::kLods - 1);
     return 0;
 }
@@ -499,7 +550,9 @@ void PropSystemBase::refreshScatter(Core::Camera* camera, Planet::PlanetarySyste
                 if (res && m_scatterPlanet == pname && pname == m_planet) {
                     ApplyContext ac{ planetC, planetR, camera, physics, planet };
                     applyScatter(std::move(res), ac);
-                    m_voxVersion = planet->vox().groundVersion() + planet->vox().craterVersion();   // ACK del campo (y cráteres)
+                    // ACK del suelo que VIO esta siembra, no del de ahora: si las vías llegan durante el vuelo hay que repetirla.
+                    // Con el de ahora la siembra vieja se daba por buena y los props se quedaban encima de la calzada.
+                    m_voxVersion = m_scatterVersion;
                     m_lastCam    = camPos;                    // ACK: RE-ANCLA el tramo a la cámara ACTUAL
                 }
                 // Velocidad fresca: si la cámara ya cruzó OTRO tramo durante el vuelo, relanzar ahora.
@@ -535,15 +588,18 @@ void PropSystemBase::refreshScatter(Core::Camera* camera, Planet::PlanetarySyste
         // + cráteres: uno nuevo tiene que despejar lo que haya dentro (las dos versiones sólo crecen).
         // ⚠️ `groundVersion`, no `version`: el streaming de chunks de roca maciza no cambia el suelo y con
         // `version` re-sembraba cada 0,5 s al moverse (perf 16-12, ver `VoxWorld::groundVersion`).
-        const bool campoCambio = planet->vox().groundVersion() + planet->vox().craterVersion() != m_voxVersion;
+        const bool campoCambio = sowGroundVersion(*planet) + solidsVersion() != m_voxVersion;
         if ((distCam < refreshM || tooSoon) && !campoCambio && !m_rescatter && !m_planet.empty())
             return;
     }
     m_rescatter = false;   // este intento cubre lo que el sistema pidiera
 
     { HARUKA_PROFILE("re-siembra.lanza");   // registro de prototipos + copias + lanzar worker
+    const uint64_t scatterVersion = sowGroundVersion(*planet) + solidsVersion();   // antes de lanzar: lo que el worker ya encuentra puesto
     PlanetSphereField field;
     field.planet = planet;
+    field.materials = planets ? planets->materialTable() : nullptr;
+    if (m_solids) field.solids = m_solids->snapshot();
     const PropLayerTable& table = planet->propLayers();
     if (table.layers.empty()) return;   // sin capas declaradas = nada que sembrar
 
@@ -551,7 +607,7 @@ void PropSystemBase::refreshScatter(Core::Camera* camera, Planet::PlanetarySyste
     // `meshSeed` = hash32 de planeta+nombre: un arbol es SIEMPRE el mismo arbol. Cualquier capa
     // registra TAMBIÉN sus CÚMULOS (`clump#<proto>#k`): las celdas gruesas de lejanía instalan una
     // masa por celda en vez de individuos (la malla del cúmulo se hornea bajo este mismo nombre,
-    // por forma: bosque, pedregal, aldea o pradera). Es DERIVADO (shouldClumpFar), no un flag.
+    // por forma: bosque, pedregal o pradera). Es DERIVADO (shouldClumpFar), no un flag.
     auto registerProto = [&](const std::string& pn) { ensurePrototype(pn); };
     // Solo las capas de ESTE sistema; el scatter salta el resto por índice (`layerOwned`).
     std::vector<uint8_t> owned(table.layers.size(), 0);
@@ -561,9 +617,6 @@ void PropSystemBase::refreshScatter(Core::Camera* camera, Planet::PlanetarySyste
         owned[li] = 1;
         for (const std::string& pn : L.prototypeNames()) {
             registerProto(pn);
-            if (shouldClumpFar(pn))
-                for (int k = 0; k < kClumpKinds; ++k)
-                    registerProto(clumpProtoName(pn, k));
         }
     }
     onLayerTable(table, planet->config().seed ? planet->config().seed : 1u);   // lo que el sistema haga con el resto
@@ -574,6 +627,13 @@ void PropSystemBase::refreshScatter(Core::Camera* camera, Planet::PlanetarySyste
     params.seed       = planet->config().seed ? planet->config().seed : 1u;
     params.layerOwned = std::move(owned);
     configureScatter(params);
+    // Las MASAS solo existen en el scatter por bandas; el anidado lleva los mismos props hasta el final.
+    if (params.pixelLod.pixPerRad <= 0.0f)
+        for (size_t li = 0; li < table.layers.size(); ++li) {
+            if (!params.layerOwned[li]) continue;
+            for (const std::string& pn : table.layers[li].prototypeNames())
+                if (shouldClumpFar(pn)) for (int k = 0; k < kClumpKinds; ++k) registerProto(clumpProtoName(pn, k));
+        }
 
     ScatterContext sc;
     sc.camPos = camPos; sc.planetC = planetC; sc.planetR = planetR; sc.planetSeed = params.seed;
@@ -585,6 +645,7 @@ void PropSystemBase::refreshScatter(Core::Camera* camera, Planet::PlanetarySyste
     m_scatterBusy   = true;
     m_scatterPlanet = pname;
     m_scatterCam    = camPos;
+    m_scatterVersion = scatterVersion;
     m_lastT = std::chrono::steady_clock::now();   // el tramo adaptivo se mide desde ESTE lanzamiento
     const std::string who = systemName();
     m_scatterFut = Haruka::Core::Jobs::jobs().submit(Haruka::Core::Jobs::Priority::Streaming,

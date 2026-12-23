@@ -106,13 +106,14 @@ más abajo se compactan en una (ese límite es de memoria, no de diseño). Las c
 | Volcán / líquidos | lava que se enfría → basalto (transición del líquido al tocar suelo frío) |
 | Cavar / construir | quita o pone material (ya conserva la masa: `digging-by-capacity`) |
 | Fuego | se propaga por lo que arde; deja ceniza y quita fertilidad (ver Reacciones) |
+| Lo construido (`TerrainPad.surface`) | el material que hay ENCIMA del polígono de una plataforma: la losa de una vía (`Roads.cpp`, por su material), el cimiento de un edificio (`stone`, lo exporta el editor), una plaza (`surface` en la zona del plano). Viaja en el mismo buffer de plataformas que allana el suelo (palabra 15); lo leen `TerrainPads::surfaceAt` y su gemelo `harukaTerrainSurface`. El talud no cuenta: allanar no es pavimentar |
 
 ### Quién lee
 
 | Lector | Qué lee |
 |---|---|
 | Render del terreno | la capa viva sobre el manto, mezclada por espesor (la nieve tapa la hierba poco a poco, no de golpe) |
-| Vegetación | `fertility`, humedad, temperatura y espesor de la capa → **densidad continua**, no sí/no |
+| Vegetación | `fertility`, humedad, temperatura y espesor de la capa → **densidad continua**, no sí/no. La cubierta en GPU (`ground_seed.comp`) multiplica su regla por la `fertility` del material de la plataforma que haya encima (`harukaMaterialFertility`, tabla en la palabra [9] del buffer del campo): en la losa nada, en la grava poca. Test: `GroundCover` (RHI, apartado 6) y `terrain_pads_surface` |
 | Huellas (`GroundField`) | `sinkM`, `markLifeS` del material de arriba |
 | Personaje / vehículos | hundimiento, rozamiento, velocidad |
 | Cavar | capa viva → manto → lecho → vóxeles, cada una con su `dig` |
@@ -146,7 +147,9 @@ que **mover** cosas. Por eso la tabla lleva también reacciones, que se evalúan
   se convierten en vapor/agua). Nada de "fuego" como sistema aparte: es temperatura + materiales que arden.
 - **Transporte por viento**: lo suelto (`phase: granular`, o `blows` para hojas) sale de una celda hacia sotavento si
   el viento supera un umbral que depende del grano, la densidad y la humedad (arena mojada no vuela); cae donde el viento
-  baja o detrás de un obstáculo. La masa se conserva, como al cavar.
+  baja o detrás de un obstáculo. La masa se conserva, como al cavar. Lo que cruza es un CAUDAL (`blowKgPerMPerSPerMs`: kg por metro
+  de frente y segundo): el espesor que pierde la celda sale de repartirlo en su ancho (305 m). Escrito como espesor por hora, el
+  viento vaciaba la nieve de las cumbres en minutos.
 - **Deslizamiento**: una pila más empinada que su `reposeDeg` cede material a la vecina más baja: avalancha de nieve,
   duna que avanza, escombro que rueda. Misma regla para todos.
 - **Contacto**: dos materiales que se tocan pueden reaccionar (`lava` + `water` → `basalt` + vapor; `water` + `ash` →
@@ -272,7 +275,7 @@ desaparece bajo 20 cm de nieve).
   olvido exponencial τ = 5 s; `Application::updatePushField`, antes de la cubierta). Todo prop lo lee en su raíz
   (`prop_inst.vert`, binding 21) y se dobla como una viga en voladizo con SU altura, SU radio de tallo/tronco y SU
   módulo (`PropTreeParams::youngPa`): b = 4FH²/(3πEr⁴). Una persona tumba la hierba (83°), apenas mueve un arbusto
-  (0,04°) y no mueve un árbol; un camión de 10 t dobla el arbusto 7°. Roca y casa: rígidas. Que la hierba tarde ~20 s en
+  (0,04°) y no mueve un árbol; un camión de 10 t dobla el arbusto 7°. Roca: rígida. Que la hierba tarde ~20 s en
   levantarse y lo rígido vuelva enseguida sale solo del olvido exponencial. `HARUKA_PUSH=0` lo apaga. Tests
   `plant_bend_*` (CPU) y `PlantBendParity` (GL y VK: flexión GPU = CPU, el peso cae donde se pisó y no en el espejo, e^-1
   tras τ). Arreglado de paso: el "hacia fuera" de la pisada pesaba igual en el centro y restaba fuerza bajo el pie.

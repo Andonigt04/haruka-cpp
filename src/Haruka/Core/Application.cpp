@@ -149,6 +149,9 @@ void Application::setCoverMaterials(World::GroundMaterial snow, World::GroundMat
 }
 
 void Application::configureGround(const World::Materials::GroundField::Config& c) {
+    // Se guarda lo que pidió el juego: si aún no hay planeta, el campo queda SIN configurar (su radio es 0) y
+    // `initPlanetarySystem` lo vuelve a aplicar cuando lo hay. Antes se quedaba con el radio de la Tierra.
+    m_groundGiven = c; m_groundWasGiven = true;
     // El CIELO del campo: el clima del planeta, copiado y puesto a la hora de cada paso (función pura de semilla y
     // reloj: lo mismo que haría el nodo del dgs). Una copia por hilo para no tocar el clima que se dibuja.
     auto sky = [this](const glm::dvec3& dir, double t, const World::Materials::GroundField::ClimateSample& cl) {
@@ -170,7 +173,7 @@ void Application::configureGround(const World::Materials::GroundField::Config& c
     glm::dvec3 pc; double pr;
     if (_planetarySystem && _planetarySystem->getActivePlanet(pc, pr)) cfg.planetRadiusM = pr;   // tamaño de celda: pendientes
     m_groundField.configure(cfg, &m_materials, sky, climate);
-    if (_planetarySystem) _planetarySystem->setGroundField(&m_groundField);
+    if (_planetarySystem) _planetarySystem->setGroundField(m_groundField.configured() ? &m_groundField : nullptr);
 }
 
 bool Application::groundAuthority() {
@@ -271,9 +274,11 @@ void Application::initPlanetarySystem() {
     if (!_currentScene) return;
 
     _planetarySystem = std::make_unique<World::Planet::PlanetarySystem>();
+    _planetarySystem->setMaterialTable(&m_materials);
     _planetarySystem->setCoverMaterials(m_coverSnow, m_coverArid);
     _planetarySystem->setGroundField(m_groundField.configured() ? &m_groundField : nullptr);
     _planetarySystem->init();
+    if (m_groundWasGiven) configureGround(m_groundGiven);   // ahora sí hay planeta: su radio, no uno supuesto
 
     // Wire up planetary physics: la física solo conoce IWorldProvider (sin GL). Aquí se le inyecta
     // el adaptador CLIENTE sobre WorldSystem (gravedad + mar) + PlanetarySystem (altura del terreno).
@@ -469,9 +474,7 @@ void Application::cleanup() {
     _worldSystem.reset();
     _raycastSystem.reset();
 
-    if (RHI::Device* dev = RHI::device()) {
-        if (RHI::valid(m_uboPerFrameH))  { dev->destroy(m_uboPerFrameH);  m_uboPerFrameH  = {}; }
-    }
+    m_uboPerFrameH.reset(); m_matPreviewPSO.reset();
 
     // Release ALL GL-owned resources before the context is destroyed.
     // Members not explicitly reset here would run their destructors AFTER
@@ -483,6 +486,7 @@ void Application::cleanup() {
     _flatShader.reset();
     _cascadeShadowShader.reset();
     m_post.shutdown();    // bloom + present + target de escena (Renderer/PostPass.h)
+    m_markField.shutdown(); m_markFieldInit = false;
     m_pushField.shutdown(); m_pushFieldInit = false;   // el campo de empuje, con el RHI vivo
     m_depthPyramid.shutdown(); m_depthPyramidInit = false;   // la oclusión (Hi-Z): sus recursos GPU, con el RHI vivo
 

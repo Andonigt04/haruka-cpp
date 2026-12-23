@@ -373,6 +373,78 @@ void test_terrain_pads_capital_cost() {
 // them (fp64 projection + division each) — `v5.gen` 25-83 ms of GPU per frame in game, `apply` 36 % of the jobs'
 // CPU. The ZONES (`buildZones`) hand the point only the groups whose reach covers its cell, in the same order.
 // Clamps: the ground is BIT-identical to walking every group (`applyAllGroups`), and a point looks at few groups.
+// EL RELIEVE DIBUJADO (`TerrainRelief.h`): cresta, valle y cortado hacen lo que dice su línea; fuera, el suelo de antes bit a bit;
+// las plataformas van encima; y la rejilla no pierde ningún tramo (contra los mismos tramos sin rejilla: una celda enorme).
+void test_terrain_relief() {
+    const glm::dvec3 c = glm::normalize(glm::dvec3(-0.4, -0.3, 0.8));
+    glm::dvec3 E, N; tangentFrame(c, E, N);
+    auto at = [&](double e, double n) { return glm::normalize(c + (E * e + N * n) / kR); };
+    auto line = [&](ReliefKind k, double e0, double n0, double e1, double n1, double h, double w) {
+        ReliefStroke s; s.kind = k; s.widthM = w; s.heightA = s.heightB = h;
+        const glm::dvec3 A = at(e0, n0), B = at(e1, n1);
+        s.center = glm::normalize(A + B); tangentFrame(s.center, s.east, s.north);
+        s.a = glm::dvec2(glm::dot(A - s.center, s.east), glm::dot(A - s.center, s.north)) * kR;
+        s.b = glm::dvec2(glm::dot(B - s.center, s.east), glm::dot(B - s.center, s.north)) * kR;
+        return s;
+    };
+    const float g = 300.0f;
+    {   // cresta de 2 800 m sobre 300: su línea levanta montaña, su pie no, y es escarpada
+        TerrainPads p; p.setRadius(kR);
+        p.addRelief({ line(ReliefKind::Ridge, -30000, 0, 30000, 0, 2800.0, 15000.0) });
+        double top = 0.0, mean = 0.0, steep = 0.0; int n = 0; bool below = false, same = true;
+        for (double e = -20000; e <= 20000; e += 97) {
+            const double h = p.apply(at(e, 0), kR, g); top = std::max(top, h); mean += h; ++n; below |= h < g;
+            steep = std::max(steep, std::abs(p.apply(at(e + 10, 0), kR, g) - h) / 10.0);
+            same &= p.apply(at(e, 19000), kR, g) == g && p.apply(at(e, -19000), kR, g) == g;
+        }
+        std::printf("    cresta: cumbre %.0f m, media de la línea %.0f, pendiente máxima %.2f\n", top, mean / n, steep);
+        CHECK(top > 2000.0 && top < 3600.0 && mean / n > 1000.0 && !below, "la cresta levanta el suelo hacia su cota y nunca lo baja");
+        CHECK(steep > 0.8, "hay paredes (más de 40 grados)");
+        CHECK(same, "fuera de su alcance el suelo es el de antes, bit a bit");
+        TerrainPad pad = squarePad(c, 40.0, 1234.0, 6.0);
+        p.addGroup({ pad });
+        CHECK(std::abs(p.apply(c, kR, g) - 1234.0f) < 0.01f, "una plataforma manda sobre la montaña");
+        const uint64_t r = p.reliefRevision(); p.removeRelief(0);
+        CHECK(p.reliefRevision() > r && p.apply(at(5000, 0), kR, g) == g, "quitarlo devuelve el terreno");
+    }
+    {   // valle: baja y nunca sube · cortado: a la derecha cae casi a plomo, a la izquierda nada
+        TerrainPads p; p.setRadius(kR);
+        p.addRelief({ line(ReliefKind::Valley, -20000, 0, 20000, 0, 80.0, 4000.0) });
+        CHECK(std::abs(p.apply(c, kR, g) - 80.0f) < 15.0f && p.apply(c, kR, 50.0f) == 50.0f, "el valle baja a su cota; donde ya es más bajo no toca");
+        TerrainPads q; q.setRadius(kR);
+        q.addRelief({ line(ReliefKind::Cliff, -20000, 0, 20000, 0, 400.0, 9000.0) });
+        double lo = 1e9, steep = 0.0;
+        for (double n = 4000; n > -4000; n -= 5) {   // la línea serpentea hasta 1 350 m
+            const double h = q.apply(at(0, n), kR, g); lo = std::min(lo, h); steep = std::max(steep, std::abs(q.apply(at(0, n - 5), kR, g) - h) / 5.0); }
+        std::printf("    cortado de 400 m: cae hasta %.0f (de 300), pendiente %.1f\n", lo, steep);
+        CHECK(lo < g - 280.0 && steep > 2.0, "el cortado cae casi lo pedido y a plomo");
+        CHECK(q.apply(at(0, 4000), kR, g) == g, "a la izquierda del cortado, nada");
+    }
+    {   // la rejilla: una red de líneas de anchos muy distintos; quitando tramos lejanos la altura no cambia → nadie falta en su celda
+        std::mt19937 rng(5); std::uniform_real_distribution<double> U(-1.0, 1.0);
+        std::vector<ReliefStroke> S;
+        for (int k = 0; k < 120; ++k) {
+            const double e = U(rng) * 90000, n = U(rng) * 90000;
+            S.push_back(line((ReliefKind)(k % 3), e, n, e + U(rng) * 14000, n + U(rng) * 14000, k % 3 == 2 ? 300.0 : 500.0 + 1500.0 * (U(rng) + 1.0), 1500.0 + 9000.0 * (U(rng) + 1.0)));
+        }
+        TerrainPads p; p.setRadius(kR); p.addRelief(S);
+        std::vector<float> w((size_t)relief::kWords * S.size());
+
+        int miss = 0, moved = 0;
+        std::vector<std::vector<float>> words;
+        for (const ReliefStroke& s : S) { TerrainPads t; t.setRadius(kR); t.addRelief({ s }); const auto& P = t.packed(); uint32_t b; std::memcpy(&b, &P[3], 4); words.emplace_back(P.begin() + b + 4 + 20, P.begin() + b + 4 + 20 + relief::kWords); }
+        for (int k = 0; k < 4000; ++k) {
+            const glm::dvec3 d = at(U(rng) * 100000, U(rng) * 100000);
+            relief::State st; const glm::dvec3 P = d * kR, wv = relief::warp(P);
+            for (const auto& x : words) relief::stroke(x.data(), d, wv, kR, (double)g, st);
+            const float all = (float)relief::finish(st, P, (double)g, 0.5f), got = p.apply(d, kR, g);
+            miss += all != got; moved += got != g;
+        }
+        std::printf("    rejilla contra todos los tramos: %d de 4000 distintos (%d puntos tocados)\n", miss, moved);
+        CHECK(miss == 0 && moved > 1000, "la rejilla da lo mismo que mirar todos los tramos");
+    }
+}
+
 void test_terrain_pads_zones_exact() {
     const glm::dvec3 c0 = dirAt(31.0, 126.0);
     std::mt19937 rng(7);
@@ -450,8 +522,65 @@ void test_terrain_pads_zones_exact() {
     CHECK(nsZones * 3.0 < nsAll, "and it is at least 3x cheaper on the CPU");
 }
 
+// LO QUE HAY ENCIMA (`surface`): dentro del polígono el material de la plataforma; en su MARGEN (el talud) y fuera, el
+// terreno (0). Donde dos se pisan manda la última que tiene uno; una sin material no borra el de otra. Y la escena lo
+// trae por nombre (`surface` en `properties`), resuelto por la tabla de quien la carga.
+void test_terrain_pads_surface() {
+    const glm::dvec3 c = dirAt(-41.0, 130.22);
+    TerrainPads pads; pads.setRadius(kR);
+    TerrainPad paved = squarePad(c, 10.0, 205.0, 6.0, 17.0); paved.surface = 7;
+    TerrainPad later = squarePad(offset(c, 8.0, 0.0), 4.0, 205.0, 2.0); later.surface = 3;   // pisa el borde este
+    TerrainPad bare  = squarePad(offset(c, -8.0, 0.0), 4.0, 205.0, 2.0);                     // sin material: no borra
+    pads.addGroup({ paved, later, bare });
+    int wrongIn = 0, wrongMargin = 0, wrongOut = 0, wrongLater = 0, wrongBare = 0, inN = 0, marginN = 0;
+    for (int j = -60; j <= 60; ++j)
+        for (int i = -60; i <= 60; ++i) {
+            const double e = i * 0.5, n = j * 0.5, r = std::sqrt(e * e + n * n);
+            const uint32_t s = pads.surfaceAt(offset(c, e, n), kR);
+            // Las dos pequeñas no van giradas: 10 cm de holgura en su borde (ni dentro ni fuera seguro).
+            const double le = std::max(std::abs(e - 8.0), std::abs(n)), be = std::max(std::abs(e + 8.0), std::abs(n));
+            if (le < 3.9) { wrongLater += s != 3u; continue; }
+            if (le < 4.1) continue;
+            if (be < 4.1) { if (be < 3.9 && r < 9.5) wrongBare += s != 7u; continue; }   // la sin material, dentro de la losa
+            if (r < 9.5) { ++inN; wrongIn += s != 7u; }                          // círculo inscrito del cuadrado girado
+            else if (r > 10.0 * 1.4143 + 0.1 && r < 10.0 * 1.4143 + 5.9) { ++marginN; wrongMargin += s != 0u; }   // talud
+            else if (r > 10.0 * 1.4143 + 6.1) wrongOut += s != 0u;
+        }
+    std::printf("    %d dentro · %d en el talud · fallos: dentro %d, talud %d, fuera %d, la posterior %d, la sin material %d\n",
+                inN, marginN, wrongIn, wrongMargin, wrongOut, wrongLater, wrongBare);
+    CHECK(inN > 500 && marginN > 1000, "CONTRAPRUEBA: muchos puntos dentro y en el talud");
+    CHECK(wrongIn == 0, "dentro del polígono, el material de la plataforma");
+    CHECK(wrongMargin == 0 && wrongOut == 0, "en el talud y fuera, el terreno (0): allanar no es pavimentar");
+    CHECK(wrongLater == 0, "donde dos se pisan manda la última que tiene material");
+    CHECK(wrongBare == 0, "una plataforma sin material no borra el de debajo");
+    // LA DISTANCIA a lo construido (`surfacedDistance`), contra la fuerza bruta: el punto pavimentado más cercano a 0,25 m.
+    double worst = 0.0; int inside0 = 0;
+    for (int k = 0; k < 60; ++k) {
+        const double e = -70.0 + 2.37 * k, n = 41.0 * std::sin(0.7 * k);
+        double brute = 60.0;
+        for (double y = -16.0; y <= 16.0; y += 0.25) for (double x = -16.0; x <= 16.0; x += 0.25)
+            if (std::hypot(x - e, y - n) < brute && pads.surfaceAt(offset(c, x, y), kR) != 0u) brute = std::hypot(x - e, y - n);
+        const double d = pads.surfacedDistance(offset(c, e, n), kR, 60.0, [](uint32_t) { return true; });
+        if (d == 0.0) ++inside0;
+        worst = std::max(worst, std::abs(d - brute));
+    }
+    CHECK(worst < 0.4, "la distancia a lo construido es la de verdad (paso de la fuerza bruta 0,25 m)");
+    CHECK(inside0 > 0, "CONTRAPRUEBA: algún punto cae dentro (distancia 0)");
+    CHECK(pads.surfacedDistance(offset(c, 30.0, 0.0), kR, 60.0, [](uint32_t) { return false; }) == 60.0, "lo que quien pregunta deja pasar no cuenta");
+
+    // Desde la escena: `surface` por nombre; sin quien lo resuelva (un servidor que solo quiere la cota), 0.
+    const nlohmann::json props = nlohmann::json::parse(R"({ "heightM": 3, "polygon": [[-2,-2],[2,-2],[2,2],[-2,2]], "surface": "flagstone" })");
+    const glm::dvec3 at = c * (kR + 3.0);
+    const TerrainPad named = padFromProperties(at, glm::dquat(1, 0, 0, 0), glm::dvec3(0.0), props,
+                                               [](const std::string& s) -> uint16_t { return s == "flagstone" ? 12 : 0; });
+    const TerrainPad plain = padFromProperties(at, glm::dquat(1, 0, 0, 0), glm::dvec3(0.0), props);
+    CHECK(named.surface == 12 && plain.surface == 0, "la escena trae `surface` por nombre y la tabla de quien carga da su id");
+}
+
 HARUKA_REGISTER_TESTS(
+    { "terrain_pads_surface", test_terrain_pads_surface },
     { "terrain_pads_zones_exact", test_terrain_pads_zones_exact },
+    { "terrain_relief", test_terrain_relief },
     { "terrain_pads_capital_cost", test_terrain_pads_capital_cost },
     { "terrain_pads_ramp", test_terrain_pads_ramp },
     { "terrain_pads_flat_inside", test_terrain_pads_flat_inside },

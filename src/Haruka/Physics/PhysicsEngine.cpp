@@ -833,6 +833,7 @@ struct PhysicsEngine::JoltImpl {
     struct VoxShape { JPH::Ref<JPH::Shape> shape; uint64_t revision = 0; };
     std::unordered_map<uint64_t, VoxShape> voxShapes;   // paredes de cueva: forma por chunk, cacheada
     uint64_t staticVersion = ~0ull;
+    size_t   staticsRefused = 0;   ///< estáticos que no cupieron en el último sync (se avisa al cambiar)
 
     /// Mallas de colisión de props, UNA por prototipo/parte y compartidas por todas sus instancias.
     /// El `MeshShape` monta un árbol AABB (lo caro); por instancia sería inviable.
@@ -872,8 +873,21 @@ struct PhysicsEngine::JoltImpl {
         if (version == staticVersion || !originSet) return;
         staticVersion = version;
         JPH::BodyInterface& bi = system.GetBodyInterface();
-        for (JPH::BodyID id : staticIds) { bi.RemoveBody(id); bi.DestroyBody(id); }
+        // ⚠️ EN LOTE, al quitar y al poner: de uno en uno cada cuerpo gasta un nodo del árbol de Jolt hasta el siguiente paso, y con
+        // unos miles se agota ("QuadTree: Out of nodes", y aborta). Además es mucho más rápido.
+        if (!staticIds.empty()) {
+            bi.RemoveBodies(staticIds.data(), (int)staticIds.size());
+            bi.DestroyBodies(staticIds.data(), (int)staticIds.size());
+        }
         staticIds.clear();
+
+        // ⚠️ Con el sistema lleno (`system.Init`) Jolt devuelve un id INVÁLIDO, y destruirlo en la siguiente vuelta revienta el
+        // proceso (23-12). No se guarda, y se dice cuántos se han quedado sin colisión.
+        size_t refused = 0;
+        auto addStatic = [&](const JPH::BodyCreationSettings& s) {
+            const JPH::Body* b = bi.CreateBody(s);
+            if (!b) ++refused; else staticIds.push_back(b->GetID());
+        };
 
         auto addBox = [&](const glm::dvec3& center, const glm::dvec3& he, const glm::dquat& q0,
                           JPH::ObjectLayer layer = JLayers::NON_MOVING) {
@@ -891,7 +905,7 @@ struct PhysicsEngine::JoltImpl {
                 JPH::RVec3((float)lp.x, (float)lp.y, (float)lp.z),
                 JPH::Quat((float)q.x, (float)q.y, (float)q.z, (float)q.w).Normalized(),
                 JPH::EMotionType::Static, layer);
-            staticIds.push_back(bi.CreateAndAddBody(s, JPH::EActivation::DontActivate));
+            addStatic(s);
         };
 
         // TODO el mundo estático, de una: objetos colocados + piezas/muros (placed), RECURSOS (árboles/
@@ -937,7 +951,7 @@ struct PhysicsEngine::JoltImpl {
                 JPH::RVec3((float)lp.x, (float)lp.y, (float)lp.z),
                 JPH::Quat((float)q.x, (float)q.y, (float)q.z, (float)q.w).Normalized(),
                 JPH::EMotionType::Static, JLayers::PROP);
-            staticIds.push_back(bi.CreateAndAddBody(s, JPH::EActivation::DontActivate));
+            addStatic(s);
         };
         const size_t idsBeforeCones = staticIds.size();
         for (const StaticCone& c : eng->getPropCones()) addCone(c);
@@ -967,7 +981,7 @@ struct PhysicsEngine::JoltImpl {
                 JPH::RVec3((float)lp.x, (float)lp.y, (float)lp.z),
                 JPH::Quat((float)q.x, (float)q.y, (float)q.z, (float)q.w).Normalized(),
                 JPH::EMotionType::Static, JLayers::PROP);
-            staticIds.push_back(bi.CreateAndAddBody(s, JPH::EActivation::DontActivate));
+            addStatic(s);
             ++meshMade;
         }
         // ── PAREDES DEL CAMPO VOLUMÉTRICO ───────────────────────────────────────────────────────
@@ -997,7 +1011,7 @@ struct PhysicsEngine::JoltImpl {
                 if (!finite3(lp)) continue;
                 JPH::BodyCreationSettings s(cached.shape, JPH::RVec3((float)lp.x, (float)lp.y, (float)lp.z),
                                             JPH::Quat::sIdentity(), JPH::EMotionType::Static, JLayers::NON_MOVING);
-                staticIds.push_back(bi.CreateAndAddBody(s, JPH::EActivation::DontActivate));
+                addStatic(s);
                 ++voxMade;
             }
             static size_t s_lastVox = ~(size_t)0;
@@ -1027,6 +1041,14 @@ struct PhysicsEngine::JoltImpl {
         }
         for (const StaticBox& b : boxes)
             addBox((b.bmin + b.bmax) * 0.5, (b.bmax - b.bmin) * 0.5, glm::dquat(1, 0, 0, 0));
+        if (!staticIds.empty()) {   // (Jolt reordena la lista: nadie depende del orden)
+            const JPH::BodyInterface::AddState st = bi.AddBodiesPrepare(staticIds.data(), (int)staticIds.size());
+            bi.AddBodiesFinalize(staticIds.data(), (int)staticIds.size(), st, JPH::EActivation::DontActivate);
+        }
+        if (refused != staticsRefused) {
+            staticsRefused = refused;
+            if (refused) HARUKA_LOGE("Physics", "%zu estáticos SIN colisión: el sistema de Jolt está lleno (%u cuerpos)", refused, system.GetMaxBodies());
+        }
     }
 
     // Gravedad en un punto: SUMA de todos los cuerpos masivos, con su masa real.

@@ -18,6 +18,7 @@
 #include <map>
 #include <vector>
 #include <glm/glm.hpp>
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 #include "Haruka/RHI/RHIResources.h"
 
@@ -47,7 +48,7 @@ public:
 private:
     struct Batch {
         std::vector<glm::vec3> verts;   // relativos a `m_eye`, en float
-        RHI::BufferHandle vb{}, ubo{};
+        RHI::OwnedBuffer vb{}, ubo{};
         size_t vbBytes = 0;
     };
     struct ColorKey {
@@ -59,7 +60,7 @@ private:
 
     glm::dvec3 m_eye{0.0};
     std::map<ColorKey, Batch> m_batches;
-    RHI::PipelineHandle m_pso{};
+    RHI::OwnedPipeline m_pso{};
     bool m_psoTried = false;
 };
 

@@ -87,7 +87,6 @@ enum class TreeStyle : uint8_t {
     Dead      = 4,  ///< árbol muerto: tronco y ramas, sin copa
     Cactus    = 5,  ///< cactus: fuste grueso verde con dos brazos, sin copa
     Grass     = 6,  ///< mata de hierba: hojas cruzadas, sin esqueleto (no colisiona)
-    GrassPressed = 7, ///< variante PISADA de la mata: cuchillas tendidas, sin esqueleto (no colisiona)
     COUNT
 };
 
@@ -134,7 +133,7 @@ inline TreeSkeleton treeSkeleton(int seed, float height, float trunkR,
 
     // La hierba no tiene esqueleto: nada que talar, nada con lo que chocar (ni de pie ni pisada: la
     // pisada la forma la MALLA, no un collider — se atraviesa igual).
-    if (style == TreeStyle::Grass || style == TreeStyle::GrassPressed) { sk.trunkH = height; return sk; }
+    if (style == TreeStyle::Grass) { sk.trunkH = height; return sk; }
 
     // Proporciones por estilo. La frondosa conserva las constantes de siempre (0,62 · 0,12 · 0,25):
     // cambiarlas movería árboles ya generados, y lo fija el test de compatibilidad del LOD.
@@ -366,7 +365,6 @@ inline void TreeMeshNode::build(int seed, float height, float trunkR,
         case TreeStyle::Dead:    barkCol    = glm::vec3(0.34f, 0.30f, 0.26f); break;
         case TreeStyle::Cactus:  barkCol    = glm::vec3(0.28f, 0.50f, 0.26f); break;
         case TreeStyle::Grass:   foliageCol = glm::vec3(0.36f, 0.56f, 0.20f); break;
-        case TreeStyle::GrassPressed: foliageCol = glm::vec3(0.36f, 0.56f, 0.20f); break;
         default: break;
     }
 
@@ -521,7 +519,7 @@ inline void TreeMeshNode::build(int seed, float height, float trunkR,
             appendBlade(top, mid, side, 0.25f, lenF * 0.30f, 1, foliageCol);
             appendBlade(mid, tip, side, lenF * 0.30f, 0.05f, 1, foliageCol);
         }
-    } else if (style == TreeStyle::Grass || style == TreeStyle::GrassPressed) {
+    } else if (style == TreeStyle::Grass) {
         // UN TROZO DE PRADERA, NO UNA MATA: cada brizna nace de SU punto del suelo, repartidas por
         // un disco de `rPatch`. La hierba no sale en abanico de una raíz común (Andoni, 2026-10-17:
         // "no sale de un solo punto de tierra sino de varios, y no como un matojo"); los parches se
@@ -529,36 +527,37 @@ inline void TreeMeshNode::build(int seed, float height, float trunkR,
         //   · raíz: muestreo uniforme en área (sqrt) del disco, por hash.
         //   · inclinación y rumbo propios (no hacia fuera del centro) y altura propia.
         //   · dos tramos: el de arriba se vence más (curva), afilándose hasta la punta.
-        // PISADA (`GrassPressed`): las mismas raíces, tendidas casi todas hacia el mismo lado (por
-        // donde pasó lo que pisa), con algo de abanico, a ras de suelo.
-        const bool  pressed = (style == TreeStyle::GrassPressed);
-        const int   blades  = std::max(4, (int)std::lround(14.0f * detail));
+        // Densidad de pradera real: miles de briznas por m². Con 24 por trozo y los trozos que siembra la cubierta
+        // (`GroundCover::Config::elemPerM2` × densidad de la capa) son ~1000 por m² a detalle completo; antes, 14 y
+        // casi el doble de finas: el suelo se veía entre ellas (captura del 22-12).
+        // POR NIVEL DE MALLA (la cubierta elige nivel por distancia, como el resto de los props): las briznas caen con
+        // el detalle más deprisa que lineal (detalle^2,24: 24 · 8 · 4 con los niveles 1 · 0,6 · 0,45) y las que quedan
+        // se ensanchan en la misma proporción: TAPAN LO MISMO, de lejos no se nota el cambio y cuesta 6 veces menos.
+        const int   blades  = std::max(4, (int)std::lround(24.0f * std::pow(detail, 2.24f)));
         const float H       = height;
+        // La superficie de una brizna va con su altura (su anchura sale de H): se ensancha por la ALTURA de las que quedan frente a las 24 (las
+        // primeras, con sus mismos hash), no por cuántas son — la 0 es la más alta y con pocas pesaría de más.
+        auto bladeH = [&](int b) { return (b == 0) ? H : H * (0.45f + 0.50f * WhiteNode::hashFloat(b, 15, 0, seed)); };
+        float hAll = 0.0f, hKept = 0.0f;
+        for (int b = 0; b < 24; ++b) { const float hb = bladeH(b); hAll += hb; if (b < blades) hKept += hb; }
+        const float wMul    = hKept > 0.0f ? hAll / hKept : 1.0f;   // anchura fija por brizna (H): su superficie va con su altura
         const float rPatch  = H * 0.30f;
-        const float pressAng = 2.0f * kPi * WhiteNode::hashFloat(0, 20, 0, seed);
         for (int b = 0; b < blades; ++b) {
             const float ra  = rPatch * std::sqrt(WhiteNode::hashFloat(b, 12, 0, seed));
             const float rt  = 2.0f * kPi * WhiteNode::hashFloat(b, 13, 0, seed);
             const glm::vec3 root(std::cos(rt) * ra, 0.01f, std::sin(rt) * ra);
             // La cara de la brizna: perpendicular a hacia donde se vence.
-            const float lt  = pressed ? pressAng + 0.9f * (WhiteNode::hashFloat(b, 14, 0, seed) - 0.5f)
-                                      : 2.0f * kPi * WhiteNode::hashFloat(b, 14, 0, seed);
+            const float lt  = 2.0f * kPi * WhiteNode::hashFloat(b, 14, 0, seed);
             const glm::vec3 leanDir(std::cos(lt), 0.0f, std::sin(lt));
             const glm::vec3 side(-leanDir.z, 0.0f, leanDir.x);
             // La 0 a la altura nominal: el LOD quita las ÚLTIMAS, así que la silueta no encoge.
-            const float h   = (b == 0) ? H : H * (0.45f + 0.50f * WhiteNode::hashFloat(b, 15, 0, seed));
-            glm::vec3 mid, tip;
-            if (pressed) {
-                const float reach = h * (0.75f + 0.20f * WhiteNode::hashFloat(b, 16, 0, seed));
-                mid = root + leanDir * (reach * 0.45f) + glm::vec3(0.0f, H * 0.05f, 0.0f);
-                tip = root + leanDir * reach + glm::vec3(0.0f, H * 0.03f, 0.0f);
-            } else {
-                const float lean = (b == 0) ? 0.05f : 0.08f + 0.30f * WhiteNode::hashFloat(b, 16, 0, seed);
-                mid = root + glm::vec3(0.0f, h * 0.55f, 0.0f) + leanDir * (h * lean * 0.35f);
-                tip = root + glm::vec3(0.0f, h * (1.0f - 0.5f * lean * lean), 0.0f) + leanDir * (h * lean);
-            }
-            appendBlade(root, mid, side, H * 0.030f, H * 0.018f, 1, foliageCol);
-            appendBlade(mid,  tip, side, H * 0.018f, H * 0.004f, 1, foliageCol);
+            const float h   = bladeH(b);
+            const float lean = (b == 0) ? 0.05f : 0.08f + 0.30f * WhiteNode::hashFloat(b, 16, 0, seed);
+            const glm::vec3 mid = root + glm::vec3(0.0f, h * 0.55f, 0.0f) + leanDir * (h * lean * 0.35f);
+            const glm::vec3 tip = root + glm::vec3(0.0f, h * (1.0f - 0.5f * lean * lean), 0.0f) + leanDir * (h * lean);
+            // Anchura de una gramínea de prado: 5-8 mm en la base para 30 cm de alto (antes 3 mm a media altura).
+            appendBlade(root, mid, side, H * 0.048f * wMul, H * 0.030f * wMul, 1, foliageCol);
+            appendBlade(mid,  tip, side, H * 0.030f * wMul, H * 0.006f * wMul, 1, foliageCol);
         }
     } else if (style == TreeStyle::Shrub) {
         // Blobs a ras de suelo alrededor de la punta del fuste corto.

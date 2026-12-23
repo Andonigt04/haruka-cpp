@@ -28,8 +28,12 @@ struct GroundView {
     std::vector<Terrain::TerrainNodeRenderer::NearNode> nodes;
     float      finestTexelM  = 1.0f;     ///< texel (m) del nivel más fino de `nodes`
     RHI::BufferHandle  heights{};        ///< `TerrainNodeRenderer::heightsBuffer()`
+    RHI::BufferHandle  pads{};           ///< `TerrainNodeRenderer::padsBuffer()`: lo que hay ENCIMA del terreno (su material)
     RHI::TextureHandle baseField{};      ///< clima (elev, temp, humedad), con relleno si no hay
     RHI::BufferHandle  materialUBO{};    ///< la tabla de materiales del terreno (cuánto crece en cada material)
+    // Los lagos que se dibujan (`lib/inland_water.glsl`: texturas 18 y 19, UBO 26). Sin atar = sin lagos.
+    RHI::TextureHandle lakeTex{}, lakeWinTex{};
+    RHI::BufferHandle  lakeWinUBO{};
     // La ventana de recorte de los vox (misma convención que `TerrainNodeRenderer::Shade`): donde el
     // terreno se recorta para enseñar la boca de una cueva no hay suelo, aunque el mapa diga que sí.
     RHI::TextureHandle cutTex{};

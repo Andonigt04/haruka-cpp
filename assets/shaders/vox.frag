@@ -14,7 +14,7 @@
 #extension GL_GOOGLE_include_directive : require
 // (No se incluye `lib/terrain_shade.glsl`: arrastra `harukaSelectMaterial` y su UBO de materiales.
 //  Solo hace falta el triplanar, que vive aparte para eso.)
-#include "lib/triplanar.glsl"
+#include "lib/untile.glsl"
 #include "lib/lowpoly.glsl"   // la roca de la cueva, facetada como el terreno de fuera
 
 layout(location = 0) in vec3 vNormal;
@@ -46,9 +46,9 @@ void main() {
     const vec3 l   = normalize(uLightDir.xyz);
     const vec3 up  = normalize(uUp.xyz);
     vec3 base = uColor.rgb;
+    float bump = 0.0;
     if (uTexOrigin.w >= 0.0) {
-        const vec3 wp = uTexOrigin.xyz + vPosLocal;
-        base = harukaTriplanarArr(uAlbedo, uTexOrigin.w, wp, n, 1.0 / max(uTexInfo.x, 0.01));
+        base = harukaUntiledColor(uAlbedo, uTexOrigin.w, harukaUntileAt(vPosLocal, uTexOrigin.xyz, n, 1.0 / max(uTexInfo.x, 0.01)), 0.5, bump);
     }
     // Dentro de una cueva casi no llega sol directo. Lo que hay es luz de la boca, que viene de
     // ARRIBA: hemisferio (suelo claro, techo oscuro) sobre un ambiente de base, y el sol atenuado.

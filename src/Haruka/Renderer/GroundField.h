@@ -21,6 +21,7 @@
 #include <vector>
 #include <glm/glm.hpp>
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHIResources.h"
 
 namespace Haruka { namespace RHI { class Context; class Device; } }
@@ -59,9 +60,10 @@ public:
     bool ready() const { return m_ready; }
 
     /** @brief Un sello este frame: disco de `radiusM` en `worldPos`, empujando hacia `velocity`
-     *  (0 = solo hacia fuera) con `forceKN` (el peso de lo que pisa, kN). `mark` = cuánto deja en la MARCA (0..1). */
+     *  (0 = solo hacia fuera) con `forceKN` (el peso de lo que pisa, kN). `mark` = cuánto deja en la MARCA (0..1). `aspect` = largo / ancho,
+     *  a lo largo de `velocity` (1 = disco; un pie ≈ 2,3). */
     void stamp(const glm::dvec3& worldPos, float radiusM, const glm::vec3& velocity,
-               float forceKN = 1.0f, float mark = 0.0f);
+               float forceKN = 1.0f, float mark = 0.0f, float aspect = 1.0f);
     size_t pendingStamps() const { return m_stamps.size(); }
 
     /** @brief Recentra, decae y estampa: UN pase de pantalla completa (fuera de cualquier otro
@@ -72,13 +74,13 @@ public:
     View view() const;
 
 private:
-    struct Stamp { glm::dvec3 pos; float radius; glm::vec3 vel; float strength; float mark; };
+    struct Stamp { glm::dvec3 pos; float radius; glm::vec3 vel; float strength; float mark; float aspect; };
     RHI::Device*         m_dev = nullptr;
     Config               m_cfg;
     bool                 m_ready = false;
-    RHI::PipelineHandle  m_pipe{};
-    RHI::BufferHandle    m_ubo{};
-    RHI::RenderPassHandle m_rt[2]{};
+    RHI::OwnedPipeline  m_pipe{};
+    RHI::OwnedBuffer    m_ubo{};
+    RHI::OwnedRenderPass m_rt[2]{};
     RHI::TextureHandle   m_tex[2]{};
     int                  m_cur = 0;
     bool                 m_anchored = false;

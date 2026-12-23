@@ -1,4 +1,5 @@
 #pragma once
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 
 namespace Haruka { namespace Renderer {
@@ -17,7 +18,7 @@ public:
 
 private:
     void setupFramebuffer();
-    Haruka::RHI::RenderPassHandle m_pass;
+    Haruka::RHI::OwnedRenderPass m_pass;
     Haruka::RHI::TextureHandle m_colorTex;
     unsigned int width, height;
     unsigned int m_fbo = 0;

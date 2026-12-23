@@ -128,10 +128,9 @@ void OpenSea::shutdown() {
         for (int i = 0; i < kRing; ++i) {
             if (RHI::valid(m_rbFence[i]) && m_ctx) m_ctx->deleteFence(m_rbFence[i]);
             m_rbFence[i] = {};
-            if (RHI::valid(m_rb[i])) { m_dev->destroy(m_rb[i]); m_rb[i] = {}; }
+            m_rb[i].reset();
         }
-        for (RHI::BufferHandle* h : { &m_paramsUBO, &m_surface, &m_windBuf })
-            if (RHI::valid(*h)) { m_dev->destroy(*h); *h = {}; }
+        m_paramsUBO.reset(); m_surface.reset(); m_windBuf.reset();
     }
     m_dev = nullptr; m_ctx = nullptr; m_ready = false; m_anchored = false;
 }

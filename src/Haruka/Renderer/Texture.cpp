@@ -52,10 +52,7 @@ void Texture::use(int slot) const {
 
 void Texture::cleanup()
 {
-    if (RHI::valid(m_handle)) {
-        if (RHI::Device* dev = RHI::device()) dev->destroy(m_handle);
-        m_handle = {};
-    }
+    m_handle.reset();
     ID = 0;
 }
 

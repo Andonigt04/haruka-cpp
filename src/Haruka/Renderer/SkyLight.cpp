@@ -246,7 +246,6 @@ void SkyLight::bind(RHI::Context* ctx) {
     if (!RHI::valid(m_msTex) || m_msDirty) {
         std::vector<glm::vec4> px((size_t)P::kAtmoMsSize * P::kAtmoMsSize, glm::vec4(0.0f));
         for (size_t i = 0; i < m_ms.data.size() && i < px.size(); ++i) px[i] = glm::vec4(m_ms.data[i], 1.0f);
-        if (RHI::valid(m_msTex)) dev->destroy(m_msTex);
         RHI::TextureDesc td;
         td.width = td.height = P::kAtmoMsSize;
         td.format = RHI::Format::RGBA32F;
@@ -259,12 +258,6 @@ void SkyLight::bind(RHI::Context* ctx) {
     if (RHI::valid(m_msTex)) ctx->bindTexture(kMsLutBinding, m_msTex);
 }
 
-void SkyLight::shutdown() {
-    if (RHI::Device* dev = RHI::device()) {
-        if (RHI::valid(m_buffer)) dev->destroy(m_buffer);
-        if (RHI::valid(m_msTex))  dev->destroy(m_msTex);
-    }
-    m_buffer = {}; m_msTex = {};
-}
+void SkyLight::shutdown() { m_buffer.reset(); m_msTex.reset(); }
 
 } // namespace Haruka::Renderer

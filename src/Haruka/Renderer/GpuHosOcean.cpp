@@ -54,9 +54,7 @@ void GpuHosOcean::freeBuffers() {
     if (RHI::valid(m_fence) && m_ctx) m_ctx->deleteFence(m_fence);
     if (RHI::valid(m_stateFence) && m_ctx) m_ctx->deleteFence(m_stateFence);
     m_fence = {}; m_stateFence = {}; m_ctx = nullptr;
-    for (RHI::BufferHandle* b : { &m_tw, &m_gP, &m_gS, &m_rEta, &m_rState, &m_brk, &m_rBrk, &m_rates })
-        if (RHI::valid(*b)) { m_dev->destroy(*b); *b = {}; }
-    for (auto& kv : m_uboCache) m_dev->destroy(kv.second);
+    m_tw.reset(); m_gP.reset(); m_gS.reset(); m_rEta.reset(); m_rState.reset(); m_brk.reset(); m_rBrk.reset(); m_rates.reset();
     m_uboCache.clear(); for (auto& v : m_sub) v.clear(); m_tail.clear(); m_disp.clear();
     m_inSub = false; m_cursor = 0;
 }
@@ -64,10 +62,10 @@ void GpuHosOcean::freeBuffers() {
 void GpuHosOcean::shutdown() {
     if (!m_dev) return;
     freeBuffers();
-    if (RHI::valid(m_params)) { m_dev->destroy(m_params); m_params = {}; }
-    if (RHI::valid(m_dispParams)) { m_dev->destroy(m_dispParams); m_dispParams = {}; }
-    if (RHI::valid(m_hosPipe)) { m_dev->destroy(m_hosPipe); m_hosPipe = {}; }
-    if (RHI::valid(m_fftPipe)) { m_dev->destroy(m_fftPipe); m_fftPipe = {}; }
+    m_params.reset();
+    m_dispParams.reset();
+    m_hosPipe.reset();
+    m_fftPipe.reset();
     m_dev = nullptr;
 }
 
@@ -527,7 +525,7 @@ int GpuHosOcean::pollState(RHI::Context* c, std::vector<std::complex<double>>& e
 bool GpuHosOcean::readGrid(int g, std::vector<float>& out) {
     if (!ready() || pending() || g < 0 || g >= kPGrids) return false;
     const size_t NP = (size_t)m_np * m_np;
-    RHI::BufferHandle rb = m_dev->createBuffer(RHI::BufferUsage::Storage, NP * 8, nullptr, RHI::BufferMemory::Readback);
+    RHI::OwnedBuffer rb(m_dev->createBuffer(RHI::BufferUsage::Storage, NP * 8, nullptr, RHI::BufferMemory::Readback));
     if (!RHI::valid(rb)) return false;
     RHI::FenceHandle f{};
     RHI::Context* c = m_dev->beginFrame();
@@ -544,7 +542,6 @@ bool GpuHosOcean::readGrid(int g, std::vector<float>& out) {
         ok = p != nullptr;
         if (ok) out.assign(p, p + NP * 2);
     }
-    m_dev->destroy(rb);
     return ok;
 }
 

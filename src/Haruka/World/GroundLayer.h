@@ -56,6 +56,8 @@ public:
         float      depth  = 1.0f;   ///< [0,1] cuánto hunde (masa del que pisa × blandura del material)
         double     bornAt = 0.0;    ///< reloj del mundo al pisar
         GroundMaterial material = Materials::kNone;
+        glm::vec3  forward{0.0f};   ///< hacia dónde apunta (mundo; 0 = sin dirección: un disco)
+        float      aspect = 1.0f;   ///< largo / ancho, a lo largo de `forward` (un pie ≈ 2,3)
     };
 
     /** @brief Máximo de huellas VIVAS. Acotado a propósito: es una cola, no un historial. 384 pisadas

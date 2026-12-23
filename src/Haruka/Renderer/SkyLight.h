@@ -16,6 +16,7 @@
 #include <cmath>
 #include <glm/glm.hpp>
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHIResources.h"
 #include "Haruka/World/Planet/Atmosphere.h"
 
@@ -124,9 +125,9 @@ public:
 
 private:
     SkyLightUBO       m_ubo{};
-    RHI::BufferHandle m_buffer{};
+    RHI::OwnedBuffer m_buffer{};
     World::Planet::AtmoMsLut m_ms;          ///< por radio de planeta: se rehace si cambia
-    RHI::TextureHandle m_msTex{};
+    RHI::OwnedTexture m_msTex{};
     bool               m_msDirty = false;
     std::vector<glm::vec4> m_skyLut;        ///< `SkyLightUBO::lut`, por radio de planeta (con la tabla de dispersión)
     double            m_exposure = 0.0;

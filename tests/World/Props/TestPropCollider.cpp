@@ -23,7 +23,7 @@
 // ================================================================================================
 #include "Common/TestCommon.h"
 #include "Haruka/World/Props/PropCollider.h"
-#include "Haruka/Tools/ProcGraph/PropMesh.h"   // bakeRockMesh / bakeHouseMesh (la malla REAL)
+#include "Haruka/Tools/ProcGraph/PropMesh.h"   // bakeRockMesh (la malla REAL)
 
 #include <cmath>
 #include <cstdio>
@@ -161,12 +161,11 @@ void test_prop_collider() {
         CHECK(mixedTris == 0, "ningun triangulo cruza dos partes (el colapso no deja estirados)");
     }
 
-    // --- 2c. LA CAJA DE ROCA Y CASA COINCIDE CON SU MALLA ---------------------------------------
+    // --- 2c. LA CAJA DE LA ROCA COINCIDE CON SU MALLA ---------------------------------------
     //
     // ⚠️ Esto FALLABA y nadie lo veía: las medidas estaban escritas A MANO en el collider. La roca
     // se colisionaba con una caja de y=0 a y=1.44 mientras su malla va de -0,79 a +0,79 CENTRADA EN
-    // EL ORIGEN — la caja flotaba entera por encima de la piedra. Y la casa usaba un cubo unidad
-    // cuando mide 3 m de ancho. Aquí se hornea la malla DE VERDAD, se mide su envolvente y se
+    // EL ORIGEN — la caja flotaba entera por encima de la piedra. Aquí se hornea la malla DE VERDAD, se mide su envolvente y se
     // compara: dos fuentes distintas, que es lo que hace que el test valga algo.
     {
         auto meshAabb = [](const Haruka::Tools::ProcGraph::TreeMeshData& m,
@@ -196,21 +195,6 @@ void test_prop_collider() {
             }
         }
 
-        // CASA: el cuerpo de muros. El tejado sobresale y no se colisiona aparte.
-        {
-            const auto mesh = Haruka::Tools::ProcGraph::bakeHouseMesh(77, 1.0f);
-            glm::vec3 lo, hi; meshAabb(mesh, lo, hi);
-            const auto parts = propColliderParts("house", 77u);
-            CHECK(parts.size() == 1, "la casa tiene un collider");
-            if (parts.size() == 1) {
-                printf("    casa: malla ancho=%.2f alto=%.2f · collider medio-ancho=%.2f\n",
-                       hi.x - lo.x, hi.y - lo.y, parts[0].half.x);
-                CHECK(parts[0].half.x > 1.4f && parts[0].half.x < 1.6f,
-                      "el medio-ancho de la casa es 1.5 (3 m), no un cubo unidad");
-                CHECK(!(parts[0].half.x > 0.9f && parts[0].half.x < 1.1f),
-                      "CONTRAPRUEBA: el cubo unidad antiguo NO pasa");
-            }
-        }
     }
 
     // --- 3. El collider no depende del LOD -------------------------------------------------------

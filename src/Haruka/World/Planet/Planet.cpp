@@ -129,7 +129,7 @@ Haruka::RHI::BufferHandle TerrestrialPlanet::s_ubo;
 bool TerrestrialPlanet::s_shadersReady = false;
 
 TerrestrialPlanet::TerrestrialPlanet() = default;
-TerrestrialPlanet::~TerrestrialPlanet() { clearGPU(); }
+TerrestrialPlanet::~TerrestrialPlanet() { clearGPU(); }   // the rest are `RHI::Owned`: they go with their member
 
 void TerrestrialPlanet::setOrbit(int parent, double a, double ecc, double period, double phase,
                                  const glm::dvec3& u, const glm::dvec3& v) {
@@ -507,33 +507,31 @@ void TerrestrialPlanet::clearGPU() {
     RHI::Device* dev = RHI::device();
     if (!dev) return;
     m_openSea.shutdown();         // se rehace del estado arrancado en el próximo prepare
-    if (RHI::valid(m_vertexBuffer)) { dev->destroy(m_vertexBuffer); m_vertexBuffer = {}; }
-    if (RHI::valid(m_indexBuffer))  { dev->destroy(m_indexBuffer);  m_indexBuffer  = {}; }
-    if (RHI::valid(m_baseFieldTex)) { dev->destroy(m_baseFieldTex); m_baseFieldTex = {}; }
-    if (RHI::valid(m_lakeTex))          { dev->destroy(m_lakeTex);          m_lakeTex          = {}; }
-    if (RHI::valid(m_lakeDummy))        { dev->destroy(m_lakeDummy);        m_lakeDummy        = {}; }
-    if (RHI::valid(m_lakeWinTex))       { dev->destroy(m_lakeWinTex);       m_lakeWinTex       = {}; }
-    if (RHI::valid(m_lakeWinDummy))     { dev->destroy(m_lakeWinDummy);     m_lakeWinDummy     = {}; }
-    if (RHI::valid(m_lakeWinUBO))       { dev->destroy(m_lakeWinUBO);       m_lakeWinUBO       = {}; }
-    m_lakeWin.store(nullptr);
-    if (RHI::valid(m_ringGridVB))       { dev->destroy(m_ringGridVB);       m_ringGridVB       = {}; }
-    if (RHI::valid(m_oceanParamsUBO)) { dev->destroy(m_oceanParamsUBO); m_oceanParamsUBO = {}; m_oceanParamsValid = false; }
-    if (RHI::valid(m_ringGridIB))       { dev->destroy(m_ringGridIB);       m_ringGridIB       = {}; }
-    if (RHI::valid(m_wetUBO)) { dev->destroy(m_wetUBO); m_wetUBO = {}; }
-    for (auto& b : m_ringParamUBOs) if (RHI::valid(b)) { dev->destroy(b); b = {}; }
+    m_vertexBuffer.reset();
+    m_indexBuffer.reset();
+    m_baseFieldTex.reset();
+    m_lakeTex.reset();
+    m_lakeDummy.reset();
+    m_lakeWinTex.reset();
+    m_lakeWinDummy.reset();
+    m_lakeWinUBO.reset();
+    for (LakeSlot& w : m_lakeWin) w.win.store(nullptr);
+    m_ringGridVB.reset();
+    m_oceanParamsUBO.reset(); m_oceanParamsValid = false;
+    m_ringGridIB.reset();
+    m_wetUBO.reset();
     m_ringParamUBOs.clear();
-    if (RHI::valid(m_albedoTex))    { dev->destroy(m_albedoTex);    m_albedoTex    = {}; }
-    if (RHI::valid(m_normalTex))    { dev->destroy(m_normalTex);    m_normalTex    = {}; }
-    auto destroyTex = [&](RHI::TextureHandle& t) { if (RHI::valid(t)) { dev->destroy(t); t = {}; } };
-    destroyTex(m_macroTex);
-    destroyTex(m_biomeMapTex);
-    destroyTex(m_heightTex);
-    destroyTex(m_propWhiteTex);
-    for (auto& kv : m_propDensityTex) destroyTex(kv.second);
+    m_albedoTex.reset();
+    m_normalTex.reset();
+    m_macroTex.reset();
+    m_biomeMapTex.reset();
+    m_heightTex.reset();
+    m_propWhiteTex.reset();
     m_propDensityTex.clear();
-    if (RHI::valid(m_propUBO)) { dev->destroy(m_propUBO); m_propUBO = {}; }
+    m_propUBO.reset();
     m_heightCPU.clear(); m_heightW = 0; m_heightH = 0;
     m_heightCPUsh.reset();   // los snapshots de la ventana quedaron viejo (si los hubiera)
+    m_waterJob = {};         // el que esté en marcha acaba con sus copias y se tira
     m_waterCPU.clear();
     m_waterCPUsh.reset();
     m_indexCount = 0;
@@ -911,10 +909,8 @@ void TerrestrialPlanet::rebuildTerrainArrays() {
     m_materialTable.assignLayers();   // la capa es la POSICIÓN, no un número declarado a mano
 
     RHI::Device* dev = RHI::device();
-    if (dev) {
-        if (RHI::valid(m_terrainAlbedoArray)) { dev->destroy(m_terrainAlbedoArray); m_terrainAlbedoArray = {}; }
-        if (RHI::valid(m_terrainNormalArray)) { dev->destroy(m_terrainNormalArray); m_terrainNormalArray = {}; }
-    }
+    m_terrainAlbedoArray.reset();
+    m_terrainNormalArray.reset();
     m_terrainArrayLayers = 0;
 
     const auto albedos = m_materialTable.albedoPaths();
@@ -1058,7 +1054,7 @@ double TerrestrialPlanet::sampleHeight(const glm::dvec3& dirIn, float minFeature
     Terrain::groundParts(dir, m_heightW, m_heightH, m_heightCPU.data(), m_baseRadius, minFeatureM, baseH, det);
     // Las plataformas, como `terrain_node.comp`: sobre la suma EN FLOAT y con el radio en float.
     if (!m_pads.empty())
-        return (double)m_pads.apply(dir, (double)(float)m_config.radius, baseH + det);
+        return (double)m_pads.apply(dir, (double)(float)m_config.radius, baseH + det, minFeatureM);
     return (double)baseH + (double)det;
 }
 
@@ -1185,7 +1181,7 @@ Haruka::RHI::TextureHandle TerrestrialPlanet::uploadPropDensityMap(const std::st
     if (!zp) {
         HARUKA_LOGW("SimplePlanet", "'%s': densityMap NO encontrado para la vista de spawn: %s",
                     m_config.name.c_str(), path.c_str());
-        return m_propWhiteTex;
+        return {};   // the caller falls back to white; handing out OUR white would give it two owners
     }
     RHI::TextureDesc td;
     td.width = (uint32_t)zw; td.height = (uint32_t)zh;
@@ -1199,7 +1195,7 @@ Haruka::RHI::TextureHandle TerrestrialPlanet::uploadPropDensityMap(const std::st
     stbi_image_free(zp);
     HARUKA_LOGI("SimplePlanet", "'%s': densityMap %dx%d subido para la vista de spawn",
                 m_config.name.c_str(), zw, zh);
-    return RHI::valid(tex) ? tex : m_propWhiteTex;
+    return tex;
 }
 
 // Nivel del mar que deja EXACTAMENTE `landFraction` de la superficie por encima.
@@ -1965,9 +1961,9 @@ bool TerrestrialPlanet::build(const TerrestrialPlanetConfig& cfg) {
     // mapa de zonas y el UBO de materiales. Si la nueva config no trae zona, el handle viejo
     // haría que el shader siguiera viendo un mapa que ya no está declarado.
     if (RHI::Device* zdev = RHI::device()) {
-        if (RHI::valid(m_zoneTex))     { zdev->destroy(m_zoneTex);     m_zoneTex     = {}; }
-        if (RHI::valid(m_materialUBO)) { zdev->destroy(m_materialUBO); m_materialUBO = {}; }
-        if (RHI::valid(m_propUBO))     { zdev->destroy(m_propUBO);     m_propUBO     = {}; }
+        m_zoneTex.reset();
+        m_materialUBO.reset();
+        m_propUBO.reset();
     }
     if (!RHI::valid(m_propWhiteTex)) {
         const unsigned char white[4] = { 255, 255, 255, 255 };
@@ -2403,30 +2399,75 @@ void TerrestrialPlanet::rebuildWithEdits(const std::function<float(const glm::dv
  * A whole-planet fill (not a patch around the player): lakes exist everywhere, do not depend on a
  * patch BORDER (a lake would APPEAR while walking), and are a function of position (clients agree).
  *
- * ⚠️ NO SE CACHEA EN DISCO, a diferencia del bake de altura, y es a propósito: el relleno es un
- * priority-flood sobre el campo que ACABA de cargarse, o sea barato (512x256 = 131 072 téxeles) y
- * derivado al 100% de un dato que ya está en memoria. Un PNG más en el caché sería otra cosa que
- * puede quedarse desfasada del campo del que salió (and writing PNGs dominates world load time).
+ * ⚠️ SOBRE EL SUELO DE VERDAD (bake + relieve), por los bordes de cada casilla (`WaterFill.h`): con el bake a secas, una altura por
+ * casilla de 6,4 km, dos de cada tres orillas eran un corte recto con el suelo casi 200 m por debajo. No se cachea en disco: sale en
+ * ~2 s, lo mismo que costaba, y un fichero más es otra cosa que puede quedarse desfasada del campo del que salió.
  */
 void TerrestrialPlanet::bakeWaterMap() {
     m_waterCPU.clear();
     m_hasWater = false;
     m_deepestLakeM = 0.0f;
     if (m_heightCPU.empty() || m_heightW <= 0 || m_heightH <= 0) return;
-
     const auto t0 = std::chrono::high_resolution_clock::now();
+    Water::WaterFillResult r = waterFillJob()();
+    installWaterMap(r, std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count());
+}
+
+std::shared_ptr<const std::vector<float>> TerrestrialPlanet::reliefSnapshot() {
+    const std::vector<float>& P = m_pads.packed();
+    uint32_t base = 0;
+    if (P.size() > 3) std::memcpy(&base, &P[3], sizeof base);
+    if (!base) return nullptr;   // sin relieve dibujado
+    if (!m_reliefSnap || m_reliefSnapRev != m_pads.revision()) { m_reliefSnap = std::make_shared<std::vector<float>>(P); m_reliefSnapRev = m_pads.revision(); }
+    return m_reliefSnap;
+}
+
+/// El suelo de los lagos en `d`: bake + detalle + relieve dibujado, sin las plataformas (como `groundBeforePads`).
+static float lakeGround(const glm::dvec3& d, int w, int h, const float* field, float baseR, float triM, double radiusM, const std::vector<float>* relief) {
+    const float g = Terrain::groundBeforePads(d, w, h, field, baseR, triM);
+    return relief ? Terrain::TerrainPads::applyRelief(relief->data(), d, radiusM, g, triM) : g;
+}
+
+/// Con el RELIEVE DE LA ESCENA los lagos son otros (una sierra encierra valles). Llega después del bake: se rellena otra vez, en un
+/// trabajo de fondo, y se cambia entero cuando está.
+void TerrestrialPlanet::refreshWaterMap() {
+    if (m_waterJob.valid()) {
+        if (m_waterJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        Water::WaterFillResult r = m_waterJob.get();
+        installWaterMap(r, 0.0);
+    }
+    if (m_waterCPU.empty() || m_heightCPU.empty() || m_waterReliefRev == m_pads.reliefRevision()) return;
+    m_waterJob = Haruka::Core::Jobs::jobs().submit(Haruka::Core::Jobs::Priority::Background, waterFillJob());
+}
+
+std::function<Water::WaterFillResult()> TerrestrialPlanet::waterFillJob() {
     // El nivel del mar del bake es la cota 0: `baseHeight` ya viene desplazado por
     // `m_seaLevelOffsetM`. La MAREA no entra — sube y baja cada minuto y esto se hornea una vez.
-    Water::WaterFillResult r =
-        Water::waterFillEquirect(m_heightCPU.data(), m_heightW, m_heightH, 0.0f,
-                                          m_config.radius);
-    const double ms = std::chrono::duration<double, std::milli>(
-        std::chrono::high_resolution_clock::now() - t0).count();
+    const double cells = 2.0 * glm::pi<double>() * m_config.radius / kLakeCellM;
+    m_waterW = 2 * std::max(16, (int)std::ceil(0.5 * std::min(cells, (double)m_heightW)));
+    m_waterH = m_waterW / 2;
+    const int samples = std::clamp((int)std::ceil(2.0 * glm::pi<double>() * m_config.radius / m_waterW / kLakeEdgeM), 8, 64);
+    const float triM = Terrain::terrainTriM(0.0);
+    if (!m_heightCPUsh || m_heightCPUsh->size() != m_heightCPU.size()) m_heightCPUsh = std::make_shared<std::vector<float>>(m_heightCPU);
+    m_waterReliefRev = m_pads.reliefRevision();
+    return [ww = m_waterW, wh = m_waterH, samples, triM, hw = m_heightW, hh = m_heightH, baseR = m_baseRadius,
+            R = (double)(float)m_config.radius, height = m_heightCPUsh, relief = reliefSnapshot()] {
+        return Water::waterFillPlanet(ww, wh, samples,
+            [&](double lon, double lat) {
+                const glm::dvec3 d(std::cos(lat) * std::cos(lon), std::sin(lat), std::cos(lat) * std::sin(lon));
+                return lakeGround(d, hw, hh, height->data(), baseR, triM, R, relief.get());
+            },
+            [](size_t n, const std::function<void(size_t)>& row) { Haruka::Core::Jobs::jobs().parallelFor(0, n, row, Haruka::Core::Jobs::Priority::Background); });
+    };
+}
 
+void TerrestrialPlanet::installWaterMap(Water::WaterFillResult& r, double ms) {
     m_waterCPU     = std::move(r.levelM);
+    m_waterMax.build(m_waterCPU, m_waterW, m_waterH);
     m_waterCPUsh.reset();                    // el snapshot de la ventana quedó viejo: que recopie
     m_hasWater     = r.hasWater;
-    ++m_lakeEpoch;   // el campo global que muestrea `lakeLevelFn` acaba de cambiar: vaciar la caché del agua
+    ++m_waterMapSerial;   // y las ventanas, que lo usan de contorno, se rehacen
+    ++m_lakeEpoch;   // el campo global que muestrea `lakeMaxFn` acaba de cambiar: vaciar la caché del agua
     // ⚠️ INTERRUPTOR DE BISECCION. `HARUKA_NOWATER=1` apaga TODA el agua (mar, lagos y el parche), que
     // es como se contesta "¿lo que veo raro es el agua?" en una sola ejecucion.
     //
@@ -2436,13 +2477,12 @@ void TerrestrialPlanet::bakeWaterMap() {
 
     // ── Y A LA GPU, PARA QUE EL AGUA SE DIBUJE DONDE LA FÍSICA DICE QUE ESTÁ ────────────────────
     //
-    // Misma retícula que `m_heightCPU`, así que `equirectUV` sirve para las dos y el nivel del lago y
-    // la cota del fondo salen del MISMO téxel. `Nearest`: la lámina es plana y su borde un escalón —
-    // interpolar inventaría una rampa de agua subiendo por la ladera (ver `harukaBakedLakeAt`).
+    // `Nearest`: la lámina es plana y su borde un escalón — interpolar inventaría una rampa de agua subiendo por la ladera
+    // (ver `harukaBakedLakeAt`).
     if (RHI::Device* dev = RHI::device()) {
-        if (RHI::valid(m_lakeTex)) { dev->destroy(m_lakeTex); m_lakeTex = {}; }
+        m_lakeTex.reset();
         RHI::TextureDesc td;
-        td.width = (uint32_t)m_heightW; td.height = (uint32_t)m_heightH;
+        td.width = (uint32_t)m_waterW; td.height = (uint32_t)m_waterH;
         td.format  = RHI::Format::R32F;   // la cota de la lámina (el fetch que iba en G se fue con las olas escritas)
         td.filter  = RHI::Filter::Nearest;
         td.wrap    = RHI::Wrap::ClampToEdge;
@@ -2459,7 +2499,7 @@ void TerrestrialPlanet::bakeWaterMap() {
             m_lakeDummy = dev->createTexture(dd);
         }
     }
-    const size_t n = (size_t)m_heightW * (size_t)m_heightH;
+    const size_t n = (size_t)m_waterW * (size_t)m_waterH;
     HARUKA_LOGI("SimplePlanet", "'%s': agua %s — %zu texeles de mar (%.1f%%), %zu de lago (%.2f%%), "
                 "el mas hondo %.1f m · %zu masas · %.0f ms",
                 m_config.name.c_str(), m_hasWater ? "SI" : "NO (cuerpo seco)",
@@ -2471,7 +2511,7 @@ void TerrestrialPlanet::bakeWaterMap() {
 // ════════════════════════════════════════════════════════════════════════════════════════════════
 // LA VENTANA FINA DE LAGOS: QUE RECUADRO, CUANDO Y DONDE SE CACHEA
 //
-// El relleno global es de 78,2 km/texel y no puede tener lagos (ver `bakeWaterMap` y la nota de
+// El relleno global es de 25 km/texel y no puede tener lagos (ver `bakeWaterMap` y la nota de
 // `m_lakeWin` en Planet.h). Esto es el segundo nivel: un recuadro de ±8 km alrededor del observador,
 // inundado sobre el terreno DE VERDAD, con el relleno grueso de condicion de contorno.
 //
@@ -2496,154 +2536,100 @@ void TerrestrialPlanet::updateLakeWindow(const glm::dvec3& observerDir) {
     const double R = m_config.radius;
     if (!(R > 0.0)) return;
 
-    // ⚠️ NOR FROM HIGH UP: the window refines lakes at 62 m/texel, sub-pixel from orbit, and costs ~20 ms
-    // of thread time every 4 km of movement (constant in orbit). The cut is where a texel stops being
-    // resolvable (62 m at 20 km ≈ 3.1 mrad ≈ one pixel); above it the global field rules. See docs/history/2026-08-29-planet-changes.md
-    {
-        const double alt = glm::length(observerDir) > 1e-9
-                         ? (glm::length(observerDir) - R) : 0.0;
-        const double texelM = (2.0 * kLakeWinHalfM) / (double)kLakeWinRes;
-        if (alt > texelM * 320.0) {          // 62 m x 320 = ~20 km
-            m_lakeWin.store(nullptr);
-            ++m_lakeEpoch;
-            return;
+    // ⚠️ NOR FROM HIGH UP: a window refines lakes its texel can resolve (62 m at 20 km ≈ one pixel); above that the next one rules.
+    // See docs/history/2026-08-29-planet-changes.md
+    const double alt = std::max(glm::length(observerDir) - R, 0.0);
+    bool dropped = false;
+    int first = 0;   // la más fina que hace falta
+    for (int k = 0; k < kLakeWinCount; ++k)
+        if (alt > 2.0 * kLakeWinHalfM[k] / kLakeWinRes * 320.0) {   // 62 m × 320 = ~20 km
+            first = k + 1;
+            if (lakeWindow(k)) { m_lakeWin[k].win.store(nullptr); dropped = true; }   // solo al soltarla: cada frame tiraba la caché de quien la mira
         }
-    }
+    if (dropped) { ++m_lakeEpoch; uploadLakeWindows(); }
 
     // ── (1) RECOGER lo que ya este listo ────────────────────────────────────────────────────────
-    if (m_lakeWinJobLive &&
-        m_lakeWinJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+    if (m_lakeWinJobLive && m_lakeWinJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         auto snap = std::make_shared<LakeWindow>();
         snap->r = m_lakeWinJob.get();
         m_lakeWinJobLive = false;
-        snap->lonC = m_lakeWinJobLonC;
-        snap->latC = m_lakeWinJobLatC;
-        const double halfLat = kLakeWinHalfM / R;
-        const double cosLat  = std::max(std::cos(snap->latC), 1.0e-6);
-        const double halfLon = halfLat / cosLat;   // el recuadro es cuadrado EN METROS, no en radianes
-        snap->invSpanLon = 1.0 / (2.0 * halfLon);
-        snap->invSpanLat = 1.0 / (2.0 * halfLat);
-        const bool ok = (snap->r.w > 0 && snap->r.h > 0);
-        // With the lake level carried a little past the shore (see `lakeWindowGpu`): the shoreline
-        // is cut by the terrain per pixel, not drawn by texels and triangles. The CPU keeps the same
-        // levels for the water node filter (`lakeDrawnLevelAt`).
-        const std::vector<float>& drawnLv = snap->r.drawn;   // made in the job (`lakeWindowGpu`)
-        if (ok && drawnLv.size() == (size_t)snap->r.w * snap->r.h) {
-            snap->drawn.w = snap->r.w; snap->drawn.h = snap->r.h;
-            snap->drawn.levelM = drawnLv;
+        const int k = m_lakeWinJobSlot;
+        snap->lonC = m_lakeWinJobLonC; snap->latC = m_lakeWinJobLatC;
+        const double halfLat = kLakeWinHalfM[k] / R;
+        const double halfLon = halfLat / std::max(std::cos(snap->latC), 1.0e-6);   // el recuadro es cuadrado EN METROS, no en radianes
+        snap->invSpanLon = 1.0 / (2.0 * halfLon); snap->invSpanLat = 1.0 / (2.0 * halfLat);
+        // With the lake level carried a little past the shore (see `lakeWindowGpu`): the shoreline is cut by the terrain per pixel. The
+        // CPU keeps the same levels for the water node filter (`lakeDrawnLevelAt`).
+        const bool ok = snap->r.w > 0 && snap->r.h > 0 && snap->r.drawn.size() == (size_t)snap->r.w * snap->r.h;
+        if (ok) {
+            snap->drawn.w = snap->r.w; snap->drawn.h = snap->r.h; snap->drawn.levelM = snap->r.drawn;
+            snap->drawnMax.build(snap->r.drawn, snap->r.w, snap->r.h);
         }
-        // ⚠️ SE PUBLICA ENTERA O NADA. Escribir datos y recuadro por separado deja una rendija en la
-        // que un lector ve la ventana NUEVA con el centro VIEJO — o sea un lago desplazado.
-        m_lakeWin.store(ok ? std::shared_ptr<const LakeWindow>(snap)
-                           : std::shared_ptr<const LakeWindow>());
-        ++m_lakeEpoch;   // invalida la caché del 9x9 del agua: la misma huella ahora mira otra ventana
-
-        // ── A LA GPU. Mismo formato y mismo NEAREST que `m_lakeTex`.
-        if (RHI::Device* dev = RHI::device()) {
-            if (ok) {
-                if (RHI::valid(m_lakeWinTex)) { dev->destroy(m_lakeWinTex); m_lakeWinTex = {}; }
-                RHI::TextureDesc td;
-                td.width = (uint32_t)snap->r.w; td.height = (uint32_t)snap->r.h;
-                td.format = RHI::Format::R32F; td.filter = RHI::Filter::Nearest;
-                td.wrap = RHI::Wrap::ClampToEdge; td.mipmaps = false; td.initialData = drawnLv.data();
-                m_lakeWinTex = dev->createTexture(td);
-            }
-            // El recuadro, para que el shader sepa DONDE esta esta textura en el planeta. Gemelo del
-            // bloque `LakeWindowParams` de `inland_water.glsl`.
-            const glm::vec4 rect((float)snap->lonC, (float)snap->latC,
-                                 (float)snap->invSpanLon, (float)snap->invSpanLat);
-            if (!RHI::valid(m_lakeWinUBO))
-                m_lakeWinUBO = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(rect), &rect,
-                                                 RHI::BufferMemory::Dynamic);
-            else
-                dev->updateBuffer(m_lakeWinUBO, 0, sizeof(rect), &rect);
-            // El 1x1 seco: en Vulkan un sampler sin atar es INDEFINIDO, no ceros.
-            if (!RHI::valid(m_lakeWinDummy)) {
-                const float dry[1] = { Water::WATER_FILL_DRY };
-                RHI::TextureDesc dd;
-                dd.width = 1; dd.height = 1; dd.format = RHI::Format::R32F;
-                dd.filter = RHI::Filter::Nearest; dd.wrap = RHI::Wrap::ClampToEdge;
-                dd.mipmaps = false; dd.initialData = dry;
-                m_lakeWinDummy = dev->createTexture(dd);
-            }
-        }
+        // ⚠️ SE PUBLICA ENTERA O NADA: datos y recuadro por separado dejan una rendija en la que un lector ve la ventana NUEVA con el
+        // centro VIEJO, o sea un lago desplazado.
+        m_lakeWin[k].win.store(ok ? std::shared_ptr<const LakeWindow>(snap) : std::shared_ptr<const LakeWindow>());
+        m_lakeWin[k].base = m_lakeWinJobBase;
+        ++m_lakeWin[k].serial;
+        ++m_lakeEpoch;   // invalida la caché por nodo del agua: la misma huella ahora mira otra ventana
+        uploadLakeWindows();
     }
-    if (m_lakeWinJobLive) return;   // ya hay uno en marcha: no se encolan dos
+    if (m_lakeWinJobLive) return;   // ya hay una en marcha: no se encolan dos
 
-    // ── (2) ¿HACE FALTA UNA NUEVA? ──────────────────────────────────────────────────────────────
+    // ── (2) ¿HACE FALTA UNA NUEVA? De la gruesa a la fina: cada una es el contorno de la siguiente. ──────────────
     double lon = 0.0, lat = 0.0;
     dirToLonLat(observerDir, lon, lat);
-    const double halfLat = kLakeWinHalfM / R;
-    // La politica vive en `WaterFill.h` y esta probada sola (`water_window_policy`): aqui no se
-    // reimplementa, para que "cuando se recentra" tenga una sola respuesta.
-    const std::shared_ptr<const LakeWindow> cur = lakeWindow();
-    if (!Water::waterWindowNeedsRecenter(observerDir, cur != nullptr,
-                                                  cur ? cur->lonC : 0.0, cur ? cur->latC : 0.0,
-                                                  kLakeWinHalfM, R))
-        return;
+    int slot = -1;
+    for (int k = kLakeWinCount - 1; k >= first && slot < 0; --k) {
+        const auto cur = lakeWindow(k);
+        // La politica vive en `WaterFill.h` y esta probada sola (`water_window_policy`). Y si cambió su contorno —el relieve de la
+        // escena rehace el mapa del planeta segundos después de aparecer—, también: sin esto quedaba la vieja hasta andar 4 km.
+        if (Water::waterWindowNeedsRecenter(observerDir, cur != nullptr, cur ? cur->lonC : 0.0, cur ? cur->latC : 0.0, kLakeWinHalfM[k], R) ||
+            m_lakeWin[k].base != lakeContourSerial(k)) slot = k;
+    }
+    if (slot < 0) return;
 
     // ── (3) LANZAR ──────────────────────────────────────────────────────────────────────────────
-    const double cosLat  = std::max(std::cos(lat), 1.0e-6);
-    const double halfLon = halfLat / cosLat;
+    const double halfLat = kLakeWinHalfM[slot] / R, halfLon = halfLat / std::max(std::cos(lat), 1.0e-6);
     m_lakeWinJobLonC = lon; m_lakeWinJobLatC = lat;
+    m_lakeWinJobSlot = slot; m_lakeWinJobBase = lakeContourSerial(slot);
 
-    // Copias por VALOR de lo que el hilo necesita. Nada de capturar `this` para leer miembros que el
     // ⚠️ THEY ARE SHARED SNAPSHOTS, NOT COPIES: `m_heightCPUsh`/`m_waterCPUsh` are only replaced in the
     // bake, so the job takes the pointer (copying them per recentre costs hundreds of MB).
     const int   hw = m_heightW, hh = m_heightH;
     const float baseR = m_baseRadius;
     auto heightCPU = (m_heightCPUsh && (int)m_heightCPUsh->size() == hw * hh)
                     ? m_heightCPUsh : std::make_shared<std::vector<float>>(m_heightCPU);
-    auto waterCPU  = (m_waterCPUsh  && (int)m_waterCPUsh->size()  == hw * hh) ? m_waterCPUsh
+    auto waterCPU  = (m_waterCPUsh  && m_waterCPUsh->size() == m_waterCPU.size()) ? m_waterCPUsh
                      : std::make_shared<std::vector<float>>(m_waterCPU);
     m_heightCPUsh = heightCPU;   // reutilizar la próxima vez: el bake no corrió entre medias
     m_waterCPUsh  = waterCPU;
     const float triM = Terrain::terrainTriM(0.0);
+    std::vector<std::shared_ptr<const LakeWindow>> outer;   // las más grandes ya hechas
+    for (int k = slot + 1; k < kLakeWinCount; ++k) if (auto w = lakeWindow(k)) outer.push_back(std::move(w));
 
     m_lakeWinJob = Haruka::Core::Jobs::jobs().submit(Haruka::Core::Jobs::Priority::Streaming,
-        [hw, hh, baseR, heightCPU, waterCPU, triM, R, lon, lat, halfLon, halfLat]()
+        [hw, hh, ww = m_waterW, wh = m_waterH, baseR, heightCPU, waterCPU, triM, R, lon, lat, halfLon, halfLat, relief = reliefSnapshot(), outer = std::move(outer)]()
     {
         auto dirOf = [](double lo, double la) {
             return glm::dvec3(std::cos(la) * std::cos(lo), std::sin(la), std::cos(la) * std::sin(lo));
         };
-        // EL TERRENO DE VERDAD, con la misma cuenta que `sampleHeight`. Si aqui se muestreara el bake
-        // grueso a secas, la ventana no veria nada que el relleno global no viera ya — que es
-        // exactamente el error que hace inutil un refinamiento.
-        auto terreno = [&](double lo, double la) -> float {
-            const glm::dvec3 d = dirOf(lo, la);
-            const float baseH = Terrain::sampleHeightField(d, hw, hh, heightCPU->data());
-            float det = Terrain::terrainDetail(glm::vec3(d), baseR + baseH, triM)
-                      * Terrain::seaLevelAttenuation(baseH);
-            if (baseH > 0.0f) det = glm::max(det, -baseH);
-            return baseH + det;
-        };
-        // Y la condicion de contorno: lo que el relleno GRUESO dice ahi fuera.
+        // EL TERRENO DE VERDAD, con la misma cuenta que `sampleHeight`. Con el bake grueso a secas la ventana no vería nada que el
+        // relleno global no viera ya.
+        auto terreno = [&](double lo, double la) { return lakeGround(dirOf(lo, la), hw, hh, heightCPU->data(), baseR, triM, (double)(float)R, relief.get()); };
+        // Y la condicion de contorno: lo que el relleno del planeta y las ventanas más grandes dicen ahi fuera.
         auto contorno = [&](double lo, double la) -> float {
-            const glm::vec2 uv = Terrain::equirectUV(glm::vec3(dirOf(lo, la)));
-            int x = (int)std::floor((double)uv.x * hw);
-            int y = (int)std::floor((double)uv.y * hh);
-            x = ((x % hw) + hw) % hw;
-            y = glm::clamp(y, 0, hh - 1);
-            return (*waterCPU)[(size_t)y * hw + x];
-        };
-        // ⚠️ THE FILL SEES THE LOWEST POINT OF EACH TEXEL, NOT ITS CENTRE. With the centre, a lake's
-        // level was the spill between 62 m samples, and the fine ground has channels between them: on
-        // the real bake 20 % of the drawn shore was a straight texel edge with the fine ground still
-        // under the lake on both sides (Andoni's capture, 12-10: straight-sided lakes on a plain). The
-        // water escapes there; the level was too high. Measured with `water_real_bake_probe`, straight
-        // cuts / time in this job: centre 20 % / 16 ms · 2x2 10 % / 48 · 3x3 6 % / 99 · 4x4 4 % / 170.
-        // Every recentre (4 km walked), off the main thread.
-        constexpr int kSub = 4;
-        const double dLonT = 2.0 * halfLon / kLakeWinRes, dLatT = 2.0 * halfLat / kLakeWinRes;
-        auto terrenoMin = [&](double lo, double la) -> float {
-            float m = std::numeric_limits<float>::max();
-            for (int a = 0; a < kSub; ++a)
-                for (int b = 0; b < kSub; ++b)
-                    m = std::min(m, terreno(lo + ((a + 0.5) / kSub - 0.5) * dLonT, la + ((b + 0.5) / kSub - 0.5) * dLatT));
+            const glm::dvec3 d = dirOf(lo, la);
+            const glm::vec2 uv = Terrain::equirectUV(glm::vec3(d));
+            int x = (int)std::floor((double)uv.x * ww);
+            int y = (int)std::floor((double)uv.y * wh);
+            x = ((x % ww) + ww) % ww;
+            y = glm::clamp(y, 0, wh - 1);
+            float m = (*waterCPU)[(size_t)y * ww + x];
+            for (const auto& w : outer) m = std::max(m, Water::waterWindowLevelAt(w->r, d, w->lonC, w->latC, w->invSpanLon, w->invSpanLat));
             return m;
         };
         Water::WaterWindowResult res = Water::waterFillWindow(kLakeWinRes, kLakeWinRes, lon, lat, halfLon, halfLat,
-                                                              R, terrenoMin, contorno, 0.0f);
+                                                              R, terreno, contorno, 0.0f);
         // The GPU copy here too, off the main thread.
         static const int s_shore = [] { const char* e = std::getenv("HARUKA_LAKE_SHORE"); return e ? std::atoi(e) : Water::LAKE_WINDOW_SHORE_TEXELS; }();
         if (res.w > 0) Water::lakeWindowGpu(res.levelM, res.w, res.h, s_shore, res.drawn, &res.heightM);
@@ -2652,13 +2638,51 @@ void TerrestrialPlanet::updateLakeWindow(const glm::dvec3& observerDir) {
     m_lakeWinJobLive = true;
 }
 
+/// Las ventanas vigentes en UNA textura R32F, apiladas de la fina a la gruesa, y sus recuadros en el UBO: gemelo de `LakeWindowParams`
+/// (`inland_water.glsl`). La que falta va seca y con recuadro nulo. Mismo NEAREST que `m_lakeTex`.
+void TerrestrialPlanet::uploadLakeWindows() {
+    RHI::Device* dev = RHI::device();
+    if (!dev) return;
+    constexpr size_t kTile = (size_t)kLakeWinRes * kLakeWinRes;
+    std::vector<float> px(kTile * kLakeWinCount, Water::WATER_FILL_DRY);
+    glm::vec4 rect[kLakeWinCount] = {};
+    bool any = false;
+    for (int k = 0; k < kLakeWinCount; ++k) {
+        const auto w = lakeWindow(k);
+        if (!w || w->r.drawn.size() != kTile) continue;
+        std::copy(w->r.drawn.begin(), w->r.drawn.end(), px.begin() + (std::ptrdiff_t)(kTile * k));
+        rect[k] = glm::vec4((float)w->lonC, (float)w->latC, (float)w->invSpanLon, (float)w->invSpanLat);
+        any = true;
+    }
+    m_lakeWinTex.reset();
+    if (any) {
+        RHI::TextureDesc td;
+        td.width = (uint32_t)kLakeWinRes; td.height = (uint32_t)(kLakeWinRes * kLakeWinCount);
+        td.format = RHI::Format::R32F; td.filter = RHI::Filter::Nearest;
+        td.wrap = RHI::Wrap::ClampToEdge; td.mipmaps = false; td.initialData = px.data();
+        m_lakeWinTex = dev->createTexture(td);
+    }
+    if (!RHI::valid(m_lakeWinUBO)) m_lakeWinUBO = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(rect), rect, RHI::BufferMemory::Dynamic);
+    else                           dev->updateBuffer(m_lakeWinUBO, 0, sizeof(rect), rect);
+    // El 1x1 seco: en Vulkan un sampler sin atar es INDEFINIDO, no ceros.
+    if (!RHI::valid(m_lakeWinDummy)) {
+        const float dry[1] = { Water::WATER_FILL_DRY };
+        RHI::TextureDesc dd;
+        dd.width = 1; dd.height = 1; dd.format = RHI::Format::R32F;
+        dd.filter = RHI::Filter::Nearest; dd.wrap = RHI::Wrap::ClampToEdge;
+        dd.mipmaps = false; dd.initialData = dry;
+        m_lakeWinDummy = dev->createTexture(dd);
+    }
+}
+
 /// Muestreo de la ventana. DELEGA en `waterWindowLevelAt`/`waterWindowFetchAt` (WaterFill.h), que
 /// es el gemelo declarado de `harukaLakeWinUV` del .glsl. No se reimplementa aqui: tres copias de la
 /// misma cuenta y la primera que se toque separa el agua que se nada de la que se ve.
 float TerrestrialPlanet::lakeWindowLevelAt(const glm::dvec3& dir) const {
-    const auto w = lakeWindow();
-    if (!w) return Water::WATER_FILL_DRY;
-    return Water::waterWindowLevelAt(w->r, dir, w->lonC, w->latC, w->invSpanLon, w->invSpanLat);
+    float m = Water::WATER_FILL_DRY;
+    for (int k = 0; k < kLakeWinCount; ++k)
+        if (const auto w = lakeWindow(k)) m = std::max(m, Water::waterWindowLevelAt(w->r, dir, w->lonC, w->latC, w->invSpanLon, w->invSpanLat));
+    return m;
 }
 
 
@@ -2668,9 +2692,16 @@ float TerrestrialPlanet::lakeWindowLevelAt(const glm::dvec3& dir) const {
 /// a 40 m" y "no hay lago" inventaría una rampa de agua que no existe y mojaría la ladera.
 float TerrestrialPlanet::lakeDrawnLevelAt(const glm::dvec3& dir) const {
     float win = Water::WATER_FILL_DRY;
-    if (const auto w = lakeWindow())
-        win = Water::waterWindowLevelAt(w->drawn, dir, w->lonC, w->latC, w->invSpanLon, w->invSpanLat);
+    for (int k = 0; k < kLakeWinCount; ++k)
+        if (const auto w = lakeWindow(k)) win = std::max(win, Water::waterWindowLevelAt(w->drawn, dir, w->lonC, w->latC, w->invSpanLon, w->invSpanLat));
     return std::max(win, lakeLevelAt(dir));
+}
+
+float TerrestrialPlanet::lakeMaxIn(const glm::dvec4& lonLat) const {
+    float m = m_waterCPU.empty() ? Water::WATER_FILL_DRY : Water::waterSphereMaxIn(m_waterMax, m_waterW, m_waterH, lonLat);
+    for (int k = 0; k < kLakeWinCount; ++k) if (const auto w = lakeWindow(k))
+        m = std::max(m, Water::waterWindowMaxIn(w->drawnMax, w->r.w, w->r.h, lonLat, w->lonC, w->latC, w->invSpanLon, w->invSpanLat));
+    return m;
 }
 
 float TerrestrialPlanet::lakeLevelAt(const glm::dvec3& dir) const {
@@ -2679,13 +2710,13 @@ float TerrestrialPlanet::lakeLevelAt(const glm::dvec3& dir) const {
     // ahi aunque el refinamiento local no lo haya resuelto entero. Es el mismo criterio que
     // `harukaWaterLevelAt` usa para combinar parche, lago y mar — una sola respuesta, sin ramas.
     const float win = lakeWindowLevelAt(dir);
-    if (m_waterCPU.empty() || m_heightW <= 0 || m_heightH <= 0) return win;
+    if (m_waterCPU.empty()) return win;
     const glm::vec2 uv = Terrain::equirectUV(glm::vec3(dir));
-    int x = (int)std::floor((double)uv.x * m_heightW);
-    int y = (int)std::floor((double)uv.y * m_heightH);
-    x = ((x % m_heightW) + m_heightW) % m_heightW;          // longitud envuelve
-    y = glm::clamp(y, 0, m_heightH - 1);                    // latitud no
-    const float coarse = m_waterCPU[(size_t)y * m_heightW + x];
+    int x = (int)std::floor((double)uv.x * m_waterW);
+    int y = (int)std::floor((double)uv.y * m_waterH);
+    x = ((x % m_waterW) + m_waterW) % m_waterW;          // longitud envuelve
+    y = glm::clamp(y, 0, m_waterH - 1);                  // latitud no
+    const float coarse = m_waterCPU[(size_t)y * m_waterW + x];
     return (win > coarse) ? win : coarse;
 }
 
@@ -2927,8 +2958,12 @@ bool TerrestrialPlanet::groundView(const glm::dvec3& cameraPos, double radiusM, 
                                                         radiusM, out.nodes);
     if (out.nodes.empty()) return false;
     out.heights      = m_nodeRenderer.heightsBuffer();
+    out.pads         = m_nodeRenderer.padsBuffer();
     out.baseField    = m_nodeRenderer.baseFieldOrDummy();
     out.materialUBO  = m_materialUBO;
+    out.lakeTex      = lakeTexOrDummy();
+    out.lakeWinTex   = lakeWinTexOrDummy();
+    out.lakeWinUBO   = m_lakeWinUBO;
     out.cutTex       = m_voxRenderer.cutTexture();
     out.cutSpace     = m_voxRenderer.cutSpace();
     out.cutFineSpace = m_voxRenderer.fineCutSpace();
@@ -2957,6 +2992,7 @@ void TerrestrialPlanet::prepare(const ViewCull& view) {
     {
         HARUKA_PROFILE("planet.lake");
         const glm::dvec3 rel = cameraPos - m_config.position;
+        refreshWaterMap();
         if (glm::length(rel) > 1.0) updateLakeWindow(rel);
     }
     // El frame de la GPU, antes del agua (fuera de cualquier render pass, como el resto de este `prepare`).
@@ -3291,7 +3327,7 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
     // coordenadas se quedan pequeñas, así que las derivadas vuelven a ser las de verdad.
     {
         const glm::dvec3 camRel = cameraPos - m_config.position;   // en DOUBLE: aquí está el valor exacto
-        const double T = (m_tiling > 0.01f) ? (double)m_tiling : 1.0;
+        const double T = ((m_tiling > 0.01f) ? (double)m_tiling : 1.0) * Terrain::kUntilePeriod;   // el patrón se cierra cada tantas baldosas (lib/untile.glsl)
         // `w` = ALTITUD DE LA CÁMARA sobre la esfera de referencia. Va aquí porque en el shader es
         // incalculable: `length(cámara − centro) − radio` es 6,37e6 − 6,371e6, cancelación catastrófica
         // que deja la cota con ~0,8 m de basura. En double la resta es exacta, y con ella el fragmento
@@ -3527,7 +3563,7 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
         const float hole0 = nearRingOK ? (float)Terrain::TERRAIN_CLIP_HOLE_M : 0.0f;
 
         m_ringCount = ringCount;
-        if ((int)m_ringParamUBOs.size() < ringCount) m_ringParamUBOs.resize((size_t)ringCount, RHI::BufferHandle{});
+        if ((int)m_ringParamUBOs.size() < ringCount) m_ringParamUBOs.resize((size_t)ringCount);
 
         // ── ALCANCE REAL DEL OLEAJE, IGUAL PARA TODOS LOS ANILLOS ───────────────────────────────
         //
@@ -3701,6 +3737,13 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
                 }
                 craterListNear(cameraPos, Terrain::TerrainNodeRenderer::kMaxCraters, sh.craterC, sh.craterU);
                 sh.groundCover = m_groundCover;
+                sh.marks = m_groundMarks; sh.eye = cameraPos;
+                sh.farCover = m_farCover;
+                if (m_farCover && !m_farCoverMap.empty()) {
+                    auto it = m_propDensityTex.find(m_farCoverMap);
+                    if (it == m_propDensityTex.end()) it = m_propDensityTex.emplace(m_farCoverMap, uploadPropDensityMap(m_farCoverMap)).first;
+                    sh.farCoverMap = RHI::valid(it->second) ? it->second : propWhiteTex();
+                }
                 m_nodeRenderer.setShade(sh);
                 // Las paredes del campo se pintan con la MISMA roca que el terreno.
                 m_voxRenderer.setRock(m_terrainAlbedoArray, m_materialTable.rockLayer(), m_tiling);
@@ -3721,21 +3764,13 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
                 w.heightTex   = m_heightTex;
                 w.lakeTex     = lakeTexOrDummy();
                 // La ventana fina: donde existe, es ELLA la que sabe de lagos (62 m/texel contra los
-                // 78 km del campo global). Si no hay, el dummy — nunca un descriptor sin atar.
+                // 25 km del campo global). Si no hay, el dummy — nunca un descriptor sin atar.
                 w.lakeWinTex  = lakeWinTexOrDummy();
                 w.lakeWinUBO  = m_lakeWinUBO;
-                w.oceanParams = m_oceanParamsValid ? m_oceanParamsUBO : RHI::BufferHandle{};
+                w.oceanParams = m_oceanParamsValid ? m_oceanParamsUBO.get() : RHI::BufferHandle{};
                 w.on          = m_hasWater && m_waterVisible;   // el IDE la apaga para editar
-                w.lakeLevelFn = [this](const glm::dvec3& dir) { return lakeDrawnLevelAt(dir); };   // the shore band too
-                w.lakeEpoch   = m_lakeEpoch;   // invalida la caché del 9x9 si cambió ventana o campo
-                if (const auto lw = lakeWindow()) {
-                    // Rect (lon, lat) de la ventana fina, para el atajo del filtro de agua: si el nodo
-                    // cae fuera, `lakeLevelFn` es el campo grueso y centro + 3x3 bastan sin el 9x9.
-                    const double halfLon = 0.5 * (lw->invSpanLon > 0.0 ? 1.0 / lw->invSpanLon : 0.0);
-                    const double halfLat = 0.5 * (lw->invSpanLat > 0.0 ? 1.0 / lw->invSpanLat : 0.0);
-                    w.lakeWindowRect = glm::vec4((float)(lw->lonC - halfLon), (float)(lw->latC - halfLat),
-                                                 (float)(lw->lonC + halfLon), (float)(lw->latC + halfLat));
-                }
+                w.lakeMaxFn   = [this](const glm::dvec4& lonLat) { return lakeMaxIn(lonLat); };   // the shore band too
+                w.lakeEpoch   = m_lakeEpoch;   // invalida la caché por nodo si cambió ventana o campo
                 w.seaLevelM  = m_oceanStateCPU.seaLevelM;
                 // (sin franja de rompiente: la medían las olas escritas, que se fueron el 14-11)
                 if (m_openSea.ready()) {   // el pase dibuja el mar abierto entero (fuera del líquido)
@@ -3756,10 +3791,13 @@ void TerrestrialPlanet::render(const glm::dvec3& cameraPos,
                     }
                     w.eyeInWater = depth > 0.0 && eyeH < sea ? 1 : 0;
                 }
-                if (m_waterOwner.lengthX > 0.0) {
-                    w.ownerOrigin = glm::vec4(glm::vec3(m_waterOwner.origin - cameraPos), 1.0f);
+                // Con el mapa SUBIDO y el origen de ESA versión (el de ahora puede ir una por delante). Sin él, dibuja este pase.
+                const Renderer::GpuSet* drawn = m_waterOwner.drawn ? Renderer::resources().gpu(m_waterOwner.drawn) : nullptr;
+                if (const auto* origin = drawn && !drawn->buffers.empty() ? drawn->metaAs<glm::dvec3>() : nullptr) {
+                    w.ownerOrigin = glm::vec4(glm::vec3(*origin - cameraPos), 1.0f);
                     w.ownerX = glm::vec4(glm::vec3(m_waterOwner.axisX), (float)m_waterOwner.lengthX);
                     w.ownerZ = glm::vec4(glm::vec3(m_waterOwner.axisZ), (float)m_waterOwner.lengthZ);
+                    w.ownerDrawn = drawn->buffers[0];
                 }
                 m_nodeRenderer.setWater(w);
             }

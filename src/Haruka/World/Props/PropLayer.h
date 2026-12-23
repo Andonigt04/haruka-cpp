@@ -4,24 +4,22 @@
  *
  * Espejo de `TerrainMaterialTable` (TerrainMaterial.h), que es el patrón de capas del terreno:
  * un material es una REGLA sobre clima/forma más cómo se ve lo que cae dentro. Aquí una capa de
- * prop es la MISMA regla de clima/forma más QUÉ OBJETO instala (árbol, roca, casa, camino,
- * construcción) y cómo lo escala.
+ * prop es la MISMA regla de clima/forma más QUÉ OBJETO instala (árbol, roca…) y cómo lo escala.
  *
  * ── EL ORDEN ES LA PRIORIDAD DE CONSTRUCCIÓN ───────────────────────────────────────────────
  * A diferencia de los materiales (donde `priority` desempata la textura de forma LOCAL), los
  * props ocupan ESPACIO. Por eso cada instancia RECLAMA un radio, y el orden de las capas en la
  * tabla decide quién instala primero:
  *
- *     [0] house → sitio de construcción: instala y reclama su radio de exclusión.
- *     [1] path  → camino: serpentea ENTRE lo ya reclamado y reclama su corredor.
- *     [2] tree/rock → árbol/roca: sus spots de Poisson que caen DENTRO de un claim previo se
- *                     DESCARTAN; el resto se instalan (el árbol pierde el spot que tomó la casa).
+ *     [0] tree  → árbol: instala y reclama su radio.
+ *     [1] rock  → roca: sus spots de Poisson que caen DENTRO de un claim previo se
+ *                     DESCARTAN; el resto se instalan (la roca pierde el spot que tomó el árbol).
  *
  * El pase recorre las capas EN ORDEN; cada capa respeta los claims que dejaron las anteriores
- * (y los que él ya puso). Así "se construyó una casa, se pusieron caminos después, y el árbol
+ * (y los que él ya puso). Así "se puso un árbol y la roca
  * que tenía ese spot ya no se instancia" es una propiedad, no un parche.
  *
- * El motor no conoce ninguna capa concreta: un planeta declara las suyas (casa, camino, árbol,
+ * El motor no conoce ninguna capa concreta: un planeta declara las suyas (árbol,
  * roca, liquen… desde `raw[ "propLayers" ]`) sin que este .cpp sepa que existen — la misma
  * información de diseño que la tabla de materiales.
  */
@@ -143,7 +141,7 @@ struct PropLayer {
     float maxDistM = 0.0f;
 
     /** @brief Qué objeto instala. NO es un enum del motor: es un identificador que este .cpp
-     *  apenas conoce ("tree", "rock", "house", "path"…). Vacío = esta capa nunca instala; el
+     *  apenas conoce ("tree", "rock"…). Vacío = esta capa nunca instala; el
      *  planner la empareja con su mesh/bake procedure (bakeTreeMesh) fuera de aquí. */
     std::string mesh;
     /** @brief Variantes del mesh (ver `PropVariant`). Vacío = la capa instala `mesh` a secas. */
@@ -154,11 +152,16 @@ struct PropLayer {
     /** @brief Multiplicador de DENSIDAD local [0,1]: 1 = todos los sitios válidos. El placer
      *  pincha con un hash de la celda contra este peso para dejar huecos sin patrón. */
     float density = 1.0f;
-    /** @brief ¿Instala BAJO el nivel del mar? Por defecto falso: un prop sumergido se dibuja
-     *  igual pero el océano lo tapa (coste de draw para algo que no se ve), así que el scatter se
-     *  salta las celdas con `heightM < 0`. Con `true`, la capa se asienta sobre el LECHO (la roca
-     *  "en el fondo"); coherente con `TerrainMaterial::submerged`. */
-    bool submerged = false;
+    /** @brief CUÁNTA AGUA AGUANTA ENCIMA (m), del mar o de un lago: 0 = se ahoga (lo normal: árbol, hierba, cactus);
+     *  1,5 = vive con el pie en el agua hasta esa hondura (junco, manglar); `kAnyWaterM` = cualquiera (la roca del lecho).
+     *  La MISMA regla para quien siembra en CPU, para la cubierta en GPU y para el terreno que la pinta de lejos.
+     *  En JSON, `"submerged": true` (escenas de antes) equivale a `kAnyWaterM`. */
+    float waterMaxM = 0.0f;
+    static constexpr float kAnyWaterM = 1e9f;
+    static constexpr float kWetShoreM = 0.3f;   ///< orilla mojada: quien se ahoga empieza a esta altura sobre el agua
+    /// La hondura máxima (nivel del agua − suelo, m; negativa = altura sobre el agua) en la que crece.
+    float waterLimitM() const { return waterMaxM > 0.0f ? waterMaxM : -kWetShoreM; }
+    bool  livesUnder(float depthM) const { return depthM <= waterLimitM(); }
     /** @brief Mapa de distribución opcional (ruta a textura). Cuando existe, MANDA sobre las
      *  bandas: `coverage` se multiplica por su valor [0,1] en el punto — el mismo rol que el
      *  `zoneMap` del terreno, pero por capa (pintas dónde crecen los árboles). Vacío = sin mapa. */
@@ -389,30 +392,7 @@ struct PropLayerTable {
     static PropLayerTable defaults() {
         PropLayerTable t;
 
-        // 0. CONSTRUCCIÓN: solo en suelo habitable (equivalente a "green" del terreno).
-        PropLayer build;
-        build.name  = "build";
-        build.mesh  = "house";
-        build.humMin  = 0.35f; build.humMax = 0.95f;
-        build.tempMin = -5.0f; build.tempMax = 38.0f;
-        build.slopeMax = 0.35f;                // casas no en vertientes
-        build.density  = 0.20f;
-        build.claimRadius = 6.0f;             // un solar reclama bastante
-        t.layers.push_back(build);
-
-        // 1. CAMINO: corre entre lo construido y reclama su corredor.
-        PropLayer path;
-        path.name = "path";
-        path.mesh = "path";
-        path.humMin = 0.30f; path.humMax = 0.98f;
-        path.tempMin = -10.0f; path.tempMax = 35.0f;
-        path.slopeMax = 0.45f;
-        path.density  = 0.08f;
-        path.claimRadius = 0.8f;
-        // un camino ES el prop: serializado como listado de parches, control del corredor.
-        t.layers.push_back(path);
-
-        // 3. ÁRBOL: SOLO en hierba y bosque — los materiales húmedos del terreno. Coherente con
+        // 0. ÁRBOL: SOLO en hierba y bosque — los materiales húmedos del terreno. Coherente con
         //    los nombres reales de `TerrainMaterialTable::defaults()` (`TerrainMaterial.h`):
         //    "grass/forest" son ahí `green` (húmedo cálido) y `taiga` (húmedo frío). El filtro
         //    `layer` exige un zoneMap en el planeta (sin mapa, layerAt=="" y no instala ningún
@@ -428,7 +408,7 @@ struct PropLayerTable {
         tree.claimRadius = 0.3f;   // reclama poco: solo el radio del tronco/raíz
         t.layers.push_back(tree);
 
-        // 4. ROCA: en pendiente levemente empinada o saliente; reclama poco. Coherente con el
+        // 1. ROCA: en pendiente levemente empinada o saliente; reclama poco. Coherente con el
         //    material `rock` del terreno: solo roca en suelo árido/empinado y en el lecho/costa,
         //    NUNCA en hierba-bosque (green/taiga) que le toca al árbol. Sin `when` se colaría en
         //    las zonas verdes que la pendiente baja y la humedad alta permiten.
@@ -438,7 +418,7 @@ struct PropLayerTable {
         rock.slopeMin = 0.2f; rock.slopeMax = 1.0f;
         rock.tempMin = -1e3f; rock.tempMax = 1e3f;
         rock.when     = "layer != green && layer != taiga";
-        rock.submerged = true;   // las rocas también cubren el LECHO (el "fondo" de la costa)
+        rock.waterMaxM = PropLayer::kAnyWaterM;   // las rocas también cubren el LECHO (el "fondo" de la costa)
         rock.density = 0.4f;
         rock.claimRadius = 0.4f;
         t.layers.push_back(rock);
@@ -453,7 +433,7 @@ struct PropLayerTable {
     }
 
     /** @brief Índice de la capa cuyo `mesh` coincide, o -1. Las capas de la tabla pueden
-     *  llamarse distinto que lo que instalan ("build" instala mesh "house"), y la PRIORIDAD de
+     *  llamarse distinto que lo que instalan, y la PRIORIDAD de
      *  construcción se lee por posión de lista, así que buscar por mesh es lo robusto. */
     int indexOfMesh(const std::string& mesh) const {
         for (size_t i = 0; i < layers.size(); ++i)
@@ -475,7 +455,7 @@ struct PropLayerTable {
                 {"seeds", L.seeds},
                 {"variants", vars},
                 {"density", L.density},
-                {"submerged", L.submerged},
+                {"waterMaxM", L.waterMaxM},
                 {"densityMap", L.densityMap},
                 {"zones", L.zones},
                 {"when", L.when},
@@ -508,7 +488,7 @@ struct PropLayerTable {
             L.name         = jl.value("name", std::string());
             L.mesh         = jl.value("mesh", std::string());
             L.density      = jl.value("density", 1.0f);
-            L.submerged    = jl.value("submerged", false);
+            L.waterMaxM    = std::max(0.0f, jl.value("waterMaxM", jl.value("submerged", false) ? PropLayer::kAnyWaterM : 0.0f));
             L.densityMap   = jl.value("densityMap", std::string());
             L.zones        = jl.value("zones", std::vector<std::string>{});
             L.when         = jl.value("when", std::string());

@@ -32,8 +32,10 @@ layout(location = 3) out vec2 TexCoord;
 // EL AIRE entre el ojo y el vértice (lib/aerial.glsl, por vértice: ver `harukaAerialTS`).
 layout(location = 4) out vec3 AerialT;
 layout(location = 5) out vec3 AerialS;
+layout(location = 6) out float Fade;
 
 void main() {
+    Fade = 1.0;
     const vec4 q = harukaInstanceQuat();
     const vec3 camRel = harukaInstancePoint(q, aPos) + u_originRel.xyz;
     FragPos  = camRel;

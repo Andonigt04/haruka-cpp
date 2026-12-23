@@ -1,0 +1,45 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+// SONDA DEL MANTO DE HOJAS: `lib/canopy_shade.glsl` (la hierba de lejos en terrain_node.frag) contra las CARAS REALES de la
+// malla, iluminadas una a una con la misma función que prop_inst.frag y pesadas por lo que ocupan en la imagen.
+// Entrada: [0] = nº de casos · [1] = nº de triángulos · [2] = |n.y| medio · [4..6] = color · [8..10] = material ·
+// por caso (desde 12) 4: vista xyz, ensanche · luego 4 por triángulo: normal en el marco (Este, vertical, Norte), área.
+// Salida: 12 por caso (manto · malla · el mismo color sobre suelo plano).
+#define HARUKA_NO_DERIVATIVES
+#include "lib/canopy_shade.glsl"
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) writeonly buffer Out { float uOut[]; };
+layout(std430, binding = 1) readonly  buffer In  { float uIn[];  };
+void main()
+{
+    const uint i = gl_GlobalInvocationID.x, nc = uint(uIn[0]), nt = uint(uIn[1]);
+    if (i >= nc) return;
+    const vec3 leaf = vec3(uIn[4], uIn[5], uIn[6]), mat = vec3(uIn[8], uIn[9], uIn[10]);
+    const uint b = 12u + i * 4u;
+    const vec3 V = normalize(vec3(uIn[b], uIn[b + 1u], uIn[b + 2u]));
+    const float widen = uIn[b + 3u];
+    const vec3 up = uSkyUp.xyz, L = normalize(uSkySunDir.xyz), P = -V * 80.0;
+    const vec3 c = harukaCanopyShade(leaf, uIn[2], mat, V, up, harukaSkyCoords(up), 0.0, P);
+
+    const vec3 e1 = normalize(abs(up.y) < 0.99 ? cross(up, vec3(0, 1, 0)) : cross(up, vec3(1, 0, 0))), e2 = cross(up, e1);
+    const HarukaToonParams p = HarukaToonParams(1.0, 0.0, 1.0, 0.0, 0.0);
+    vec3 sum = vec3(0.0); float ws = 0.0;
+    for (uint y = 0u; y < 24u; ++y) {              // cada mata sale girada: el mismo trozo con 24 giros
+        const float a = float(y) * 0.2617994;
+        for (uint t = 0u; t < nt; ++t) {
+            const uint q = 12u + nc * 4u + t * 4u;
+            // Lo que OCUPA es la mata ensanchada en horizontal (su cara real); la LUZ es la de su forma (prop_inst.vert no la tumba).
+            const vec3 n = vec3(uIn[q], uIn[q + 1u], uIn[q + 2u]);
+            const vec3 h = e1 * (n.x * cos(a) - n.z * sin(a)) + e2 * (n.x * sin(a) + n.z * cos(a));
+            const vec3 N = h + up * n.y;
+            const float w = uIn[q + 3u] * max(dot(h + up * (n.y * widen), V), 0.0);
+            if (w <= 0.0) continue;
+            const HarukaToonLight li = HarukaToonLight(uSkySunGround.rgb, uSkyMoonGround.rgb, harukaSkyAmbient(N, up) * mat.z, harukaLamp(N, P), uSkyAmbientUp.rgb);
+            sum += w * harukaToonShadeLit(leaf, N, N, L, V, mat.x, mat.y, p, li); ws += w;
+        }
+    }
+    const vec3 m = sum / max(ws, 1e-9);
+    const float d = harukaFacetBand(0.0, dot(up, L), 1.0);
+    const vec3 g = harukaLit(leaf, uSkySunGround.rgb * d + harukaSkyAmbient(up, up));
+    for (int k = 0; k < 3; ++k) { uOut[i * 12u + k] = c[k]; uOut[i * 12u + 4u + k] = m[k]; uOut[i * 12u + 8u + k] = g[k]; }
+}

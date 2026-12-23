@@ -30,10 +30,6 @@ void Shadow::setupFramebuffer() {
     }
 }
 
-Shadow::~Shadow() {
-    if (RHI::valid(m_pass)) {
-        if (RHI::Device* dev = RHI::device()) dev->destroy(m_pass);
-    }
-}
+Shadow::~Shadow() = default;   // `m_pass` frees itself, and its textures with it
 
 }} // namespace Haruka::Renderer

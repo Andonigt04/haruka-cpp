@@ -2,11 +2,10 @@
 
 // ===========================================================================
 // CÚMULO de lejanía: un "prop ya fundido" en una sola malla, para CUALQUIER forma (árbol,
-// hierba, roca y casa son el mismo scatter; el individuo lejano es sub-píxel y el cull lo tira,
+// hierba y roca son el mismo scatter; el individuo lejano es sub-píxel y el cull lo tira,
 // así que el horizonte se quedaba en hierba rala y rocas que se desvanecían a 3 km). El cúmulo
 // sustituye a TODO lo individual de una celda (40-120 m según banda) por una masa de su MISMO
-// tipo: un bosque (20-28 árboles), un pedregal (cantos medio enterrados), una aldea (casitas con
-// tejado) o una pradera (matas bajas). A esa distancia la masa lee como la forma ya pobladísima.
+// tipo: un bosque (20-28 árboles), un pedregal (cantos medio enterrados), o una pradera (matas bajas). A esa distancia la masa lee como la forma ya pobladísima.
 //
 // DETALLE: la masa debe leer como un DESCALADO DE RESOLUCIÓN de la forma real, no como un bloque
 // liso — copas pequeñas separadas (cielo entre medias), techo con jitter (dentellado), tinte por
@@ -36,6 +35,8 @@ namespace Haruka::Tools {  namespace ProcGraph {
 /** @brief Ancho nominal de la masa (m). Quien la instancia escala `celda/este`.
  *  Lo usa también el collider del cúmulo (una sola caja envolvente). */
 inline constexpr float kClumpFootprintM = 30.0f;
+/// Hasta dónde llega su malla desde el centro, en `footprintM` (el disco de centros más la copa mayor; lo vigila `prop_clump_fits`).
+inline constexpr float kClumpReach = 0.72f;
 
 /**
  * @brief Hornea la masa del cúmulo, base en y=0 en el origen.
@@ -45,8 +46,8 @@ inline constexpr float kClumpFootprintM = 30.0f;
  * y `canopy` factor de copa. `footprintM` gobierna la extensión horizontal. El
  * detalle recorta individuos y densidad (el LOD por píxel del prop).
  *
- * `shapeKind` = la forma del prop BASE (0 árbol/hierba, 1 roca, 2 casa): cada
- * forma hornea su propia masa (bosque, pedregal, aldea/racimo de tejados). Es
+ * `shapeKind` = la forma del prop BASE (0 árbol/hierba, 1 roca): cada
+ * forma hornea su propia masa (bosque, pedregal). Es
  * como `PropShapeKind`, pero con un int: esta cabecera (herramienta) no depende
  * del mundo.
  */
@@ -185,8 +186,7 @@ inline TreeMeshData bakeClumpMesh(uint32_t seed, TreeStyle style, float heightM,
 
     // ── MASAS NO VEGETALES ──────────────────────────────────────────────────
     // ROCA → PEDREGAL: la forma lejana de un campo de rocas es un montículo de cantos medio
-    // enterrados con tintes de roca+musgo, no un bosque. CASA → ALDEA: un racimo de casitas con
-    // techo de pirámide — la silueta de un asentamiento lejano son sus tejados.
+    // enterrados con tintes de roca+musgo, no un bosque.
     //
     // Mismo contrato que la vegetación: determinista por seed, aplanado, detalle = LOD por píxel,
     // y un solo partId 0 (la masa entera se rompe como bloque; la de hierba, sin collider).
@@ -215,42 +215,6 @@ inline TreeMeshData bakeClumpMesh(uint32_t seed, TreeStyle style, float heightM,
             const glm::vec3 tint = rockBase * (0.80f + 0.45f * WhiteNode::hashFloat(t, 27, 0, seed));
             appendSphere(c + glm::vec3(0.0f, eyed, 0.0f), R, squish, 0,
                          moss < 0.30f ? tint : glm::mix(tint, mossCol, 0.40f));
-        }
-        return finishMesh();
-    }
-
-    if (shapeKind == 2) {   // casa → aldea
-        auto appendHouse = [&](const glm::vec3& center, float w, float h,
-                               const glm::vec3& wall, const glm::vec3& roofCol) {
-            const glm::vec3 cc(center.x, center.y + h * 0.5f, center.z);   // suelo en y=0
-            const glm::vec3 hw(w * 0.5f, h * 0.5f, w * 0.5f);
-            auto v = [&](float x, float y, float z) {
-                const glm::vec3 p = cc + glm::vec3(x, y, z) * hw;
-                return ctx.addV(p, glm::normalize(p - cc), glm::vec2(0.5f, 0.5f), 0, wall);
-            };
-            size_t A0 = v(-1, -1, -1), A1 = v(1, -1, -1), A2 = v(1, -1, 1), A3 = v(-1, -1, 1);
-            size_t B0 = v(-1,  1, -1), B1 = v(1,  1, -1), B2 = v(1,  1, 1), B3 = v(-1,  1, 1);
-            ctx.addQuad(A1, A0, B0, B1);   // -z (sin suelo: lo tapa el terreno)
-            ctx.addQuad(A3, A2, B2, B3);   // +z
-            ctx.addQuad(A0, A3, B3, B0);   // -x
-            ctx.addQuad(A2, A1, B1, B2);   // +x
-            const size_t ap = ctx.addV(cc + glm::vec3(0.0f, h * 0.5f + w * 0.30f, 0.0f),
-                                       glm::vec3(0, 1, 0), glm::vec2(0.5f, 1.0f), 0, roofCol);
-            const size_t corn[4] = {B0, B1, B2, B3};
-            for (int e = 0; e < 4; ++e) ctx.addTri(corn[e & 3], corn[(e + 1) & 3], ap);
-        };
-        const int nHouse = 3 + (int)(WhiteNode::hashFloat(0, 30, 0, seed) * 3.0f);   // 3..5
-        for (int t = 0; t < nHouse; ++t) {
-            const float ang = 2.0f * kPi * WhiteNode::hashFloat(t, 31, 0, seed);
-            const float rr  = discR * (0.10f + 0.80f * WhiteNode::hashFloat(t, 32, 0, seed));
-            const glm::vec3 c(std::cos(ang) * rr, 0.0f, std::sin(ang) * rr);
-            const float w   = footprintM * (0.11f + 0.05f * WhiteNode::hashFloat(t, 33, 0, seed));
-            const float h   = w * (0.50f + 0.25f * WhiteNode::hashFloat(t, 34, 0, seed));
-            const float tint = 0.85f + 0.30f * WhiteNode::hashFloat(t, 35, 0, seed);
-            const bool straw = WhiteNode::hashFloat(t, 36, 0, seed) > 0.6f;   // un tejado de paja
-            appendHouse(c, w, h,
-                        glm::vec3(0.72f, 0.62f, 0.46f) * tint,
-                        (straw ? glm::vec3(0.74f, 0.66f, 0.42f) : glm::vec3(0.42f, 0.22f, 0.16f)) * tint);
         }
         return finishMesh();
     }

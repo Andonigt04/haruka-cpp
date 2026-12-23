@@ -3,7 +3,7 @@
  * @brief ENSAMBLADOR final de la capa de props: de capa colocada a SceneObject.
  *
  * Une las tres piezas del pipeline:
- *   1. `placeProps`      — pase ORDENADO de las capas (la casa reclama, el árbol cede).
+ *   1. `placeProps`      — pase ORDENADO de las capas (la primera reclama, las demás ceden).
  *   2. `TerrainPropField`— convierte el parche plano (px,pz) en el campo esférico real.
  *   3. `bakeTreeMesh` + `bakeTreeTextures` → `MeshRendererComponent` + `MaterialComponent`.
  *
@@ -45,7 +45,7 @@ namespace Haruka::World::Props {
 /** @brief Ancla del parche en el MUNDO (dónde vive la retícula plana sobre la esfera). */
 struct PropWorldAnchor {
     glm::dvec3 planetCenter = glm::dvec3(0.0);  // centro del planeta (m)
-    double     radius       = 6371000.0;        // radio del planeta (m)
+    double     radius       = 0.0;              // radio del planeta (m); 0 = sin dar
     glm::vec3  centerDir    = glm::vec3(1,0,0); // dirección del centro del parche (unit)
     glm::vec3  u            = glm::vec3(0,1,0); // base tangente: dirección de px (m/unidad)
     glm::vec3  v            = glm::vec3(0,0,1); // base tangente: dirección de pz (m/unidad)

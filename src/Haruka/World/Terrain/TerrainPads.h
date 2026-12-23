@@ -63,6 +63,8 @@
  */
 #pragma once
 
+#include "Haruka/World/Terrain/TerrainRelief.h"   // crestas, valles y cortados: van en el mismo buffer, debajo de las plataformas
+#include <cassert>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <algorithm>
@@ -87,6 +89,10 @@ struct TerrainPad {
     double     heightM = 0.0;             ///< cota del suelo dentro, en el centro (m sobre el radio base)
     glm::dvec2 slope{ 0.0, 0.0 };         ///< pendiente (m por m, hacia east y north): una rampa; 0 = llana
     double     marginM = 4.0;             ///< ancho de la fusión con el terreno, fuera (m)
+    /// LO QUE HAY ENCIMA dentro del polígono (sin el margen): el id de su fila en la tabla de materiales
+    /// (`World/Materials/MaterialTable.h`), p. ej. la losa de una vía o el suelo de una casa. 0 = el propio terreno.
+    /// Quien lo lee (la cubierta del suelo: crece según la `fertility` de ese material) lo hace por `surfaceAt`.
+    uint16_t   surface = 0;
 };
 
 /// El marco tangente de una dirección: `east` = el ESTE DEL MAPA (longitud del juego `atan2(z, x)` DEcreciente:
@@ -129,12 +135,13 @@ inline TerrainPad padFromLocalPolygon(const glm::dvec3& position, const glm::dqu
  * @brief El conjunto de plataformas del planeta, empaquetado.
  *
  * Disposición de `packed()` (palabras de 32 bits; los enteros van como sus bits en un float):
- *   [0] nº de grupos (u) · [1] nº de ZONAS (u) · [2] palabra de la primera zona (u) · [3] 0
+ *   [0] nº de grupos (u) · [1] nº de ZONAS (u) · [2] palabra de la primera zona (u) · [3] palabra del RELIEVE (u; 0 = no hay)
+ *   relieve: nº de juegos (u) · 0 · 0 · 0 · un grupo de 20 palabras por juego (sus listas son palabras de tramo) · los tramos (`relief::kWords`)
  *   grupo g en 4 + 20·g: chi.xyz · clo.xyz · east.xyz · north.xyz · x0 · y0 · celda (m) · nx (u) · ny (u) · celdas (u: palabra) · 0 · 0
  *   celdas: por celda 2 u — (palabra de su lista, cuántas)
  *   listas: u — palabra de cada plataforma
  *   zona z en [2] + 20·z: como un grupo, pero sus listas son ÍNDICES DE GRUPO (u, crecientes)
- *   plataforma: chi.xyz · clo.xyz · east.xyz · north.xyz · cota · margen² · lados (u) · 0 · pendiente.xy · 8 × (ax, ay, dx, dy, 1/|d|²)
+ *   plataforma: chi.xyz · clo.xyz · east.xyz · north.xyz · cota · margen² · lados (u) · material de encima (u, 0 = terreno) · pendiente.xy · 8 × (ax, ay, dx, dy, 1/|d|²)
  */
 class TerrainPads {
 public:
@@ -150,11 +157,26 @@ public:
 
     /// El radio base del planeta con que se dimensiona el índice (el MISMO que se pasará a `apply`).
     void setRadius(double radiusM) {
-        if (radiusM > 0.0 && radiusM != m_radius) { m_radius = radiusM; m_index.clear(); rebuild(); }   // el índice depende del radio
+        if (radiusM > 0.0 && radiusM != m_radius) { m_radius = radiusM; m_index.clear(); for (ReliefSet& r : m_reliefs) r.g = GroupIndex{}; rebuild(); }   // el índice depende del radio
     }
     double radius() const { return m_radius; }
     /// Vacía todo.
-    void clear() { m_groups.clear(); m_index.clear(); rebuild(); }
+    void clear() { m_groups.clear(); m_index.clear(); m_reliefs.clear(); ++m_reliefRevision; rebuild(); }
+    /// Añade un juego de líneas de RELIEVE (una sierra: `TerrainRelief.h`). Va debajo de todas las plataformas. Devuelve su índice.
+    int addRelief(std::vector<ReliefStroke> strokes) {
+        m_reliefs.push_back(ReliefSet{ std::move(strokes), {} });
+        rebuild();
+        ++m_reliefRevision;
+        return (int)m_reliefs.size() - 1;
+    }
+    void removeRelief(int r) {
+        if (r < 0 || r >= (int)m_reliefs.size()) return;
+        m_reliefs[(size_t)r] = ReliefSet{};
+        rebuild();
+        ++m_reliefRevision;
+    }
+    /// Sube cuando cambia el RELIEVE (no con las plataformas): quien rellenó las cuencas de los lagos las rehace. Solo el hilo que escribe.
+    uint64_t reliefRevision() const { return m_reliefRevision; }
     /// Añade un GRUPO de plataformas (un asentamiento). Devuelve su índice.
     int addGroup(std::vector<TerrainPad> pads) {
         m_groups.push_back(std::move(pads));
@@ -186,8 +208,9 @@ public:
      *  (el mismo que el render: `uMisc.x` en `terrain_node.comp`).
      *  ⚠️ GEMELO de `harukaTerrainPads` (lib/terrain_pads.glsl): mismas operaciones, mismo orden.
      */
-    static float apply(const float* w, size_t words, const glm::dvec3& dir, double radiusM, float h) {
+    static float apply(const float* w, size_t words, const glm::dvec3& dir, double radiusM, float h, float minFeatureM = 0.5f) {
         if (!w || words < 4) return h;
+        h = applyRelief(w, dir, radiusM, h, minFeatureM);
         const uint32_t nz = bitsU(w[1]), zoneWord = bitsU(w[2]);
         double hd = (double)h;
         for (uint32_t z = 0; z < nz; ++z) {
@@ -198,17 +221,110 @@ public:
         }
         return (float)hd;
     }
+    /// Solo el relieve dibujado (`TerrainRelief.h`), debajo de las plataformas. ⚠️ GEMELO de la primera mitad de `harukaTerrainGround`.
+    static float applyRelief(const float* w, const glm::dvec3& dir, double radiusM, float h, float minFeatureM) {
+        const uint32_t base = bitsU(w[3]);
+        if (base == 0u) return h;
+        relief::State st;
+        glm::dvec3 p(0.0), wv(0.0);
+        bool any = false;
+        const uint32_t n = bitsU(w[base]);
+        for (uint32_t g = 0; g < n; ++g) {
+            uint32_t list = 0, cnt = 0;
+            if (!cellOf(w, w + base + 4 + (size_t)kGroupWords * g, dir, radiusM, list, cnt)) continue;
+            if (cnt > 0 && !any) { any = true; p = dir * radiusM; wv = relief::warp(p); }
+            for (uint32_t k = 0; k < cnt; ++k) relief::stroke(w + bitsU(w[list + k]), dir, wv, radiusM, (double)h, st);
+        }
+        return any ? (float)relief::finish(st, p, (double)h, minFeatureM) : h;
+    }
     /// Recorrer TODOS los grupos, sin zonas: la referencia de `terrain_pads_zones_exact` (lo que `apply` hacía hasta el 18-12).
     static float applyAllGroups(const float* w, size_t words, const glm::dvec3& dir, double radiusM, float h) {
         if (!w || words < 4) return h;
+        h = applyRelief(w, dir, radiusM, h, 0.5f);
         const uint32_t ng = bitsU(w[0]);
         double hd = (double)h;
         for (uint32_t g = 0; g < ng; ++g) hd = groupApply(w, g, dir, radiusM, hd);
         return (float)hd;
     }
-    float apply(const glm::dvec3& dir, double radiusM, float h) const {
+    /**
+     * @brief EL MATERIAL DE ENCIMA en `dir`: el `surface` de la última plataforma (en el orden de `apply`) que tiene
+     *  uno y cuyo polígono contiene el punto; 0 = ninguna (el terreno). El margen no cuenta: ahí ya es terreno.
+     *  ⚠️ GEMELO de `harukaTerrainSurface` (lib/terrain_pads.glsl).
+     */
+    static uint32_t surfaceAt(const float* w, size_t words, const glm::dvec3& dir, double radiusM) {
+        if (!w || words < 4) return 0u;
+        const uint32_t nz = bitsU(w[1]), zoneWord = bitsU(w[2]);
+        uint32_t s = 0u;
+        for (uint32_t z = 0; z < nz; ++z) {
+            const float* Z = w + zoneWord + (size_t)kGroupWords * z;
+            uint32_t list = 0, cnt = 0;
+            if (!cellOf(w, Z, dir, radiusM, list, cnt)) continue;
+            for (uint32_t k = 0; k < cnt; ++k) {
+                uint32_t gl = 0, gc = 0;
+                const uint32_t g = bitsU(w[list + k]);
+                if (!cellOf(w, w + 4 + (size_t)kGroupWords * g, dir, radiusM, gl, gc)) continue;
+                for (uint32_t j = 0; j < gc; ++j) s = padSurface(w + bitsU(w[gl + j]), dir, radiusM, s);
+            }
+        }
+        return s;
+    }
+    uint32_t surfaceAt(const glm::dvec3& dir, double radiusM) const {
         const std::vector<float>* p = m_live.load(std::memory_order_acquire);
-        return p->size() > 4 ? apply(p->data(), p->size(), dir, radiusM, h) : h;
+        return p->size() > 4 ? surfaceAt(p->data(), p->size(), dir, radiusM) : 0u;
+    }
+    /**
+     * @brief A cuántos metros de `dir` está lo CONSTRUIDO más cercano (una plataforma cuyo `surface` cumple `blocks(id)`):
+     *  0 = dentro de ella, `maxM` = nada tan cerca. Lo pide quien instala algo ANCHO (la masa de lejanía de 40-120 m):
+     *  mirar solo su centro la dejaba encima de las calles y las casas de al lado.
+     */
+    template <class Blocks>
+    double surfacedDistance(const glm::dvec3& dir, double radiusM, double maxM, Blocks&& blocks) const {
+        const std::vector<float>& P = packed();
+        const float* w = P.data();
+        double best = maxM;
+        if (P.size() <= 4) return best;
+        for (uint32_t g = 0; g < bitsU(w[0]) && best > 0.0; ++g) {
+            const float* G = w + 4 + (size_t)kGroupWords * g;
+            const int nx = (int)bitsU(G[15]), ny = (int)bitsU(G[16]);
+            if (nx <= 0 || ny <= 0) continue;
+            const glm::dvec3 q = dir - loadD(G);
+            const double cell = (double)G[14];
+            const double x = radiusM * (q.x * (double)G[6] + q.y * (double)G[7] + q.z * (double)G[8]) - (double)G[12];
+            const double y = radiusM * (q.x * (double)G[9] + q.y * (double)G[10] + q.z * (double)G[11]) - (double)G[13];
+            if (x < -best || y < -best || x > nx * cell + best || y > ny * cell + best) continue;
+            const int i0 = std::max(0, (int)std::floor((x - best) / cell)), i1 = std::min(nx - 1, (int)std::floor((x + best) / cell));
+            const int j0 = std::max(0, (int)std::floor((y - best) / cell)), j1 = std::min(ny - 1, (int)std::floor((y + best) / cell));
+            for (int j = j0; j <= j1; ++j)
+                for (int i = i0; i <= i1; ++i) {
+                    const float* C = w + bitsU(G[17]) + 2u * ((uint32_t)j * (uint32_t)nx + (uint32_t)i);
+                    for (uint32_t k = 0; k < bitsU(C[1]); ++k) {
+                        const float* pad = w + bitsU(w[bitsU(C[0]) + k]);
+                        const uint32_t s = bitsU(pad[15]);
+                        if (s != 0u && blocks(s)) best = std::min(best, padDistance(pad, dir, radiusM));
+                    }
+                }
+        }
+        return best;
+    }
+    /// Una plataforma: su `surface` si lo tiene y el punto cae en su polígono; si no, `cur`. ⚠️ Gemelo de `harukaPadSurface`.
+    static uint32_t padSurface(const float* P, const glm::dvec3& dir, double radiusM, uint32_t cur) {
+        const uint32_t s = bitsU(P[15]);
+        if (s == 0u) return cur;
+        const glm::dvec3 q = dir - loadD(P);
+        const double lx = radiusM * (q.x * (double)P[6] + q.y * (double)P[7] + q.z * (double)P[8]);
+        const double ly = radiusM * (q.x * (double)P[9] + q.y * (double)P[10] + q.z * (double)P[11]);
+        const uint32_t n = bitsU(P[14]);
+        for (uint32_t i = 0; i < n; ++i) {
+            const float* E = P + kEdgeWord + 5 * i;
+            const double px = lx - (double)E[0], py = ly - (double)E[1];
+            if ((double)E[2] * py - (double)E[3] * px < 0.0) return cur;   // fuera de un lado
+        }
+        return n >= 3u ? s : cur;
+    }
+    /// `minFeatureM` = lo que mide el triángulo que llevará esta altura (como en `terrainDetail`): solo lo usa el relieve.
+    float apply(const glm::dvec3& dir, double radiusM, float h, float minFeatureM = 0.5f) const {
+        const std::vector<float>* p = m_live.load(std::memory_order_acquire);
+        return p->size() > 4 ? apply(p->data(), p->size(), dir, radiusM, h, minFeatureM) : h;
     }
 
 private:
@@ -238,6 +354,21 @@ private:
         const float* C = w + bitsU(G[17]) + 2u * ci;
         list = bitsU(C[0]); cnt = bitsU(C[1]);
         return true;
+    }
+    /// Metros de `dir` al polígono de una plataforma (0 = dentro).
+    static double padDistance(const float* P, const glm::dvec3& dir, double radiusM) {
+        const glm::dvec3 q = dir - loadD(P);
+        const glm::dvec2 p(radiusM * (q.x * (double)P[6] + q.y * (double)P[7] + q.z * (double)P[8]),
+                           radiusM * (q.x * (double)P[9] + q.y * (double)P[10] + q.z * (double)P[11]));
+        bool inside = true;
+        double d = 1e30;
+        for (uint32_t i = 0; i < bitsU(P[14]); ++i) {
+            const float* E = P + kEdgeWord + 5 * i;
+            const glm::dvec2 a((double)E[0], (double)E[1]), e((double)E[2], (double)E[3]);
+            if (cross2(e, p - a) < 0.0) inside = false;
+            d = std::min(d, segPointDist(a, a + e, p));
+        }
+        return inside ? 0.0 : d;
     }
     /// Las plataformas del grupo `g` sobre `hd`. ⚠️ Gemelo de `harukaPadGroup`.
     static double groupApply(const float* w, uint32_t g, const glm::dvec3& dir, double radiusM, double hd) {
@@ -333,12 +464,18 @@ private:
         std::vector<glm::dvec3> padCenter;
         std::vector<double>     padReach;
     };
+    /// Un juego de líneas de relieve y su rejilla (los tramos, en `g.padWords`).
+    struct ReliefSet { std::vector<ReliefStroke> strokes; GroupIndex g; };
+    void buildRelief(ReliefSet& r);
+    void packRelief();
     void buildZones(const std::vector<size_t>& live);
     void buildGroup(size_t g);
     void rebuild();
 
     std::vector<std::vector<TerrainPad>> m_groups;
     std::vector<GroupIndex> m_index;   ///< paralelo a `m_groups`
+    std::vector<ReliefSet>  m_reliefs;
+    uint64_t m_reliefRevision = 0;
     std::vector<float> m_packed;   ///< lo que construye `rebuild` (solo el hilo que escribe)
     std::vector<Cap>   m_caps;
     size_t   m_padCount = 0;
@@ -348,7 +485,7 @@ private:
     std::atomic<const std::vector<float>*>         m_live{ nullptr };
     struct Retired { std::chrono::steady_clock::time_point at; std::unique_ptr<std::vector<float>> buf; };
     std::vector<Retired> m_retired;
-    double   m_radius = 6371000.0;
+    double   m_radius = 0.0;   ///< 0 hasta `setRadius`: sin radio no hay índice (no hay Tierra por defecto)
 };
 
 inline void TerrainPads::buildGroup(size_t gi) {
@@ -357,6 +494,7 @@ inline void TerrainPads::buildGroup(size_t gi) {
     G = GroupIndex{};
     G.built = true;
     if (pads.empty()) return;
+    assert(m_radius > 0.0 && "TerrainPads: setRadius antes de añadir plataformas");
     // El radio de `setRadius` dimensiona el índice; `apply` debe recibir el mismo (las cajas se inflan
     // además con el margen + 1 m).
     const double kR = m_radius;
@@ -378,6 +516,7 @@ inline void TerrainPads::buildGroup(size_t gi) {
         for (int i = 0; i < 3; ++i) { P[6 + i] = (float)p.east[i]; P[9 + i] = (float)p.north[i]; }
         P[12] = (float)p.heightM;
         P[16] = (float)p.slope.x; P[17] = (float)p.slope.y;
+        P[15] = uBits((uint32_t)p.surface);   // el material de encima (0 = el terreno)
         const double margin = std::max(p.marginM, 0.01);
         P[13] = (float)(margin * margin);
         const int n = std::clamp(p.count, 0, TerrainPad::kMaxVerts);
@@ -526,6 +665,7 @@ inline void TerrainPads::rebuild() {
         m_caps.push_back({ G.gc, G.cosMin });
     }
     buildZones(live);
+    packRelief();
     // Publicar: el nuevo entra con un store release; el viejo se retira (ver la nota de HILOS).
     const auto now = std::chrono::steady_clock::now();
     m_retired.erase(std::remove_if(m_retired.begin(), m_retired.end(), [&](const Retired& r) {
@@ -536,6 +676,107 @@ inline void TerrainPads::rebuild() {
     m_cur = std::move(fresh);
     m_padCountLive.store(m_padCount, std::memory_order_release);
     m_revision.fetch_add(1, std::memory_order_acq_rel);
+}
+
+inline void TerrainPads::buildRelief(ReliefSet& r) {
+    GroupIndex& G = r.g;
+    G = GroupIndex{};
+    G.built = true;
+    if (r.strokes.empty()) return;
+    assert(m_radius > 0.0 && "TerrainPads: setRadius antes de añadir relieve");
+    const double kR = m_radius;
+    glm::dvec3 sum(0.0);
+    for (const ReliefStroke& s : r.strokes) sum += glm::normalize(s.center);
+    G.gc = glm::normalize(sum);
+    tangentFrame(G.gc, G.ge, G.gn);
+    G.padWords.assign(r.strokes.size() * (size_t)relief::kWords, 0.0f);
+    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300, narrow = 1e300;
+    std::vector<double> half;
+    for (size_t k = 0; k < r.strokes.size(); ++k) {
+        const ReliefStroke& s = r.strokes[k];
+        float* S = G.padWords.data() + k * (size_t)relief::kWords;
+        const glm::dvec3 c = glm::normalize(s.center);
+        storeD(S, c);
+        for (int i = 0; i < 3; ++i) { S[6 + i] = (float)s.east[i]; S[9 + i] = (float)s.north[i]; }
+        S[12] = (float)s.a.x; S[13] = (float)s.a.y;
+        S[14] = (float)(s.b.x - s.a.x); S[15] = (float)(s.b.y - s.a.y);
+        const double L2 = (double)S[14] * (double)S[14] + (double)S[15] * (double)S[15];
+        S[16] = (float)(L2 > 0.0 ? 1.0 / L2 : 0.0);
+        S[17] = (float)s.heightA; S[18] = (float)s.heightB;
+        S[19] = (float)std::max(s.widthM, 1.0);
+        S[20] = uBits((uint32_t)s.kind);
+        S[21] = (float)std::clamp(s.rough, 0.0, 1.0);
+        const double rr = std::max(glm::length(s.a), glm::length(s.b)) + s.reachM() + 1.0;
+        const glm::dvec3 q = c - G.gc;
+        const double cx = kR * glm::dot(q, G.ge), cy = kR * glm::dot(q, G.gn);
+        x0 = std::min(x0, cx - rr); y0 = std::min(y0, cy - rr); x1 = std::max(x1, cx + rr); y1 = std::max(y1, cy + rr);
+        half.push_back(rr); narrow = std::min(narrow, s.widthM);
+        G.cosMin = std::min(G.cosMin, std::cos(std::min(3.0, std::acos(std::clamp(glm::dot(c, G.gc), -1.0, 1.0)) + rr / kR)));
+    }
+    double cell = std::max(narrow * 0.5, 8.0);
+    while ((x1 - x0) / cell * (y1 - y0) / cell > 256.0 * 256.0) cell *= 1.25;
+    G.x0 = x0; G.y0 = y0; G.cell = cell;
+    G.nx = (uint32_t)std::max(1.0, std::ceil((x1 - x0) / cell));
+    G.ny = (uint32_t)std::max(1.0, std::ceil((y1 - y0) / cell));
+    // Las esquinas de cada celda, vistas en el plano del tramo; el lado de una celda se curva como mucho celda²/8R.
+    const double slack = 1.0 + cell * cell / (4.0 * kR);
+    std::vector<std::vector<uint32_t>> cells((size_t)G.nx * G.ny);
+    auto corner = [&](uint32_t i, uint32_t j) {
+        const double gx = (x0 + i * cell) / kR, gy = (y0 + j * cell) / kR;
+        return G.gc * std::sqrt(std::max(0.0, 1.0 - gx * gx - gy * gy)) + G.ge * gx + G.gn * gy;
+    };
+    for (size_t k = 0; k < r.strokes.size(); ++k) {
+        const ReliefStroke& s = r.strokes[k];
+        const glm::dvec3 c = glm::normalize(s.center), q = c - G.gc;
+        const double cx = kR * glm::dot(q, G.ge), cy = kR * glm::dot(q, G.gn), rr = half[k];
+        const uint32_t i0 = (uint32_t)std::clamp((cx - rr - x0) / cell, 0.0, (double)G.nx - 1), i1 = (uint32_t)std::clamp((cx + rr - x0) / cell, 0.0, (double)G.nx - 1);
+        const uint32_t j0 = (uint32_t)std::clamp((cy - rr - y0) / cell, 0.0, (double)G.ny - 1), j1 = (uint32_t)std::clamp((cy + rr - y0) / cell, 0.0, (double)G.ny - 1);
+        const glm::dvec2 seg[2] = { s.a, s.b };
+        auto at = [&](uint32_t i, uint32_t j) { const glm::dvec3 d = corner(i, j) - c; return glm::dvec2(kR * glm::dot(d, s.east), kR * glm::dot(d, s.north)); };
+        for (uint32_t j = j0; j <= j1; ++j)
+            for (uint32_t i = i0; i <= i1; ++i) {
+                const glm::dvec2 quad[4] = { at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1) };
+                if (convexDistance(quad, 4, seg, 2) <= s.reachM() + slack) cells[(size_t)j * G.nx + i].push_back((uint32_t)k);
+            }
+    }
+    G.cellStart.resize(cells.size() + 1);
+    for (size_t c = 0; c < cells.size(); ++c) {
+        G.cellStart[c] = (uint32_t)G.cellPads.size();
+        G.cellPads.insert(G.cellPads.end(), cells[c].begin(), cells[c].end());
+    }
+    G.cellStart[cells.size()] = (uint32_t)G.cellPads.size();
+}
+
+inline void TerrainPads::packRelief() {
+    std::vector<ReliefSet*> live;
+    for (ReliefSet& r : m_reliefs) {
+        if (r.strokes.empty() || !(m_radius > 0.0)) continue;
+        if (!r.g.built) buildRelief(r);
+        live.push_back(&r);
+    }
+    if (live.empty()) return;
+    const uint32_t base = (uint32_t)m_packed.size();
+    m_packed[3] = uBits(base);
+    m_packed.resize(base + 4 + (size_t)kGroupWords * live.size(), 0.0f);
+    m_packed[base] = uBits((uint32_t)live.size());
+    for (size_t s = 0; s < live.size(); ++s) {
+        const GroupIndex& G = live[s]->g;
+        const uint32_t strokes = (uint32_t)m_packed.size();
+        m_packed.insert(m_packed.end(), G.padWords.begin(), G.padWords.end());
+        const uint32_t cellWord = (uint32_t)m_packed.size(), listBase = cellWord + 2 * G.nx * G.ny;
+        for (size_t c = 0; c < (size_t)G.nx * G.ny; ++c) {
+            m_packed.push_back(uBits(listBase + G.cellStart[c]));
+            m_packed.push_back(uBits(G.cellStart[c + 1] - G.cellStart[c]));
+        }
+        for (uint32_t k : G.cellPads) m_packed.push_back(uBits(strokes + (uint32_t)relief::kWords * k));
+        float* H = m_packed.data() + base + 4 + (size_t)kGroupWords * s;
+        storeD(H, G.gc);
+        for (int k = 0; k < 3; ++k) { H[6 + k] = (float)G.ge[k]; H[9 + k] = (float)G.gn[k]; }
+        H[12] = (float)G.x0; H[13] = (float)G.y0; H[14] = (float)G.cell;
+        H[15] = uBits(G.nx); H[16] = uBits(G.ny); H[17] = uBits(cellWord);
+        m_caps.push_back({ G.gc, G.cosMin });
+        m_padCount += live[s]->strokes.size();
+    }
 }
 
 inline void TerrainPads::buildZones(const std::vector<size_t>& live) {

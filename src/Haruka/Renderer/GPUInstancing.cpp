@@ -10,28 +10,18 @@
 
 namespace Haruka { namespace Renderer {
 
-GPUInstancing::~GPUInstancing() {
-    if (RHI::Device* dev = RHI::device()) {
-        if (RHI::valid(m_arena)) dev->destroy(m_arena);
-        for (auto& b : m_retired) if (RHI::valid(b)) dev->destroy(b);
-    }
-}
+GPUInstancing::~GPUInstancing() = default;
 
 void GPUInstancing::init(int maxInstances) {
     m_maxInstances = maxInstances > 0 ? maxInstances : 1;
     m_instances.reserve((size_t)m_maxInstances);
-    RHI::Device* dev = RHI::device();
-    if (!dev) return;
-    if (RHI::valid(m_arena)) dev->destroy(m_arena);
-    for (auto& b : m_retired) if (RHI::valid(b)) dev->destroy(b);
+    if (!RHI::device()) return;
     m_retired.clear();
-    m_arena = {}; m_arenaCap = 0; m_arenaUsed = 0; m_lastOff = 0; m_draws = 0; m_lastCount = 0;
+    m_arena.reset(); m_arenaCap = 0; m_arenaUsed = 0; m_lastOff = 0; m_draws = 0; m_lastCount = 0;
     // El arena nace al primer uso y del tamaño que haga falta (ver la nota de la cabecera).
 }
 
 void GPUInstancing::beginFrame() {
-    if (RHI::Device* dev = RHI::device())
-        for (auto& b : m_retired) if (RHI::valid(b)) dev->destroy(b);
     m_retired.clear();
     m_arenaUsed = 0;
     m_draws = 0;
@@ -101,7 +91,7 @@ void GPUInstancing::reserve(size_t capacity) {
                 m_arenaCap == 0 ? "NACE" : "CRECE",
                 target, target * (double)sizeof(InstanceDataFloat) / (1024.0 * 1024.0),
                 m_hardCap, m_maxInstances);
-    if (RHI::valid(m_arena)) m_retired.push_back(m_arena);
+    if (RHI::valid(m_arena)) m_retired.push_back(std::move(m_arena));
     m_arena = dev->createBuffer(RHI::BufferUsage::Vertex, target * sizeof(InstanceDataFloat),
                                 nullptr, RHI::BufferMemory::Dynamic);
     m_arenaCap = target;
@@ -148,7 +138,7 @@ void GPUInstancing::upload() {
         // previous frame asked for, so the next frame fits whole. Still exact, never doubled.
         size_t c = std::max(m_frameDemand, m_lastFrameDemand);
         if (c < (size_t)m_maxInstances) c = (size_t)m_maxInstances;
-        if (RHI::valid(m_arena)) m_retired.push_back(m_arena);
+        if (RHI::valid(m_arena)) m_retired.push_back(std::move(m_arena));
         m_arena = dev->createBuffer(RHI::BufferUsage::Vertex, c * sizeof(InstanceDataFloat),
                                     nullptr, RHI::BufferMemory::Dynamic);
         m_arenaCap = c;

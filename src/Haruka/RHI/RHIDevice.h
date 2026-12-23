@@ -22,6 +22,7 @@
 namespace Haruka::RHI
 {
     class Context;
+    template <class Handle> class Owned;   // RHIOwned.h
 
     class Device
     {
@@ -131,6 +132,8 @@ namespace Haruka::RHI
             virtual void destroy(SamplerHandle) = 0;
             virtual void destroy(PipelineHandle) = 0;
             virtual void destroy(RenderPassHandle) = 0;
+            /// An `Owned` frees itself (`reset()`): destroying it from here would free it twice.
+            template <class H> void destroy(const Owned<H>&) = delete;
 
             // --- Frame: obtener el Context de este frame y presentarlo (swap). ---
             virtual Context* beginFrame() = 0;
@@ -178,6 +181,10 @@ namespace Haruka::RHI
              *  silenciarlo en los demás — que es justo la diferencia entre un rasterizador software
              *  de CI y la GPU de un jugador. */
             virtual const std::string& deviceName() const = 0;
+
+            /// How many buffers, textures and pipelines exist now (created and not destroyed). For finding leaks: whoever
+            /// goes away must leave the count where it was.
+            virtual size_t liveResources() const = 0;
 
             /** @brief Updates a single face of a cubemap texture with pixel data.
              *  Used by IBL sky generation. The texture must have been created with cube=true. */

@@ -1,4 +1,5 @@
 #include "Haruka/Core/Modules.h"   // HARUKA_MOD_FLUIDS
+#include "Haruka/World/Water/DrawnWater.h"
 #include "Haruka/World/Water/LiquidSea.h"
 
 #ifdef HARUKA_MOD_FLUIDS
@@ -71,21 +72,16 @@ bool LiquidSea::ensureGpu() {
 void LiquidSea::disable() {
     if (m_ownerPlanets) m_ownerPlanets->setWaterOwner({});
     m_ownerPlanets = nullptr;
+    if (m_drawnId) Renderer::resources().release(m_drawnId);
+    m_drawnId = 0; m_drawnMap.reset();
     m_levels.shutdown();
 }
 
 void LiquidSea::shutdown() {
     disable();
     m_iso.clear();
-    if (RHI::Device* dev = RHI::device()) {
-        for (auto* v : { &m_drawUbo, &m_subcellBuf }) for (auto& b : *v) if (RHI::valid(b)) dev->destroy(b);
-        if (RHI::valid(m_pipe)) dev->destroy(m_pipe);
-        if (RHI::valid(m_hfPipe)) dev->destroy(m_hfPipe);
-        if (RHI::valid(m_zeroSeaUbo)) dev->destroy(m_zeroSeaUbo);
-        m_zeroSeaUbo = {};
-    }
     m_drawUbo.clear(); m_subcellBuf.clear(); m_subcellCount.clear();
-    m_pipe = {}; m_hfPipe = {}; m_gpuReady = false;
+    m_pipe.reset(); m_hfPipe.reset(); m_zeroSeaUbo.reset(); m_gpuReady = false;
 }
 
 glm::dvec3 LiquidSea::worldAt(double xs, double zs, double y) const {
@@ -565,7 +561,7 @@ void LiquidSea::uploadSubcell() {
     RHI::Device* dev = RHI::device();
     if (!dev) return;
     const int n = m_levels.levelCount();
-    m_subcellBuf.resize((size_t)n, {}); m_subcellCount.resize((size_t)n, 0); m_subcellCut.resize((size_t)n, glm::vec2(0.0f));
+    m_subcellBuf.resize((size_t)n); m_subcellCount.resize((size_t)n, 0); m_subcellCut.resize((size_t)n, glm::vec2(0.0f));
     std::vector<Physics::Fluid::SubcellWave> mine;
     std::vector<glm::vec4> packed;
     for (int i = 0; i < n; ++i) {
@@ -625,6 +621,35 @@ void LiquidSea::publishOwner(const Frame& f) {
     Planet::PlanetarySystem::WaterOwner o;
     o.origin = m_tangent + m_axisX * root.rect.x0 + m_axisZ * root.rect.z0 + m_axisY * m_rest;
     o.axisX = m_axisX; o.axisZ = m_axisZ; o.lengthX = root.rect.w(); o.lengthZ = root.rect.h();
+    // DÓNDE DIBUJA de verdad cada nivel, del más fino al más grueso: fuera de ahí el agua la pone el pase del terreno.
+    {
+        std::vector<int> order;
+        for (int i = 0; i < m_levels.levelCount(); ++i) order.push_back(i);
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return m_levels.view(a).depth > m_levels.view(b).depth; });
+        DrawnWater drawn;
+        for (int i : order) {
+            const LiquidLevels::View v = m_levels.view(i);
+            if (!v.ready || !v.drawMask) continue;   // sin dibujar aún: manda su padre
+            const auto& c = v.sim->config();
+            // En 3D la malla sale del campo, también donde la cota no vale (una cresta que rompe): su rectángulo entero.
+            drawn.add((float)(v.originSea.x - root.rect.x0 + 0.5 * v.dx), (float)(v.originSea.y - root.rect.z0 + 0.5 * v.dx), (float)v.dx, c.nx, c.nz,
+                      v.parent >= 0 ? 0.5f : 0.0f, v.integrated ? *v.drawMask : std::vector<float>((size_t)c.nx * c.nz, 1.0f));
+        }
+        // Una versión nueva solo si cambia: la orilla se mueve despacio y la zona, a saltos.
+        auto map = std::make_shared<DrawnWaterMap>(DrawnWaterMap{ drawn.packed(), o.origin });
+        if (!m_drawnId) m_drawnId = Renderer::resources().create("agua_dibujada", false);
+        if (!m_drawnMap || m_drawnMap->words != map->words || m_drawnMap->origin != map->origin) {
+            m_drawnMap = map;
+            Renderer::resources().publish<DrawnWaterMap>(m_drawnId, map, [](const void* cpu) {
+                const auto& m = *static_cast<const DrawnWaterMap*>(cpu);
+                Renderer::GpuSet g;
+                g.buffers.push_back(RHI::device()->createBuffer(RHI::BufferUsage::Storage, m.words.size() * sizeof(uint32_t), m.words.data(), RHI::BufferMemory::Static));
+                g.meta = std::make_shared<const glm::dvec3>(m.origin);
+                return g;
+            });
+        }
+        o.drawn = m_drawnId;
+    }
     // El nivel más fino que tiene el punto (los finos van detrás) y los 4 centros de columna de alrededor con sus pesos: BILINEAL, como la
     // superficie que se dibuja (`iso_mesh.vert`). Con la columna más cercana, la cota del nadador (ojos a 12 cm) saltaba media ola respecto a
     // lo que se veía y la cresta dibujada le pasaba por encima.
@@ -762,7 +787,7 @@ void LiquidSea::prepare(RHI::Context* ctx, const Frame& f) {
         const uint32_t cap = isoCap(v);
         if (m_iso[(size_t)i]->capacity() < cap && !m_iso[(size_t)i]->init(dev, cap)) return;
     }
-    m_drawUbo.resize((size_t)n, {});
+    m_drawUbo.resize((size_t)n);
     for (int i = 0; i < n; ++i) {
         const LiquidLevels::View v = m_levels.view(i);
         if (!v.sim) continue;
@@ -901,7 +926,7 @@ void LiquidSea::draw(RHI::Context* ctx, const Frame& f) {
         dev->updateBuffer(m_drawUbo[(size_t)i], 0, sizeof(u), &u);
         HARUKA_GPU_SCOPE(LiquidLevels::drawScopeName(v.depth));
         const RHI::BufferHandle edgeBuf = edgeGrid ? P.sim->surface() : RHI::BufferHandle{};
-        const RHI::BufferHandle subBuf = nw > 0 && i < (int)m_subcellBuf.size() ? m_subcellBuf[(size_t)i] : RHI::BufferHandle{};
+        const RHI::BufferHandle subBuf = nw > 0 && i < (int)m_subcellBuf.size() ? m_subcellBuf[(size_t)i].get() : RHI::BufferHandle{};
         if (v.integrated) {
             // LA REJILLA DE ALTURAS: dos triángulos por cuadro entre centros de columna (los cuadros sin agua, fuera de la vista).
             ctx->bindPipeline(m_hfPipe);

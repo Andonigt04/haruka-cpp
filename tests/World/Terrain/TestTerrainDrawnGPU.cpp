@@ -1,4 +1,6 @@
 #include "RHI/Common/RHITestCommon.h"
+#include "Haruka/RHI/RHIGPUScope.h"
+#include <algorithm>
 
 // ================================================================================================
 // F3 — RENDER SOBRE NODOS: ¿cae la geometría dibujada sobre la superficie del nodo?
@@ -1259,4 +1261,100 @@ void testTerrainNodeCoverage()
     }
 
     r.shutdown();
+}
+
+// ================================================================================================
+// EL BOSQUE QUE YA NO SE DIBUJA LO PINTA EL TERRENO (`FarCover.h`, terrain_node.frag; 22-12). De lejos quedan menos árboles,
+// siempre los mismos y a su tamaño (`PropPixelLod`); lo que falta entra en el suelo con el color de sus copas, solo donde el
+// mapa de densidad lo tiene. Se dibuja el terreno de verdad y se mira: el color, el mapa, y lo que cuesta en la GPU.
+// ================================================================================================
+void testFarForestPainted()
+{
+    BEGIN("bosque de lejos: el terreno pinta los arboles que faltan, donde dice el mapa, y cuanto cuesta");
+    using namespace Haruka::World::Terrain;
+    const double R = 6371000.0;
+    const glm::dvec3 pc(0.0), up0 = glm::normalize(glm::dvec3(1.0, 0.05, 0.03));
+    TerrainNodeRenderer r;
+    if (!r.init(g_dev, Haruka::Renderer::Shader::baseDir() + "shaders/", 512)) { CHECK(false, "init del pase"); return; }
+    uint32_t uw = 0, uh = 0; g_dev->framebufferSize(uw, uh);
+    const int w = uw ? (int)uw : 256, h = uh ? (int)uh : 256;
+    const double fovY = 60.0 * 3.14159265358979 / 180.0, cone = nodeFrustumConeHalfAngle(fovY, (double)w / h);
+    const bool isVk = g_dev->backend() == Backend::Vulkan;
+    const glm::dvec3 cam = pc + up0 * (R + 20000.0), fwd = -up0;   // mirando abajo desde 20 km: todo es "de lejos"
+    const glm::dvec3 vup = glm::normalize(glm::cross(fwd, glm::dvec3(0, 1, 0)));
+    const glm::mat4 mvp = glm::perspective((float)fovY, (float)w / (float)h, 1.0f, 1e9f)
+                        * glm::mat4(glm::mat3(glm::lookAt(glm::vec3(0.0f), glm::vec3(fwd), glm::vec3(vup))));
+    setTestSkyLight(pc - cam, R, up0);
+
+    const uint32_t TS = 64, LAYERS = 4;
+    std::vector<uint8_t> pix((size_t)TS * TS * LAYERS * 4, 200);
+    TextureDesc atd; atd.width = atd.height = TS; atd.layers = LAYERS; atd.format = Format::RGBA8;
+    atd.filter = Filter::Linear; atd.wrap = Wrap::Repeat; atd.initialData = pix.data();
+    TextureHandle albedo = g_dev->createTexture(atd), normal = g_dev->createTexture(atd);
+    auto flat = [&](uint8_t v) { std::vector<uint8_t> m(4 * 4 * 4, v); TextureDesc d; d.width = d.height = 4; d.format = Format::RGBA8;
+                                 d.filter = Filter::Linear; d.wrap = Wrap::Repeat; d.initialData = m.data(); return g_dev->createTexture(d); };
+    TextureHandle mapNo = flat(0), mapYes = flat(255);
+    float mu[64]; for (float& f : mu) f = 0.5f;
+    BufferHandle matUBO = g_dev->createBuffer(BufferUsage::Uniform, sizeof(mu), mu, BufferMemory::Dynamic);
+
+    // `n` capas de árboles que valen en cualquier clima, de copa ROJA (no hay otro rojo en la escena); `cheap` más que no pasan su clima.
+    auto cover = [&](int n, int cheap) {
+        FarCoverUBO fc{};
+        fc.px = glm::vec4(935.0f, 0.03f, 1.0f, 3.5f);
+        fc.misc = glm::vec4((float)R, -1e6f, (float)(n + cheap), 1.0f);
+        fc.rank = glm::vec4(28.3f, 20.0f, 15.0f, 6000.0f);
+        fc.forest = glm::uvec4(0x7FFFFu, 1u << 4, 1u << 6, 1u << 9);
+        for (int k = 0; k < n + cheap; ++k) {
+            FarCoverKind& e = fc.kinds[k];
+            e.bandA = k < n ? glm::vec4(-1e6f, 1e6f, -1e6f, 1e6f) : glm::vec4(5.0f, 6.0f, -1e6f, 1e6f);
+            e.bandB = glm::vec4(-1.0f, 10.0f, 0.08f, 60.0f); e.bandC = glm::vec4(-1e9f, 1e9f, 220.0f, 0.0f);
+            e.dens = glm::vec4(0.9f, 0.0f, 1.0f, 1.0f); e.ids = glm::uvec4(0xFFFFFFFFu, (uint32_t)k, 7u + (uint32_t)k, 0u);
+            e.look = glm::vec4(0.9f, 0.05f, 0.05f, 3.0f); e.mat = glm::vec4(0.6f, 0.0f, 0.5f, 1.0f); e.law = glm::vec4(1.0f, 1.0f, 1.0f, 0.0f);
+        }
+        return fc;
+    };
+    double msOut = 0.0;
+    auto render = [&](const FarCoverUBO* fc, TextureHandle map, std::vector<uint8_t>& px) {
+        TerrainNodeRenderer::Shade sh;
+        sh.albedo = albedo; sh.normal = normal; sh.materialUBO = matUBO; sh.tiling = 8.0f; sh.lightDir = glm::vec3(up0);
+        sh.on = true; sh.aerial = glm::vec4(0.0f, 1.0f, 20000.0f, 4000.0f); sh.farCover = fc; sh.farCoverMap = map;
+        r.setShade(sh);
+        px.assign((size_t)w * h * 4, 0xAA);
+        std::vector<double> ms;
+        for (int f = 0; f < 40; ++f) {
+            Context* ctx = g_dev->beginFrame();
+            if (!ctx) break;
+            r.prepare(ctx, cam, pc, R, fwd, fovY / h, cone);
+            ClearValues cv; cv.clearColor = true; cv.clearDepth = true; cv.color[3] = 1.0f; cv.depth = 0.0f;
+            ctx->beginRenderPass({}, cv);
+            { HARUKA_GPU_SCOPE("test.terreno"); r.draw(ctx, cam, pc, R, mvp); }
+            ctx->endRenderPass();
+            if (!isVk && f == 39) g_dev->readPixels(0, 0, w, h, Format::RGBA8, px.data());
+            g_dev->endFrame(); pumpWindowEvents();
+            if (isVk && f == 39) g_dev->readPixels(0, 0, w, h, Format::RGBA8, px.data());
+            if (f >= 16) for (const auto& g : g_dev->gpuScopes()) if (g.name == "test.terreno") ms.push_back(g.ms);
+        }
+        std::sort(ms.begin(), ms.end());
+        msOut = ms.empty() ? -1.0 : ms[ms.size() / 2];
+    };
+    auto red = [&](const std::vector<uint8_t>& p) {   // rojo sobre verde, media de la pantalla
+        double a = 0.0, b = 0.0; for (size_t k = 0; k < p.size(); k += 4) { a += p[k]; b += p[k + 1]; }
+        return a / std::max(b, 1.0);
+    };
+    std::vector<uint8_t> none, off, on, typical, all;
+    render(nullptr, {}, none);                       const double msNone = msOut;
+    const FarCoverUBO one = cover(1, 0), grass = [&] { FarCoverUBO g = cover(1, 0); g.kinds[0].law = glm::vec4(0.0f); g.kinds[0].dens.w = 0.0f; return g; }(), game = cover(2, 7), full = cover(9, 0);
+    render(&one, mapNo, off);
+    render(&one, mapYes, on);
+    render(&grass, mapYes, typical);                 const double msGrass = msOut;
+    render(&game, mapYes, typical);                  const double msGame = msOut;
+    render(&full, mapYes, all);                      const double msFull = msOut;
+    size_t diff = 0; for (size_t k = 0; k < none.size(); ++k) diff += std::abs((int)none[k] - (int)off[k]) > 1;
+    std::printf("    rojo/verde: sin bosque %.2f · mapa a cero %.2f · mapa lleno %.2f · pixeles distintos con el mapa a cero: %zu\n",
+                red(none), red(off), red(on), diff);
+    std::printf("    GPU del terreno a %dx%d: sin pintar %.3f ms · solo hierba (lo de antes) %.3f · como el juego (9 capas, 2 valen) %.3f · peor caso (9 valen) %.3f\n",
+                w, h, msNone, msGrass, msGame, msFull);
+    CHECK(diff == 0, "donde el mapa no tiene bosque, el terreno sale IGUAL que sin la cubierta");
+    CHECK(red(on) > 1.5 * red(none), "donde lo tiene, el suelo coge el color de las copas");
+    g_dev->destroy(albedo); g_dev->destroy(normal); g_dev->destroy(mapNo); g_dev->destroy(mapYes); g_dev->destroy(matUBO);
 }

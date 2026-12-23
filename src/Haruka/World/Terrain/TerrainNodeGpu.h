@@ -26,6 +26,7 @@
 #include "Haruka/World/Terrain/TerrainNode.h"
 #include "Haruka/World/Terrain/TerrainNodePool.h"
 #include "Haruka/RHI/RHIDevice.h"
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHIContext.h"
 #include "Haruka/RHI/RHIResources.h"
 
@@ -75,14 +76,13 @@ public:
 
     void shutdown() {
         if (!m_dev) return;
-        if (RHI::valid(m_params))  { m_dev->destroy(m_params);  m_params  = {}; }
-        for (auto& b : m_paramRing) if (RHI::valid(b)) m_dev->destroy(b);
+        m_params.reset();
         m_paramRing.clear();
-        if (RHI::valid(m_baseDummy)) { m_dev->destroy(m_baseDummy); m_baseDummy = {}; }
-        if (RHI::valid(m_pads)) { m_dev->destroy(m_pads); m_pads = {}; }
-        if (RHI::valid(m_heightDummy)) { m_dev->destroy(m_heightDummy); m_heightDummy = {}; }
-        if (RHI::valid(m_heights)) { m_dev->destroy(m_heights); m_heights = {}; }
-        if (RHI::valid(m_pipe))    { m_dev->destroy(m_pipe);    m_pipe    = {}; }
+        m_baseDummy.reset();
+        m_pads.reset();
+        m_heightDummy.reset();
+        m_heights.reset();
+        m_pipe.reset();
         m_dev = nullptr;
     }
 
@@ -185,7 +185,7 @@ public:
             if (m_paramRing.size() <= issued) {
                 pb = m_dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(p), &p,
                                          RHI::BufferMemory::Dynamic);
-                m_paramRing.push_back(pb);
+                m_paramRing.emplace_back(pb);
             } else {
                 pb = m_paramRing[issued];
                 m_dev->updateBuffer(pb, 0, sizeof(p), &p);
@@ -226,7 +226,7 @@ public:
      */
     void setPads(const std::vector<float>& words) {
         if (!m_dev || words.size() < 4) return;
-        if (RHI::valid(m_pads)) m_dev->destroy(m_pads);
+        m_pads.reset();
         m_pads = m_dev->createBuffer(RHI::BufferUsage::Storage, words.size() * sizeof(float), words.data(),
                                      RHI::BufferMemory::Static);
     }
@@ -252,15 +252,16 @@ private:
     struct ParamsUBO { int32_t node[4]; int32_t grid[4]; float misc[4]; };
 
     RHI::Device*       m_dev = nullptr;
-    RHI::PipelineHandle m_pipe{};
-    RHI::BufferHandle   m_heights{};
-    RHI::BufferHandle   m_pads{};          ///< binding 3: `TerrainPads::packed()` (o 4 ceros)
+    RHI::OwnedPipeline m_pipe{};
+    RHI::OwnedBuffer   m_heights{};
+    RHI::OwnedBuffer   m_pads{};          ///< binding 3: `TerrainPads::packed()` (o 4 ceros)
     int                 m_debugMode = 0;
-    RHI::TextureHandle  m_baseField{}, m_baseDummy{};
-    RHI::TextureHandle  m_heightTex{}, m_heightDummy{};
-    RHI::BufferHandle   m_params{};
+    RHI::TextureHandle  m_baseField{};     ///< the planet's, borrowed
+    RHI::OwnedTexture   m_baseDummy{}, m_heightDummy{};
+    RHI::TextureHandle  m_heightTex{};     ///< idem
+    RHI::OwnedBuffer   m_params{};
     /// Un UBO por dispatch de la tanda (ver la nota en `generatePending`). Crece y no encoge.
-    std::vector<RHI::BufferHandle> m_paramRing;
+    std::vector<RHI::OwnedBuffer> m_paramRing;
     size_t              m_capacity = 0;
 };
 

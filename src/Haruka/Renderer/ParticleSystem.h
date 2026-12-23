@@ -8,6 +8,7 @@
 #include <vector>
 #include <memory>
 #include <glm/glm.hpp>
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 
 namespace Haruka { namespace Renderer { class Shader; } }
@@ -36,8 +37,8 @@ private:
     struct P { glm::dvec3 pos; glm::dvec3 vel; glm::vec3 color; float life; float maxLife; float size; };
     std::vector<P> m_parts;
     // PSO path: the pipeline bakes shader + layout + state (ADDITIVE blend, depth-write off, Points).
-    Haruka::RHI::PipelineHandle m_pso;
-    Haruka::RHI::BufferHandle   m_vboH;   // VBO Stream (se re-sube cada frame)
+    Haruka::RHI::OwnedPipeline m_pso;
+    Haruka::RHI::OwnedBuffer   m_vboH;   // VBO Stream (se re-sube cada frame)
 };
 
 } // namespace Haruka::Renderer

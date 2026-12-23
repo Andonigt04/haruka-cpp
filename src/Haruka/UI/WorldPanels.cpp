@@ -63,11 +63,6 @@ void WorldPanels::destroy(const std::string& id) {
             ImGui::DestroyContext(p.m_ctx);
             ImGui::SetCurrentContext(prev == p.m_ctx ? nullptr : prev);
         }
-        if (RHI::Device* dev = RHI::device()) {
-            if (RHI::valid(p.m_rt)) dev->destroy(p.m_rt);
-            for (RHI::BufferHandle b : { p.m_uiVbo, p.m_uiIbo, p.m_uiUbo, p.m_quadVbo, p.m_quadIbo })
-                if (RHI::valid(b)) dev->destroy(b);
-        }
         m_panels.erase(it);
         return;
     }
@@ -170,9 +165,8 @@ void WorldPanels::syncTextures(ImDrawData* dd) {
         const RHI::TextureHandle old{ (uint32_t)t->TexID };
         auto forget = [&] {
             if (!old.id) return;
-            dev->destroy(old);
             m_atlasTex.erase(std::remove_if(m_atlasTex.begin(), m_atlasTex.end(),
-                                            [&](RHI::TextureHandle h) { return h.id == old.id; }), m_atlasTex.end());
+                                            [&](const RHI::OwnedTexture& h) { return h.get().id == old.id; }), m_atlasTex.end());
         };
         if (t->Status == ImTextureStatus_WantDestroy) {
             if (t->UnusedFrames <= 0) continue;
@@ -190,7 +184,7 @@ void WorldPanels::syncTextures(ImDrawData* dd) {
         td.initialData = t->GetPixels();
         const RHI::TextureHandle h = dev->createTexture(td);
         forget();
-        m_atlasTex.push_back(h);
+        m_atlasTex.emplace_back(h);
         t->SetTexID((ImTextureID)h.id);
         t->SetStatus(ImTextureStatus_OK);
     }
@@ -332,13 +326,8 @@ void WorldPanels::draw(const glm::dvec3& camPos) {
 
 void WorldPanels::shutdown() {
     clear();
-    if (RHI::Device* dev = RHI::device()) {
-        for (RHI::TextureHandle h : m_atlasTex) dev->destroy(h);
-        if (RHI::valid(m_uiPso))   dev->destroy(m_uiPso);
-        if (RHI::valid(m_quadPso)) dev->destroy(m_quadPso);
-    }
     m_atlasTex.clear();
-    m_uiPso = {}; m_quadPso = {}; m_triedPso = false;
+    m_uiPso.reset(); m_quadPso.reset(); m_triedPso = false;
     if (m_atlas) { IM_DELETE(m_atlas); m_atlas = nullptr; }
 }
 

@@ -11,6 +11,7 @@
  */
 #include <glm/glm.hpp>
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 #include "Haruka/RHI/RHIResources.h"
 
@@ -52,8 +53,8 @@ public:
     const Weather& weather() const { return m_wx; }
 
 private:
-    RHI::PipelineHandle m_skyPSO{};
-    RHI::BufferHandle   m_skyUBO{};   // SkyParams (binding 5)
+    RHI::OwnedPipeline m_skyPSO{};
+    RHI::OwnedBuffer   m_skyUBO{};   // SkyParams (binding 5)
     Weather m_wx;
 };
 

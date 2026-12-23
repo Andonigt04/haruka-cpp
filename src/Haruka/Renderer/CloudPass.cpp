@@ -282,27 +282,11 @@ void CloudPass::shutdown() {
     if (m_mesoJob.valid()) m_mesoJob.wait();
     m_clumps.shutdown(); m_clumpsMid.shutdown(); m_clumpsHigh.shutdown();
     m_clumpsTried = false; m_clumpsActive = false;
-    RHI::Device* dev = RHI::device();
-    if (dev) {
-        for (RHI::TextureHandle* t : { &m_cloudCoverTex, &m_cloudHiTex, &m_cloudCoverTexPrev, &m_cloudHiTexPrev, &m_cloudCoverDummy,
-                                       &m_mesoTex, &m_mesoDummy,
-                                       &m_cloudMidTex, &m_cloudMidTexPrev, &m_cloudHighTex, &m_cloudHighTexPrev })
-            if (RHI::valid(*t)) dev->destroy(*t);
-        if (RHI::valid(m_cloudRT))      dev->destroy(m_cloudRT);
-        if (RHI::valid(m_cloudDepthRT)) dev->destroy(m_cloudDepthRT);
-        if (RHI::valid(m_cloudUBO))     dev->destroy(m_cloudUBO);
-        for (RHI::RenderPassHandle& b : m_cloudBandRT) if (RHI::valid(b)) dev->destroy(b);
-        if (RHI::valid(m_cloudBandUBO))   dev->destroy(m_cloudBandUBO);
-        if (RHI::valid(m_bandResolveUBO)) dev->destroy(m_bandResolveUBO);
-        if (RHI::valid(m_bandResolvePSO)) dev->destroy(m_bandResolvePSO);
-        if (RHI::valid(m_cloudPSO))     dev->destroy(m_cloudPSO);
-        if (RHI::valid(m_cloudUpPSO))   dev->destroy(m_cloudUpPSO);
-    }
-    m_cloudCoverTex = m_cloudHiTex = m_cloudCoverTexPrev = m_cloudHiTexPrev = m_cloudCoverDummy = {};
-    m_mesoTex = m_mesoDummy = {};
-    m_cloudMidTex = m_cloudMidTexPrev = m_cloudHighTex = m_cloudHighTexPrev = {};
-    m_cloudRT = m_cloudDepthRT = {}; m_cloudUBO = {}; m_cloudPSO = m_cloudUpPSO = {};
-    m_cloudBandRT[0] = m_cloudBandRT[1] = {}; m_cloudAtlas = false; m_cloudBandUBO = m_bandResolveUBO = {}; m_bandResolvePSO = {};
+    m_cloudCoverTex.reset(); m_cloudHiTex.reset(); m_cloudCoverTexPrev.reset(); m_cloudHiTexPrev.reset(); m_cloudCoverDummy.reset();
+    m_mesoTex.reset(); m_mesoDummy.reset(); m_cloudMidTex.reset(); m_cloudMidTexPrev.reset(); m_cloudHighTex.reset(); m_cloudHighTexPrev.reset();
+    m_cloudRT.reset(); m_cloudDepthRT.reset(); m_cloudUBO.reset(); m_cloudBandUBO.reset(); m_bandResolveUBO.reset(); m_bandResolvePSO.reset(); m_cloudPSO.reset(); m_cloudUpPSO.reset();
+    for (RHI::OwnedRenderPass& b : m_cloudBandRT) b.reset();
+    m_cloudAtlas = false;
     m_cloudBandW = m_cloudBandH = 0; m_bandHist = false;
 }
 
@@ -442,7 +426,7 @@ void CloudPass::draw(const Frame& f) {
             const int rw = std::max(64, cw / resDiv) & (atlas ? ~1 : ~0), rh = std::max(64, ch / resDivY);
             if (RHI::valid(m_cloudPSO) && (!RHI::valid(m_cloudRT) ||
                                            m_cloudRTW != rw || m_cloudRTH != rh || m_cloudAtlas != atlas)) {
-                if (RHI::valid(m_cloudRT)) dev->destroy(m_cloudRT);
+                m_cloudRT.reset();
                 RHI::RenderTargetDesc rd;
                 rd.width = atlas ? 2 * rw : rw; rd.height = rh;
                 m_cloudAtlas = atlas;
@@ -464,8 +448,8 @@ void CloudPass::draw(const Frame& f) {
                 rd.colorFormats = { RHI::Format::RGBA8 };
                 rd.colorFilter  = RHI::Filter::Linear;
                 rd.hasDepth     = false;
-                for (RHI::RenderPassHandle& b : m_cloudBandRT) {
-                    if (RHI::valid(b)) dev->destroy(b);
+                for (RHI::OwnedRenderPass& b : m_cloudBandRT) {
+                    b.reset();
                     b = dev->createRenderTarget(rd);
                 }
                 m_cloudBandW = bw; m_cloudBandH = bh;
@@ -486,7 +470,7 @@ void CloudPass::draw(const Frame& f) {
             if (RHI::valid(m_cloudPSO) && (!RHI::valid(m_cloudDepthRT) ||
                                            m_cloudDepthW != cw || m_cloudDepthH != ch ||
                                            m_cloudDepthFmt != srcDepthFmt)) {
-                if (RHI::valid(m_cloudDepthRT)) dev->destroy(m_cloudDepthRT);
+                m_cloudDepthRT.reset();
                 RHI::RenderTargetDesc dd;
                 dd.width = cw; dd.height = ch;
                 dd.colorFormats = { RHI::Format::R32F };   // no se usa; el target necesita un color
@@ -512,8 +496,7 @@ void CloudPass::draw(const Frame& f) {
                 if (!RHI::valid(dev->getDepthTexture(m_cloudDepthRT))) {
                     HARUKA_LOGW("Clouds", "la copia de profundidad NO es muestreable: el pase "
                                           "ocluiria contra basura. Se desactiva.");
-                    dev->destroy(m_cloudDepthRT);
-                    m_cloudDepthRT = {};
+                    m_cloudDepthRT.reset();
                 }
             }
 
@@ -567,8 +550,8 @@ void CloudPass::draw(const Frame& f) {
                 float coverMax = coverC;
                 if (s_forced >= 0.0f) {
                     coverMax = s_forced;
-                    if (RHI::valid(m_cloudCoverTex))     { dev->destroy(m_cloudCoverTex);     m_cloudCoverTex = {}; }
-                    if (RHI::valid(m_cloudCoverTexPrev)) { dev->destroy(m_cloudCoverTexPrev); m_cloudCoverTexPrev = {}; }
+                    m_cloudCoverTex.reset();
+                    m_cloudCoverTexPrev.reset();
                 } else {
                     // The cadence is measured in WORLD time (what the field draws), with a real-time floor so a faster
                     // clock does not multiply the cost (this bake is CPU: 128x64 samples). That floor is the real limit
@@ -746,9 +729,9 @@ void CloudPass::draw(const Frame& f) {
                         // tienes encima crece 1,4 km en un frame — "las nubes van a tirones". El shader
                         // lee las dos (bindings 1/2 = nuevo, 3/4 = anterior) y mezcla con `blend.x`,
                         // que va de 0 a 1 durante los 2 s hasta el siguiente horneado.
-                        if (RHI::valid(m_cloudCoverTexPrev)) dev->destroy(m_cloudCoverTexPrev);
-                        if (RHI::valid(m_cloudHiTexPrev))    dev->destroy(m_cloudHiTexPrev);
-                        m_cloudCoverTexPrev = m_cloudCoverTex; m_cloudHiTexPrev = m_cloudHiTex;
+                        m_cloudCoverTexPrev.reset();
+                        m_cloudHiTexPrev.reset();
+                        m_cloudCoverTexPrev = std::move(m_cloudCoverTex); m_cloudHiTexPrev = std::move(m_cloudHiTex);
                         m_cloudBlend.onBake(worldNow);   // (core/cloud_motion.h; medido en test_cloud_motion)
                         RHI::TextureDesc ct;
                         ct.width = CW; ct.height = CH; ct.format = RHI::Format::RGBA32F;
@@ -758,8 +741,7 @@ void CloudPass::draw(const Frame& f) {
                         ct.initialData = r.hi.data();
                         m_cloudHiTex = dev->createTexture(ct);
                         // Las capas en altura, con el mismo fundido entre horneados.
-                        for (RHI::TextureHandle* t : { &m_cloudMidTexPrev, &m_cloudHighTexPrev }) if (RHI::valid(*t)) dev->destroy(*t);
-                        m_cloudMidTexPrev = m_cloudMidTex; m_cloudHighTexPrev = m_cloudHighTex;
+                        m_cloudMidTexPrev = std::move(m_cloudMidTex); m_cloudHighTexPrev = std::move(m_cloudHighTex);
                         ct.initialData = r.mid.data();  m_cloudMidTex  = dev->createTexture(ct);
                         ct.initialData = r.high.data(); m_cloudHighTex = dev->createTexture(ct);
                         m_midLoM = r.midLo; m_midHiM = r.midHi; m_highLoM = r.highLo; m_highHiM = r.highHi;

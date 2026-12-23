@@ -153,6 +153,7 @@ namespace Haruka::RHI::Vulkan
             bool     supportsIndirectCount() const override { return m_indirectCount; }
             void     setVsync(bool fifo) override;
             const std::string& deviceName() const override { return m_deviceName; }
+            size_t liveResources() const override { return m_buffers.size() - m_freeBuffers.size() + m_textures.size() - m_freeTextures.size() + m_pipelines.size() - m_freePipelines.size(); }
             void     readPixels(int x, int y, int w, int h, Format format, void* data) override;
             void     waitIdle() override;
             // Retorna el tamaño en píxeles del swapchain (extent físico de presentación). El host lo usa

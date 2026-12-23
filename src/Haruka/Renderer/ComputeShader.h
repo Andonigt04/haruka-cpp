@@ -2,6 +2,7 @@
 
 #include <string>
 #include <glm/glm.hpp>
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 #include "Haruka/RHI/RHIContext.h"
 
@@ -21,7 +22,7 @@ public:
     bool linked() const;
 
 private:
-    Haruka::RHI::PipelineHandle m_pipe;
+    Haruka::RHI::OwnedPipeline m_pipe;
     std::string readFile(const std::string& filePath);
 };
 

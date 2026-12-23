@@ -57,7 +57,7 @@ GroundField::ClimateSample coldAt(const glm::dvec3& d) {   // frío arriba (y > 
 
 GroundField make(const MaterialTable& t, FakeSky sky, double timeScale = 1.0) {
     GroundField f; GroundField::Config c;
-    c.cellLevel = 12; c.stepS = 60; c.timeScale = timeScale; c.snowMaterial = t.find("snow"); c.snowfallMPerHour = 0.05;
+    c.planetRadiusM = 6371000.0; c.cellLevel = 12; c.stepS = 60; c.timeScale = timeScale; c.snowMaterial = t.find("snow"); c.snowfallMPerHour = 0.05;
     f.configure(c, &t, sky, coldAt);
     return f;
 }

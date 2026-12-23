@@ -2,7 +2,7 @@
 // LO QUE PISA EL SUELO DOBLA LO QUE CRECE (World/Props/PlantBend.h, gemelo lib/plant_bend.glsl)
 //
 //  · UNA física para todo: con los datos REALES de cada modelo (`propTreeParams`), una persona tumba la hierba, apenas
-//    mueve un arbusto y no mueve un árbol; un camión de 10 t sí dobla el arbusto. Roca/casa: rígidas.
+//    mueve un arbusto y no mueve un árbol; un camión de 10 t sí dobla el arbusto. Roca: rígida.
 //  · La forma: el pie no se mueve, se dobla HACIA donde empujan, la longitud se conserva y la punta no pasa de ~83°.
 //  · Quién pisa: un cuerpo en el suelo sí (con su peso y la gravedad de ese punto), en el aire no; huella y peso de
 //    personaje, esfera y caja girada.

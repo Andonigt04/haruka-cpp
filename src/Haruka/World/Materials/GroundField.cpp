@@ -89,7 +89,7 @@ GroundField::Config GroundField::Config::fromJson(const nlohmann::json& j, const
     num("windSpreadPerMs", c.windSpreadPerMs, 0, 10);
     num("fireWetMax", c.fireWetMax, 0, 1);
     num("dryPerDegCHour", c.dryPerDegCHour, 0, 10);
-    num("blowMPerHourPerMs", c.blowMPerHourPerMs, 0, 10);
+    num("blowKgPerMPerSPerMs", c.blowKgPerMPerSPerMs, 0, 100);
     num("blowWetGain", c.blowWetGain, 0, 1000);
     if (auto it = j.find("snow"); it != j.end()) {
         if (!it->is_string() || !(c.snowMaterial = table.find(it->get<std::string>())))
@@ -366,7 +366,8 @@ void GroundField::exchange(size_t k) {
         const double speed = std::sqrt(wind[0] * wind[0] + wind[2] * wind[2]);
         const double thr = m->blow.windMs * (1.0 + m_cfg.blowWetGain * (c.wet / 65535.0));
         if (speed > thr) {
-            const int32_t amount = std::min(top.thick, toThick(m_cfg.blowMPerHourPerMs * (speed - thr) * hours));
+            const double kgM2 = m_cfg.blowKgPerMPerSPerMs * (speed - thr) * hours * 3600.0 / cellM();
+            const int32_t amount = std::min(top.thick, toThick(kgM2 / std::max(m->densityKgM3, 1.0)));
             double sum = 0.0;
             for (int d = 0; d < 4; ++d) if (has[d] && wind[d] > 0.0) sum += wind[d];
             if (sum > 0.0) for (int d = 0; d < 4; ++d) if (has[d] && wind[d] > 0.0)
@@ -527,11 +528,12 @@ void GroundField::packGpu(std::vector<uint32_t>& out) const {
     // Una tabla hash con sondeo lineal; si algún hueco necesitara más de kGpuMaxProbe sondeos (el shader no mira más),
     // se dobla la capacidad. Con carga ≤ 1/2 no pasa en la práctica.
     for (;;) {
-        out.assign(kGpuHeader + size_t(cap) * 4 + size_t(nMat) * 4, 0u);
+        out.assign(kGpuHeader + size_t(cap) * 4 + size_t(nMat) * 5, 0u);
         out[0] = cap; out[1] = (uint32_t)m_cfg.cellLevel; out[2] = nMat; out[3] = kGpuHeader + cap * 4;
         out[4] = fbits((float)m_cfg.startColdC); out[5] = fbits((float)m_cfg.startMPerDegC);
         out[6] = fbits((float)m_cfg.startMaxM);  out[7] = fbits((float)m_cfg.fullCoverM);
         out[8] = m_cfg.snowMaterial;
+        out[9] = out[3] + nMat * 4;   // la FERTILIDAD de cada material (1 palabra): cuánto deja crecer encima
         for (uint32_t k = 0; k < cap; ++k) out[kGpuHeader + k * 4] = 0xFFFFFFFFu;
         bool ok = true;
         for (const auto& [id, c] : m_cells) {
@@ -552,7 +554,9 @@ void GroundField::packGpu(std::vector<uint32_t>& out) const {
         const Material* x = m_table->get((MaterialId)m);
         uint32_t* e = &out[out[3] + m * 4];
         e[0] = fbits(x->look.tint[0]); e[1] = fbits(x->look.tint[1]); e[2] = fbits(x->look.tint[2]); e[3] = fbits((float)x->reposeDeg);
+        out[out[9] + m] = fbits((float)x->fertility);
     }
+    out[out[9]] = fbits(1.0f);   // el material 0 = el propio terreno: no quita nada
 }
 
 GroundField::Cover GroundField::coverFromPacked(const std::vector<uint32_t>& d, const glm::dvec3& dirIn, float climTempC, float climHumid) {

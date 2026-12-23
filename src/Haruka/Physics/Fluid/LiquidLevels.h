@@ -19,6 +19,7 @@
  * mar, `setRootColumns`), lo que pide refinar (`Need`) y las fuerzas. Marco común: xz del MAR (m, origen donde quien lo usa diga,
  * p. ej. el punto de tangencia sobre el planeta) e y común (m) — cada nivel tiene su origen en él (`View`).
  */
+#include "Haruka/RHI/RHIOwned.h"
 #include <limits>
 #include <array>
 #include <functional>
@@ -132,6 +133,7 @@ public:
         const std::vector<float>* flags = nullptr;
         /// La cota del DIBUJO por columna (y local): donde está la superficie que se pinta — la que se nada (`LiquidSea`).
         const std::vector<float>* drawSurface = nullptr;
+        const std::vector<float>* drawMask = nullptr;   ///< y su máscara (`ApicFluid::kPartDrawMask`: desde 0,05 hay agua que dibujar)
         /// (05-12) Con cascos dentro: su PRESIÓN (Pa por celda, la última leída, misma y local que `surface`) y el tipo de celda; vacías si
         /// no tiene ninguno. `hulls`: qué cascos de `setForcing` lleva este frame (índices).
         const std::vector<float>*    pressure = nullptr;
@@ -222,7 +224,7 @@ public:
     /// comparten uno, y uno que sigue tras `setLayout` conserva los suyos (`LiquidLevelsRelayout`).
     std::vector<std::pair<uint32_t, uint32_t>> readbackIds() const {
         std::vector<std::pair<uint32_t, uint32_t>> v;
-        for (const Level& L : m_levels) v.push_back({ L.rb[0].id, L.rb[1].id });
+        for (const Level& L : m_levels) v.push_back({ L.rb[0].get().id, L.rb[1].get().id });
         return v;
     }
     /// Para tests: espera a la GPU y lee la superficie del nivel `i` (y LOCAL suya).
@@ -240,12 +242,13 @@ private:
         bool   birthLogged = false;              ///< (traza) su agua en la primera lectura, frente a la del padre ahí
         ApicFluid::LevelLoop loop;
         // La superficie, leída sin parar el frame (anillo de 2).
-        RHI::BufferHandle rb[2]{};
+        RHI::OwnedBuffer rb[2]{};
         RHI::FenceHandle  fence[2]{};
         size_t rbBytes = 0;
         int    rbNext = 0;
         std::vector<float> surf, vel, flags;   ///< cota · velocidad en la superficie (x, z) · banderas del criterio integrado
         std::vector<float> drawSurf;           ///< la cota del DIBUJO (`ApicFluid::kPartDrawEta`): la que se nada y la que se ve
+        std::vector<float> drawMask;           ///< y dónde hay agua que dibujar (misma lectura)
         int    surfStale = 0;                    ///< lecturas en vuelo de antes de un desplazamiento (se tiran)
         /// (05-12) Con cascos: la presión (Pa) y el tipo de celda, leídos en la MISMA lectura que la superficie (detrás, ver `step`).
         std::vector<float> pres;

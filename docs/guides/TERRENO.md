@@ -8,6 +8,7 @@ Dibujar la superficie del planeta desde la órbita hasta los pies con **una sola
 - **Selector por error en píxeles**: se subdivide hasta que el error de un nodo cabe en `errorPx` en pantalla, con descarte por horizonte y frustum. Ver @ref guia_herramientas para el lazo de ms.
 - **Pool con LRU**: `TerrainNodePool` decide qué nodos están residentes, en qué hueco, cuál sale y cuántos se generan por frame (presupuesto por segundo). Es política pura, testeada sin GPU.
 - **Generación en GPU**: `terrain_node.comp` llena el heightmap de un nodo desde el bake; `terrain_node.vert/.frag` lo dibujan desde el pool. Entre niveles se cose y se hace *morph* para que no salte.
+- **Relieve dibujado**: el mapa horneado tiene un punto cada ~5 km y el detalle es el mismo ruido suave en todas partes, así que las montañas se **trazan**. Un objeto de escena `TerrainRelief` es una línea: cresta (sube hasta su cota, con picos, espolones y paredes), valle (baja hasta la suya) o cortado (cae a la derecha de la línea). `TerrainRelief.h` lo convierte en suelo, después del detalle y debajo de las plataformas (`TerrainPads`), en el mismo buffer que ya leen el dibujo, la física, el agua y el servidor. Donde no llega ninguna línea el suelo es bit a bit el de antes. Al llegar un relieve nuevo se rellenan otra vez los lagos, en segundo plano.
 - **Altura = bake + detalle + deformación**. `TerrainDetail` pone lo que hay entre vértices del bake; `TerrainDeform` suma lo que el jugador excava. Cada función existe en C++ y en GLSL (`lib/terrain_detail.glsl`, `lib/terrain_deform.glsl`) con las mismas cifras.
 - **Las cifras de LOD viven una vez** en `TerrainLOD.h`; shaders y tests las usan, nunca las reescriben.
 - **Materiales como dato**: un material es una regla sobre humedad, temperatura, pendiente y cota, más cómo se ve (matiz, grano, relieve). Viaja en un UBO; el color base lo pone el mapa de biomas.
@@ -24,6 +25,8 @@ Dibujar la superficie del planeta desde la órbita hasta los pies con **una sola
 | `src/Haruka/World/Terrain/TerrainNodeRenderer.h` | Pase de terreno completo |
 | `src/Haruka/World/Terrain/TerrainLOD.h` | Cifras de LOD únicas |
 | `src/Haruka/World/Terrain/TerrainDetail.h` | Detalle fino CPU=GPU |
+| `src/Haruka/World/Terrain/TerrainRelief.h` | Crestas, valles y cortados (gemelo `lib/terrain_relief.glsl`) |
+| `src/Haruka/World/Terrain/TerrainPadObject.h` | `TerrainPad` y `TerrainRelief` de la escena, para motor y servidor |
 | `src/Haruka/World/Terrain/TerrainDeform.h` | Excavación del jugador |
 | `src/Haruka/World/Terrain/TerrainMaterial.h` | Materiales como reglas |
 | `src/Haruka/World/Terrain/TerrainStrata.h` | Estratos bajo el suelo |
@@ -58,6 +61,15 @@ Añadir un material sin tocar el motor, en la escena:
     "albedo": "textures/terrain/ash_albedo.png", "tint": [0.4, 0.38, 0.36] }
 ]
 ```
+
+Una cresta en la escena (`x` y `z` en el plano horizontal del objeto, `h` en metros sobre el mar; en un `cliff`, lo que cae):
+
+```json
+{ "type": "TerrainRelief", "name": "sierra", "position": [0, 0, 0], "orientation": [1, 0, 0, 0],
+  "properties": { "kind": "ridge", "widthM": 26000, "rough": 1.0, "points": [[-9000, 0, 2900], [0, 400, 3800], [9000, 0, 3000]] } }
+```
+
+El editor las escribe solo: en un plano, una línea con `data.relief` (`ridge`, `valley`, `cliff`), `data.heights` (una cota por punto), `data.width` y `data.rough`. Un plano georreferenciado (el mapa de una isla) exporta solo su relieve.
 
 Si cambias una fórmula de altura o LOD, cámbiala en el `.h` **y** en su `.glsl` gemelo, y corre la paridad:
 

@@ -15,6 +15,7 @@
 
 #include "Haruka/Core/Scene/SceneRenderPolicy.h"   // RenderCommand
 #include "Haruka/Renderer/GPUInstancing.h"
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 #include "Haruka/RHI/RHIResources.h"
 #include "Haruka/World/ViewCull.h"
@@ -80,19 +81,19 @@ public:
     size_t hostBytes() const { return m_instancing ? m_instancing->hostBytes() : 0; }
 
 private:
-    RHI::PipelineHandle m_scenePSO{};
+    RHI::OwnedPipeline m_scenePSO{};
     /// Los CUERPOS DEL CIELO (Sol, Luna): mismo shader, pero su luz se SUMA a la del aire que hay
     /// delante (el cielo ya pintado es esa luz dispersada). Ver `drawObjects`.
-    RHI::PipelineHandle m_skyBodyPSO{};
-    RHI::PipelineHandle m_glassPSO{};   ///< (29-11) CRISTAL: mezcla alfa, sin escribir profundidad, a dos caras
+    RHI::OwnedPipeline m_skyBodyPSO{};
+    RHI::OwnedPipeline m_glassPSO{};   ///< (29-11) CRISTAL: mezcla alfa, sin escribir profundidad, a dos caras
     bool                m_scenePSOFinalLook = false;
-    RHI::BufferHandle   m_perObjectUBO{};
+    RHI::OwnedBuffer   m_perObjectUBO{};
     /// UNO POR OBJETO DIBUJADO EN EL FRAME (crece, no se encoge). Ver `objectUBO`.
-    std::vector<RHI::BufferHandle> m_objectUBOs;
+    std::vector<RHI::OwnedBuffer> m_objectUBOs;
     RHI::BufferHandle   objectUBO(size_t i);
     /// Piezas de construccion: mismo Vertex + stream de instancia; un draw por (malla, material).
-    RHI::PipelineHandle m_constInstPSO{};
-    RHI::BufferHandle   m_constParamsUBO{};   // PropParams de la obra (binding 6, prop_inst.frag)
+    RHI::OwnedPipeline m_constInstPSO{};
+    RHI::OwnedBuffer   m_constParamsUBO{};   // PropParams de la obra (binding 6, prop_inst.frag)
     std::unique_ptr<GPUInstancing> m_instancing;
     /// The loop of the levels of detail (see `lodPx0`). Starts where the old fixed 500 px was.
     struct Gathered;

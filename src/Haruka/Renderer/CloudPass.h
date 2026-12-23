@@ -17,6 +17,7 @@
 #include <vector>
 #include <glm/glm.hpp>
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 #include "Haruka/RHI/RHIResources.h"
 #include "Haruka/World/CloudMotion.h"   // CloudDrift (deriva integrada) + BakeBlend (fundido de horneados) + CloudSpin
@@ -170,24 +171,24 @@ private:
         double ms = 0; int w = 0, h = 0;
     };
 
-    RHI::PipelineHandle   m_cloudPSO{}, m_cloudUpPSO{};
-    RHI::BufferHandle     m_cloudUBO{};
+    RHI::OwnedPipeline   m_cloudPSO{}, m_cloudUpPSO{};
+    RHI::OwnedBuffer     m_cloudUBO{};
     /// Copia del depth de la escena: no se puede samplear la profundidad del MISMO target al que se
     /// dibuja (realimentacion). Su formato sigue al de la FUENTE del blit (backbuffer o target de post).
-    RHI::RenderPassHandle m_cloudDepthRT{};
+    RHI::OwnedRenderPass m_cloudDepthRT{};
     int m_cloudDepthW = 0, m_cloudDepthH = 0;
     RHI::Format m_cloudDepthFmt = RHI::Format::D32F;
     /// Target REDUCIDO donde se marcha la nube (1/N de lado): el coste manda por pixel, no por paso.
-    RHI::RenderPassHandle m_cloudRT{};
+    RHI::OwnedRenderPass m_cloudRT{};
     int m_cloudRTW = 0, m_cloudRTH = 0;
     /// The HORIZON BAND's march (see `horizonBand`): 1/kBandDivX x 1/kBandDivY, only the band's texels march.
     /// The band, TEMPORAL (temporal_upscale.frag): marched at a quarter in the right half of the coarse target (the
     /// ATLAS, `m_cloudAtlas`: one draw for both, 1 texel of each 2x2, the phase rotates), resolved into one of the two
     /// full targets with the other (last frame's) as history.
-    RHI::RenderPassHandle m_cloudBandRT[2]{};
+    RHI::OwnedRenderPass m_cloudBandRT[2]{};
     bool m_cloudAtlas = false;            ///< m_cloudRT is [coarse | band quarter], 2 x m_cloudRTW wide
-    RHI::PipelineHandle   m_bandResolvePSO{};
-    RHI::BufferHandle     m_bandResolveUBO{};
+    RHI::OwnedPipeline   m_bandResolvePSO{};
+    RHI::OwnedBuffer     m_bandResolveUBO{};
     int m_cloudBandW = 0, m_cloudBandH = 0;
     int m_bandCur = 0;                    ///< the full target written this frame
     uint32_t m_bandFrame = 0;             ///< the phase = frame & 3
@@ -197,11 +198,11 @@ private:
     glm::mat4 m_gridPrevVP{ 1.0f };
     bool      m_gridHave = false;
     glm::vec4 m_bandPrev{ 0.0f };         ///< last frame's band (a different band = no history)
-    RHI::BufferHandle     m_cloudBandUBO{};   ///< its own UBO: another pixel angle (LOD) and role (VK: no mid-frame update)
+    RHI::OwnedBuffer     m_cloudBandUBO{};   ///< its own UBO: another pixel angle (LOD) and role (VK: no mid-frame update)
     /// El cielo del planeta por direccion (equirect 256x128, RGBA32F): cobertura/base/techo/lluvia,
     /// y las capas altas aparte. Nuevo y ANTERIOR: el shader los funde con `blend.x`.
-    RHI::TextureHandle m_cloudCoverTex{}, m_cloudHiTex{}, m_cloudCoverTexPrev{}, m_cloudHiTexPrev{};
-    RHI::TextureHandle m_cloudCoverDummy{};   // 1x1: nunca un sampler sin atar en Vulkan
+    RHI::OwnedTexture m_cloudCoverTex{}, m_cloudHiTex{}, m_cloudCoverTexPrev{}, m_cloudHiTexPrev{};
+    RHI::OwnedTexture m_cloudCoverDummy{};   // 1x1: nunca un sampler sin atar en Vulkan
     float m_cloudCoverMax = 0.0f;
     float m_cloudBaseMin = 700.0f, m_cloudTopMax = 1800.0f;   // banda GLOBAL que marcha el pase
     /// Campos ESTATICOS del planeta (humedad, temperatura, mar, cota), horneados una vez cuando el
@@ -209,7 +210,7 @@ private:
     std::vector<float> m_cloudHumField, m_cloudTempField, m_cloudWaterField, m_cloudGroundField;
     /// El horneado del cielo EN VUELO (134 ms medidos a 256x128: en el hilo de render eran 8 frames).
     std::future<SkyBake> m_skyBakeJob;
-    RHI::TextureHandle m_mesoTex{}, m_mesoDummy{};   // organización mesoescalar (binding 5) y su sustituto
+    RHI::OwnedTexture m_mesoTex{}, m_mesoDummy{};   // organización mesoescalar (binding 5) y su sustituto
     std::future<void>  m_mesoJob;                    // horneado en un hilo (~cientos de ms: no en el frame)
     std::vector<float>   m_lastSkyRGBA;   ///< ultimo cielo horneado, para el ciclo del agua
     std::vector<float>   m_lastMid, m_lastHigh;   ///< sus capas en altura (diagnóstico: qué pone el clima)
@@ -222,7 +223,7 @@ private:
     /// nube donde el CLIMA pone vapor, a la cota de su temperatura. Para cambiar dónde o cuánta, se
     /// cambia el clima (`WeatherSystem`, `CloudColumn.h`), no el render.
     World::Props::ShellScatter m_clumpsMid, m_clumpsHigh;
-    RHI::TextureHandle m_cloudMidTex{}, m_cloudMidTexPrev{}, m_cloudHighTex{}, m_cloudHighTexPrev{};
+    RHI::OwnedTexture m_cloudMidTex{}, m_cloudMidTexPrev{}, m_cloudHighTex{}, m_cloudHighTexPrev{};
     float  m_midLoM = 4000.0f, m_midHiM = 6000.0f, m_highLoM = 8000.0f, m_highHiM = 11000.0f;
     bool   m_clumpsTried = false, m_clumpsActive = false;
     float  m_cloudConvTopMax = 1800.0f;  ///< techo CONVECTIVO máximo del último horneado (sin el vapor en altura)

@@ -3,6 +3,7 @@
 #include <vector>
 #include <string>
 #include <glm/glm.hpp>
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 #include "Haruka/Renderer/MeshClusters.h"
 
@@ -77,7 +78,7 @@ public:
     Haruka::RHI::BufferHandle clusterBuffer() const { return m_clusters; }
 
 private:
-    Haruka::RHI::BufferHandle m_vbo, m_ebo, m_clusters;
+    Haruka::RHI::OwnedBuffer m_vbo, m_ebo, m_clusters;
     bool isSimpleGeometry = false;
     size_t m_vUp = 0, m_iUp = 0;   ///< bytes of `vertex` / `index` already uploaded (deferred meshes)
     void createBuffers(bool withData);

@@ -14,6 +14,7 @@
  *
  * Coste: un frame de ImGui y un draw por panel A LA VISTA (dentro de `drawDistanceM` y de frente).
  */
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 
 #include <glm/glm.hpp>
@@ -67,8 +68,8 @@ private:
     bool m_hit = false, m_down = false; glm::vec2 m_px{0.0f}; float m_wheel = 0.0f;
     // GPU (solo existe mientras se ha pintado alguna vez)
     ImGuiContext* m_ctx = nullptr;
-    RHI::RenderPassHandle m_rt; RHI::TextureHandle m_color;
-    RHI::BufferHandle m_uiVbo, m_uiIbo, m_uiUbo, m_quadVbo, m_quadIbo;
+    RHI::OwnedRenderPass m_rt; RHI::TextureHandle m_color;
+    RHI::OwnedBuffer m_uiVbo, m_uiIbo, m_uiUbo, m_quadVbo, m_quadIbo;
     bool m_painted = false;          ///< su textura tiene un frame de este frame
     bool m_everPainted = false;
 };
@@ -113,8 +114,8 @@ private:
 
     std::vector<std::unique_ptr<WorldPanel>> m_panels;
     ImFontAtlas* m_atlas = nullptr;   ///< compartido por todos los contextos de panel
-    RHI::PipelineHandle m_uiPso, m_quadPso;
-    std::vector<RHI::TextureHandle> m_atlasTex;   ///< texturas vivas del atlas (para soltarlas)
+    RHI::OwnedPipeline m_uiPso, m_quadPso;
+    std::vector<RHI::OwnedTexture> m_atlasTex;   ///< texturas vivas del atlas (para soltarlas)
     bool m_triedPso = false;
 };
 

@@ -355,6 +355,7 @@ void Application::frameBegin(RenderFrame& f) {
     // Props del mundo: refresca el scatter global si la cámara cruzó un tramo (caché por posición).
     // Debe correr ANTES del render pass de escena, donde el pase instanciado lee el registro.
     { HARUKA_PROFILE("prop.scatter(re-siembra)");
+      m_props.setSolids(&m_sceneBodies.footprints());
       m_props.refreshScatter(_camera.get(), _planetarySystem.get(), getPhysicsEngineOrNull()); }
 
     // Cielo atmosférico: color por elevación solar + altitud (azul de día → cálido al
@@ -447,7 +448,7 @@ void Application::passCompute(RenderFrame& f) {
         { HARUKA_GPU_SCOPE("compute.planets"); _planetarySystem->prepareSimplePlanets(m_frameView); }
 
         // LO QUE PISA EL SUELO, antes que la cubierta y los props que lo leen (un pase propio, fuera de todo render pass).
-        if (RHI::Device* d = RHI::device()) updatePushField(d->beginFrame());
+        if (RHI::Device* d = RHI::device()) { updatePushField(d->beginFrame()); updateGroundMarks(d->beginFrame()); }
 
         // LA CUBIERTA DEL SUELO (las capas finas de la tabla, sembradas en la GPU sobre el campo de suelo). Aquí y no
         // en el pase de escena por lo mismo que lo de arriba (un dispatch dentro de un render pass es ilegal en Vulkan),
@@ -482,6 +483,49 @@ void Application::passCompute(RenderFrame& f) {
             if (RHI::Device* d = RHI::device()) { HARUKA_GPU_SCOPE("compute.clumps"); m_clouds.prepareClumps(d->beginFrame(), cf); }
         }
     }
+}
+
+// LAS HUELLAS. La lista (`World::GroundLayer`) dice dónde, cuánto y de qué material; aquí se repinta entera cada frame en una
+// ventana SIN memoria: así cada material se borra a su ritmo (arena 35 s, nieve 180 s) y recentrar no arrastra nada.
+void Application::updateGroundMarks(RHI::Context* ctx) {
+    glm::dvec3 pc(0.0); double pr = 0.0;
+    if (!ctx || !_camera || !_planetarySystem) return;
+    World::Terrain::GroundMarks marks;   // vacío = sin marcas
+    const double now = _planetarySystem->simulationTime();
+    m_groundLayer.update(now);           // fuera las caducadas
+    if (!_planetarySystem->getActivePlanet(pc, pr) || !(pr > 0.0)) return;
+    if (m_groundLayer.size() == 0) { m_markFieldEmpty = true; _planetarySystem->setGroundMarks(marks); return; }
+    if (!m_markFieldInit) {
+        m_markFieldInit = true;
+        Renderer::GroundField::Config c;
+        c.res = 1024; c.texelM = 0.03f; c.pushRecoverS = 0.0f; c.markRecoverS = 0.0f; c.soft = 0.45f; c.rimGain = 1.0f;
+        if (!m_markField.init(RHI::device(), c)) HARUKA_LOGW("Suelo", "la ventana de huellas no arrancó: no se verán");
+    }
+    if (!m_markField.ready()) return;
+    const glm::dvec3 cam(_camera->position);
+    // Las más cercanas que caben en un frame.
+    const double reach = 0.5 * 1024 * 0.03 * 1.4142;
+    std::vector<std::pair<double, const World::GroundLayer::Stamp*>> near;
+    for (const auto& s : m_groundLayer.stamps()) {
+        const glm::dvec3 d = s.pos - cam; const double d2 = glm::dot(d, d);
+        if (d2 < reach * reach) near.push_back({ d2, &s });
+    }
+    const size_t n = std::min(near.size(), (size_t)Renderer::GroundField::kMaxStamps);
+    std::partial_sort(near.begin(), near.begin() + (long)n, near.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (size_t i = 0; i < n; ++i) {
+        const auto& s = *near[i].second;
+        // La marca va en METROS de hondo: lo que cede ese material (`sinkM`) por lo fuerte que se pisó y lo que queda de ella.
+        const float depthM = m_groundLayer.fade(s, now) * m_groundLayer.sinkDepthFor(s.material);
+        m_markField.stamp(s.pos, s.radius, s.forward, 0.0f, depthM / World::Terrain::GroundMarks::kFullDepthM, s.aspect);
+    }
+    if (n > 0 || !m_markFieldEmpty) m_markField.update(ctx, cam, glm::normalize(cam - pc), 0.0f);
+    m_markFieldEmpty = n == 0;
+    if (n > 0) {
+        const Renderer::GroundField::View v = m_markField.view();
+        marks.tex = m_markField.texture(); marks.anchor = v.anchor; marks.east = v.east; marks.north = v.north;
+        marks.res = v.res; marks.sideM = v.texelM * (float)v.res;
+    }
+    _planetarySystem->setGroundMarks(marks);
 }
 
 void Application::updatePushField(RHI::Context* ctx) {
@@ -795,6 +839,16 @@ void Application::passPlanet(RenderFrame& f) {
             wf.meshShapes = &m_props.meshShapes(); wf.meshCpu = &m_props.meshCpu();
             m_wire.draw(f.sceneCtx, projC * glm::mat4(glm::mat3(viewC)), wf);
         }
+    }
+
+    // LOS PROPS DE LEJOS, tras el terreno y el agua: sus bordes se mezclan con lo que tapan.
+    if (RHI::valid(m_scene.pso())) {
+        World::Props::PropSystem::DrawFrame pf;
+        pf.camera = _camera.get(); pf.planets = _planetarySystem.get();
+        pf.perFrameUBO = m_uboPerFrameH; pf.scenePSO = m_scene.pso(); pf.diagClock = m_diagClock;
+        World::Props::PropSystem::DrawStats ps;
+        m_props.drawFar(f.sceneCtx, pf, ps);
+        f.renderedDrawCalls += ps.renderedDrawCalls; f.renderedTriangles += ps.renderedTriangles;
     }
 
     // Stats del TERRENO (malla base + clipmap + agua): se suman a los contadores del frame

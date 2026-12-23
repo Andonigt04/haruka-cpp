@@ -309,21 +309,19 @@ bool ApicFluid::init(RHI::Device* dev, const Config& cfg) {
 
 void ApicFluid::shutdown() {
     if (!m_dev) return;
-    auto kill = [&](RHI::BufferHandle& b) { if (RHI::valid(b)) m_dev->destroy(b); b = {}; };
-    kill(m_params); for (auto& b : m_passUbo) kill(b);
-    kill(m_particles); kill(m_particlesAlt); m_sort.reset(); m_tallMg.reset(); kill(m_accum); kill(m_faces); kill(m_count);
-    kill(m_pressure); kill(m_bed); kill(m_state); kill(m_nodeAcc); kill(m_field); kill(m_solids); kill(m_surface); kill(m_free); kill(m_sdfAcc);
-    kill(m_inColVel); kill(m_inColSurf); m_inColWidth = 0.0f; kill(m_seaWavesUbo);
-    kill(m_nestUbo); if (RHI::valid(m_nestPipe)) { m_dev->destroy(m_nestPipe); m_nestPipe = {}; }
-    for (auto& b : m_relaxUbo) kill(b);
-    if (RHI::valid(m_relaxPipe)) { m_dev->destroy(m_relaxPipe); m_relaxPipe = {}; }
+    m_params.reset(); for (auto& b : m_passUbo) b.reset();
+    m_particles.reset(); m_particlesAlt.reset(); m_sort.reset(); m_tallMg.reset(); m_accum.reset(); m_faces.reset(); m_count.reset();
+    m_pressure.reset(); m_bed.reset(); m_state.reset(); m_nodeAcc.reset(); m_field.reset(); m_solids.reset(); m_surface.reset(); m_free.reset(); m_sdfAcc.reset();
+    m_inColVel.reset(); m_inColSurf.reset(); m_inColWidth = 0.0f; m_seaWavesUbo.reset();
+    m_nestUbo.reset(); m_nestPipe.reset();
+    for (auto& b : m_relaxUbo) b.reset();
+    m_relaxPipe.reset();
     m_relaxNext = 0;
-    for (ResidSlot& r : m_resid) { kill(r.buf); r = ResidSlot{}; }
-    for (ResidSlot& r : m_formRb) { kill(r.buf); r = ResidSlot{}; }
+    for (ResidSlot& r : m_resid) r = ResidSlot{};
+    for (ResidSlot& r : m_formRb) r = ResidSlot{};
     m_forms = {}; m_sinceForm = 0; m_formRbNext = 0;
     m_mg.reset();   // (una fence pendiente se pierde, como en `DepthPyramid`)
-    if (RHI::valid(m_pipe)) m_dev->destroy(m_pipe);
-    m_pipe = {};
+    m_pipe.reset();
     m_dev = nullptr;
     m_numParticles = 0;
 }
@@ -556,7 +554,7 @@ void ApicFluid::relaxTo(RHI::Context* ctx, const ApicFluid& source, const glm::v
         if (!RHI::valid(m_relaxPipe)) return;
     }
     // Un UBO por llamada (Vulkan: un `Dynamic` no se puede reescribir entre dispatches del mismo frame); anillo.
-    RHI::BufferHandle& ubo = m_relaxUbo[m_relaxNext];
+    RHI::OwnedBuffer& ubo = m_relaxUbo[m_relaxNext];
     m_relaxNext = (m_relaxNext + 1) % kRelaxRing;
     struct { glm::ivec4 t; glm::vec4 tg; glm::ivec4 s; glm::vec4 sg, off, rect; } u;
     const auto& sc = source.m_cfg;
@@ -587,7 +585,7 @@ void ApicFluid::relaxTo(RHI::Context* ctx, const ApicFluid& source, const glm::v
     ctx->memoryBarrier(RHI::Barrier_Storage);
     // LAS COLUMNAS INTEGRADAS de aquí (nivel integrado): no tienen partículas; el retorno va a su cota y su caudal (otro UBO: modo columnas).
     if (m_cfg.integratedOnly) {
-        RHI::BufferHandle& ubo2 = m_relaxUbo[m_relaxNext];
+        RHI::OwnedBuffer& ubo2 = m_relaxUbo[m_relaxNext];
         m_relaxNext = (m_relaxNext + 1) % kRelaxRing;
         u.tg.y = 1.0f;
         if (!RHI::valid(ubo2)) ubo2 = m_dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(u), &u, RHI::BufferMemory::Dynamic);
@@ -620,14 +618,13 @@ void ApicFluid::settle(int steps) {
     // El reloj de vuelta a 0 (la pared móvil y las ráfagas lo leen). Por COPIA en la GPU: el estado lo
     // escribe el paso, y un buffer actualizable desde la CPU tiene en Vulkan una copia por frame.
     const glm::vec4 zero(0.0f);
-    RHI::BufferHandle z = m_dev->createBuffer(RHI::BufferUsage::Storage, sizeof(zero), &zero, RHI::BufferMemory::Static);
+    RHI::OwnedBuffer z(m_dev->createBuffer(RHI::BufferUsage::Storage, sizeof(zero), &zero, RHI::BufferMemory::Static));
     if (RHI::Context* c = m_dev->beginFrame()) {
         c->memoryBarrier();
         m_dev->copyBuffer(z, m_state, 0, 0, sizeof(zero));
         c->memoryBarrier();
         m_dev->endFrame();
     }
-    m_dev->destroy(z);
     m_time = 0.0;
 }
 
@@ -642,7 +639,7 @@ bool ApicFluid::readField(std::vector<float>& field, bool withAeration) {
     if (!m_dev) return false;
     const glm::ivec3 d = fieldDims();
     const size_t bytes = (withAeration ? 2 : 1) * (size_t)d.x * d.y * d.z * sizeof(float);
-    RHI::BufferHandle t = m_dev->createBuffer(RHI::BufferUsage::Storage, bytes, nullptr, RHI::BufferMemory::Readback);
+    RHI::OwnedBuffer t(m_dev->createBuffer(RHI::BufferUsage::Storage, bytes, nullptr, RHI::BufferMemory::Readback));
     RHI::FenceHandle fence{};
     if (RHI::Context* c = m_dev->beginFrame()) {
         buildField(c);
@@ -660,7 +657,6 @@ bool ApicFluid::readField(std::vector<float>& field, bool withAeration) {
     }
     const float* pf = (const float*)m_dev->mappedData(t);
     if (pf) field.assign(pf, pf + bytes / sizeof(float));
-    m_dev->destroy(t);
     return pf != nullptr;
 }
 
@@ -668,7 +664,7 @@ bool ApicFluid::readMassCounters(MassCounters& out) {
     out = {};
     if (!m_dev || !RHI::valid(m_state)) return false;
     const size_t bytes = 32 * sizeof(uint32_t);
-    RHI::BufferHandle t = m_dev->createBuffer(RHI::BufferUsage::Storage, bytes, nullptr, RHI::BufferMemory::Readback);
+    RHI::OwnedBuffer t(m_dev->createBuffer(RHI::BufferUsage::Storage, bytes, nullptr, RHI::BufferMemory::Readback));
     RHI::FenceHandle fence{};
     if (RHI::Context* c = m_dev->beginFrame()) {
         c->memoryBarrier();
@@ -684,7 +680,6 @@ bool ApicFluid::readMassCounters(MassCounters& out) {
     const int32_t* u = (const int32_t*)m_dev->mappedData(t);
     const bool ok = u != nullptr;
     if (ok) { out.edgeIn = u[16]; out.resampleAdd = u[17]; out.resampleRemove = u[18]; out.edgeOut = u[19]; out.budget = u[7]; out.tallCredit = u[25] / 16.0; out.tallLost = u[26] / 16.0; out.tallSeeded = u[27] / 16.0; }
-    m_dev->destroy(t);
     return ok;
 }
 
@@ -692,7 +687,7 @@ bool ApicFluid::readPressureResidual(PressureResidual& out) {
     out = {};
     if (!m_dev) return false;
     const size_t bytes = 16 * sizeof(uint32_t);
-    RHI::BufferHandle t = m_dev->createBuffer(RHI::BufferUsage::Storage, bytes, nullptr, RHI::BufferMemory::Readback);
+    RHI::OwnedBuffer t(m_dev->createBuffer(RHI::BufferUsage::Storage, bytes, nullptr, RHI::BufferMemory::Readback));
     RHI::FenceHandle fence{};
     if (RHI::Context* c = m_dev->beginFrame()) {
         c->memoryBarrier();
@@ -713,7 +708,6 @@ bool ApicFluid::readPressureResidual(PressureResidual& out) {
         out.mean = out.cells ? (float)((double)u[11] * 1e-7 / out.cells) : 0.0f;
         out.worstCell = (int)(u[12] & 0xFFFFFFu);
     }
-    m_dev->destroy(t);
     return u != nullptr;
 }
 
@@ -721,7 +715,7 @@ bool ApicFluid::readFreeList(int& top, std::vector<int32_t>& entries) {
     top = 0; entries.clear();
     if (!m_dev) return false;
     const size_t bytes = ((size_t)m_numParticles + 1) * sizeof(int32_t);
-    RHI::BufferHandle t = m_dev->createBuffer(RHI::BufferUsage::Storage, bytes, nullptr, RHI::BufferMemory::Readback);
+    RHI::OwnedBuffer t(m_dev->createBuffer(RHI::BufferUsage::Storage, bytes, nullptr, RHI::BufferMemory::Readback));
     RHI::FenceHandle fence{};
     if (RHI::Context* c = m_dev->beginFrame()) {
         c->memoryBarrier();
@@ -736,7 +730,6 @@ bool ApicFluid::readFreeList(int& top, std::vector<int32_t>& entries) {
     }
     const int32_t* u = (const int32_t*)m_dev->mappedData(t);
     if (u) { top = u[0]; entries.assign(u + 1, u + 1 + std::clamp(top, 0, m_numParticles)); }
-    m_dev->destroy(t);
     return u != nullptr;
 }
 
@@ -745,8 +738,8 @@ bool ApicFluid::readGrid(std::vector<float>& faces, std::vector<uint32_t>& cellT
     if (!m_dev) return false;
     const size_t nx = m_cfg.nx, ny = m_cfg.ny, nz = m_cfg.nz, cells = nx * ny * nz;
     const size_t nf = (nx + (m_cfg.periodicX ? 0 : 1)) * ny * nz + nx * (ny + 1) * nz + nx * ny * (nz + (m_cfg.periodicZ ? 0 : 1));
-    RHI::BufferHandle tf = m_dev->createBuffer(RHI::BufferUsage::Storage, nf * 4, nullptr, RHI::BufferMemory::Readback);
-    RHI::BufferHandle tc = m_dev->createBuffer(RHI::BufferUsage::Storage, 2 * cells * 4, nullptr, RHI::BufferMemory::Readback);
+    RHI::OwnedBuffer tf(m_dev->createBuffer(RHI::BufferUsage::Storage, nf * 4, nullptr, RHI::BufferMemory::Readback));
+    RHI::OwnedBuffer tc(m_dev->createBuffer(RHI::BufferUsage::Storage, 2 * cells * 4, nullptr, RHI::BufferMemory::Readback));
     RHI::FenceHandle fence{};
     if (RHI::Context* c = m_dev->beginFrame()) {
         c->memoryBarrier();
@@ -764,7 +757,6 @@ bool ApicFluid::readGrid(std::vector<float>& faces, std::vector<uint32_t>& cellT
     const uint32_t* pc = (const uint32_t*)m_dev->mappedData(tc);
     if (pf) faces.assign(pf, pf + nf);
     if (pc) cellTypes.assign(pc + cells, pc + 2 * cells);   // la segunda mitad: el tipo
-    m_dev->destroy(tf); m_dev->destroy(tc);
     return pf && pc;
 }
 
@@ -772,7 +764,7 @@ bool ApicFluid::readFloats(RHI::BufferHandle src, size_t count, std::vector<floa
     out.clear();
     if (!m_dev || !RHI::valid(src) || count == 0) return false;
     const size_t bytes = count * 4;
-    RHI::BufferHandle tmp = m_dev->createBuffer(RHI::BufferUsage::Storage, bytes, nullptr, RHI::BufferMemory::Readback);
+    RHI::OwnedBuffer tmp(m_dev->createBuffer(RHI::BufferUsage::Storage, bytes, nullptr, RHI::BufferMemory::Readback));
     if (!RHI::valid(tmp)) return false;
     RHI::FenceHandle fence{};
     if (RHI::Context* c = m_dev->beginFrame()) {
@@ -788,7 +780,6 @@ bool ApicFluid::readFloats(RHI::BufferHandle src, size_t count, std::vector<floa
     }
     const float* p = (const float*)m_dev->mappedData(tmp);
     if (p) out.assign(p, p + count);
-    m_dev->destroy(tmp);
     return p != nullptr;
 }
 
@@ -847,7 +838,7 @@ bool ApicFluid::shiftGrid(int rows, RHI::Context* inFrame) {
     for (float& b : m_cfg.bed) b -= (float)rows * m_cfg.dx;
     for (float& b : m_cfg.bedMin) b -= (float)rows * m_cfg.dx;
     std::vector<float> both(m_cfg.bed); both.insert(both.end(), m_cfg.bedMin.begin(), m_cfg.bedMin.end());
-    RHI::BufferHandle t = m_dev->createBuffer(RHI::BufferUsage::Storage, both.size() * 4, both.data(), RHI::BufferMemory::Static);
+    RHI::OwnedBuffer t(m_dev->createBuffer(RHI::BufferUsage::Storage, both.size() * 4, both.data(), RHI::BufferMemory::Static));
     auto record = [&](RHI::Context* ctx) {
         ctx->memoryBarrier();
         bindAll(ctx);
@@ -863,7 +854,6 @@ bool ApicFluid::shiftGrid(int rows, RHI::Context* inFrame) {
     if (inFrame) record(inFrame);
     else if (RHI::Context* ctx = m_dev->beginFrame()) { record(ctx); m_dev->endFrame(); }
     m_countsStale = true;   // las cuentas por celda son de las filas de antes (ver `m_countsStale`)
-    m_dev->destroy(t);   // (Vulkan lo suelta cuando el frame que lo usa acaba)
     m_baseY += (double)rows * m_cfg.dx;
     m_hasTall = false;
     for (float b : m_cfg.bed) if (b < -1.5f * m_cfg.dx) { m_hasTall = true; break; }
@@ -1153,7 +1143,7 @@ bool ApicFluid::readParticles(std::vector<ParticleState>& out) {
     out.clear();
     if (!m_dev || m_numParticles == 0) return false;
     const size_t bytes = (size_t)m_numParticles * sizeof(GpuParticle);
-    RHI::BufferHandle tmp = m_dev->createBuffer(RHI::BufferUsage::Storage, bytes, nullptr, RHI::BufferMemory::Readback);
+    RHI::OwnedBuffer tmp(m_dev->createBuffer(RHI::BufferUsage::Storage, bytes, nullptr, RHI::BufferMemory::Readback));
     if (!RHI::valid(tmp)) return false;
     RHI::FenceHandle fence{};
     if (RHI::Context* c = m_dev->beginFrame()) {
@@ -1174,7 +1164,6 @@ bool ApicFluid::readParticles(std::vector<ParticleState>& out) {
         for (int i = 0; i < m_numParticles; ++i)
             if (p[i].x.w > 0.0f) out.push_back({ glm::vec3(p[i].x), glm::vec3(p[i].v), p[i].x.w });
     }
-    m_dev->destroy(tmp);
     return p != nullptr;
 }
 

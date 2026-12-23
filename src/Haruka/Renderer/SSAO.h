@@ -1,6 +1,7 @@
 #pragma once
 #include <glm/glm.hpp>
 #include <vector>
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 
 namespace Haruka { namespace Renderer {
@@ -19,9 +20,9 @@ private:
     void setupFramebuffer();
     void setupSamples();
 
-    Haruka::RHI::RenderPassHandle m_pass;
+    Haruka::RHI::OwnedRenderPass m_pass;
     Haruka::RHI::TextureHandle m_ssaoTex;
-    Haruka::RHI::TextureHandle m_noise;
+    Haruka::RHI::OwnedTexture m_noise;
 
     std::vector<glm::vec3> ssaoKernel;
     std::vector<glm::vec4> ssaoNoise;

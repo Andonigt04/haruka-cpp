@@ -4,6 +4,7 @@
 #include <vector>
 #include <memory>
 #include <string>
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 
 namespace Haruka { namespace RHI { class Context; class Device; } }
@@ -14,7 +15,7 @@ namespace Haruka::Renderer {
 struct TerrainPatch {
     glm::vec2 offset;
     int lod;
-    Haruka::RHI::BufferHandle hVbo, hEbo;
+    Haruka::RHI::OwnedBuffer hVbo, hEbo;
     unsigned int indexCount;
 };
 
@@ -55,7 +56,7 @@ private:
     int patchSize = 64;
 
     const Core::Camera* m_camera = nullptr;
-    Haruka::RHI::BufferHandle m_patchUBO;
+    Haruka::RHI::OwnedBuffer m_patchUBO;
 };
 
 } // namespace Haruka::Renderer

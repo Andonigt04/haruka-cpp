@@ -14,6 +14,7 @@
 #include <memory>
 #include <vector>
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 #include "Haruka/RHI/RHIResources.h"
 
@@ -55,17 +56,17 @@ private:
 
     /// BLOOM por PSO/Context: dos targets ping-pong a media resolucion y un UBO POR DRAW (en Vulkan
     /// los comandos se graban y se ejecutan despues; un UBO compartido leeria el ultimo valor).
-    RHI::RenderPassHandle m_bloomPass[2] = {};
+    RHI::OwnedRenderPass m_bloomPass[2] = {};
     RHI::TextureHandle    m_bloomTexH[2] = {};
-    RHI::PipelineHandle   m_bloomExtractPSO{}, m_bloomBlurPSO{};
-    std::vector<RHI::BufferHandle> m_bloomUBOs;
+    RHI::OwnedPipeline   m_bloomExtractPSO{}, m_bloomBlurPSO{};
+    std::vector<RHI::OwnedBuffer> m_bloomUBOs;
     int m_bloomW = 0, m_bloomH = 0;
-    RHI::PipelineHandle   m_presentPSO{};
-    RHI::BufferHandle     m_presentUBO{};
+    RHI::OwnedPipeline   m_presentPSO{};
+    RHI::OwnedBuffer     m_presentUBO{};
     // El medio (`setMedium`) y la copia muestreable de la profundidad de la escena (como `CloudPass`).
     bool  m_medium = false;
     float m_mediumExt = 0.0f, m_mediumColor[3] = { 0, 0, 0 }, m_mediumNear = 0.1f, m_mediumTan = 1.0f, m_mediumAspect = 1.0f;
-    RHI::RenderPassHandle m_depthCopy{};
+    RHI::OwnedRenderPass m_depthCopy{};
     int m_depthCopyW = 0, m_depthCopyH = 0;
 };
 

@@ -37,6 +37,7 @@
  * @param worldPos posición del fragmento en el espacio en el que se quiere el marco.
  * @param uv       coordenada de textura con la que se muestreó `texN`.
  */
+#ifndef HARUKA_NO_DERIVATIVES   // un compute no tiene dFdx/dFdy
 vec3 harukaApplyNormalMap(vec3 N, vec3 texN, vec3 worldPos, vec2 uv) {
     vec3 dp1 = dFdx(worldPos), dp2 = dFdy(worldPos);
     vec2 du1 = dFdx(uv),       du2 = dFdy(uv);
@@ -49,6 +50,7 @@ vec3 harukaApplyNormalMap(vec3 N, vec3 texN, vec3 worldPos, vec2 uv) {
     vec3 B = cross(N, T);
     return normalize(mat3(T, B, N) * texN);
 }
+#endif
 
 // =================================================================================================
 // EL TERMINADOR Y EL COLOR DE SOMBRA: UNA SOLA DECISIÓN, CINCO SHADERS

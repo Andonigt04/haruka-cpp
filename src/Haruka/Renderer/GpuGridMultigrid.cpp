@@ -77,7 +77,7 @@ bool GpuGridMultigrid::init(RHI::Device* dev, const Config& cfg) {
         u.misc[0] = cfg.prolongAlpha; u.misc[1] = cfg.omega;
         return m_dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(u), &u, RHI::BufferMemory::Static);
     };
-    m_ubo.assign((size_t)L * kPerLevel, RHI::BufferHandle{});
+    m_ubo.clear(); m_ubo.resize((size_t)L * kPerLevel);
     for (int l = 0; l + 1 < L; ++l) {
         m_ubo[(size_t)l * kPerLevel + kSetup]    = make(OP_SETUP, 0, 0, l, l + 1);
         m_ubo[(size_t)l * kPerLevel + kSmooth0]  = make(OP_SMOOTH, 0, 0, l, l + 1);
@@ -101,18 +101,9 @@ bool GpuGridMultigrid::init(RHI::Device* dev, const Config& cfg) {
 
 void GpuGridMultigrid::shutdown() {
     if (!m_dev) return;
-    for (auto& b : m_ubo) if (RHI::valid(b)) m_dev->destroy(b);
     m_ubo.clear();
-    if (RHI::valid(m_tailUbo)) m_dev->destroy(m_tailUbo);
-    for (auto& b : m_pcgUbo) { if (RHI::valid(b)) m_dev->destroy(b); b = {}; }
-    if (RHI::valid(m_maskClearUbo)) m_dev->destroy(m_maskClearUbo);
-    if (RHI::valid(m_mask0Ubo)) m_dev->destroy(m_mask0Ubo);
-    if (RHI::valid(m_compactUbo)) m_dev->destroy(m_compactUbo);
-    if (RHI::valid(m_act)) m_dev->destroy(m_act);
-    m_maskClearUbo = {}; m_mask0Ubo = {}; m_compactUbo = {}; m_act = {};
-    if (RHI::valid(m_buf)) m_dev->destroy(m_buf);
-    if (RHI::valid(m_pipe)) m_dev->destroy(m_pipe);
-    m_tailUbo = {}; m_buf = {}; m_pipe = {};
+    for (auto& b : m_pcgUbo) b.reset();
+    m_tailUbo.reset(); m_maskClearUbo.reset(); m_mask0Ubo.reset(); m_compactUbo.reset(); m_act.reset(); m_buf.reset(); m_pipe.reset();
     m_dims.clear();
     m_dev = nullptr;
 }
@@ -212,7 +203,7 @@ bool GpuGridMultigrid::uploadLevel0(const std::vector<float>& level0) {
     if (!ready()) return false;
     const size_t n = (size_t)m_dims[0] * m_dims[1] * m_dims[2];
     if (level0.size() != 6 * n) return false;
-    RHI::BufferHandle t = m_dev->createBuffer(RHI::BufferUsage::Storage, level0.size() * sizeof(float), level0.data(), RHI::BufferMemory::Static);
+    RHI::OwnedBuffer t(m_dev->createBuffer(RHI::BufferUsage::Storage, level0.size() * sizeof(float), level0.data(), RHI::BufferMemory::Static));
     if (RHI::Context* c = m_dev->beginFrame()) {
         c->memoryBarrier();
         c->copyBuffer(t, m_buf, 0, 0, level0.size() * sizeof(float));
@@ -224,7 +215,6 @@ bool GpuGridMultigrid::uploadLevel0(const std::vector<float>& level0) {
             m_dev->endFrame();
         }
     }
-    m_dev->destroy(t);
     return true;
 }
 
@@ -232,7 +222,7 @@ bool GpuGridMultigrid::readX(std::vector<float>& x) {
     x.clear();
     if (!ready()) return false;
     const size_t bytes = (size_t)m_dims[0] * m_dims[1] * m_dims[2] * sizeof(float);
-    RHI::BufferHandle t = m_dev->createBuffer(RHI::BufferUsage::Storage, bytes, nullptr, RHI::BufferMemory::Readback);
+    RHI::OwnedBuffer t(m_dev->createBuffer(RHI::BufferUsage::Storage, bytes, nullptr, RHI::BufferMemory::Readback));
     RHI::FenceHandle f{};
     if (RHI::Context* c = m_dev->beginFrame()) {
         c->memoryBarrier();
@@ -247,7 +237,6 @@ bool GpuGridMultigrid::readX(std::vector<float>& x) {
     }
     const float* p = (const float*)m_dev->mappedData(t);
     if (p) x.assign(p, p + bytes / sizeof(float));
-    m_dev->destroy(t);
     return p != nullptr;
 }
 

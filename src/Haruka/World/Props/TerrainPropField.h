@@ -77,6 +77,10 @@ public:
     float heightAt(float px, float pz) const override {
         return heightFn ? heightFn(dirAt(px, pz)) : 0.0f;
     }
+    /** @brief Cota (m) del agua en un punto del parche: el mar o el lago que haya. */
+    float waterLevelAt(float px, float pz) const override {
+        return waterFn ? waterFn(dirAt(px, pz)) : 0.0f;
+    }
     /** @brief Densidad por mapa [0,1] del punto del parche (1 = sin mapa). `mapPath` identifica
      *  QUÉ mapa (cada capa puede llevar el suyo): se reenvía al callback del orquestador. */
     float mapDensityAt(float px, float pz, const std::string& mapPath) const override {
@@ -94,6 +98,7 @@ public:
 
     PropDirField  fieldFn;      ///< ecología por dirección (la aporta el orquestador)
     PropDirHeight heightFn;     ///< cota por dirección (la aporta el orquestador)
+    PropDirHeight waterFn;    ///< cota del agua (m): mar o lago; vacía = el mar (0)
     PropDirDensity mapFn;       ///< densidad por mapa por dirección (la aporta el orquestador)
     PropDirZone   zoneFn;       ///< zona por dirección (la aporta el orquestador)
     PropDirLayer  layerFn;      ///< material por dirección (la aporta el orquestador)

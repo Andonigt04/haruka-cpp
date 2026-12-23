@@ -14,54 +14,72 @@ float harukaBiomeS(const float x, const float c, const float w) {
     const float t = clamp((x - (c - w)) / (2.0 * w), 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
 }
-float harukaBiomeOn(const uint mask, const uint b) { return ((mask >> b) & 1u) != 0u ? 1.0 : 0.0; }
 
+#define HARUKA_BIOMES 19
+
+/// TODOS los biomas de un punto de una vez: su peso en `w` (suman 1) y qué bits tienen alguno (casi siempre uno o dos).
 /// `e` cota (m) · `sl` pendiente (rad) · `t` °C · `h` humedad [0,1].
-float harukaSoftBiomeWeight(const float e, const float sl, const float t, const float h, const uint mask) {
+uint harukaSoftBiomes(const float e, const float sl, const float t, const float h, out float w[HARUKA_BIOMES]) {
+    for (int i = 0; i < HARUKA_BIOMES; ++i) w[i] = 0.0;
     const float fT = 1.0, fH = 0.02, fS = 0.03, fSea = 0.5, fBeach = 1.5, fHigh = 40.0;
-    float acc = 0.0;
     const float pSea = 1.0 - harukaBiomeS(e, 0.0, fSea);
     const float pDeep = 1.0 - harukaBiomeS(e, -4000.0, fHigh);
-    acc += pSea * (pDeep * harukaBiomeOn(mask, 1u) + (1.0 - pDeep) * harukaBiomeOn(mask, 0u));
+    w[1] = pSea * pDeep; w[0] = pSea * (1.0 - pDeep);
     float r = 1.0 - pSea;
     const float pCliff = harukaBiomeS(sl, 0.55, fS);
-    acc += r * pCliff * harukaBiomeOn(mask, 18u);   r *= 1.0 - pCliff;
+    w[18] = r * pCliff;   r *= 1.0 - pCliff;
     const float pFrozen = 1.0 - harukaBiomeS(t, -12.0, fT);
     const float pIce = harukaBiomeS(e, 2000.0, fHigh);
-    acc += r * pFrozen * (pIce * harukaBiomeOn(mask, 17u) + (1.0 - pIce) * harukaBiomeOn(mask, 16u));   r *= 1.0 - pFrozen;
+    w[17] = r * pFrozen * pIce; w[16] = r * pFrozen * (1.0 - pIce);   r *= 1.0 - pFrozen;
     const float pBeach = (1.0 - harukaBiomeS(e, 6.0, fBeach)) * (1.0 - harukaBiomeS(sl, 0.25, fS));
-    acc += r * pBeach * harukaBiomeOn(mask, 2u);    r *= 1.0 - pBeach;
+    w[2] = r * pBeach;    r *= 1.0 - pBeach;
     const float pAlp = harukaBiomeS(e, 3000.0, fHigh) * (1.0 - harukaBiomeS(t, 5.0, fT));
-    acc += r * pAlp * harukaBiomeOn(mask, 15u);     r *= 1.0 - pAlp;
+    w[15] = r * pAlp;     r *= 1.0 - pAlp;
     const float pT0 = 1.0 - harukaBiomeS(t, 0.0, fT);
-    acc += r * pT0 * harukaBiomeOn(mask, 3u);       r *= 1.0 - pT0;
+    w[3] = r * pT0;       r *= 1.0 - pT0;
     const float pArid = 1.0 - harukaBiomeS(h, 0.25, fH);
     {
         const float a = r * pArid, d = harukaBiomeS(t, 15.0, fT), sh = harukaBiomeS(t, 5.0, fT);
-        acc += a * (d * harukaBiomeOn(mask, 13u) + (1.0 - d) * (sh * harukaBiomeOn(mask, 12u) + (1.0 - sh) * harukaBiomeOn(mask, 3u)));
+        w[13] = a * d; w[12] += a * (1.0 - d) * sh; w[3] += a * (1.0 - d) * (1.0 - sh);
     }
     r *= 1.0 - pArid;
     const float pWet = harukaBiomeS(h, 0.75, fH);
     {
         const float a = r * pWet, tr = harukaBiomeS(t, 18.0, fT), te = harukaBiomeS(t, 11.0, fT);
-        acc += a * (tr * harukaBiomeOn(mask, 8u) + (1.0 - tr) * (te * harukaBiomeOn(mask, 7u) + (1.0 - te) * harukaBiomeOn(mask, 5u)));
+        w[8] = a * tr; w[7] = a * (1.0 - tr) * te; w[5] = a * (1.0 - tr) * (1.0 - te);
     }
     r *= 1.0 - pWet;
     const float pMoist = harukaBiomeS(h, 0.42, fH);
     {
         const float a = r * pMoist, tr = harukaBiomeS(t, 18.0, fT), te = harukaBiomeS(t, 11.0, fT);
-        acc += a * (tr * harukaBiomeOn(mask, 9u) + (1.0 - tr) * (te * harukaBiomeOn(mask, 6u) + (1.0 - te) * harukaBiomeOn(mask, 4u)));
+        w[9] = a * tr; w[6] = a * (1.0 - tr) * te; w[4] = a * (1.0 - tr) * (1.0 - te);
     }
     r *= 1.0 - pMoist;
     const float pSemi = harukaBiomeS(h, 0.32, fH);
     {
         const float a = r * pSemi, tr = harukaBiomeS(t, 18.0, fT), te = harukaBiomeS(t, 11.0, fT);
-        acc += a * (tr * harukaBiomeOn(mask, 10u) + (1.0 - tr) * (te * harukaBiomeOn(mask, 11u) + (1.0 - te) * harukaBiomeOn(mask, 3u)));
+        w[10] = a * tr; w[11] = a * (1.0 - tr) * te; w[3] += a * (1.0 - tr) * (1.0 - te);
     }
     r *= 1.0 - pSemi;
     const float med = harukaBiomeS(t, 15.0, fT);
-    acc += r * (med * harukaBiomeOn(mask, 14u) + (1.0 - med) * harukaBiomeOn(mask, 12u));
+    w[14] = r * med; w[12] += r * (1.0 - med);
+    uint present = 0u;
+    for (int i = 0; i < HARUKA_BIOMES; ++i) if (w[i] > 0.0) present |= 1u << uint(i);
+    return present;
+}
+
+/// Cuánto de ese punto es de los biomas de `mask`.
+float harukaBiomeShare(const float w[HARUKA_BIOMES], const uint present, const uint mask) {
+    float acc = 0.0;
+    for (uint m = mask & present; m != 0u; m &= m - 1u) acc += w[findLSB(m)];
     return acc;
+}
+
+/// Lo mismo para UNA máscara.
+float harukaSoftBiomeWeight(const float e, const float sl, const float t, const float h, const uint mask) {
+    float w[HARUKA_BIOMES];
+    const uint present = harukaSoftBiomes(e, sl, t, h, w);   // ⚠️ aparte: dentro de la llamada, `w` se copiaría ANTES de llenarse
+    return harukaBiomeShare(w, present, mask);
 }
 
 #endif // HARUKA_BIOME_SOFT_GLSL

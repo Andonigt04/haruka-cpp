@@ -2,7 +2,7 @@
 /**
  * @file PropGpu.h
  * @brief Lo que comparten en la GPU los dos pases de vegetación/objetos del scatter: `PropSystem`
- *        (instancias: árboles, rocas, casas, cúmulos) y quien dibuje la cubierta del suelo con las
+ *        (instancias: árboles, rocas, cúmulos) y quien dibuje la cubierta del suelo con las
  *        mismas mallas (el `GrassSystem` que lo hacía se quitó el 22-12). Mismo vértice, mismo UBO, misma malla horneada.
  *
  * Vivían dentro de PropSystem.cpp. Quien dibuje las MISMAS mallas de prototipo con el MISMO fragment (`prop_inst.frag`)
@@ -12,8 +12,10 @@
 #include <cstdint>
 #include <glm/glm.hpp>
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 #include "Haruka/RHI/RHIResources.h"
+#include "Haruka/World/Props/PropVolume.h"   // PropMeanMaterial
 
 namespace Haruka::World::Props {
 
@@ -29,10 +31,10 @@ struct PropParams {
     /// perspectiva aérea vieja (1/L, día), que ya nadie leía: el aire es físico (`lib/aerial.glsl`).
     glm::vec4 material{1.0f, 0.0f, 0.0f, 0.0f};
     glm::vec4 weather;                  // nieve acumulada · suelo mojado · lluvia · nevada
-    glm::vec4 flags;                    // x = 1 en Vulkan (quién suma firstInstance; lo leía prop_burst.vert, quitado el 22-12) ·
-                                        // y = rim · z = especular (prop_inst.frag; obra: 0,35 y 0)
-    /// Fade by scatter LEVEL (`lib/instance_lod.glsl`): lodA = (k, ind0, ind1, range) ·
-    /// lodB = (lTop, lMax, -, -). Zero = no fade (every pass without a nested scatter).
+    glm::vec4 flags;                    // x = focal en px (prop_prefilter.vert) · y = rim · z = especular (prop_inst.frag; obra: 0,35 y 0) ·
+                                        // w = ancho del pincel en píxeles (prop_vol.frag)
+    /// Fade by scatter LEVEL (`lib/instance_lod.glsl`): lodA = (k, -, -, range) ·
+    /// lodB = (lTop, -, -, -). Zero = no fade (every pass without a nested scatter).
     glm::vec4 lodA{0.0f};
     glm::vec4 lodB{0.0f};
     /// EL VIENTO EN EL MUNDO (`World/Props/WindSway.h` → `lib/wind_sway.glsl`): xyz = hacia dónde sopla / su
@@ -45,7 +47,7 @@ struct PropParams {
     glm::vec4 fieldE{0.0f};
     glm::vec4 fieldN{0.0f};
     /// LA PLANTA COMO VIGA (`World/Props/PlantBend.h`): x = altura (m, a escala 1) · y = radio del tallo/tronco (m) ·
-    /// z = módulo de Young (Pa; 0 = rígido: roca, casa) · w = plantado (1: el viento mece sus hojas sobre su pie; 0: un trozo
+    /// z = módulo de Young (Pa; 0 = rígido: roca) · w = plantado (1: el viento mece sus hojas sobre su pie; 0: un trozo
     /// suelto). La instancia escala alto (y) y radio (x).
     glm::vec4 bend{0.0f};
 };
@@ -92,12 +94,14 @@ struct PrototypeGpu {
     /// triangulos del frame y el instancing no lo arregla: ahorra draw calls, no vertices. El
     /// material es COMPARTIDO por los niveles (mismo prototipo, solo cambia la densidad).
     static constexpr int kLods = 3;
-    RHI::BufferHandle vbo[kLods] = {}, ebo[kLods] = {};
+    RHI::OwnedBuffer vbo[kLods] = {}, ebo[kLods] = {};
     uint32_t vertexCount[kLods] = {0, 0, 0};
     uint32_t indexCount[kLods]  = {0, 0, 0};
-    RHI::TextureHandle albedo = {}, normal = {}, metallic = {}, roughness = {}, ao = {};
+    RHI::OwnedTexture albedo = {}, normal = {}, metallic = {}, roughness = {}, ao = {};
     float    metallicS  = 0.0f, roughnessS = 0.5f, aoS = 1.0f;
     uint32_t mask       = 0u;       ///< bits de texturas presentes (mismo esquema que prop_inst.frag)
+    float    rim        = 1.0f;     ///< luz de cielo en la silueta: 1 − la parte de la malla que son láminas (`meshSheetFraction`)
+    PropMeanMaterial mean;          ///< el material promediado (volumen de lejos y cubierta que pinta el terreno)
     glm::vec4 bend{0.0f};           ///< la planta como viga: altura, radio, módulo (0 = rígido) — ver `PropParams::bend`
 };
 

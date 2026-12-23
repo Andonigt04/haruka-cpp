@@ -1,6 +1,8 @@
 // El agua interior: relleno de cuencas (global y por ventana) y el limite de resolucion del horneado.
 // (Partido de TestOcean.cpp; el registro de todos sigue allí, en el orden de siempre.)
 #include "World/Water/OceanTestCommon.h"
+#include <atomic>
+#include <thread>
 
 /**
  * @brief EL AGUA INTERIOR COMO CAMPO DEL MUNDO: priority-flood global sobre el bake.
@@ -124,7 +126,7 @@ void test_water_bake_resolution_limit() {
     std::vector<float> land((size_t)W * H, 100.0f);
     for (int y = 0; y < H; ++y) for (int x = 0; x < 8; ++x) land[(size_t)y * W + x] = -500.0f;
     land[(size_t)32 * W + 64] = 10.0f;                       // UNA sola celda hundida
-    const Haruka::World::Water::WaterFillResult one = Haruka::World::Water::waterFillEquirect(land.data(), W, H, 0.0f, R);
+    const Haruka::World::Water::WaterFillResult one = Haruka::World::Water::waterFillEquirect(land.data(), W, H, 0.0f);
     const double texel128 = 2.0 * kPi * R / (double)W;
     std::printf("    cuenca de UN texel a %.0f km/texel: %zu texeles de lago\n",
                 texel128 / 1000.0, one.lakeCells);
@@ -195,7 +197,7 @@ void test_water_fill_window() {
         const double lat = (0.5 - ((double)y + 0.5) / GH) * kPi;
         global[(size_t)y * GW + x] = terreno(lon, lat);
     }
-    const Haruka::World::Water::WaterFillResult g = Haruka::World::Water::waterFillEquirect(global.data(), GW, GH, 0.0f, R);
+    const Haruka::World::Water::WaterFillResult g = Haruka::World::Water::waterFillEquirect(global.data(), GW, GH, 0.0f);
     const double texelG = 2.0 * kPi * R / GW;
     std::printf("    GLOBAL %dx%d (%.0f km/texel): %zu texeles de lago · %zu masas\n",
                 GW, GH, texelG / 1000.0, g.lakeCells, g.bodies);
@@ -398,23 +400,26 @@ void test_water_window_shore_rises() {
 // bake the fine window held 1144 lake levels in 16 km, 925 of them 1-2 texels: perched puddles side by
 // side at different heights. `waterFillWindow` now keeps a body of `WATER_WINDOW_MIN_LAKE_TEXELS` or
 // more, or one that touches the window's edge (it goes on outside). Three dips on a flat 100 m plain,
-// 2 m deep: 3 texels (dry), 4 texels (lake), and 2 texels against the west edge, where the coarse
+// 2 m deep: 7 texels (dry), 8 texels (lake), and 2 texels against the west edge, where the coarse
 // fill has water outside at 99 m (kept, 1 m deep).
 void test_water_window_min_lake() {
     beginTest("water_window_min_lake");
     namespace W = Haruka::World::Water;
     const int n = 32;
     const double R = 6371000.0, half = 1000.0 / R;   // 2 km window: 62.5 m texels
-    auto texel = [&](double lo, double la, int& x, int& y) {
-        x = (int)std::floor((lo + half) / (2.0 * half) * n); y = (int)std::floor((la + half) / (2.0 * half) * n);
-    };
     auto inDip = [](int x, int y) {
-        if (y == 10 && x >= 10 && x <= 12) return 1;                 // 3 texels in a row
-        if ((y == 20 || y == 21) && (x == 20 || x == 21)) return 2;  // 2x2
-        if (y == 5 && (x == 0 || x == 1)) return 3;                  // 2 texels on the west edge
+        if (y == 10 && x >= 10 && x <= 16) return 1;                 // 7 texels in a row
+        if ((y == 20 || y == 21) && x >= 20 && x <= 23) return 2;    // 4x2
+        if (y == 5 && x <= 1) return 3;                              // 2 texels on the west edge, and on outside
         return 0;
     };
-    auto ground = [&](double lo, double la) -> float { int x, y; texel(lo, la, x, y); return inDip(x, y) ? 98.0f : 100.0f; };
+    // Each dip's walls stand 5 % inside its texels: the texels' edges are ground too (the fill looks along them).
+    auto ground = [&](double lo, double la) -> float {
+        const double u = (lo + half) / (2.0 * half) * n, v = (la + half) / (2.0 * half) * n;
+        auto cell = [&](double a, double b) { return inDip((int)std::floor(a), (int)std::floor(b)); };
+        const int k = cell(u, v);
+        return k && cell(u - 0.05, v) == k && cell(u + 0.05, v) == k && cell(u, v - 0.05) == k && cell(u, v + 0.05) == k ? 98.0f : 100.0f;
+    };
     // Outside the window, to the west, the coarse fill holds water at 99 m: a lake that goes on out
     // there. (With a dry outside a border cell is a wall and never a lake, by design of the fill.)
     auto border = [&](double lo, double) -> float { return (lo < -half * 0.9) ? 99.0f : W::WATER_FILL_DRY; };
@@ -423,10 +428,112 @@ void test_water_window_min_lake() {
     for (int y = 0; y < n; ++y)
         for (int x = 0; x < n; ++x)
             if (r.levelM[(size_t)y * n + x] > W::WATER_FILL_DRY) wet[inDip(x, y)]++;
-    std::printf("    wet texels: 3-texel dip %d · 2x2 dip %d · 2 texels on the edge %d · elsewhere %d · bodies %zu\n",
+    std::printf("    wet texels: 7-texel dip %d · 4x2 dip %d · 2 texels on the edge %d · elsewhere %d · bodies %zu\n",
                 wet[1], wet[2], wet[3], wet[0], r.bodies);
-    CHECK(wet[1] == 0, "a 3-texel dip is dry: under the minimum lake");
-    CHECK(wet[2] == 4, "CONTROL: the 2x2 dip (4 texels) is a lake, so the dips do flood");
+    CHECK(wet[1] == 0, "a 7-texel dip is dry: under the minimum lake");
+    CHECK(wet[2] == 8, "CONTROL: the 4x2 dip (8 texels) is a lake, so the dips do flood");
     CHECK(wet[3] == 2, "a small dip against the window's edge is kept: it may go on outside");
     CHECK(wet[0] == 0 && r.bodies == 2, "nothing else is wet, and two bodies are counted");
 }
+
+// «HAY LAGOS QUE SE CORTAN» (Andoni, 23-12). Un lago acababa en el borde recto de su casilla, con el suelo por debajo: el relleno miraba
+// una altura por casilla y no veía por dónde se escapaba el agua. Con los PASOS (`FillPasses`), donde un lago tiene al lado un nivel más
+// bajo TODO el borde está a su nivel o por encima. Se mide con el relieve de verdad, en la ventana fina y en el planeta entero, y en
+// puntos del borde que el relleno no miró. Contraprueba: el relleno de antes, una altura por casilla.
+void test_water_fill_shores_closed() {
+    beginTest("water_fill_shores_closed");
+    namespace W = Haruka::World::Water; namespace T = Haruka::World::Terrain;
+    const double R = 6371000.0, kPi = 3.14159265358979323846;
+    const float triM = T::terrainTriM(0.0);
+    // Continentes suaves con el relieve del juego encima.
+    auto ground = [&](double lon, double lat) {
+        const glm::dvec3 d(std::cos(lat) * std::cos(lon), std::sin(lat), std::cos(lat) * std::sin(lon));
+        const float base = (float)(500.0 * std::sin(3.0 * lon) * std::cos(2.0 * lat) + 300.0);
+        const float det = T::terrainDetail(glm::vec3(d), (float)R + base, triM) * T::seaLevelAttenuation(base);
+        return base + (base > 0.0f ? std::max(det, -base) : det);
+    };
+    struct Cut { size_t shores = 0, cut = 0; double pct() const { return 100.0 * cut / std::max<size_t>(shores, 1); } };
+    // Orillas: casilla con lago y vecina con el agua más baja (o seca). Cortada = el suelo del borde, por debajo de la lámina en algún punto.
+    auto shores = [&](const std::vector<float>& level, int w, int h, auto&& at, int stride) {
+        Cut r;
+        for (int y = 1; y + 1 < h; y += stride)
+            for (int x = 1; x + 1 < w; x += stride)
+                for (int s = 0; s < 4; ++s) {
+                    const float L = level[(size_t)y * w + x];
+                    const int nx = x + (s == 1) - (s == 0), ny = y + (s == 3) - (s == 2);
+                    if (L <= W::WATER_FILL_DRY || level[(size_t)ny * w + nx] >= L - 0.3f) continue;
+                    ++r.shores;
+                    size_t under = 0;
+                    for (int k = 0; k < 16; ++k) {
+                        const double t = (k + 0.37) / 16;
+                        under += at(s < 2 ? x + s : x + t, s < 2 ? y + t : y + s - 2) < L - 0.5f;
+                    }
+                    r.cut += under > 0;
+                }
+        return r;
+    };
+    {
+        const int n = 128; const double half = 4000.0 / R, lonC = 0.45, latC = 0.2;
+        auto at = [&](double x, double y) { return ground(lonC + (2.0 * x / n - 1.0) * half, latC + (2.0 * y / n - 1.0) * half); };
+        const W::WaterWindowResult now = W::waterFillWindow(n, n, lonC, latC, half, half, R, ground, [](double, double) { return W::WATER_FILL_DRY; });
+        W::FillPasses old(n, n, false);
+        std::vector<std::pair<float, int>> exits;
+        for (int y = 0; y < n; ++y) for (int x = 0; x < n; ++x) old.low[(size_t)y * n + x] = at(x + 0.5, y + 0.5);
+        for (int y = 0; y < n; ++y)
+            for (int x = 0; x < n; ++x) {
+                const size_t c = (size_t)y * n + x;
+                old.right[c] = x + 1 < n ? std::max(old.low[c], old.low[c + 1]) : old.low[c];
+                old.down[c]  = y + 1 < n ? std::max(old.low[c], old.low[c + n]) : old.low[c];
+                if (!x || !y || x + 1 == n || y + 1 == n) exits.emplace_back(old.low[c], (int)c);
+            }
+        std::vector<float> before = W::fillLevels(old, 0.0f, exits); float deep = 0.0f;
+        W::keepLakes(old, 0.0f, before, deep);
+        const Cut a = shores(now.levelM, n, n, at, 1), b = shores(before, n, n, at, 1);
+        std::printf("    ventana de 62 m: %zu orillas, cortadas %.1f %% (antes, %.1f %%)\n", a.shores, a.pct(), b.pct());
+        CHECK(a.shores > 200 && a.pct() < 2.0, "ventana fina: la orilla la corta el suelo, no la casilla");
+        CHECK(b.pct() > 10.0, "contraprueba: con una altura por casilla, sí se cortaban");
+        // Un lago puede TOCAR el borde de la ventana; lo que no puede es seguir por fuera: el suelo de ese borde está a su nivel o más alto.
+        size_t out = 0, sides = 0;
+        for (int i = 0; i < n; ++i)
+            for (int s = 0; s < 4; ++s) {
+                const int x = s == 0 ? 0 : s == 1 ? n - 1 : i, y = s == 2 ? 0 : s == 3 ? n - 1 : i;
+                const float L = now.levelM[(size_t)y * n + x];
+                if (L <= W::WATER_FILL_DRY) continue;
+                ++sides;
+                size_t under = 0;
+                for (int k = 0; k < 16; ++k) { const double t = i + (k + 0.37) / 16; under += at(s < 2 ? (s ? n : 0) : t, s < 2 ? t : (s == 3 ? n : 0)) < L - 0.5f; }
+                out += under > 0;
+            }
+        std::printf("    lagos que tocan el borde de la ventana: %zu casillas, cortadas %zu\n", sides, out);
+        CHECK(sides > 0 && out * 50 <= sides, "con el exterior seco, ningún lago queda cortado por el borde de la ventana");
+    }
+    {
+        const int w = 256, h = 128;
+        auto at = [&](double x, double y) { return ground((x / w - 0.5) * 2.0 * kPi, (0.5 - y / h) * kPi); };
+        const W::WaterFillResult now = W::waterFillPlanet(w, h, 256, ground, [](size_t n, auto&& row) {
+            std::vector<std::thread> th; std::atomic<size_t> next{ 0 };
+            for (int t = 0; t < 4; ++t) th.emplace_back([&] { for (size_t y; (y = next++) < n;) row(y); });
+            for (auto& t : th) t.join();
+        });
+        std::vector<float> centre((size_t)w * h);
+        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) centre[(size_t)y * w + x] = at(x + 0.5, y + 0.5);
+        const W::WaterFillResult before = W::waterFillEquirect(centre.data(), w, h);
+        const Cut a = shores(now.levelM, w, h, at, 1), b = shores(before.levelM, w, h, at, 1);
+        std::printf("    planeta entero: %zu orillas, cortadas %.1f %% (antes, %.1f %%)\n", a.shores, a.pct(), b.pct());
+        CHECK(a.shores > 200 && a.pct() < 20.0 && b.pct() > 2.5 * a.pct(), "planeta: las orillas cortadas caen con los pasos");
+        // El nivel de una casilla nunca pasa del de sus pasos más bajos: por eso `max(global, ventana)` no inventa escalones.
+        // Y el máximo por zonas no se salta ninguna casilla.
+        W::LakeMaxMap mx; mx.build(now.levelM, w, h);
+        size_t missed = 0, tried = 0;
+        for (int k = 0; k < 4000; ++k) {
+            const int x = (k * 7919) % w, y = (k * 104729) % h, s = 1 + k % 40;
+            float m = W::WATER_FILL_DRY;
+            for (int yy = y; yy <= std::min(h - 1, y + s); ++yy) for (int xx = x; xx <= x + s; ++xx) m = std::max(m, now.levelM[(size_t)yy * w + xx % w]);
+            const double e = 1e-6, lon0 = ((x + e) / w - 0.5) * 2 * kPi, lon1 = ((x + s + 1 - e) / w - 0.5) * 2 * kPi;
+            const double lat1 = (0.5 - (y + e) / h) * kPi, lat0 = (0.5 - (std::min(h - 1, y + s) + 1 - e) / h) * kPi;
+            ++tried; missed += W::waterSphereMaxIn(mx, w, h, { lon0, lat0, lon1, lat1 }) < m;
+        }
+        CHECK(missed == 0 && tried == 4000, "el filtro de nodos ve todos los lagos que pisa la huella, también a través de ±180°");
+    }
+}
+HARUKA_REGISTER_TESTS({ "water_fill_shores_closed", test_water_fill_shores_closed });

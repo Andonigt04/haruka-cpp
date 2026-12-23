@@ -58,6 +58,8 @@ void SceneBodies::clear(Physics::PhysicsEngine* phys) {
 #endif
     m_entries.clear();
     m_hinges.clear();
+    m_footprints.clear();
+    m_staticsSeen = ~0ull;
     m_indexedScene = nullptr;
     m_indexedCount = (size_t)-1;
     m_indexedLast = nullptr;
@@ -78,6 +80,7 @@ void SceneBodies::reindex(Core::Scene::SceneManager& scene, Physics::PhysicsEngi
 bool SceneBodies::indexFrom(const Core::Scene::SceneManager& scene, size_t first) {
     const auto& all = scene.getAllObjects();
     bool collider = false;
+    std::vector<SolidFootprints::Mesh> solids;
     for (size_t k = first; k < all.size(); ++k) {
         const auto& sp = all[k];
         if (!sp || !sp->components.is_object()) continue;
@@ -96,6 +99,7 @@ bool SceneBodies::indexFrom(const Core::Scene::SceneManager& scene, size_t first
             e.at = o.position;
             e.radius = (o.lodSettings ? o.lodSettings->radius : 0.0) * scaleOf(o);
             ++m_stats.colliders;
+            solids.push_back({ e.mesh, o.position, glm::dmat3(glm::mat3_cast(rotationOf(o))), scaleOf(o) });
             collider = true;
         } else continue;
         m_entries.push_back(std::move(e));
@@ -103,11 +107,13 @@ bool SceneBodies::indexFrom(const Core::Scene::SceneManager& scene, size_t first
     m_indexedScene = &scene;
     m_indexedCount = all.size();
     m_indexedLast = all.empty() ? nullptr : all.back().get();
+    if (first == 0 || !solids.empty()) m_footprints.setMeshes(std::move(solids), first != 0);
     return collider;
 }
 
 void SceneBodies::sync(Core::Scene::SceneManager* scene, Physics::PhysicsEngine* phys, const glm::dvec3& playerPos) {
     if (!scene) { if (!m_entries.empty()) clear(phys); return; }
+    syncFootprints(phys);
     // 13-12: objects only APPENDED (a road's chunk coming near, a streamed prop) are indexed alone — the whole reindex
     // walked the capital's ~30 000 objects and tore down every hinge body each time one was added (the hitches when
     // flying over the streets). Anything else (removed, reordered, another scene) reindexes all of it.
@@ -122,6 +128,22 @@ void SceneBodies::sync(Core::Scene::SceneManager* scene, Physics::PhysicsEngine*
         if (Core::AppInternal::getModelIfReady(p, false)) { m_collisionDirty = true; break; }
     if (m_collisionDirty || glm::length(playerPos - m_lastCollisionAt) > kCollisionStepM) rebuildCollision(phys, playerPos);
     syncHinges(phys, playerPos);
+}
+
+// What the player builds is in the physics as boxes (`placedOBBs`), with no scene component: read when the statics change.
+void SceneBodies::syncFootprints(Physics::PhysicsEngine* phys) {
+#ifdef HARUKA_MOD_PHYSICS
+    if (phys && phys->staticsVersion() != m_staticsSeen) {
+        m_staticsSeen = phys->staticsVersion();
+        std::vector<SolidFootprints::Box> boxes;
+        boxes.reserve(phys->getPlacedOBBs().size());
+        for (const Physics::StaticOBB& b : phys->getPlacedOBBs()) boxes.push_back({ b.center, b.halfExtents, b.rot });
+        m_footprints.setBoxes(std::move(boxes));
+    }
+#else
+    (void)phys;
+#endif
+    m_footprints.update();
 }
 
 // ── COLLISION ─────────────────────────────────────────────────────────────────────────────────────────────────

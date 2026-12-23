@@ -20,10 +20,6 @@ void HDR::setupFramebuffer() {
     }
 }
 
-HDR::~HDR() {
-    if (RHI::valid(m_pass)) {
-        if (RHI::Device* dev = RHI::device()) dev->destroy(m_pass);
-    }
-}
+HDR::~HDR() = default;   // `m_pass` frees itself, and its textures with it
 
 }} // namespace Haruka::Renderer

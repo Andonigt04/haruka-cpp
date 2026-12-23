@@ -7,6 +7,7 @@
 #include <vector>
 #include <iostream>
 #include "Haruka/Tools/ErrorReporter.h"
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHIDevice.h"
 #include "Haruka/Core/AssetPaths.h"
 
@@ -61,7 +62,7 @@ public:
     Haruka::RHI::PipelineHandle handle() const { return m_pipe; }
 
 private:
-    Haruka::RHI::PipelineHandle m_pipe;
+    Haruka::RHI::OwnedPipeline m_pipe;
     HARUKA_API static std::string s_baseDir;   // = "assets/", in Shader.cpp (see Core/Export.h)
 };
 

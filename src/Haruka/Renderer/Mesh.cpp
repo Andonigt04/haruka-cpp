@@ -65,40 +65,9 @@ Mesh::Mesh(const std::vector<glm::vec3>& vertices,
     setupSimpleMesh(vertices, normals, indices);
 }
 
-static void releaseMeshBuffers(Haruka::RHI::BufferHandle vbo, Haruka::RHI::BufferHandle ebo,
-                               Haruka::RHI::BufferHandle clusters) {
-    using namespace Haruka;
-    if (RHI::Device* dev = RHI::device()) {
-        if (RHI::valid(vbo)) dev->destroy(vbo);
-        if (RHI::valid(ebo)) dev->destroy(ebo);
-        if (RHI::valid(clusters)) dev->destroy(clusters);
-    }
-}
-
-Mesh::~Mesh() {
-    releaseMeshBuffers(m_vbo, m_ebo, m_clusters);
-}
-
-Mesh::Mesh(Mesh&& o) noexcept
-    : vertex(std::move(o.vertex)), index(std::move(o.index)), textures(std::move(o.textures)),
-      clusters(std::move(o.clusters)),
-      m_vbo(o.m_vbo), m_ebo(o.m_ebo), m_clusters(o.m_clusters),
-      isSimpleGeometry(o.isSimpleGeometry), m_vUp(o.m_vUp), m_iUp(o.m_iUp) {
-    o.m_vbo = o.m_ebo = o.m_clusters = {};
-}
-
-Mesh& Mesh::operator=(Mesh&& o) noexcept {
-    if (this != &o) {
-        releaseMeshBuffers(m_vbo, m_ebo, m_clusters);
-        vertex = std::move(o.vertex); index = std::move(o.index); textures = std::move(o.textures);
-        clusters = std::move(o.clusters);
-        m_vbo = o.m_vbo; m_ebo = o.m_ebo; m_clusters = o.m_clusters;
-        isSimpleGeometry = o.isSimpleGeometry;
-        m_vUp = o.m_vUp; m_iUp = o.m_iUp;
-        o.m_vbo = o.m_ebo = o.m_clusters = {};
-    }
-    return *this;
-}
+Mesh::~Mesh() = default;
+Mesh::Mesh(Mesh&&) noexcept = default;
+Mesh& Mesh::operator=(Mesh&&) noexcept = default;
 
 void Mesh::drawRHI(Haruka::RHI::Context& ctx) const {
     if (index.empty()) return;
@@ -106,7 +75,7 @@ void Mesh::drawRHI(Haruka::RHI::Context& ctx) const {
         static bool s_warned = false;
         if (!s_warned) {
             HARUKA_LOGW("Mesh", "drawRHI con buffers INVALIDOS (vbo=%u ebo=%u, %zu idx) "
-                        "-> el draw se salta", m_vbo.id, m_ebo.id, index.size());
+                        "-> el draw se salta", m_vbo.get().id, m_ebo.get().id, index.size());
             s_warned = true;
         }
         return;

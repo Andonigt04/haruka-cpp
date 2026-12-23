@@ -43,7 +43,7 @@ Poblar todo el planeta con árboles, rocas, casas, hierba y flores: el mismo ár
 
 Ajustes: `foliageQuality` (densidad y alcance) y `Grass` (cubierta densa, **apagada por defecto**).
 
-Campos de una capa en `surfaceConfig.propLayers[]`: `name`, `mesh` o `variants[]` (`mesh`, `weight`, `when`), `density`, `perCell`, `seeds`, `scaleMin/scaleMax`, `claimRadius`, `humMin/humMax`, `tempMin/tempMax`, `slopeMin/slopeMax`, `elevMinM/elevMaxM`, `feather`, `zones`, `when`, `clumpM/clumpAmount`, `densityMap`, `submerged`, `maxDistM`. Una capa sin collider ni `claimRadius` la lleva `GrassSystem`.
+Campos de una capa en `surfaceConfig.propLayers[]`: `name`, `mesh` o `variants[]` (`mesh`, `weight`, `when`), `density`, `perCell`, `seeds`, `scaleMin/scaleMax`, `claimRadius`, `humMin/humMax`, `tempMin/tempMax`, `slopeMin/slopeMax`, `elevMinM/elevMaxM`, `feather`, `zones`, `when`, `clumpM/clumpAmount`, `densityMap`, `waterMaxM`, `maxDistM`. Una capa sin collider ni `claimRadius` la lleva `GrassSystem`.
 
 | Variable | Efecto |
 |---|---|

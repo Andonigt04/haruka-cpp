@@ -29,7 +29,7 @@ constexpr int kIdxDim     = 32;   ///< lado de la rejilla del índice de nodos
 struct FrameUBO {
     glm::vec4  center, centerLo, px, elem, misc;
     glm::ivec4 nodeGrid, idxGrid;
-    glm::vec4  pad0;
+    glm::vec4  solids;   ///< cámara − ancla de lo sólido · 1 = hay
     glm::dvec4 idx;
     glm::dvec4 radius;
     glm::vec4  plane[4];
@@ -46,7 +46,8 @@ static_assert(offsetof(FrameUBO, plane) == 192, "FrameUBO descuadrado");
 static_assert(offsetof(FrameUBO, craterC) == 416, "FrameUBO descuadrado");
 static_assert(sizeof(FrameUBO) == 1440, "FrameUBO: 1440 B (std140, múltiplo de 32)");
 
-constexpr uint32_t kCmdWords  = 8;    ///< 5 del comando + pedidas + relleno
+constexpr uint32_t kCmdWords  = 8;    ///< por nivel: 5 del comando + pedidas + relleno
+constexpr uint32_t kCmdAll    = kCmdWords * GroundCover::kLods;
 constexpr uint32_t kInstWords = 10;   ///< 40 B por instancia (lib/instance_pack.glsl)
 
 /// Horizontal (sobre el plano tangente de `up`) de `d`.
@@ -63,7 +64,7 @@ CoverLayerGpu makeCoverLayer(const PropLayer& L, uint32_t planetSeed, int layerI
     g.bandB = glm::vec4(L.slopeMin, L.slopeMax, L.feather, L.elevFeatherM);
     g.bandC = glm::vec4(L.elevMinM, L.elevMaxM, L.clumpM, L.clumpAmount);
     g.dens  = glm::vec4(L.density, L.buryM, L.scaleMin, L.scaleMax);
-    g.ids   = glm::uvec4(L.biomeMask(), (uint32_t)layerIndex, planetSeed ^ (uint32_t)(layerIndex * 7919), L.submerged ? 1u : 0u);
+    g.ids   = glm::uvec4(L.biomeMask(), (uint32_t)layerIndex, planetSeed ^ (uint32_t)(layerIndex * 7919), glm::floatBitsToUint(L.waterLimitM()));
     return g;
 }
 
@@ -124,37 +125,57 @@ GroundCoverPlan planGroundCover(const GroundCoverPlanInput& in) {
     const double camAlt = camR - in.planetR;
     const double vSlack = std::abs(camAlt - in.groundM) + 3.0;
 
-    struct Cand { uint32_t face, cx, cy; double dNear; };
+    struct Cand { uint32_t face, cx, cy, b, n; double dNear; };
     std::vector<Cand> cands;
     std::vector<Cand> cross;   // los que caen en otra cara (se deduplican al final)
-    auto consider = [&](const glm::dvec3& Prel, bool inFace, int cx, int cy) {
+    // ¿Se ve algo en `half` metros alrededor de este punto? Los hilos por celda que merece (0 = nada).
+    auto worth = [&](const glm::dvec3& Prel, double half, double& dNear) -> uint32_t {
         const glm::dvec3 d = Prel - rel;
-        const double dh = horizLen(d, up);
-        const double dNear = std::max(0.0, dh - halfDiag);
-        if (dNear >= plan.reachM) return;
+        dNear = std::max(0.0, horizLen(d, up) - half);
+        if (dNear >= plan.reachM) return 0u;
         if (frustum) {
-            const double rad = halfDiag + vSlack + 1.0;
+            const double rad = half + vSlack + 1.0;
             for (int i = 0; i < 4; ++i)
-                if (glm::dot(d, glm::dvec3(in.planes[i])) < -rad) return;
+                if (glm::dot(d, glm::dvec3(in.planes[i])) < -rad) return 0u;
         }
-        if (inFace) { cands.push_back({ (uint32_t)face, (uint32_t)cx, (uint32_t)cy, dNear }); return; }
+        return pxGroupThreads(in.px, in.perGroup, (float)dNear);
+    };
+    // POR BLOQUES: de grande a chico, y se para en cuanto todos los elementos de sus celdas caben en una tanda.
+    auto block = [&](auto&& self, int x, int y, int b) -> void {
+        const int s = 1 << b;
+        const double mid = 0.5 * (double)(s - 1);
+        double dNear;
+        const uint32_t n = worth(P00 + Ex * (double)(x - c0x + mid) + Ey * (double)(y - c0y + mid), halfDiag * s, dNear);
+        if (n == 0) return;
+        if (b == 0 || (n << (2 * b)) <= 64u) { cands.push_back({ (uint32_t)face, (uint32_t)x, (uint32_t)y, (uint32_t)b, n, dNear }); return; }
+        const int h = s >> 1;
+        self(self, x, y, b - 1); self(self, x + h, y, b - 1); self(self, x, y + h, b - 1); self(self, x + h, y + h, b - 1);
+    };
+    auto outside = [&](const glm::dvec3& Prel) {
+        double dNear;
+        const uint32_t n = worth(Prel, halfDiag, dNear);
+        if (n == 0) return;
         // Fuera de la cara: la celda de la OTRA cara que contiene este punto.
         Tools::PlanetFace f2; double lx2, ly2;
         Terrain::dirToCubeFaceClosed(glm::normalize(Prel), f2, lx2, ly2);
         const int cx2 = std::clamp((int)std::floor((lx2 + 1.0) * 0.5 * cellsFace), 0, cellsFace - 1);
         const int cy2 = std::clamp((int)std::floor((ly2 + 1.0) * 0.5 * cellsFace), 0, cellsFace - 1);
-        cross.push_back({ (uint32_t)f2, (uint32_t)cx2, (uint32_t)cy2, dNear });
+        cross.push_back({ (uint32_t)f2, (uint32_t)cx2, (uint32_t)cy2, 0u, n, dNear });
     };
-    for (int dy = -nR; dy <= nR; ++dy) {
+    constexpr int kTop = 3, kSide = 1 << kTop;   // bloques de 8 × 8 celdas: 64 hilos con uno por celda
+    for (int by = (c0y - nR) >> kTop; by <= (c0y + nR) >> kTop; ++by)
+        for (int bx = (c0x - nR) >> kTop; bx <= (c0x + nR) >> kTop; ++bx)
+            if (bx >= 0 && by >= 0 && (bx + 1) * kSide <= cellsFace && (by + 1) * kSide <= cellsFace) block(block, bx * kSide, by * kSide, kTop);
+    const bool spills = c0x - nR < 0 || c0y - nR < 0 || c0x + nR >= cellsFace || c0y + nR >= cellsFace;
+    if (spills) for (int dy = -nR; dy <= nR; ++dy) {
         for (int dx = -nR; dx <= nR; ++dx) {
             const int cx = c0x + dx, cy = c0y + dy;
-            const bool inFace = cx >= 0 && cy >= 0 && cx < cellsFace && cy < cellsFace;
-            if (inFace) { consider(P00 + Ex * (double)dx + Ey * (double)dy, true, cx, cy); continue; }
+            if (cx >= 0 && cy >= 0 && cx < cellsFace && cy < cellsFace) continue;
             // Otra cara: su retícula no casa con esta, así que se muestrea a medio paso (sin huecos)
             // y se deduplica.
             for (int s = 0; s < 4; ++s) {
                 const double ox = (s & 1) ? 0.25 : -0.25, oy = (s & 2) ? 0.25 : -0.25;
-                consider(P00 + Ex * (dx + ox) + Ey * (dy + oy), false, cx, cy);
+                outside(P00 + Ex * (dx + ox) + Ey * (dy + oy));
             }
         }
     }
@@ -174,14 +195,13 @@ GroundCoverPlan planGroundCover(const GroundCoverPlanInput& in) {
 
     plan.work.reserve(cands.size() * 2);
     for (const Cand& c : cands) {
-        const uint32_t n = pxGroupThreads(in.px, in.perGroup, (float)c.dNear);
-        if (n == 0) continue;
-        const uint32_t batches = (n + 63u) / 64u;
+        const uint32_t n = c.n, nCells = 1u << (2u * c.b);
+        const uint32_t batches = c.b > 0 ? 1u : (n + 63u) / 64u;
         if (plan.work.size() + batches > in.maxWork) { plan.clipped = true; break; }
         for (uint32_t b = 0; b < batches; ++b)
-            plan.work.push_back({ c.cx, c.cy, c.face | ((b * 64u) << 3), n });
-        ++plan.groups;
-        plan.threads += n;
+            plan.work.push_back({ c.cx, c.cy, c.face | ((b * 64u) << 3) | (c.b << 28), n });
+        plan.groups  += nCells;
+        plan.threads += (uint64_t)n * nCells;
     }
     return plan;
 }
@@ -240,7 +260,15 @@ bool GroundCover::init(RHI::Device* dev, const Config& cfg) {
         dd.mipmaps = false; dd.initialData = black;
         m_dummy2D = dev->createTexture(dd);
     }
-    m_ready = valid(m_pipe) && valid(m_ubo) && valid(m_dummy2D);
+    {   // sin plataformas: la cabecera de `TerrainPads::packed()` vacía (0 grupos, 0 zonas)
+        const float none[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        m_noPads = dev->createBuffer(RHI::BufferUsage::Storage, sizeof(none), none, RHI::BufferMemory::Static);
+    }
+    {   // sin lagos: con las texturas de relleno (1×1) nadie lee el recuadro, pero tiene que estar atado
+        const float none[12] = {};   // `LakeWindowParams` (inland_water.glsl): tres recuadros
+        m_noLakeWin = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(none), none, RHI::BufferMemory::Static);
+    }
+    m_ready = valid(m_pipe) && valid(m_ubo) && valid(m_dummy2D) && valid(m_noPads) && valid(m_noLakeWin);
     if (!m_ready) {
         HARUKA_LOGW("GroundCover", "no se pudo crear (compute %s) — la cubierta del suelo no se dibuja", valid(m_pipe) ? "ok" : "FALLO");
         shutdown();
@@ -250,32 +278,27 @@ bool GroundCover::init(RHI::Device* dev, const Config& cfg) {
     m_ctl = LoadController{};
     m_ctl.budgetMs = m_cfg.budgetMs;
     m_ctl.detail   = 0.5f;
+    // Los ms van como 1/umbral^1,2 alrededor de los 2 ms: fijo + hilos + matas, con lo medido en la partida del 23-12
+    // (0,46 ms + 0,88 por 100 000 hilos + 1,02 por 100 000 matas).
+    m_ctl.costPerDetail = 1.2 * std::log((double)m_cfg.thrMaxPx / (double)m_cfg.thrMinPx);
     if (const char* e = std::getenv("HARUKA_COVER_BUDGET_MS")) m_ctl.budgetMs = std::max(0.1, std::atof(e));
     return true;
 }
 
 void GroundCover::freeKind(KindGpu& kg) {
-    if (m_dev)
-        for (RHI::BufferHandle* b : { &kg.ubo, &kg.inst, &kg.cmd, &kg.readback })
-            if (valid(*b)) m_dev->destroy(*b);
-    kg.ubo = kg.inst = kg.cmd = kg.readback = {};
+    kg.ubo.reset(); kg.inst.reset(); kg.cmd.reset(); kg.readback.reset();
     kg.dispatched = false;
 }
 
 void GroundCover::shutdown() {
-    for (KindGpu& kg : m_kinds) freeKind(kg);
     m_kinds.clear();
-    if (m_dev) {
-        for (RHI::BufferHandle* b : { &m_ubo, &m_nodes, &m_work, &m_idxOff, &m_idxList, &m_cover })
-            if (valid(*b)) m_dev->destroy(*b);
-        if (valid(m_dummy2D)) m_dev->destroy(m_dummy2D);
-        if (valid(m_pipe)) m_dev->destroy(m_pipe);
-    }
-    m_ubo = m_nodes = m_work = m_idxOff = m_idxList = m_cover = {};
-    m_dummy2D = {}; m_pipe = {};
+    m_ubo.reset(); m_nodes.reset(); m_work.reset(); m_idxOff.reset(); m_idxList.reset(); m_cover.reset(); m_dummy2D.reset(); m_noPads.reset(); m_noLakeWin.reset(); m_pipe.reset();
     m_nodesCap = m_workCap = m_idxListCap = m_coverCap = 0;
     m_ready = false; m_dev = nullptr;
 }
+
+size_t GroundCover::instanceOffset(int lod) const { return (size_t)lod * perKindCapacity() * kInstWords * 4u; }
+size_t GroundCover::commandOffset(int lod) { return (size_t)lod * kCmdWords * 4u; }
 
 uint32_t GroundCover::perKindCapacity() const {
     return m_kinds.empty() ? 0u : std::max<uint32_t>(m_cfg.capacity / (uint32_t)m_kinds.size(), 1024u);
@@ -303,8 +326,9 @@ void GroundCover::setKinds(std::vector<Kind> kinds, uint32_t planetSeed) {
                         kg.k.layer.name.c_str());
         kg.ubo  = m_dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(CoverLayerGpu), &kg.gpu, RHI::BufferMemory::Dynamic);
         // La salida la escribe el compute y la lee el stream de vértices: Storage (+ Vertex en Vulkan).
-        kg.inst = m_dev->createBuffer(RHI::BufferUsage::Storage, (size_t)cap * kInstWords * 4u, nullptr, RHI::BufferMemory::Static);
-        const uint32_t cmd0[kCmdWords] = {};
+        // Un trozo de `cap` instancias por nivel de malla (ver `kLods`).
+        kg.inst = m_dev->createBuffer(RHI::BufferUsage::Storage, (size_t)cap * kLods * kInstWords * 4u, nullptr, RHI::BufferMemory::Static);
+        const uint32_t cmd0[kCmdAll] = {};
         kg.cmd  = m_dev->createBuffer(RHI::BufferUsage::Indirect, sizeof(cmd0), cmd0, RHI::BufferMemory::Dynamic);
         kg.readback = m_dev->createBuffer(RHI::BufferUsage::Storage, sizeof(cmd0), nullptr, RHI::BufferMemory::Readback);
         names += (names.empty() ? "" : ", ") + kg.k.layer.name + (kg.k.variants > 1 ? "#" + std::to_string(kg.k.variant) : "");
@@ -315,7 +339,7 @@ void GroundCover::setKinds(std::vector<Kind> kinds, uint32_t planetSeed) {
 }
 
 size_t GroundCover::gpuBytes() const {
-    return (size_t)perKindCapacity() * kInstWords * 4u * m_kinds.size() + m_workCap + m_nodesCap + m_idxListCap + m_coverCap + sizeof(FrameUBO);
+    return (size_t)perKindCapacity() * kLods * kInstWords * 4u * m_kinds.size() + m_workCap + m_nodesCap + m_idxListCap + m_coverCap + sizeof(FrameUBO);
 }
 
 float GroundCover::thrPx() const {
@@ -324,15 +348,15 @@ float GroundCover::thrPx() const {
     return pxThrPx(d, m_cfg.thrMinPx, m_cfg.thrMaxPx);
 }
 
-void GroundCover::feedGpuMs(double ms, double now) {
+void GroundCover::feedGpuMs(double ms, double now, double movedM) {
     if (!m_ready) return;
     // El presupuesto: el de su configuración por la calidad del follaje (`Settings::foliageBudgetScale`); el entorno manda.
     static const bool s_budgetEnv = std::getenv("HARUKA_COVER_BUDGET_MS") != nullptr;
     if (!s_budgetEnv) m_ctl.budgetMs = m_cfg.budgetMs * Settings::foliageBudgetScale();
-    m_ctl.update(ms, now, m_over);
+    m_ctl.update(ms, now, m_over, movedM);
 }
 
-bool GroundCover::dispatch(RHI::Context* ctx, const Frame& f, const std::function<uint32_t(size_t)>& indexCount) {
+bool GroundCover::dispatch(RHI::Context* ctx, const Frame& f, const std::function<uint32_t(size_t, int)>& indexCount) {
     for (KindGpu& kg : m_kinds) kg.dispatched = false;
     if (!m_ready || !ctx || m_kinds.empty() || !f.ground || f.ground->nodes.empty()) return false;
     HARUKA_PROFILE("ground.cover"); HARUKA_GPU_SCOPE("ground.cover");
@@ -344,10 +368,14 @@ bool GroundCover::dispatch(RHI::Context* ctx, const Frame& f, const std::functio
         m_over = false;
         for (KindGpu& kg : m_kinds) {
             if (!valid(kg.readback)) continue;
-            m_dev->copyBuffer(kg.cmd, kg.readback, 0, 0, kCmdWords * 4u);
+            m_dev->copyBuffer(kg.cmd, kg.readback, 0, 0, kCmdAll * 4u);
             if (const uint32_t* rb = (const uint32_t*)m_dev->mappedData(kg.readback)) {
-                kg.lastCount = rb[1]; kg.lastWanted = rb[5];
-                m_over = m_over || kg.lastWanted > kg.gpu.pick.z;
+                kg.lastCount = 0; kg.lastWanted = 0;
+                for (int l = 0; l < kLods; ++l) {
+                    const uint32_t* c = rb + l * kCmdWords;
+                    kg.lodCount[l] = c[1]; kg.lastCount += c[1]; kg.lastWanted += c[5];
+                    m_over = m_over || c[5] > kg.gpu.pick.z;   // un nivel que no cabe en su trozo
+                }
             }
         }
     }
@@ -363,7 +391,7 @@ bool GroundCover::dispatch(RHI::Context* ctx, const Frame& f, const std::functio
     pin.px.focalPx  = (float)f.view.focalPx();
     pin.px.widthM   = m_cfg.widthM;
     pin.px.thrPx    = thrPx();
-    pin.px.widenMax = m_cfg.widenMax;
+    pin.px.tallM    = m_cfg.tallM;
     pin.perGroup = perGroup; pin.level = level;
     glm::vec4 planes[4];
     f.view.sidePlanes(planes);
@@ -375,9 +403,9 @@ bool GroundCover::dispatch(RHI::Context* ctx, const Frame& f, const std::functio
     if (plan.work.empty()) return false;
 
     // ── LOS BUFFERS DEL FRAME ────────────────────────────────────────────────────────────────
-    auto put = [&](RHI::BufferHandle& buf, size_t& cap, const void* data, size_t bytes) {
+    auto put = [&](RHI::OwnedBuffer& buf, size_t& cap, const void* data, size_t bytes) {
         if (cap < bytes) {
-            if (valid(buf)) m_dev->destroy(buf);
+            buf.reset();
             cap = bytes + bytes / 2 + 1024;
             buf = m_dev->createBuffer(RHI::BufferUsage::Storage, cap, nullptr, RHI::BufferMemory::Dynamic);
         }
@@ -407,7 +435,7 @@ bool GroundCover::dispatch(RHI::Context* ctx, const Frame& f, const std::functio
     const glm::dvec3 hi(std::round(relC.x / kQ) * kQ, std::round(relC.y / kQ) * kQ, std::round(relC.z / kQ) * kQ);
     u.center   = glm::vec4(glm::vec3(hi), (float)R);
     u.centerLo = glm::vec4(glm::vec3(relC - hi), g.seaLevelM);
-    u.px       = glm::vec4(pin.px.focalPx, pin.px.widthM, pin.px.thrPx, pin.px.widenMax);
+    u.px       = glm::vec4(pin.px.focalPx, pin.px.widthM, pin.px.thrPx, pin.px.tallM);
     u.elem     = glm::vec4((float)perGroup, (float)(1 << level), m_cfg.baseScale, 0.0f);
     const uint32_t seed = 0x6A55u;
     float seedF; std::memcpy(&seedF, &seed, sizeof(seedF));
@@ -417,6 +445,7 @@ bool GroundCover::dispatch(RHI::Context* ctx, const Frame& f, const std::functio
     u.idxGrid  = glm::ivec4(kIdxDim, kIdxDim, 0, 0);
     u.idx      = glm::dvec4(gi.x0, gi.y0, gi.cell, gi.span);
     u.radius   = glm::dvec4(R, 0.0, 0.0, 0.0);
+    u.solids   = valid(f.solids) ? glm::vec4(glm::vec3(f.view.camPos - f.solidsAnchor), 1.0f) : glm::vec4(0.0f);
     for (int i = 0; i < 4; ++i) u.plane[i] = planes[i];
     const bool hasCut = valid(g.cutTex);
     u.cutSpace     = g.cutSpace;
@@ -436,13 +465,22 @@ bool GroundCover::dispatch(RHI::Context* ctx, const Frame& f, const std::functio
     ctx->bindStorageBuffer(6, m_idxOff);
     ctx->bindStorageBuffer(7, m_idxList);
     ctx->bindStorageBuffer(9, m_cover);
+    ctx->bindStorageBuffer(10, valid(g.pads) ? g.pads : m_noPads);   // lo que hay encima del terreno
+    ctx->bindStorageBuffer(11, valid(f.solids) ? f.solids : m_noPads);   // lo sólido apoyado en él
     ctx->bindTexture(15, g.baseField);
     ctx->bindTexture(16, hasCut ? g.cutTex : m_dummy2D);
+    ctx->bindTexture(18, valid(g.lakeTex) ? g.lakeTex : m_dummy2D);   // el agua que hay encima: lib/inland_water.glsl
+    ctx->bindTexture(19, valid(g.lakeWinTex) && valid(g.lakeWinUBO) ? g.lakeWinTex : m_dummy2D);
+    ctx->bindUniformBuffer(26, valid(g.lakeWinUBO) ? g.lakeWinUBO : m_noLakeWin);
     for (size_t i = 0; i < m_kinds.size(); ++i) {
         KindGpu& kg = m_kinds[i];
-        const uint32_t ic = indexCount ? indexCount(i) : 0u;
-        if (ic == 0 || !valid(kg.ubo) || !valid(kg.inst) || !valid(kg.cmd)) continue;
-        const uint32_t cmd0[kCmdWords] = { ic, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+        uint32_t cmd0[kCmdAll] = {};
+        bool anyMesh = false;
+        for (int l = 0; l < kLods; ++l) {
+            cmd0[l * kCmdWords] = indexCount ? indexCount(i, l) : 0u;
+            anyMesh = anyMesh || cmd0[l * kCmdWords] != 0u;
+        }
+        if (!anyMesh || !valid(kg.ubo) || !valid(kg.inst) || !valid(kg.cmd)) continue;
         m_dev->updateBuffer(kg.cmd, 0, sizeof(cmd0), cmd0);
         ctx->bindUniformBuffer(8, kg.ubo);
         ctx->bindStorageBuffer(3, kg.inst);
@@ -455,8 +493,10 @@ bool GroundCover::dispatch(RHI::Context* ctx, const Frame& f, const std::functio
     return any;
 }
 
-uint32_t GroundCover::readBack(size_t i, std::vector<uint32_t>& cmdOut, std::vector<uint32_t>& instOut, uint32_t maxInst) {
+uint32_t GroundCover::readBack(size_t i, std::vector<uint32_t>& cmdOut, std::vector<uint32_t>& instOut, uint32_t maxInst,
+                               std::vector<uint32_t>* lodCounts) {
     cmdOut.clear(); instOut.clear();
+    if (lodCounts) lodCounts->assign(kLods, 0u);
     if (!m_ready || i >= m_kinds.size()) return 0;
     KindGpu& kg = m_kinds[i];
     // La copia va en la cola y hay que esperarla: frame con copia + barrera + fence, y otro frame que la espera.
@@ -474,17 +514,23 @@ uint32_t GroundCover::readBack(size_t i, std::vector<uint32_t>& cmdOut, std::vec
             m_dev->endFrame();
         }
     };
-    copyAndWait(kg.cmd, kg.readback, kCmdWords * 4u);
-    if (const uint32_t* rb = (const uint32_t*)m_dev->mappedData(kg.readback)) cmdOut.assign(rb, rb + kCmdWords);
-    const uint32_t count = cmdOut.size() > 1 ? cmdOut[1] : 0u;
-    const uint32_t take = std::min({ count, maxInst, kg.gpu.pick.z });
-    if (take > 0) {
-        RHI::BufferHandle tmp = m_dev->createBuffer(RHI::BufferUsage::Storage, (size_t)take * kInstWords * 4u, nullptr, RHI::BufferMemory::Readback);
-        if (valid(tmp)) {
-            copyAndWait(kg.inst, tmp, (size_t)take * kInstWords * 4u);
-            if (const uint32_t* p = (const uint32_t*)m_dev->mappedData(tmp)) instOut.assign(p, p + (size_t)take * kInstWords);
-            m_dev->destroy(tmp);
-        }
+    copyAndWait(kg.cmd, kg.readback, kCmdAll * 4u);
+    std::vector<uint32_t> all;
+    if (const uint32_t* rb = (const uint32_t*)m_dev->mappedData(kg.readback)) all.assign(rb, rb + kCmdAll);
+    if (all.size() < kCmdAll) return 0;
+    cmdOut.assign(all.begin(), all.begin() + kCmdWords);   // el del nivel 0, con las sumas de los tres
+    cmdOut[1] = cmdOut[5] = 0;
+    uint32_t count = 0;
+    const uint32_t cap = kg.gpu.pick.z;
+    RHI::OwnedBuffer tmp(m_dev->createBuffer(RHI::BufferUsage::Storage, (size_t)cap * kLods * kInstWords * 4u, nullptr, RHI::BufferMemory::Readback));
+    const uint32_t* p = nullptr;
+    if (valid(tmp)) { copyAndWait(kg.inst, tmp, (size_t)cap * kLods * kInstWords * 4u); p = (const uint32_t*)m_dev->mappedData(tmp); }
+    for (int l = 0; l < kLods; ++l) {
+        const uint32_t n = all[(size_t)l * kCmdWords + 1], wanted = all[(size_t)l * kCmdWords + 5];
+        cmdOut[1] += n; cmdOut[5] += wanted; count += n;
+        if (lodCounts) (*lodCounts)[(size_t)l] = n;
+        const uint32_t take = std::min({ n, cap, maxInst > instOut.size() / kInstWords ? maxInst - (uint32_t)(instOut.size() / kInstWords) : 0u });
+        if (p && take > 0) instOut.insert(instOut.end(), p + (size_t)l * cap * kInstWords, p + ((size_t)l * cap + take) * kInstWords);
     }
     return count;
 }

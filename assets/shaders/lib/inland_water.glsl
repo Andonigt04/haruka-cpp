@@ -32,6 +32,12 @@ const float HARUKA_LAKE_DRY = -1.0e30;
 /// Centinela de "sin agua interior aquí". Gemelo de `TerrestrialPlanet::kNoInlandWater`.
 const float HARUKA_NO_INLAND = -1e9;
 
+/// (longitud, latitud) en radianes. Quien pregunta por los dos mapas la saca UNA vez.
+vec2 harukaLonLat(vec3 dir) {
+    vec3 n = normalize(dir);
+    return vec2(atan(n.z, n.x), asin(clamp(n.y, -1.0, 1.0)));
+}
+
 /**
  * @brief Cota de la lámina del LAGO HORNEADO en esa dirección, o el centinela si aquí no hay.
  *
@@ -40,10 +46,10 @@ const float HARUKA_NO_INLAND = -1e9;
  * 40 m" y "no hay lago" inventaría una rampa de agua subiendo por la ladera. Gemelo exacto de
  * `TerrestrialPlanet::lakeLevelAt`, que lo muestrea igual por la misma razón.
  */
-float harukaBakedLakeAt(vec3 dir) {
+float harukaBakedLakeLL(vec2 ll) {
     ivec2 sz = textureSize(uLakeTex, 0);
     if (sz.x <= 1 || sz.y <= 1) return HARUKA_NO_INLAND;
-    vec2  uv = harukaEquirectUV(dir);
+    vec2  uv = vec2(0.5 + ll.x * 0.1591549, 0.5 - ll.y * 0.3183099);   // = harukaEquirectUV
     ivec2 t  = ivec2(floor(uv * vec2(sz)));
     t.x = ((t.x % sz.x) + sz.x) % sz.x;          // longitud envuelve
     t.y = clamp(t.y, 0, sz.y - 1);               // latitud no
@@ -51,41 +57,53 @@ float harukaBakedLakeAt(vec3 dir) {
     return (lv > HARUKA_LAKE_DRY) ? lv : HARUKA_NO_INLAND;
 }
 
+float harukaBakedLakeAt(vec3 dir) { return harukaBakedLakeLL(harukaLonLat(dir)); }
+
 /// ── THE FINE LAKE WINDOW ──────────────────────────────────────────────────────────────────
 ///
-/// ⚠️ `uLakeTex` NO PUEDE TENER LAGOS y esta medido: es una equirect de 512, o sea **78,2 km por
-/// texel** en la Tierra. Una cuenca menor que eso no existe en el — da mares interiores. Esta es la
-/// segunda mitad: un recuadro de ±8 km alrededor del observador, inundado sobre el terreno de verdad
-/// a 62 m/texel, con el campo global de condicion de contorno (ver `core/planet/water_fill.h`).
+/// Lo que no cabe en el mapa global (casillas de 25,6 km): recuadros alrededor del observador, inundados sobre el terreno de verdad,
+/// con lo de fuera de condicion de contorno (ver `World/Water/WaterFill.h`).
 ///
 /// ⚠️ IT IS HERE, NOT ONLY IN PHYSICS: physics swimming in a lake the render does not draw would be
 /// another answer to "is there water here?". `TerrestrialPlanet::lakeWindowLevelAt` is the EXACT twin.
+///
+/// VENTANAS ANIDADAS (`TerrestrialPlanet::kLakeWinCount`: 16, 64 y 256 km), apiladas en la textura: cada una es un cuadrado de `ancho`
+/// texeles, de la fina a la gruesa. Manda la más alta: un nivel nunca pasa del verdadero (ver `WaterFill.h`).
+const int HARUKA_LAKE_WINDOWS = 3;
 layout(binding = 19) uniform sampler2D uLakeWinTex;
 layout(std140, binding = 26) uniform LakeWindowParams {
-    /// xy = centro (lon, lat) en radianes · zw = 1/(2·medio lado) para pasar a UV.
-    vec4 uLakeWin;
+    /// xy = centro (lon, lat) en radianes · zw = 1/(2·medio lado) para pasar a UV (0 = no hay).
+    vec4 uLakeWin[HARUKA_LAKE_WINDOWS];
 };
 
-/// UV del punto dentro del recuadro, o fuera de [0,1) si no cae en el.
-vec2 harukaLakeWinUV(vec3 dir) {
-    vec3  n   = normalize(dir);
-    float lat = asin(clamp(n.y, -1.0, 1.0));
-    float lon = atan(n.z, n.x);
-    float dLon = lon - uLakeWin.x;
+/// UV del punto dentro del recuadro `k`, o fuera de [0,1) si no cae en el.
+vec2 harukaLakeWinUV(vec2 ll, int k) {
+    float dLon = ll.x - uLakeWin[k].x;
     // La longitud envuelve: sin esto, un recuadro a caballo de ±π rechaza la mitad de si mismo.
     dLon -= 6.28318530717958647692 * floor(dLon / 6.28318530717958647692 + 0.5);
-    return vec2(dLon * uLakeWin.z + 0.5, (lat - uLakeWin.y) * uLakeWin.w + 0.5);
+    return vec2(dLon * uLakeWin[k].z + 0.5, (ll.y - uLakeWin[k].y) * uLakeWin[k].w + 0.5);
 }
 
-float harukaWindowLakeAt(vec3 dir) {
-    ivec2 sz = textureSize(uLakeWinTex, 0);
-    if (sz.x <= 1 || sz.y <= 1) return HARUKA_NO_INLAND;   // 1x1 seco = no hay ventana
-    vec2 uv = harukaLakeWinUV(dir);
-    if (uv.x < 0.0 || uv.x >= 1.0 || uv.y < 0.0 || uv.y >= 1.0) return HARUKA_NO_INLAND;
-    ivec2 t = clamp(ivec2(floor(uv * vec2(sz))), ivec2(0), sz - 1);
-    float lv = texelFetch(uLakeWinTex, t, 0).r;
-    return (lv > HARUKA_LAKE_DRY) ? lv : HARUKA_NO_INLAND;
+float harukaWindowLakeLL(vec2 ll) {
+    const ivec2 sz = textureSize(uLakeWinTex, 0);
+    float best = HARUKA_NO_INLAND;
+    if (sz.x <= 1 || sz.y <= 1) return best;   // 1x1 seco = no hay ventana
+    const int n = min(sz.y / sz.x, HARUKA_LAKE_WINDOWS);
+    for (int k = 0; k < n; ++k) {
+        if (uLakeWin[k].z <= 0.0) continue;
+        const vec2 uv = harukaLakeWinUV(ll, k);
+        if (uv.x < 0.0 || uv.x >= 1.0 || uv.y < 0.0 || uv.y >= 1.0) continue;
+        const ivec2 t = clamp(ivec2(floor(uv * float(sz.x))), ivec2(0), ivec2(sz.x - 1));
+        const float lv = texelFetch(uLakeWinTex, t + ivec2(0, k * sz.x), 0).r;
+        if (lv > HARUKA_LAKE_DRY) best = max(best, lv);
+    }
+    return best;
 }
+
+float harukaWindowLakeAt(vec3 dir) { return harukaWindowLakeLL(harukaLonLat(dir)); }
+
+/// La cota del lago que se dibuja en (lon, lat), o el centinela: el más alto de los dos mapas (`lakeDrawnLevelAt` en CPU).
+float harukaLakeLevelLL(vec2 ll) { return max(harukaBakedLakeLL(ll), harukaWindowLakeLL(ll)); }
 
 /**
  * @brief LA cota del agua en un punto: mar, lago horneado, ventana fina o parche dinámico. Una sola
@@ -98,7 +116,7 @@ float harukaWindowLakeAt(vec3 dir) {
  */
 float harukaWaterLevelAt(vec3 posRelEye, vec3 dir, float seaLevelM, float groundH) {
     // (27-11: el parche de agua dinámica — `ShallowWaterSim` — se quitó: lo dinámico es el líquido `LiquidSea`, que manda en su zona.)
-    return max(seaLevelM, max(harukaBakedLakeAt(dir), harukaWindowLakeAt(dir)));
+    return max(seaLevelM, harukaLakeLevelLL(harukaLonLat(dir)));
 }
 
 #endif // HARUKA_INLAND_WATER_GLSL

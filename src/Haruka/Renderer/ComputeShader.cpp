@@ -22,12 +22,7 @@ ComputeShader::ComputeShader(const char* computeSource) {
         HARUKA_LOGE("ComputeShader", "pipeline creation failed");
 }
 
-ComputeShader::~ComputeShader() {
-    if (RHI::valid(m_pipe)) {
-        if (RHI::Device* dev = RHI::device())
-            dev->destroy(m_pipe);
-    }
-}
+ComputeShader::~ComputeShader() = default;
 
 void ComputeShader::use() const {
     // No-op: the pipeline is bound via RHI Context::bindPipeline in dispatch

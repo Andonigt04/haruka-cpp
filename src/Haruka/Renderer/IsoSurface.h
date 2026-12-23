@@ -13,6 +13,7 @@
 #include <vector>
 #include <glm/glm.hpp>
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHIResources.h"
 
 namespace Haruka { namespace RHI { class Context; class Device; } }
@@ -103,9 +104,9 @@ private:
     RHI::Device* m_dev = nullptr;
     uint32_t m_capacity = 0;
     size_t   m_cells = 0;
-    RHI::PipelineHandle m_pipe{};
-    RHI::BufferHandle m_params{}, m_pass[4]{}, m_cell{}, m_out{}, m_idx{}, m_cmd{}, m_cmdRb{};
-    mutable RHI::BufferHandle m_zeroUbo{};   ///< el relleno de los enlaces del material sin buffer (ver `draw`)
+    RHI::OwnedPipeline m_pipe{};
+    RHI::OwnedBuffer m_params{}, m_pass[4]{}, m_cell{}, m_out{}, m_idx{}, m_cmd{}, m_cmdRb{};
+    mutable RHI::OwnedBuffer m_zeroUbo{};   ///< el relleno de los enlaces del material sin buffer (ver `draw`)
     bool m_polled = false;
 };
 

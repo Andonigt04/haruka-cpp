@@ -21,6 +21,7 @@ Una sola interfaz de GPU para todo el motor, con dos backends detrás: OpenGL 4.
 | `src/Haruka/RHI/RHIContext.h` | Comandos de un frame |
 | `src/Haruka/RHI/RHIResources.h` | Recetas de recursos |
 | `src/Haruka/RHI/RHITypes.h` | Enums y handles comunes |
+| `src/Haruka/RHI/RHIOwned.h` | Dueños de recursos: se sueltan solos |
 | `src/Haruka/RHI/RHIGPUScope.h` | Medición de GPU por pase |
 | `src/Haruka/RHI/OpenGL/GLDevice.{h,cpp}` | Backend OpenGL |
 | `src/Haruka/RHI/Vulkan/VKDevice.{h,cpp}` | Backend Vulkan |
@@ -60,5 +61,16 @@ ctx->bindPipeline(pipe);
 ctx->draw(/* … */);
 ctx->endRenderPass();
 ```
+
+Quién suelta los recursos: un miembro que crea algo es `OwnedBuffer`, `OwnedTexture`, `OwnedPipeline`…, y se suelta con su clase. Para
+soltarlo antes, `reset()`. Pasarlo como handle normal es prestarlo. Las texturas de un render target son del render target: handle normal.
+
+```cpp
+Haruka::RHI::OwnedBuffer m_vbo;      // miembro
+m_vbo = dev->createBuffer(/* … */);  // suelta el anterior
+ctx->bindVertexBuffer(m_vbo);        // prestado
+```
+
+Datos que viven a la vez en CPU y GPU: `Renderer/ResourceStore`. Un test puede comprobar que no queda nada con `dev->liveResources()`.
 
 Comparar backends: `HARUKA_BACKEND=opengl ./juego` y `HARUKA_BACKEND=vulkan ./juego`. Los tests de paridad: `./build/haruka_tests_rhi gl|vk|all`.

@@ -9,6 +9,7 @@
 #include "Haruka/World/Vox/VoxWorld.h"
 #include "Haruka/World/ViewCull.h"
 #include "Haruka/World/Vox/VoxFineBricks.h"
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHIResources.h"
 #include "Haruka/Renderer/ResourceStore.h"
 
@@ -117,9 +118,9 @@ private:
     bool ensurePipeline();
     void rebuildCut(World::Vox::VoxWorld& world, const glm::dvec3& camRelPlanet, double surfaceElevM);
 
-    RHI::PipelineHandle m_pipe{};
-    RHI::BufferHandle   m_ubo{};
-    RHI::TextureHandle  m_cutTex{}, m_cutTexOld{};
+    RHI::OwnedPipeline m_pipe{};
+    RHI::OwnedBuffer   m_ubo{};
+    RHI::OwnedTexture  m_cutTex{}, m_cutTexOld{};
     RHI::TextureHandle  m_albedo{};
     int                 m_rockLayer = -1;
     float               m_tiling = 100.0f;

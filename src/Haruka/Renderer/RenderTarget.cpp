@@ -23,9 +23,6 @@ void RenderTarget::setupFramebuffer() {
     m_colorTexGL = dev->nativeTexture(m_colorTex);
 }
 
-RenderTarget::~RenderTarget() {
-    if (RHI::valid(m_pass))
-        if (RHI::Device* dev = RHI::device()) dev->destroy(m_pass);
-}
+RenderTarget::~RenderTarget() = default;   // `m_pass` frees itself, and its textures with it
 
 }} // namespace Haruka::Renderer

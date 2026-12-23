@@ -67,6 +67,7 @@
 #include "Haruka/Core/Modules.h"               // HARUKA_MOD_FLUIDS
 #include "Haruka/World/Water/LiquidSea.h"     // el mar entero como niveles de líquido (`HARUKA_WATER_LEVELS=1`, apagado de serie)
 #endif
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHIDevice.h"
 #include "Haruka/Core/Scene/SceneManager.h"
 #include "Haruka/Core/Scene/SceneRenderPolicy.h"
@@ -756,6 +757,10 @@ private:
     /// prop lo lee y se dobla con su física. Se rellena en `passCompute` (`updatePushField`), antes de los props.
     Renderer::GroundField m_pushField;
     bool m_pushFieldInit = false;
+    /// LAS HUELLAS que se dibujan: la lista de `m_groundLayer` repintada cada frame alrededor de la cámara (30 m, 3 cm por téxel).
+    Renderer::GroundField m_markField;
+    bool m_markFieldInit = false, m_markFieldEmpty = true;
+    void updateGroundMarks(RHI::Context* ctx);   ///< huellas: de la lista a la ventana que lee el terreno
     void updatePushField(RHI::Context* ctx);
     World::Lightning m_lightning;   ///< (27-11) los rayos junto al jugador: canal, descargas, trueno (`World/Lightning.h`)
 
@@ -772,6 +777,8 @@ private:
     World::GroundLayer         m_groundLayer{ &m_materials };
     World::GroundMaterial      m_coverSnow = World::Materials::kNone, m_coverArid = World::Materials::kNone;
     World::Materials::GroundField m_groundField;
+    World::Materials::GroundField::Config m_groundGiven;   ///< la del juego, para aplicarla cuando haya planeta
+    bool m_groundWasGiven = false;
     float  m_groundBudgetMs = 0.5f;     ///< ms por frame para avanzar el campo de suelo (lazo cerrado sobre `m_groundSteps`)
     size_t m_groundSteps = 256;         ///< pasos-de-celda por frame que caben en ese presupuesto (se ajusta solo)
     void advanceGround();
@@ -899,7 +906,7 @@ private:
 
     // Preview de MATERIAL del editor: siempre el look final, sin depender de los ajustes de render
     // del usuario (ver renderMaterialPreview).
-    Haruka::RHI::PipelineHandle m_matPreviewPSO;
+    Haruka::RHI::OwnedPipeline m_matPreviewPSO;
 
     // Pase INSTANCIADO de piezas de construcción: mismo Vertex (binding 0) + stream de instancia
     // (binding 1). Un draw por modelo. Ver ApplicationRender.cpp (recolección + dibujo).
@@ -972,7 +979,7 @@ private:
     double m_diagClock   = 0.0;
     
     /** @brief The vertex array object for the screen quad. */
-    Haruka::RHI::BufferHandle m_uboPerFrameH;
+    Haruka::RHI::OwnedBuffer m_uboPerFrameH;
     /// LAS LUCES DEL FRAME: Renderer/FrameLights.h.
     Haruka::Renderer::FrameLights m_lights;
     /// EL PASE DE ESCENA (objetos + construccion instanciada): Renderer/ScenePass.h.

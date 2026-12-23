@@ -7,6 +7,7 @@
 #include "Haruka/RHI/RHIContext.h"
 #include "Haruka/RHI/RHIDevice.h"
 #include "Haruka/Tools/Profiler.h"
+#include "Haruka/World/Terrain/TerrainMaterial.h"   // kUntilePeriod
 
 #include <algorithm>
 #include <chrono>
@@ -25,6 +26,7 @@ VoxRenderer::~VoxRenderer() {
     m_fine.finishJobs();   // the jobs read the world: done before anything goes
     for (auto& kv : m_gpuBricks) if (kv.second.id) Renderer::resources().release(kv.second.id);
     for (auto& kv : m_push) if (kv.second.id) Renderer::resources().release(kv.second.id);
+    for (auto& kv : m_ids) if (kv.second) Renderer::resources().release(kv.second);
 }
 
 bool VoxRenderer::ensurePipeline() {
@@ -57,7 +59,7 @@ bool VoxRenderer::ensurePipeline() {
 void VoxRenderer::update(World::Vox::VoxWorld& world, const glm::dvec3& camRelPlanet, double surfaceElevM) {
     if (!ensurePipeline()) return;
     RHI::Device* dev = RHI::device();
-    if (RHI::valid(m_cutTexOld)) { dev->destroy(m_cutTexOld); m_cutTexOld = {}; }
+    m_cutTexOld.reset();
 
     // ── Mallas: los sucios, acotado por frame ──────────────────────────────────────────────────
     int remeshed = 0;
@@ -364,8 +366,8 @@ void VoxRenderer::uploadCutAtlas() {
     // The RHI has no "update texture": it is recreated, and the old one is parked until the next
     // `update` (it may be bound to a command buffer in flight — Vulkan).
     if (RHI::valid(m_cutTex)) {
-        if (RHI::valid(m_cutTexOld)) dev->destroy(m_cutTexOld);   // only one upload per update: this one is a frame old
-        m_cutTexOld = m_cutTex;
+        m_cutTexOld.reset();   // only one upload per update: this one is a frame old
+        m_cutTexOld = std::move(m_cutTex);
     }
     RHI::TextureDesc td; td.format = RHI::Format::RGBA8;   // R = cut · G = water bed (m, coarse only)
     td.filter = RHI::Filter::Linear; td.wrap = RHI::Wrap::ClampToEdge; td.mipmaps = false;
@@ -608,11 +610,11 @@ void VoxRenderer::draw(const World::Vox::VoxWorld& world, const glm::mat4& rotVP
         u.up    = glm::vec4(glm::vec3(c->centerDir), 0.0f);
         // Origen del chunk reducido módulo el tile EN DOUBLES: lo que llega al shader es pequeño y
         // exacto, y como el origen es fijo en el mundo la textura no se mueve con la cámara.
-        const double T = (double)std::max(m_tiling, 0.01f);
+        const double T = (double)std::max(m_tiling, 0.01f) * World::Terrain::kUntilePeriod;   // el patrón se cierra cada tantas baldosas
         const glm::dvec3 o = d->origin;
         u.texOrigin = glm::vec4((float)(o.x - std::floor(o.x / T) * T), (float)(o.y - std::floor(o.y / T) * T),
                                 (float)(o.z - std::floor(o.z / T) * T), RHI::valid(m_albedo) ? (float)m_rockLayer : -1.0f);
-        u.texInfo = glm::vec4((float)T, 0.0f, 0.0f, 0.0f);
+        u.texInfo = glm::vec4(std::max(m_tiling, 0.01f), 0.0f, 0.0f, 0.0f);
         u.fineClip = glm::vec4(0.0f);   // never cut: the covered cells are pushed back instead (see the header)
         // ⚠️ UN UBO POR CHUNK. `updateBuffer` sobre el mismo buffer entre dos draws del mismo
         // command buffer NO se versiona: todos los draws leerían la última escritura (el pase de
@@ -621,7 +623,7 @@ void VoxRenderer::draw(const World::Vox::VoxWorld& world, const glm::mat4& rotVP
         ctx->bindUniformBuffer(5, ubo);
         // Siempre atado (descriptor indefinido en Vulkan = pérdida del dispositivo): sin array de
         // roca se ata el mismo dummy del recorte, y `texOrigin.w < 0` hace que no se lea.
-        ctx->bindTexture(1, RHI::valid(m_albedo) ? m_albedo : m_cutTex);
+        ctx->bindTexture(1, RHI::valid(m_albedo) ? m_albedo : m_cutTex.get());
         ctx->bindVertexBuffer(vb);
         ctx->bindIndexBuffer(ib);
         ctx->drawIndexed(d->indexCount, 0, 1);
@@ -642,15 +644,15 @@ void VoxRenderer::draw(const World::Vox::VoxWorld& world, const glm::mat4& rotVP
             u.lightDir = glm::vec4(sunDir, 0.0f);
             u.color = glm::vec4(0.42f, 0.38f, 0.34f, 1.0f);
             u.up = glm::vec4(glm::vec3(c ? c->centerDir : glm::normalize(d->origin)), 0.0f);
-            const double T = (double)std::max(m_tiling, 0.01f);
+            const double T = (double)std::max(m_tiling, 0.01f) * World::Terrain::kUntilePeriod;   // el patrón se cierra cada tantas baldosas
             const glm::dvec3 o = d->origin;
             u.texOrigin = glm::vec4((float)(o.x - std::floor(o.x / T) * T), (float)(o.y - std::floor(o.y / T) * T),
                                     (float)(o.z - std::floor(o.z / T) * T), RHI::valid(m_albedo) ? (float)m_rockLayer : -1.0f);
-            u.texInfo = glm::vec4((float)T, 0.0f, 0.0f, 0.0f);
+            u.texInfo = glm::vec4(std::max(m_tiling, 0.01f), 0.0f, 0.0f, 0.0f);
             u.fineClip = glm::vec4(0.0f);
             dev->updateBuffer(gs->buffers[2], 0, sizeof(u), &u);
             ctx->bindUniformBuffer(5, gs->buffers[2]);
-            ctx->bindTexture(1, RHI::valid(m_albedo) ? m_albedo : m_cutTex);
+            ctx->bindTexture(1, RHI::valid(m_albedo) ? m_albedo : m_cutTex.get());
             ctx->bindVertexBuffer(gs->buffers[0]);
             ctx->bindIndexBuffer(gs->buffers[1]);
             ctx->drawIndexed(d->indexCount, 0, 1);

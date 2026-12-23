@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <vector>
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 #include "Haruka/RHI/RHIResources.h"
 
@@ -169,13 +170,13 @@ private:
     /// el arena se queda corto a mitad de frame se crea otro mayor y el viejo se RETIRA hasta el
     /// frame siguiente (los draws ya grabados lo referencian). Entre frames es seguro: el device
     /// espera a la GPU en `endFrame`.
-    Haruka::RHI::BufferHandle m_arena;
+    Haruka::RHI::OwnedBuffer m_arena;
     size_t m_arenaCap  = 0;    ///< capacidad del arena (instancias)
     size_t m_arenaUsed = 0;    ///< instancias ya sub-asignadas este frame
     size_t m_lastOff   = 0;    ///< offset (bytes) del lote actual dentro del arena
     uint32_t m_lastCount = 0;  ///< instancias del lote actual (puede ser menor que `m_instances` si el tope duro recortó)
     int    m_draws     = 0;    ///< lotes subidos este frame (diagnóstico)
-    std::vector<Haruka::RHI::BufferHandle> m_retired;   ///< arenas viejos: se destruyen al frame siguiente
+    std::vector<Haruka::RHI::OwnedBuffer> m_retired;   ///< arenas viejos: se destruyen al frame siguiente
     size_t m_frameDemand = 0;       ///< instances asked for this frame (in every arena, retired ones too)
     size_t m_lastFrameDemand = 0;   ///< ...and in the whole previous frame: what a new arena must hold
     int  m_maxInstances = 0;

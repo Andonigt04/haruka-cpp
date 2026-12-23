@@ -22,6 +22,7 @@
 #include <glm/glm.hpp>
 #include "Haruka/Physics/Fluid/AirOnWater.h"
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHIResources.h"
 #include "Haruka/Renderer/GpuGridMultigrid.h"
 #include "Haruka/Renderer/GpuCellSort.h"
@@ -472,9 +473,9 @@ private:
     std::unique_ptr<Renderer::GpuGridMultigrid> m_tallMg;   ///< la corrección barotrópica de la celda alta (nx × 1 × nz)
     void tallBarotropic(RHI::Context* ctx);
     bool readFloats(RHI::BufferHandle src, size_t count, std::vector<float>& out);   ///< copia a la CPU (espera a la GPU)
-    RHI::PipelineHandle m_nestPipe{}; RHI::BufferHandle m_nestUbo{};   ///< `feedFrom` (niveles anidados)
-    RHI::BufferHandle m_seaWavesUbo{};   ///< `setSeaWaves` (vacío = ninguna)
-    RHI::PipelineHandle m_relaxPipe{}; RHI::BufferHandle m_relaxUbo[kRelaxRing]{}; int m_relaxNext = 0;   ///< `relaxTo`
+    RHI::OwnedPipeline m_nestPipe{}; RHI::OwnedBuffer m_nestUbo{};   ///< `feedFrom` (niveles anidados)
+    RHI::OwnedBuffer m_seaWavesUbo{};   ///< `setSeaWaves` (vacío = ninguna)
+    RHI::OwnedPipeline m_relaxPipe{}; RHI::OwnedBuffer m_relaxUbo[kRelaxRing]{}; int m_relaxNext = 0;   ///< `relaxTo`
     glm::vec3 m_bodyAccel{ 0.0f };   ///< `setBodyAccel` (la marea)
     float     m_rain = 0.0f, m_evap = 0.0f, m_restLocal = 1e9f;   ///< `setSources`
     glm::vec4 m_src[4]{};
@@ -487,7 +488,7 @@ private:
     int    m_shiftRows = 0;    ///< filas del desplazamiento en curso (`shiftGrid`, `P_SHIFT`); 0 el resto del tiempo
     double m_baseY = 0.0;      ///< cuánto ha subido la rejilla en el mundo desde `init` (m): y_mundo = y_local + esto
     double m_time = 0.0;
-    RHI::PipelineHandle m_pipe{};
+    RHI::OwnedPipeline m_pipe{};
     void bindAll(RHI::Context* ctx);
     void uploadParams();
 
@@ -495,7 +496,7 @@ private:
     // Un UBO por pase (25) + los colores de más: presión 1, extrapolación 1, quitar/juntar 1, 2 y 3.
     // + la forma integrada (21-11): sus dos pases y los colores de más del paso integrado (2, 3, 4, 7, 8, 9, 10, 12).
     static constexpr int kPassUbos = 51;
-    RHI::BufferHandle m_params{}, m_passUbo[kPassUbos]{}, m_particles{}, m_accum{}, m_faces{},
+    RHI::OwnedBuffer m_params{}, m_passUbo[kPassUbos]{}, m_particles{}, m_accum{}, m_faces{},
                       m_count{} /* [cuentas | tipo] */, m_pressure{} /* [presión | lado derecho | φ] */,
                       m_bed{}, m_state{}, m_nodeAcc{}, m_field{}, m_solids{}, m_surface{}, m_free{}, m_sdfAcc{};
     int m_numNodes = 0;   ///< nodos del campo (la aireación va detrás, ver `aerationOffset`)
@@ -505,17 +506,17 @@ private:
     glm::vec4 m_air{ 0.0f };
     float m_dampAll = 0.0f;
     const ApicFluid* m_inSrc = nullptr;
-    RHI::BufferHandle m_inColVel{}, m_inColSurf{};   ///< la fuente de columnas (`setInflowColumns`)
+    RHI::OwnedBuffer m_inColVel{}, m_inColSurf{};   ///< la fuente de columnas (`setInflowColumns`)
     float m_inColWidth = 0.0f;
     Inflow m_in;
     int m_numSpheres = 0;
     int m_numHulls = 0;
     std::unique_ptr<Renderer::GpuGridMultigrid> m_mg;   ///< la presión por multigrid (`Config::pressureMgCycles`)
     std::unique_ptr<Renderer::GpuCellSort> m_sort;      ///< el orden por celda (`Config::sortEvery`)
-    RHI::BufferHandle m_particlesAlt{};                 ///< el otro buffer de partículas (se intercambian al ordenar)
+    RHI::OwnedBuffer m_particlesAlt{};                 ///< el otro buffer de partículas (se intercambian al ordenar)
     int m_sinceSort = 0;
     // EL LAZO DE LAS ITERACIONES: el residuo de cada `step` se copia a un hueco del anillo y se lee cuando su fence salta.
-    struct ResidSlot { RHI::BufferHandle buf{}; RHI::FenceHandle fence{}; bool pending = false; int iters = 0; };
+    struct ResidSlot { RHI::OwnedBuffer buf{}; RHI::FenceHandle fence{}; bool pending = false; int iters = 0; };
     static constexpr int kResidRing = 4;
     ResidSlot m_resid[kResidRing];
     int m_residNext = 0;

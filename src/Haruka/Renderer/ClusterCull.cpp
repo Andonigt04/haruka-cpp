@@ -50,15 +50,10 @@ bool ClusterCull::init(RHI::Device* dev) {
 
 void ClusterCull::shutdown() {
     if (!m_dev) return;
-    for (RHI::BufferHandle& b : m_ubos) if (RHI::valid(b)) m_dev->destroy(b);
     m_ubos.clear();
-    for (RHI::BufferHandle* b : { &m_inst, &m_cmd, &m_vis, &m_stats, &m_readback, &m_dummy })
-        if (RHI::valid(*b)) { m_dev->destroy(*b); *b = {}; }
-    if (RHI::valid(m_pipe)) m_dev->destroy(m_pipe);
-    if (RHI::valid(m_compact)) m_dev->destroy(m_compact);
-    m_pipe = m_compact = {};
+    m_inst.reset(); m_cmd.reset(); m_vis.reset(); m_stats.reset(); m_readback.reset(); m_dummy.reset(); m_pipe.reset(); m_compact.reset();
     m_instCap = m_cmdCap = m_visCap = m_countsCap = 0;
-    for (int t = 0; t < kCountTurns; ++t) { if (RHI::valid(m_countsRing[t])) m_dev->destroy(m_countsRing[t]); m_countsRing[t] = {}; m_countsRingCap[t] = 0; }
+    for (int t = 0; t < kCountTurns; ++t) { m_countsRing[t].reset(); m_countsRingCap[t] = 0; }
     m_counts = {};   // (one of the turns)
     m_statsFence = {};
     m_counting = false;
@@ -110,27 +105,27 @@ void ClusterCull::dispatch(RHI::Context* ctx, const World::ViewCull& view, const
     const size_t countBytes = m_jobs.size() * sizeof(uint32_t);
     { HARUKA_PROFILE("cluster.grow");
     if (m_instCap < instBytes) {
-        if (RHI::valid(m_inst)) m_dev->destroy(m_inst);
+        m_inst.reset();
         m_instCap = instBytes + instBytes / 2 + 4096;
         m_inst = m_dev->createBuffer(RHI::BufferUsage::Storage, m_instCap, nullptr, RHI::BufferMemory::Dynamic);
     }
     const size_t cmdBytes = (size_t)m_commands * kCmdBytes;
     if (m_cmdCap < cmdBytes) {
-        if (RHI::valid(m_cmd)) m_dev->destroy(m_cmd);
+        m_cmd.reset();
         m_cmdCap = cmdBytes + cmdBytes / 2 + 4096;
         m_cmd = m_dev->createBuffer(RHI::BufferUsage::Indirect, m_cmdCap, nullptr, RHI::BufferMemory::Static);
     }
     // One visibility word per thread (same numbering as the commands' worst case), one counter per job.
     const size_t visBytes = (size_t)m_commands * sizeof(uint32_t);
     if (m_visCap < visBytes) {
-        if (RHI::valid(m_vis)) m_dev->destroy(m_vis);
+        m_vis.reset();
         m_visCap = visBytes + visBytes / 2 + 4096;
         m_vis = m_dev->createBuffer(RHI::BufferUsage::Storage, m_visCap, nullptr, RHI::BufferMemory::Static);
     }
     {
         const int t = (int)(m_frame % kCountTurns);
         if (m_countsRingCap[t] < countBytes) {
-            if (RHI::valid(m_countsRing[t])) m_dev->destroy(m_countsRing[t]);
+            m_countsRing[t].reset();
             m_countsRingCap[t] = countBytes * 2 + 256;
             m_countsRing[t] = m_dev->createBuffer(RHI::BufferUsage::Indirect, m_countsRingCap[t], nullptr, RHI::BufferMemory::Dynamic);
         }
@@ -168,7 +163,7 @@ void ClusterCull::dispatch(RHI::Context* ctx, const World::ViewCull& view, const
     }
     HARUKA_PROFILE("cluster.ubos");
     while (m_ubos.size() < m_jobs.size())
-        m_ubos.push_back(m_dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(CullUBO), nullptr, RHI::BufferMemory::Dynamic));
+        m_ubos.emplace_back(m_dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(CullUBO), nullptr, RHI::BufferMemory::Dynamic));
 
     for (size_t i = 0; i < m_jobs.size(); ++i) {
         const Job& j = m_jobs[i];

@@ -47,7 +47,7 @@ struct NodeInst { ivec4 node; ivec4 edge; ivec4 slot; vec4 misc; };
 layout(std430, binding = 2) readonly buffer Insts { NodeInst uInst[]; };
 layout(binding = 16) uniform sampler2D uHeightTex;
 layout(std430, binding = 3) readonly buffer TerrainPadsBuf { float uPads[]; };   // `TerrainPads::packed()`
-#include "lib/terrain_pads.glsl"     // harukaTerrainPads: el suelo allanado (gemelo de TerrainPads.h)
+#include "lib/terrain_relief.glsl"   // harukaTerrainGround: relieve dibujado + plataformas (gemelo de TerrainPads.h)     // harukaTerrainPads: el suelo allanado (gemelo de TerrainPads.h)
 // La ventana de recorte del campo volumétrico (ver `terrain_node.frag`): aquí se lee el LECHO.
 layout(binding = 17) uniform sampler2D uVoxCut;
 layout(std140, binding = 3) uniform VoxCut {
@@ -227,7 +227,7 @@ void main() {
     }
     // Las PLATAFORMAS (suelo allanado), como `terrain_node.comp`: un puerto excavado o un muelle
     // relleno cambian el fondo del agua igual que el suelo que se dibuja y se pisa.
-    groundH = harukaTerrainPads(dirD, double(R), groundH);
+    groundH = harukaTerrainGround(dirD, double(R), groundH, quadOwn);
 
     // ── EL LECHO BAJO UNA BOCA DE CUEVA ─────────────────────────────────────────────────────────
     // El suelo del agua no es el heightfield donde hay boca: es el fondo del foso (canal G de la
@@ -255,14 +255,28 @@ void main() {
     // ── Y AHORA SI, LA COTA DEL AGUA, en UNA respuesta ─────────────────────────────────────────
     // LA COTA: el mar a la marea, el lago horneado, la ventana o el parche (`harukaWaterLevelAt`). (Las columnas del planeta, con su
     // vista por nodo, se quitaron el 27-11: el mar bajo la cámara es el líquido `LiquidSea`, que manda en su zona; fuera, esto.)
-    const float level = harukaWaterLevelAt(posRelEye, dir, harukaSeaLevelM(), groundH);
+    // LA LÁMINA DE UN LAGO llega un vano más allá de su última casilla: el vértice seco pegado a él toma su cota (y no la del suelo),
+    // y la orilla la corta el PÍXEL (`terrain_node_water.frag`). Con el vértice en su suelo, la orilla eran los triángulos de la malla
+    // (24 px entre vértices): esquinas en todos los lagos de más allá de la ventana fina (23-12, Andoni).
+    const vec2 ll = harukaLonLat(dir);
+    const float ownLake = harukaLakeLevelLL(ll);
+    float lakeLv = ownLake;
+    if (ownLake <= HARUKA_NO_INLAND) {
+        const vec2 st = 1.5 * quadM / R * vec2(1.0 / max(cos(ll.y), 1e-3), 1.0);
+        for (int k = 0; k < 8; ++k) {
+            const vec2 o = vec2(k < 3 ? -1.0 : k > 4 ? 1.0 : 0.0, k == 0 || k == 3 || k == 5 ? -1.0 : k == 1 || k == 6 ? 0.0 : 1.0);
+            lakeLv = max(lakeLv, harukaLakeLevelLL(ll + o * st * (o.x != 0.0 && o.y != 0.0 ? 0.7071 : 1.0)));
+        }
+    }
+    // Junto al mar el seco no la toma: ahí la orilla es la del mar.
+    const float level = max(harukaSeaLevelM(), (ownLake > HARUKA_NO_INLAND || groundH > harukaSeaLevelM()) ? lakeLv : HARUKA_NO_INLAND);
     const float depthRest0 = level - groundH;
     // EL MAR ABIERTO (HOS, `World/Water/OpenSea`) ENTERO encima (celda 0 = todo suyo, `harukaOpenSeaColOwn`), solo sobre el mar (en un
     // lago la cota es la suya, quieta). Fondo del PUNTO, no del nodo (con el del nodo, grietas entre vecinos). Lo mismo que suma la
     // colisión (`OpenSea::elevationAt`).
     float seaEta = 0.0;
     vec3  seaG   = vec3(0.0);
-    const bool seaHere = depthRest0 > 0.0 && harukaOpenSeaOn() && harukaWindowLakeAt(dir) <= HARUKA_NO_INLAND;
+    const bool seaHere = depthRest0 > 0.0 && harukaOpenSeaOn() && level <= harukaSeaLevelM();
     if (seaHere) {
         precise dvec3 pLs = dirD * (double(R) + double(level)) + dvec3(uCenter.xyz);
         const vec3 wpSea = vec3(pLs) + uCenterLo.xyz - uSeaAnchor.xyz;
@@ -279,12 +293,9 @@ void main() {
     // there: a puddle at 1 025 m among dry vertices would hang a vertical CURTAIN of water down to sea level
     // (seen as "boxes"). So when dry the vertex rests on the ground: the water's edge is a wedge dying at the
     // shore. The sea is unchanged (`level` 0, `groundH` negative → max = 0).
-    // ⚠️ AND ON A LAKE'S SHORE THE SHEET STAYS AT THE LAKE'S LEVEL: the lake window carries the level a little
-    // past the shore (`lakeWindowGpuRG`); a dry vertex there is drawn AT that level, under the ground, and
-    // the DEPTH TEST against the terrain cuts the shoreline per pixel. Only lakes from the window; far from
-    // any lake this is `max(level, groundH)`. Notes: docs/history/2026-11-27-shader-notes.md
-    const float lakeLv = harukaWindowLakeAt(dir);
-    const bool  sheet  = lakeLv > HARUKA_NO_INLAND && lakeLv >= level - 1e-3;
+    // ⚠️ Y LA LÁMINA DE UN LAGO SE QUEDA A SU COTA, también en el vértice seco de su orilla (arriba): va bajo el suelo y la prueba de
+    // profundidad contra el terreno corta la orilla por píxel. Notas: docs/history/2026-11-27-shader-notes.md
+    const bool sheet = lakeLv > HARUKA_NO_INLAND && level > harukaSeaLevelM();
     vSheet = sheet ? 1.0 : 0.0;
     const float drawLevel = sheet ? level : max(levelSw, groundH);
 

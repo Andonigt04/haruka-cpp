@@ -82,14 +82,17 @@ public:
         double startMaxM = 2.0;
         double fullCoverM = 0.2;            ///< espesor a partir del cual la capa cubre del todo (`Cover::amount` = 1)
         // ── Reacciones entre vecinas (docs/guides/MATERIALES.md, "Reacciones"). Qué arde o vuela lo dice la TABLA.
-        double planetRadiusM = 6.371e6;     ///< para el tamaño de celda (pendientes)
+        double planetRadiusM = 0.0;         ///< para el tamaño de celda (pendientes); 0 = sin planeta aún: no está configurado
         double heatCapJm2K = 1.0e5;         ///< J que suben 1 °C un m² de suelo: cuánto calienta lo que arde
         double coolPerHour = 3.0;           ///< ritmo de enfriado: cada paso, calor / (1 + coolPerHour·horas)
         double spreadPerHour = 1.0;         ///< fracción (por hora, hasta 1) de la LLAMA de una celda que recibe CADA vecina
         double windSpreadPerMs = 0.15;      ///< cuánto inclina el viento ese calor hacia sotavento (por m/s)
         double fireWetMax = 0.4;            ///< más húmedo que esto no arde
         double dryPerDegCHour = 0.0005;     ///< humedad que seca 1 °C de calor en una hora (la lluvia fuerte le gana)
-        double blowMPerHourPerMs = 0.02;    ///< espesor que el viento se lleva por hora y por m/s por encima del umbral
+        /// Lo que arrastra el viento: kg por METRO DE FRENTE y segundo, por m/s por encima del umbral (ventisca y arena: ~0,01-0,02 a 3-6 m/s).
+        /// ⚠️ Es un caudal por el borde: el espesor que pierde la celda sale de repartirlo en su ancho. Escrito como espesor por hora,
+        /// una celda de 305 m se vaciaba 170 veces más deprisa: 9 cm de nieve en minutos (23-12, «no veo la nieve»).
+        double blowKgPerMPerSPerMs = 0.003;
         double blowWetGain = 4.0;           ///< el umbral del viento sube (1 + gain·humedad): lo mojado no vuela
 
         /// Lee el bloque `ground` de materials.json (nombres de material resueltos con `table`). Errores a `errors`.
@@ -106,7 +109,7 @@ public:
     };
 
     void configure(const Config& c, const MaterialTable* table, Sky sky, Climate climate);
-    bool configured() const { return m_table && m_sky && m_climate; }
+    bool configured() const { return m_table && m_sky && m_climate && m_cfg.planetRadiusM > 0.0; }
     const Config& config() const { return m_cfg; }
 
     // ── Celdas ────────────────────────────────────────────────────────────────────────────────────
@@ -171,9 +174,10 @@ public:
      * @brief Las celdas, empaquetadas para el shader (`assets/shaders/lib/ground_cover.glsl`, SSBO 9). Todo `uint`:
      *   [0] capacidad de la tabla hash (potencia de 2; 0 = vacía) · [1] cellLevel · [2] nº de materiales+1 ·
      *   [3] dónde empiezan los materiales · [4..7] startColdC, startMPerDegC, startMaxM, fullCoverM (float) ·
-     *   [8] material de partida (snowMaterial) · [9..15] libres ·
+     *   [8] material de partida (snowMaterial) · [9] dónde empieza la fertilidad · [10..15] libres ·
      *   [16..] la tabla: 4 uint por hueco = {hi, lo, material | wet << 16, espesor en µm}; hueco vacío: hi = 0xFFFFFFFF ·
-     *   materiales (por id, el 0 vacío): 4 float = {tint r, g, b, reposeDeg}.
+     *   materiales (por id, el 0 vacío): 4 float = {tint r, g, b, reposeDeg} ·
+     *   fertilidad (por id; el 0 = el terreno, 1): 1 float (`harukaMaterialFertility`: lo que deja crecer una plataforma).
      * ⚠️ CUALQUIER CAMBIO VA TAMBIÉN EN EL .GLSL y en `coverFromPacked`, su gemelo de CPU.
      */
     void packGpu(std::vector<uint32_t>& out) const;

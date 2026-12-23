@@ -22,6 +22,8 @@
  */
 #pragma once
 
+#include "Haruka/World/SolidFootprints.h"
+
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <memory>
@@ -52,6 +54,8 @@ public:
     void sync(Core::Scene::SceneManager* scene, Physics::PhysicsEngine* phys, const glm::dvec3& playerPos);
     void clear(Physics::PhysicsEngine* phys);
     const Stats& stats() const { return m_stats; }
+    /// Where the colliders and the boxes of the physics (what the player builds) stand: nothing grows there.
+    const SolidFootprints& footprints() const { return m_footprints; }
 
     /// The hinge of an object (`components.hinge`), or false.
     static bool hingeOf(const Core::Scene::SceneObject& o, Hinge& out);
@@ -76,6 +80,9 @@ private:
         std::string mesh;            ///< collider file (empty: none)
         int hinge = -1;              ///< index in m_hinges
     };
+    void syncFootprints(Physics::PhysicsEngine* phys);
+    SolidFootprints m_footprints;
+    uint64_t m_staticsSeen = ~0ull;
     std::vector<Entry> m_entries;
     std::vector<Hinge> m_hinges;
     const Core::Scene::SceneManager* m_indexedScene = nullptr;

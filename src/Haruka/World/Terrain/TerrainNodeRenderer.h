@@ -31,12 +31,15 @@
 #include <functional>
 #include <list>
 
+#include "Haruka/World/Terrain/GroundMarks.h"
 #include "Haruka/World/Terrain/TerrainLOD.h"   // TERRAIN_RING_FINE_CELL: la celda de la malla que se PISA
 #include "Haruka/World/ViewCull.h"   // OcclusionMap: no dibujar lo tapado (Hi-Z)
 #include "Haruka/World/Terrain/TerrainNode.h"
 #include "Haruka/World/Terrain/TerrainNodePool.h"   // nodeKey
 #include "Haruka/World/Terrain/TerrainNodeGpu.h"
+#include "Haruka/World/Terrain/FarCover.h"   // la hierba de lejos (UBO 5)
 #include "Haruka/RHI/RHIDevice.h"
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHIContext.h"
 #include "Haruka/RHI/RHIResources.h"
 #include "Haruka/RHI/RHIGPUScope.h"
@@ -320,13 +323,15 @@ public:
                 CraterUBO cu{};
                 m_craterUBO = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(cu), &cu,
                                                 RHI::BufferMemory::Dynamic);
+                FarCoverUBO fc{};
+                m_farCoverUBO = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(fc), &fc, RHI::BufferMemory::Dynamic);
             }
-            const float zero4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            const float zeroWin[12] = {};   // `LakeWindowParams`: tres recuadros
             // El recuadro de la ventana fina cuando no hay ninguna. Los `inv` a 0 mandan cualquier
             // punto al centro del UV, pero da igual: sin ventana el binding 19 lleva el 1x1 seco y
             // `harukaWindowLakeAt` sale por el `textureSize <= 1` sin llegar a mirar esto.
-            m_lakeWinDummyUBO = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(zero4),
-                                                  zero4, RHI::BufferMemory::Static);
+            m_lakeWinDummyUBO = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(zeroWin),
+                                                  zeroWin, RHI::BufferMemory::Static);
             // Lo que solo lee el pase de agua (binding 30, `WaterDraw`): se rellena en cada draw.
             const float zeroWaterDraw[16] = {};
             m_waterDrawUBO = dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(zeroWaterDraw),
@@ -426,27 +431,32 @@ public:
 
     void shutdown() {
         if (!m_dev) return;
-        if (RHI::valid(m_ubo)) { m_dev->destroy(m_ubo); m_ubo = {}; }
-        if (RHI::valid(m_voxCutUBO)) { m_dev->destroy(m_voxCutUBO); m_voxCutUBO = {}; }
-        if (RHI::valid(m_coverSSBO)) { m_dev->destroy(m_coverSSBO); m_coverSSBO = {}; m_coverCap = 0; }
-        if (RHI::valid(m_craterUBO)) { m_dev->destroy(m_craterUBO); m_craterUBO = {}; }
-        if (RHI::valid(m_waterDrawUBO)) { m_dev->destroy(m_waterDrawUBO); m_waterDrawUBO = {}; }
+        m_ubo.reset();
+        m_voxCutUBO.reset();
+        m_coverSSBO.reset(); m_coverCap = 0;
+        m_marksUBO.reset();
+        m_craterUBO.reset();
+        m_farCoverUBO.reset();
+        m_waterDrawUBO.reset();
         for (uint32_t k = 0; k < kStrides; ++k) {
-            if (RHI::valid(m_ibs[k]))      { m_dev->destroy(m_ibs[k]);      m_ibs[k] = {}; }
-            if (RHI::valid(m_ibsSkirt[k])) { m_dev->destroy(m_ibsSkirt[k]); m_ibsSkirt[k] = {}; }
-            if (RHI::valid(m_instSSBO[k])) { m_dev->destroy(m_instSSBO[k]); m_instSSBO[k] = {}; m_instCap[k] = 0; }
-            if (RHI::valid(m_instWaterSSBO[k])) { m_dev->destroy(m_instWaterSSBO[k]); m_instWaterSSBO[k] = {}; m_instWaterCap[k] = 0; }
+            m_ibs[k].reset();
+            m_ibsSkirt[k].reset();
+            m_instSSBO[k].reset(); m_instCap[k] = 0;
+            m_instWaterSSBO[k].reset(); m_instWaterCap[k] = 0;
         }
         m_strideCount = 0;
-        if (RHI::valid(m_vb))  { m_dev->destroy(m_vb);  m_vb  = {}; }
-        if (RHI::valid(m_pipe)){ m_dev->destroy(m_pipe);m_pipe= {}; }
+        m_vb.reset();
+        m_pipe.reset();
+        m_waterPipe.reset();
+        m_lakeDummy.reset();
+        m_lakeWinDummyUBO.reset(); m_oceanDummyUBO.reset(); m_openSeaDummyUBO.reset(); m_openSeaDummySSBO.reset();
         m_gpu.shutdown();
         m_dev = nullptr; m_ready = false;
     }
 
     struct FrameStats {
         size_t drawn = 0, generated = 0, resident = 0, ancestors = 0, tris = 0;
-        size_t waterNodes = 0;   ///< nodos que pasaron por el pase de agua (ver Water::lakeLevelFn)
+        size_t waterNodes = 0;   ///< nodos que pasaron por el pase de agua (ver Water::lakeMaxFn)
         size_t waterCoarsened = 0; ///< de esos, los que el agua dibuja con MAS zancada que el terreno (Water::waveQuadMinM)
         size_t waterTris = 0;      ///< triangulos del pase de agua (los del terreno estan en `tris`)
         size_t waterByStride[8] = {}; ///< nodos de agua por indice de zancada (0 = zancada 1, 1 = 2, ...)
@@ -579,6 +589,12 @@ public:
         /// EL CAMPO DE SUELO empaquetado (`GroundField::packGpu`): lo que hay encima, para `lib/ground_cover.glsl`
         /// (SSBO 9). nullptr o vacío = nada encima. Lo posee quien lo empaqueta (la app) y vive hasta el siguiente frame.
         const std::vector<uint32_t>* groundCover = nullptr;
+        /// LA CUBIERTA DE LEJOS (`FarCover.h`): la hierba que el terreno pinta donde las instancias no llegan. nullptr =
+        /// ninguna. La posee quien siembra y vive hasta el siguiente frame.
+        const FarCoverUBO* farCover = nullptr;
+        GroundMarks marks{};   ///< huellas y rodadas (GroundMarks.h); sin textura = ninguna
+        glm::dvec3  eye{0.0};  ///< la cámara (mundo): las marcas van relativas a ella
+        RHI::TextureHandle farCoverMap{};   ///< mapa de densidad de esas capas (inválido = ninguno: blanco)
     };
     static constexpr int kMaxCraters = 64;
     void setShade(const Shade& sh) { m_shade = sh; }
@@ -597,7 +613,7 @@ public:
         RHI::TextureHandle lakeTex{};      ///< campo de lagos horneado (R = cota)
         RHI::BufferHandle  oceanParams{};  ///< trenes de olas + cota de la lámina con marea
         /// ── LA VENTANA FINA DE LAGOS ────────────────────────────────────────────────────────────
-        /// `lakeTex` es de 78 km/téxel y no puede tener lagos; esto es el recuadro de ±8 km alrededor
+        /// `lakeTex` es de 25 km/téxel y solo tiene los grandes; esto es el recuadro de ±8 km alrededor
         /// del observador, a 62 m/téxel. Va SIEMPRE atado (dummy cuando no hay) porque en Vulkan un
         /// descriptor sin atar es INDEFINIDO, no ceros — ya costó que el agua no dibujara un píxel.
         RHI::TextureHandle lakeWinTex{};
@@ -609,27 +625,20 @@ public:
         int eyeInWater = -1;
         /// La zona que ya tiene otro dueño, relativa al ojo (ver `uOwner*` en terrain_node_water.frag). w del origen 0 = ninguna.
         glm::vec4 ownerOrigin{ 0.0f }, ownerX{ 0.0f }, ownerZ{ 0.0f };
+        RHI::BufferHandle ownerDrawn{};   ///< dónde dibuja él (`World::Water::DrawnWater::packed`); sin él, en ningún sitio
         bool on = false;                   ///< false = este cuerpo no tiene agua (ver `hasWater`)
         /// ── QUÉ NODOS LLEVAN AGUA ─────────────────────────────────────────────────────────────
         /// El pase de agua redibujaba TODOS los nodos con el shader de olas: medido con timestamps
         /// de GPU, 16 de los 27 ms del terreno, a 1 000 m de altitud y 50 km tierra adentro. Un nodo
         /// cuyo suelo queda por encima del agua que pueda tocarle (mar + margen de marea y ola, o
         /// el lago más alto que el mapa de lagos conozca en su huella) no se dibuja en este pase.
-        /// `lakeLevelFn(dir)` = cota del lago en esa dirección (0 = no hay); lo pone el planeta.
-        std::function<float(const glm::dvec3&)> lakeLevelFn;
-        /// ⚠️ ÉPOCA DE LO QUE `lakeLevelFn` MUESTREA: la ventana fina (cambia al recentrar) + el campo
-        /// global (cambia solo en bake/rebuild) + el margen (`seaMarginM`). El filtro de agua cachea el
-        /// 9x9 por nodo y se invalida ENTERO cuando esta época cambia. Si no se pasara, cada frame
-        /// recalcularía las mismas 81 lecturas de `lakeLevelAt` (2 pares de trig doble por muestra →
-        /// 9,2 ms medidos en `v5.water.inst`) para nodos cuya respuesta no cambia.
+        /// `lakeMaxFn(lon0, lat0, lon1, lat1)` = el nivel de lago MÁS ALTO en ese recuadro (≤ 0 = no hay); lo pone el planeta. Con él se
+        /// decide si un nodo lleva agua: exacto en toda la huella (un muestreo dejaba nodos sin el lago que pisaban en una esquina).
+        std::function<float(const glm::dvec4&)> lakeMaxFn;
+        /// ⚠️ ÉPOCA DE LO QUE `lakeMaxFn` LEE: la ventana fina (cambia al recentrar) + el campo global (cambia al hornear). La respuesta por
+        /// nodo se guarda; sin avisar del cambio, un lago nuevo no saldría.
         uint64_t lakeEpoch = 0;
         float seaMarginM = 15.0f;          ///< marea + amplitud de ola + margen
-        /// Recuadro de la ventana fina en (lon, lat): (lonMin, latMin, lonMax, latMax); `z<=x` = sin
-        /// ventana. Fuera de la ventana `lakeLevelFn` es el campo grueso, constante por texel de unos
-        /// 78 km, y el filtro puede muestrear el nodo con una rejilla 3x3 en vez del 9x9; solo dentro
-        /// o sobre la ventana (62 m/texel) hace falta el 9x9 (un lago de 100 m entre 9 puntos se
-        /// perdería, ver `v5.water.filtro`). Lo pone el planeta (junto a `lakeEpoch`).
-        glm::vec4 lakeWindowRect{0.0f, 0.0f, -1.0f, -1.0f};
         /// ── EL AGUA CON SU PROPIA ZANCADA ─────────────────────────────────────────────────────
         /// Water does not reuse the terrain's stride (set near the player by fine collision cells): a water
         /// node is drawn with `stride = max(terrainStride, the one giving quad >= waveQuadMinM)`. Physics reads
@@ -1080,7 +1089,7 @@ public:
             if (n == 0) continue;
             const size_t needB = n * sizeof(NodeInstGPU);
             if (needB > m_instCap[k]) {                // crece y no encoge: evita recrear cada frame
-                if (RHI::valid(m_instSSBO[k])) m_dev->destroy(m_instSSBO[k]);
+                m_instSSBO[k].reset();
                 m_instCap[k]  = needB * 2;
                 m_instSSBO[k] = m_dev->createBuffer(RHI::BufferUsage::Storage, m_instCap[k],
                                                     nullptr, RHI::BufferMemory::Dynamic);
@@ -1151,13 +1160,9 @@ public:
                     double surfM = (double)m_water.seaMarginM;   // unknown range: the sea, as before
                     if (!keep) {
                         float waterMax = m_water.seaMarginM;
-                        if (m_water.lakeLevelFn) {
-                            // CACHÉ del 9x9 por NODO. `waterMax` de un nodo es FUNCIÓN PURA de su huella
-                            // y de lo que `lakeLevelFn` muestrea (ventana fina + campo global + margen),
-                            // y eso solo cambia con la época de la ventana o un bake. Medido en
-                            // `v5.water.inst`: 81 lecturas de trig doble × ~1000 nodos = 9,2 ms por frame
-                            // que este `find` convierte en ~0. ⚠️ La época sale de `setWater`; si el
-                            // planeta no la pasa, el renderer la ve en 0 la primera vez y la rellena.
+                        if (m_water.lakeMaxFn) {
+                            // CACHÉ POR NODO: `waterMax` es función pura de su huella y de lo que `lakeMaxFn` lee, que solo cambia con la
+                            // época de la ventana o un bake.
                             if (m_waterCacheEpoch != m_water.lakeEpoch ||
                                 m_waterCacheSea    != m_water.seaMarginM) {
                                 m_waterMaxCache.clear();
@@ -1172,43 +1177,8 @@ public:
                                 m_waterMaxLru.splice(m_waterMaxLru.end(), m_waterMaxLru,
                                                      wIt->second.second);   // LRU: se re-ve → al final
                             } else {
-                                const double cells = (double)(1u << n.level);
-                                // ⚠️ FUERA DE LA VENTANA: rejilla 3x3 y NO el 9x9. `lakeLevelFn` fuera
-                                // de la ventana fina es el campo grueso, CONSTANTE por texel de ~78 km y
-                                // el nodo cabe en 1-2 texeles: centro + 3x3 (a,b ∈ {0,4,8}) lo agotan con
-                                // ~5 µs en vez de ~45. Dentro o sobre la ventana, el campo varia a
-                                // 62 m/texel y el 9x9 es obligatorio — con centro + esquinas un lago de
-                                // 100 m dentro de un nodo de 300 m se quedaba sin muestrear: el agua del
-                                // lago del spawn salia como ARENA en una de cada dos corridas.
-                                bool outsideWin = m_water.lakeWindowRect.z <= m_water.lakeWindowRect.x;
-                                if (!outsideWin) {
-                                    const glm::vec4 wr = m_water.lakeWindowRect;
-                                    const double lon0 = wr.x, lat0 = wr.y;
-                                    const double kTwoPi = 6.28318530717958647692;
-                                    double x0 = 1e300, x1 = -1e300, y0 = 1e300, y1 = -1e300;
-                                    for (int c = 0; c < 4; ++c) {   // AABB de las 4 esquinas de la huella
-                                        const double cc = (c & 1) ? 9.0 : 0.0;
-                                        const double dd = (c & 2) ? 9.0 : 0.0;
-                                        const glm::dvec3 cd = cubeFaceToDir(n.face,
-                                            -1.0 + 2.0 * ((double)n.i + cc / 9.0) / cells,
-                                            -1.0 + 2.0 * ((double)n.j + dd / 9.0) / cells);
-                                        double lon = std::atan2((double)cd.z, (double)cd.x);
-                                        const double lat = std::asin(glm::clamp((double)cd.y, -1.0, 1.0));
-                                        lon -= kTwoPi * std::floor((lon - lon0) / kTwoPi); // desenvuelve
-                                        x0 = std::min(x0, lon); x1 = std::max(x1, lon);
-                                        y0 = std::min(y0, lat); y1 = std::max(y1, lat);
-                                    }
-                                    outsideWin = x1 < lon0 || x0 > (double)wr.z ||
-                                                 y1 < lat0 || y0 > (double)wr.w;
-                                }
-                                // 9x9 dentro/sobre la ventana; 3x3 fuera (barato y exacto para texel).
-                                for (int a = 0; a < 9; a += outsideWin ? 4 : 1)
-                                for (int b = 0; b < 9; b += outsideWin ? 4 : 1) {
-                                    const double lx = -1.0 + 2.0 * (((double)n.i + (a + 0.5) / 9.0) / cells);
-                                    const double ly = -1.0 + 2.0 * (((double)n.j + (b + 0.5) / 9.0) / cells);
-                                    const float lk = m_water.lakeLevelFn(cubeFaceToDir(n.face, lx, ly));
-                                    if (lk > 0.0f) waterMax = std::max(waterMax, lk + m_water.seaMarginM);
-                                }
+                                const float lk = m_water.lakeMaxFn(nodeLonLatRect(n));
+                                if (lk > 0.0f) waterMax = std::max(waterMax, lk + m_water.seaMarginM);
                                 // ⚠️ LRU EVICTION, NOT CLEARING: clearing at a cap re-pays the whole current ring in one frame. One
                                 // eviction per insertion (least recently seen); hot nodes of the current ring are touched every frame
                                 // (splice on hit) and never evicted. `waterMax` does not change without an epoch; on an epoch change
@@ -1275,7 +1245,7 @@ public:
                 if (n == 0) continue;
                 const size_t needB = n * sizeof(NodeInstGPU);
                 if (needB > m_instWaterCap[k]) {
-                    if (RHI::valid(m_instWaterSSBO[k])) m_dev->destroy(m_instWaterSSBO[k]);
+                    m_instWaterSSBO[k].reset();
                     m_instWaterCap[k]  = needB * 2;
                     m_instWaterSSBO[k] = m_dev->createBuffer(RHI::BufferUsage::Storage, m_instWaterCap[k],
                                                              nullptr, RHI::BufferMemory::Dynamic);
@@ -1364,7 +1334,7 @@ m_dev->updateBuffer(m_instWaterSSBO[k], 0, needB, m_instWater.data() + m_groupWa
             const std::vector<uint32_t>& gc = (m_shade.groundCover && !m_shade.groundCover->empty()) ? *m_shade.groundCover : s_empty;
             const size_t bytes = gc.size() * sizeof(uint32_t);
             if (bytes > m_coverCap || !RHI::valid(m_coverSSBO)) {
-                if (RHI::valid(m_coverSSBO)) m_dev->destroy(m_coverSSBO);
+                m_coverSSBO.reset();
                 m_coverCap = std::max<size_t>(bytes * 2, 4096);
                 m_coverSSBO = m_dev->createBuffer(RHI::BufferUsage::Storage, m_coverCap, nullptr, RHI::BufferMemory::Dynamic);
             }
@@ -1379,6 +1349,34 @@ m_dev->updateBuffer(m_instWaterSSBO[k], 0, needB, m_instWater.data() + m_groupWa
             for (int i = 0; i < n; ++i) { cu.c[i] = m_shade.craterC[i]; cu.u[i] = m_shade.craterU[i]; }
             m_dev->updateBuffer(m_craterUBO, 0, sizeof(cu), &cu);
             ctx->bindUniformBuffer(4, m_craterUBO);
+        }
+        // Las marcas del suelo: SIEMPRE atadas (mismo motivo); lado 0 = ninguna.
+        {
+            struct { glm::vec4 anchor{0.0f}, east{0.0f}, north{0.0f}; } mk;
+            const GroundMarks& g = m_shade.marks;
+            const bool have = RHI::valid(g.tex) && g.res > 0 && g.sideM > 0.0f;
+            if (have) {
+                mk.anchor = glm::vec4(glm::vec3(g.anchor - m_shade.eye), g.sideM);
+                mk.east   = glm::vec4(glm::vec3(g.east), GroundMarks::kFullDepthM);
+                mk.north  = glm::vec4(glm::vec3(g.north), 1.0f / (float)g.res);
+            }
+            if (!RHI::valid(m_marksUBO)) m_marksUBO = m_dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(mk), nullptr, RHI::BufferMemory::Dynamic);
+            m_dev->updateBuffer(m_marksUBO, 0, sizeof(mk), &mk);
+            ctx->bindUniformBuffer(6, m_marksUBO);
+            ctx->bindTexture(9, have ? g.tex : m_lakeDummy);
+        }
+        // La cubierta de lejos: SIEMPRE atada (mismo motivo); `misc.w = 0` = ninguna.
+        {
+            static const FarCoverUBO s_none{};
+            const FarCoverUBO& fc = m_shade.farCover ? *m_shade.farCover : s_none;
+            m_dev->updateBuffer(m_farCoverUBO, 0, sizeof(fc), &fc);
+            ctx->bindUniformBuffer(5, m_farCoverUBO);
+            ctx->bindTexture(21, RHI::valid(m_shade.farCoverMap) ? m_shade.farCoverMap : m_lakeDummy);   // solo lo leen las capas con `law.y`
+            // Los lagos, los mismos que dibuja el pase del agua: lo que se ahoga tampoco se pinta en su lecho.
+            const bool win = RHI::valid(m_water.lakeWinTex) && RHI::valid(m_water.lakeWinUBO);
+            ctx->bindTexture(18, RHI::valid(m_water.lakeTex) ? m_water.lakeTex : m_lakeDummy);
+            ctx->bindTexture(19, win ? m_water.lakeWinTex : m_lakeDummy);
+            ctx->bindUniformBuffer(26, win ? m_water.lakeWinUBO : m_lakeWinDummyUBO);
         }
         if (shadeOn) {
             ctx->bindUniformBuffer(12, m_shade.materialUBO);
@@ -1444,6 +1442,7 @@ m_dev->updateBuffer(m_instWaterSSBO[k], 0, needB, m_instWater.data() + m_groupWa
                                        m_water.ownerZ.x, m_water.ownerZ.y, m_water.ownerZ.z, m_water.ownerZ.w };
                 m_dev->updateBuffer(m_waterDrawUBO, 0, sizeof(wd), wd);
                 ctx->bindUniformBuffer(30, m_waterDrawUBO);
+                ctx->bindStorageBuffer(24, RHI::valid(m_water.ownerDrawn) ? m_water.ownerDrawn : m_openSeaDummySSBO);   // relleno a cero: en ningún sitio
             }
             ctx->bindVertexBuffer(m_vb);
             for (uint32_t k = 0; k < m_strideCount; ++k) {
@@ -1561,6 +1560,8 @@ m_dev->updateBuffer(m_instWaterSSBO[k], 0, needB, m_instWater.data() + m_groupWa
         return finest;
     }
     RHI::BufferHandle  heightsBuffer()    const { return m_gpu.heights(); }
+    /// Las plataformas en la GPU (`TerrainPads::packed()`, `lib/terrain_pads.glsl`): las mismas que allanan el suelo.
+    RHI::BufferHandle  padsBuffer()       const { return m_gpu.pads(); }
 
     double waterQuadAt(const glm::dvec3& dir, double planetRadiusM) const {
         Tools::PlanetFace face; double lx, ly;
@@ -1581,13 +1582,15 @@ m_dev->updateBuffer(m_instWaterSSBO[k], 0, needB, m_instWater.data() + m_groupWa
 private:
     /// Gemelo del bloque `NodeDraw` de `terrain_node.vert`. std140: mat4 + 4 vec4 de 16 B.
     struct VoxCutUBO { glm::mat4 space{1.0f}; glm::vec4 info{0.0f}; glm::mat4 fine{1.0f}; glm::vec4 atlas{0.0f}; };   // = VoxCut in terrain_node.frag / _water.vert
-    RHI::BufferHandle m_voxCutUBO{};
-    RHI::BufferHandle m_coverSSBO{};   // el campo de suelo empaquetado (SSBO 9, lib/ground_cover.glsl)
+    RHI::OwnedBuffer m_voxCutUBO{};
+    RHI::OwnedBuffer m_coverSSBO{};   // el campo de suelo empaquetado (SSBO 9, lib/ground_cover.glsl)
+    RHI::OwnedBuffer m_marksUBO{};   ///< GroundMarksUBO (lib/ground_marks.glsl)
     size_t m_coverCap = 0;
     /// Gemelo de `SurfaceBowls` (binding 4) de `lib/surface_bowls.glsl` (terreno y agua). std140.
     struct CraterUBO { int32_t info[4]{}; glm::vec4 c[kMaxCraters]{}; glm::vec4 u[kMaxCraters]{}; };
-    RHI::BufferHandle m_craterUBO{};
-    RHI::BufferHandle m_waterDrawUBO{};   ///< `WaterDraw` (binding 30): solo el pase de agua
+    RHI::OwnedBuffer m_craterUBO{};
+    RHI::OwnedBuffer m_farCoverUBO{};   // la cubierta de lejos (UBO 5, `FarCover.h`)
+    RHI::OwnedBuffer m_waterDrawUBO{};   ///< `WaterDraw` (binding 30): solo el pase de agua
 
     std::unordered_map<uint64_t, uint32_t> m_waterStride;   ///< zancada (log2) del agua de cada nodo este frame: el cosido
 
@@ -1613,11 +1616,11 @@ private:
 
     Shade                    m_shade;
     Water                    m_water;
-    RHI::PipelineHandle      m_waterPipe{};
-    RHI::TextureHandle       m_lakeDummy{};
-    RHI::BufferHandle        m_lakeWinDummyUBO{};
-    RHI::BufferHandle        m_oceanDummyUBO{};   ///< relleno a ceros del binding 29 (ver su creación)
-    RHI::BufferHandle        m_openSeaDummyUBO{}, m_openSeaDummySSBO{};   ///< rellenos del mar abierto (27, 22, 23)
+    RHI::OwnedPipeline      m_waterPipe{};
+    RHI::OwnedTexture       m_lakeDummy{};
+    RHI::OwnedBuffer        m_lakeWinDummyUBO{};
+    RHI::OwnedBuffer        m_oceanDummyUBO{};   ///< relleno a ceros del binding 29 (ver su creación)
+    RHI::OwnedBuffer        m_openSeaDummyUBO{}, m_openSeaDummySSBO{};   ///< rellenos del mar abierto (27, 22, 23)
     RHI::TextureHandle       m_baseField{};
     const TerrainPads*       m_pads = nullptr;
     uint64_t                 m_padsRev = 0;
@@ -1666,11 +1669,11 @@ private:
     std::unordered_map<uint64_t, uint32_t> m_index;
 
     RHI::Device*        m_dev = nullptr;
-    RHI::PipelineHandle m_pipe{};
+    RHI::OwnedPipeline m_pipe{};
     static constexpr uint32_t kStrides = 7;   // 1,2,4,…,64 (129 téxeles -> hasta 3x3)
-    RHI::BufferHandle   m_vb{}, m_ubo{};
-    RHI::BufferHandle   m_ibs[kStrides]{};
-    RHI::BufferHandle   m_ibsSkirt[kStrides]{};   ///< el FALDÓN del agua por zancada (ver `init`)
+    RHI::OwnedBuffer   m_vb{}, m_ubo{};
+    RHI::OwnedBuffer   m_ibs[kStrides]{};
+    RHI::OwnedBuffer   m_ibsSkirt[kStrides]{};   ///< el FALDÓN del agua por zancada (ver `init`)
     uint32_t            m_indexCountSkirt[kStrides]{};
     /// Marca de un vértice de FALDÓN del agua en `aTexel.x` (= `HARUKA_SKIRT_FLAG` en terrain_node_water.vert).
     static constexpr uint32_t kSkirtFlag = 4096;
@@ -1690,12 +1693,30 @@ private:
         return 3 * L + (L - u);   // v == 0, u > 0
     }
     uint32_t            m_indexCount[kStrides]{};
-    RHI::BufferHandle   m_instSSBO[kStrides]{};   ///< uno por grupo: `drawIndexed` no tiene baseInstance
+    RHI::OwnedBuffer   m_instSSBO[kStrides]{};   ///< uno por grupo: `drawIndexed` no tiene baseInstance
     size_t              m_instCap[kStrides]{};
-    /// El subconjunto con agua, agrupado igual (ver Water::lakeLevelFn).
+    /** (lon0, lat0, lon1, lat1) que contiene la huella entera del nodo. Entre dos esquinas el borde se comba como mucho ~ancho²: se le
+     *  añade. Cerca de un polo o con nodos enormes, la esfera entera. */
+    static glm::dvec4 nodeLonLatRect(const NodeId& n) {
+        constexpr double kPi = 3.14159265358979323846;
+        const double cells = (double)(1u << n.level);
+        double x0 = 1e300, x1 = -1e300, y0 = 1e300, y1 = -1e300, first = 0.0;
+        for (int c = 0; c < 4; ++c) {
+            const glm::dvec3 d = cubeFaceToDir(n.face, -1.0 + 2.0 * ((double)n.i + (c & 1)) / cells, -1.0 + 2.0 * ((double)n.j + (c >> 1)) / cells);
+            double lon = std::atan2(d.z, d.x);
+            if (c == 0) first = lon;
+            lon -= 2.0 * kPi * std::floor((lon - first) / (2.0 * kPi) + 0.5);   // sin partirse en ±180°
+            const double lat = std::asin(glm::clamp(d.y, -1.0, 1.0));
+            x0 = std::min(x0, lon); x1 = std::max(x1, lon); y0 = std::min(y0, lat); y1 = std::max(y1, lat);
+        }
+        if (n.level < 4 || std::max(-y0, y1) > 1.45) return { -kPi, -0.5 * kPi, kPi, 0.5 * kPi };
+        const double pad = std::max((x1 - x0) * (x1 - x0), (y1 - y0) * (y1 - y0)) + 1e-9;
+        return { x0 - pad, y0 - pad, x1 + pad, y1 + pad };
+    }
+    /// El subconjunto con agua, agrupado igual (ver Water::lakeMaxFn).
     std::vector<NodeInstGPU> m_instWater;
     std::vector<size_t>      m_groupWater;
-    RHI::BufferHandle   m_instWaterSSBO[kStrides]{};
+    RHI::OwnedBuffer   m_instWaterSSBO[kStrides]{};
     size_t              m_instWaterCap[kStrides]{};
     /// Caché del 9x9 del filtro de agua: `waterMax` por clave de nodo. El resultado solo cambia con
     /// la época de la ventana (recentre) o del campo global (bake/rebuild) o con el margen, así que

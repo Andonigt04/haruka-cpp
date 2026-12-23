@@ -20,12 +20,7 @@ namespace Haruka::Renderer {
 CollisionWire::~CollisionWire() { shutdown(); }
 
 void CollisionWire::shutdown() {
-    if (RHI::Device* dev = RHI::device()) {
-        if (RHI::valid(m_linePSO)) dev->destroy(m_linePSO);
-        if (RHI::valid(m_lineVB))  dev->destroy(m_lineVB);
-        if (RHI::valid(m_lineUBO)) dev->destroy(m_lineUBO);
-    }
-    m_linePSO = {}; m_lineVB = {}; m_lineUBO = {};
+    m_linePSO.reset(); m_lineVB.reset(); m_lineUBO.reset();
     m_lineVerts = 0; m_lineRev = m_propVer = ~0ull;
 }
 
@@ -256,7 +251,7 @@ void CollisionWire::draw(RHI::Context* ctx, const glm::mat4& viewProjRotOnly, co
         }
 
         m_lineVerts = (uint32_t)lines.size();
-        if (RHI::valid(m_lineVB)) { dev->destroy(m_lineVB); m_lineVB = {}; }
+        m_lineVB.reset();
         if (m_lineVerts > 0)
             m_lineVB = dev->createBuffer(RHI::BufferUsage::Vertex,
                                             lines.size() * sizeof(glm::vec3), lines.data());

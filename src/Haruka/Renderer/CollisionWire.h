@@ -18,6 +18,7 @@
 #include <vector>
 #include <glm/glm.hpp>
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 #include "Haruka/RHI/RHIResources.h"
 
@@ -48,8 +49,8 @@ public:
 
 private:
     bool m_on = false;
-    RHI::PipelineHandle m_linePSO{};
-    RHI::BufferHandle   m_lineVB{}, m_lineUBO{};
+    RHI::OwnedPipeline m_linePSO{};
+    RHI::OwnedBuffer   m_lineVB{}, m_lineUBO{};
     uint32_t m_lineVerts = 0;
     uint64_t m_lineRev   = ~0ull;   ///< revision de la malla del suelo con la que se subio el alambre
     uint64_t m_propVer   = ~0ull;   ///< version de estaticos (los OBB de props cambian mas a menudo)

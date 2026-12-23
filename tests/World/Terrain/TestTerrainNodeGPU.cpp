@@ -752,6 +752,24 @@ void testTerrainNodeRendererInit()
     }
 }
 
+// The planet used to leave its 260 MB of nodes in VRAM every time the world was rebuilt: nobody called `shutdown`.
+void testTerrainNodeRendererFreesAll()
+{
+    BEGIN("terrain nodes: going out of scope gives everything back");
+    using namespace Haruka::World::Terrain;
+    const std::string dir = Haruka::Renderer::Shader::baseDir() + "shaders/";
+    const size_t before = g_dev->liveResources();
+    size_t inside = 0;
+    for (int i = 0; i < 2; ++i) {
+        TerrainNodeRenderer r;
+        CHECK(r.init(g_dev, dir, 64), "it starts");
+        inside = g_dev->liveResources();
+        CHECK(inside > before + 10, "it holds resources while it lives");
+    }   // no `shutdown()`: on purpose
+    std::printf("    alive before %zu, with it %zu, after %zu\n", before, inside, g_dev->liveResources());
+    CHECK(g_dev->liveResources() == before, "none left behind");
+}
+
 
 
 
@@ -1074,6 +1092,21 @@ void testTerrainPadsGpuParity()
         // (varios grupos de una zona, en orden) no se probaba.
         pads.addGroup({ pad(0.0, 0.0, nodeM * 0.15, ground + 3.0, nodeM * 0.08, 17.0) });
         pads.addGroup({ pad(nodeM * 0.5, nodeM * 0.1, nodeM * 0.12, ground - 2.0, nodeM * 0.05, -30.0, glm::dvec2(0.06, -0.03)) });
+        // 3) Y debajo, RELIEVE DIBUJADO (`TerrainRelief.h`): una cresta, un valle y un cortado que cruzan el nodo.
+        {
+            auto stroke = [&](ReliefKind k, double e0, double n0, double e1, double n1, double h0, double h1, double w) {
+                ReliefStroke s; s.kind = k; s.widthM = w; s.heightA = h0; s.heightB = h1;
+                const glm::dvec3 A = glm::normalize(c + (E * e0 + Nn * n0) / R), B = glm::normalize(c + (E * e1 + Nn * n1) / R);
+                s.center = glm::normalize(A + B); tangentFrame(s.center, s.east, s.north);
+                s.a = glm::dvec2(glm::dot(A - s.center, s.east), glm::dot(A - s.center, s.north)) * R;
+                s.b = glm::dvec2(glm::dot(B - s.center, s.east), glm::dot(B - s.center, s.north)) * R;
+                return s;
+            };
+            pads.addRelief({ stroke(ReliefKind::Ridge, -8000, -3000, 9000, 2500, ground + 2600.0, ground + 1900.0, 12000.0),
+                             stroke(ReliefKind::Valley, -6000, nodeM * 0.35, 6000, nodeM * 0.45, ground + 40.0, ground - 20.0, nodeM * 0.2),
+                             stroke(ReliefKind::Cliff, 9000, -nodeM * 0.3, 0, -nodeM * 0.25, 220.0, 260.0, 3000.0),
+                             stroke(ReliefKind::Cliff, 0, -nodeM * 0.25, -9000, -nodeM * 0.3, 260.0, 200.0, 3000.0) });
+        }
         gpu.setPads(pads.packed());
         const size_t stale = pool.markStale([&](const NodeId&) { return true; });
         generateAll(pool, node);

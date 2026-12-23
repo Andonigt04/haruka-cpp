@@ -79,7 +79,7 @@ struct HeightField
         if (baseH > 0.0f) det = glm::max(det, -baseH);
         if (pads.size() >= 4)   // como el motor: sobre la suma en float, radio en float
             return (double)World::Terrain::TerrainPads::apply(pads.data(), pads.size(), dir,
-                                                                (double)baseRadiusM, baseH + det);
+                                                                (double)baseRadiusM, baseH + det, minFeatureM);
         return (double)baseH + (double)det;
     }
 

@@ -42,6 +42,7 @@ layout(location = 3) out vec2 TexCoord;
 // EL AIRE entre el ojo y el vértice (lib/aerial.glsl, por vértice: ver `harukaAerialTS`).
 layout(location = 4) out vec3 AerialT;
 layout(location = 5) out vec3 AerialS;
+layout(location = 6) out float Fade;   // opacidad (solo la usa quien dibuja con mezcla)
 
 void main() {
     const vec3 aColor = aColorPk.rgb * (aColorPk.a * 4.0);
@@ -54,16 +55,18 @@ void main() {
     // las bandas negras del terreno (ver terrain.tesc). Colapsando los tres vértices al MISMO punto
     // el triángulo tiene área cero y no produce ni un fragmento — y vale porque ningún triángulo
     // cruza dos partes (cada cono emite los suyos; lo fija el test `prop_collider`).
-    // Weight of the instance at THIS frame's distance (nested scatter): it grows from its base, 0 = gone.
+    // The instance's opacity at THIS frame's distance (nested scatter). A mesh cannot be see-through: what is leaving is drawn
+    // as a volume (`prop_prefilter`); only a prop with a broken part gets here half gone, and it goes whole.
     const float lodFade = harukaInstanceLodFade(length(iPos + u_originRel.xyz), u_lodA, u_lodB);
-    if (harukaInstancePartBroken(aPart) || lodFade <= 0.0) {
+    Fade = harukaInstanceBlended() ? lodFade : 1.0;
+    if (harukaInstancePartBroken(aPart) || (lodFade < 0.5 && !harukaInstanceBlended())) {
         gl_Position = projection * view * vec4(iPos + u_originRel.xyz, 1.0);
         Normal = vec3(0.0, 1.0, 0.0); FragPos = iPos + u_originRel.xyz; Color = vec3(0.0); TexCoord = vec2(0.0);
         AerialT = vec3(1.0); AerialS = vec3(0.0);
         return;
     }
 
-    vec3 pos = aPos * lodFade;
+    vec3 pos = aPos;
     const vec4 q = harukaInstanceQuat();
     vec3 camRel = harukaInstancePoint(q, pos) + u_originRel.xyz;   // prototipo → origen → cámara
 
@@ -76,7 +79,7 @@ void main() {
         if (push.w > 0.0) {
             const vec3 up = harukaQuatRotate(q, vec3(0.0, 1.0, 0.0));
             camRel = harukaPlantBend(camRel, rootRel, up, push.xyz, push.w,
-                                     u_bend.x * iScale.y * lodFade, u_bend.y * iScale.x, u_bend.z);
+                                     u_bend.x * iScale.y, u_bend.y * iScale.x, u_bend.z);
         }
     }
 
@@ -87,11 +90,13 @@ void main() {
     if (leaf > 0.0 && u_bend.w > 0.0) {   // solo lo PLANTADO: un árbol talado en el suelo no tiene "arriba" sobre su pie
         const vec3 rootRel = iPos + u_originRel.xyz;
         const vec3 up = harukaQuatRotate(q, vec3(0.0, 1.0, 0.0));
-        const float hM = clamp(aPos.y, 0.0, 4.0) * iScale.y * lodFade;
+        const float hM = clamp(aPos.y, 0.0, 4.0) * iScale.y;
         camRel += harukaWindSway(u_wind, u_gustDir, u_gustSide, rootRel, up, hM, u_time);
     }
     FragPos  = camRel;
-    Normal   = harukaInstanceNormal(q, aNormal.xyz);   // R·(n/s): exacta con escala no uniforme, sin inverse()
+    // R·(n/s): exacta con escala no uniforme, sin inverse(). Lo que ensancha la siembra (`pxWiden`) no es su forma sino el
+    // tamaño mínimo en pantalla: con la escala, una mata lejana ensanchada 10 veces se iluminaba como suelo llano.
+    Normal   = harukaInstanceBlended() ? normalize(harukaQuatRotate(q, aNormal.xyz)) : harukaInstanceNormal(q, aNormal.xyz);
     Color    = aColor * harukaInstanceTint();
     TexCoord = aUv;
     harukaAerialTS(camRel, AerialT, AerialS);

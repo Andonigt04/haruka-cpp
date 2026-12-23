@@ -11,6 +11,7 @@
  */
 #include <cstdint>
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHIResources.h"
 
 namespace Haruka { namespace RHI { class Context; class Device; } }
@@ -41,9 +42,9 @@ public:
 private:
     struct ParamsUBO { int32_t op[4], dims[4]; float grid[4]; };
     RHI::Device*        m_dev = nullptr;
-    RHI::PipelineHandle m_pipe{};
-    RHI::BufferHandle   m_bins{};
-    RHI::BufferHandle   m_ubo[4]{};
+    RHI::OwnedPipeline m_pipe{};
+    RHI::OwnedBuffer   m_bins{};
+    RHI::OwnedBuffer   m_ubo[4]{};
     Config m_cfg;
     int m_bins_n = 0;
 };

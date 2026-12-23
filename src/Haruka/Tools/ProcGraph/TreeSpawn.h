@@ -52,6 +52,8 @@ public:
     virtual World::Planet::FieldSample sampleAt(float px, float pz) const = 0;
     /// Cota del suelo (m) en el punto, como ver para asentar el árbol.
     virtual float heightAt(float px, float pz) const = 0;
+    /// Cota del AGUA (m) en el punto: el mar (0) o el lago que haya encima, lo más alto.
+    virtual float waterLevelAt(float, float) const { return 0.0f; }
     /// Distribución por mapa [0,1] en el punto (1 = sin mapa de distribución).
     virtual float mapDensityAt(float px, float pz, const std::string& mapPath) const { return 1.0f; }
     /// Zona del zoneMap en el punto: nombre del material asignado (vacío = sin zona/mapa).

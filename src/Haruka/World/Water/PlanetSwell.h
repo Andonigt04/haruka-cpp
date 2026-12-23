@@ -38,7 +38,7 @@ public:
         double cellDeg  = 5.0;            ///< celda de la malla de océano (°)
         double spinUpS  = 4.0 * 86400.0;  ///< pasado que corre al arrancar (s del mundo)
         double stepS    = 1800.0;         ///< cada cuánto (s del mundo) se pone al día
-        double radius   = 6371000.0;
+        double radius   = 0.0;   ///< 0 = sin dar: lo pone quien conoce el planeta (no hay Tierra por defecto)
     };
     using OceanFn = Physics::Fluid::SpectralOcean::OceanFn;
     using ParallelFor = Physics::Fluid::SpectralOcean::ParallelFor;

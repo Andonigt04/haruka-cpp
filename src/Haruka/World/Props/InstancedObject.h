@@ -61,7 +61,7 @@ struct InstancedObject {
     /// rama, y `state=Destroyed` (tronco talado) se lleva el árbol entero sin mirar la máscara.
     uint32_t breakMask   = 0;
     /// NIVEL en el scatter anidado (`ScatteredProp::lodKind/lodLevel`): 0 = sin nivel (siempre entero) ·
-    /// 1 = individuo · 2 = masa. La GPU lo funde por distancia en cada frame (`lib/instance_lod.glsl`).
+    /// 1 = con rango (`lodLevel`). La GPU lo funde por TRANSPARENCIA según la distancia de cada frame (`lib/instance_lod.glsl`).
     uint8_t  lodKind     = 0;
     uint8_t  lodLevel    = 0;
 };
@@ -123,24 +123,6 @@ public:
             return true;
         }
         return false;
-    }
-
-    /** @brief Marca por POSICION (el scatter ya la copia en ese indice): barato cuando se sabe el
-     *  indice exacto (p. ej. al aplanar la hierba, el propio barrido lo tiene). */
-    bool setStateByIndex(size_t idx, InstancedObjectState state) {
-        if (idx >= m_instances.size()) return false;
-        m_instances[idx].state = (uint32_t)state;
-        return true;
-    }
-
-    /** @brief Cambia el PROTOTIPO de una instancia sin tocar su posicion/escala/estado: la mata de
-     *  hierba en pie pasa a su variante TENDIDA (`!flat`) al pisarla. El barrido del draw redispera
-     *  la instancia por su nuevo prototipo en el frame siguiente (misma matriz `m_gpu`, misma
-     *  posicion: el pase solo usa otro VBO/EBO). Barato y sin regenerar geometria. */
-    bool setPrototypeByIndex(size_t idx, int prototype) {
-        if (idx >= m_instances.size()) return false;
-        m_instances[idx].prototype = prototype;
-        return true;
     }
 
     /** @brief Marca UNA parte como rota (rama arrancada) sin tocar el estado de la instancia: el

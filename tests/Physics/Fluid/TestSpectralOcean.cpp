@@ -39,7 +39,7 @@ void centroid(const SpectralOcean& o, int fi, double& lat, double& lon, double& 
     SpectralOcean::latLon(c, lat, lon);
     dir = std::atan2(sy, sx);
 }
-SpectralOcean::Config cfg() { SpectralOcean::Config c; c.cellDeg = 3.0; c.maxLatDeg = 72.0; return c; }
+SpectralOcean::Config cfg() { SpectralOcean::Config c; c.radius = 6371000.0; c.cellDeg = 3.0; c.maxLatDeg = 72.0; return c; }
 /// El pool del motor (como en el juego): celdas y frecuencias repartidas entre hilos.
 Haruka::Core::Jobs::JobSystem& pool() {
     static Haruka::Core::Jobs::JobSystem js(std::max(1u, std::thread::hardware_concurrency() - 1));

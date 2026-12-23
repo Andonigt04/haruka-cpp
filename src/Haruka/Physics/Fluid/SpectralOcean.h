@@ -35,7 +35,7 @@ public:
         SpectralGrid grid;
         double cellDeg = 5.0;
         double maxLatDeg = 72.0;
-        double radius = 6371000.0;
+        double radius = 0.0;   ///< 0 = sin dar: lo pone quien conoce el planeta (no hay Tierra por defecto)
         double sourceDt = 900.0;      ///< paso de las fuentes (s)
     };
     /// ¿Es mar abierto esta dirección del planeta?

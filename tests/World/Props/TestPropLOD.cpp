@@ -22,7 +22,12 @@
 // ================================================================================================
 #include "Common/TestCommon.h"
 #include "Haruka/Tools/ProcGraph/TreeMesh.h"
+#include "Haruka/World/Props/PxLod.h"
+#include "Haruka/World/Props/PropVolume.h"
+#include "Haruka/Tools/ProcGraph/PropMesh.h"
+#include <tuple>
 #include "Haruka/World/Props/PropScatter.h"   // scatterPropsNear: el alcance del scatter
+#include "Haruka/World/Terrain/TerrainPads.h"
 #include "Haruka/World/Props/PropCollider.h"  // propTreeParams / propColliderParts por estilo
 
 #include <cmath>
@@ -109,10 +114,10 @@ namespace {
 class FlatField : public Haruka::World::Props::IPropSphereField {
 public:
     Haruka::World::Planet::FieldSample sampleAt(const glm::vec3&) const override {
-        // Todo a cero: llano, sin lago, a nivel del mar. Aqui se mide la GEOMETRIA del alcance.
+        // Llano, sin lago, un metro sobre el mar (a ras del agua la orilla mojada no deja crecer). Aqui se mide la GEOMETRIA del alcance.
         return Haruka::World::Planet::FieldSample{};
     }
-    float heightAt(const glm::vec3&) const override { return 0.0f; }
+    float heightAt(const glm::vec3&) const override { return 1.0f; }
 };
 }  // namespace
 
@@ -1029,6 +1034,71 @@ void test_prop_clump_slope() {
 }
 
 // ================================================================================================
+// LA MASA DE LEJANÍA CABE ENTERA: mide decenas de metros y el suelo se miraba solo en su centro, así que tapaba las calles
+// de al lado ("la hierba sale encima de las carreteras", 22-12). Con calles de 12 m cada 150 m (plataformas de verdad),
+// ninguna masa las pisa; contraprueba: sin preguntar por el sitio libre, muchas sí.
+// ================================================================================================
+void test_prop_clump_fits() {
+    beginTest("prop_clump_fits");
+    using namespace Haruka::World::Props;
+    namespace T = Haruka::World::Terrain;
+    namespace PG = Haruka::Tools::ProcGraph;
+    const double R = 6371000.0;
+    const glm::dvec3 up = glm::normalize(glm::dvec3(0.31, 0.62, 0.72));
+    // La malla no pasa de `kClumpReach`: es lo que se reserva.
+    float reach = 0.0f;
+    for (PG::TreeStyle st : { PG::TreeStyle::Broadleaf, PG::TreeStyle::Conifer, PG::TreeStyle::Palm, PG::TreeStyle::Shrub, PG::TreeStyle::Grass })
+        for (int shape = 0; shape < 2; ++shape) for (uint32_t seed = 1; seed < 9; ++seed) for (float d : { 1.0f, 0.3f, 0.1f }) {
+            const PG::TreeMeshData m = PG::bakeClumpMesh(seed, st, 9.0f, 0.3f, 1.2f, PG::kClumpFootprintM, d, shape);
+            for (const glm::vec3& v : m.positions) reach = std::max(reach, std::hypot(v.x, v.z) / PG::kClumpFootprintM);
+        }
+    std::vector<T::TerrainPad> streets;
+    for (int k = -14; k <= 14; ++k) {
+        T::TerrainPad p; p.center = up; T::tangentFrame(up, p.east, p.north);
+        const double x = 150.0 * k;
+        p.count = 4; p.poly[0] = { x - 6, -2200 }; p.poly[1] = { x + 6, -2200 }; p.poly[2] = { x + 6, 2200 }; p.poly[3] = { x - 6, 2200 };
+        p.heightM = 100.0; p.surface = 1; streets.push_back(p);
+    }
+    T::TerrainPads pads; pads.setRadius(R); pads.addGroup(streets);
+    struct Field : IPropSphereField {
+        const T::TerrainPads* pads; double R; bool ask;
+        Haruka::World::Planet::FieldSample sampleAt(const glm::vec3&) const override { return {}; }
+        float heightAt(const glm::vec3&) const override { return 100.0f; }
+        float surfaceFertilityAt(const glm::vec3& d) const override { return pads->surfaceAt(glm::normalize(glm::dvec3(d)), R) ? 0.0f : 1.0f; }
+        float freeRadiusAt(const glm::vec3& d, float m) const override {
+            return ask ? (float)pads->surfacedDistance(glm::normalize(glm::dvec3(d)), R, m, [](uint32_t) { return true; }) : m;
+        }
+    } field;
+    field.pads = &pads; field.R = R;
+    PropScatterParams params; params.radius = R; params.seed = 7u;
+    PropLayerTable table; PropLayer L;
+    L.mesh = "shrub"; L.density = 1.0f;
+    L.humMin = -1e3f; L.humMax = 1e3f; L.tempMin = -1e3f; L.tempMax = 1e3f; L.slopeMin = 0.0f; L.slopeMax = 1.5f;
+    table.layers.push_back(L);
+    size_t over[2] = {}, n[2] = {}; double ms[2] = {};
+    for (int ask = 0; ask < 2; ++ask) {
+        field.ask = ask == 1;
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto props = scatterPropsNear(field, up * (R + 102.0), glm::dvec3(0.0), params, table);
+        ms[ask] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        for (const ScatteredProp& p : props) {
+            if (p.mesh.rfind("clump#", 0) != 0) continue;
+            const glm::dvec3 d = glm::normalize(glm::dvec3(p.dir));
+            if (std::abs(glm::dot(d - up, streets[0].east)) * R > 2000.0 || std::abs(glm::dot(d - up, streets[0].north)) * R > 2000.0) continue;
+            ++n[ask];
+            const double r = p.scale * PG::kClumpFootprintM * reach;
+            if (pads.surfacedDistance(d, R, r, [](uint32_t) { return true; }) < r - 0.5) ++over[ask];
+        }
+    }
+    std::printf("    malla hasta %.3f del tamaño (reserva %.2f) · pisan una calle: antes %zu de %zu, ahora %zu de %zu · siembra %.0f -> %.0f ms\n",
+                reach, PG::kClumpReach, over[0], n[0], over[1], n[1], ms[0], ms[1]);
+    CHECK(reach <= PG::kClumpReach, "la malla de la masa no pasa de lo que se le reserva");
+    CHECK(over[0] * 5 > n[0], "CONTRAPRUEBA: mirando solo el centro, muchas masas pisan la calle");
+    CHECK(over[1] == 0, "ninguna masa pisa una calle");
+    CHECK(n[1] * 2 > n[0], "y entre las calles sigue habiendo masas");
+}
+
+// ================================================================================================
 // SCATTER ANIDADO POR PÍXELES: moverse no hace aparecer/desaparecer nada de golpe (05-12).
 //
 // Con bandas, cada re-siembra (~30 m) desplazaba los anillos con la cámara: en sus bordes las celdas
@@ -1070,7 +1140,8 @@ void test_prop_nested_stability() {
     };
     auto pos = [&](const ScatteredProp& p) { return glm::normalize(glm::dvec3(p.dir)) * (R + (double)p.heightM); };
     auto w = [&](const ScatteredProp& p, const glm::dvec3& cam) {
-        return propNestedWeight(nl, p.lodKind, p.lodLevel, glm::length(pos(p) - cam));
+        const uint32_t h = (p.cellSeed ^ (p.cellSeed >> 15)) * 0x2C1B3C6Du;   // su sitio en la cola, uniforme
+        return propNestedWeight(nl, p.lodKind, p.lodLevel, glm::length(pos(p) - cam), ((h >> 16) + 0.5) / 65536.0);
     };
     std::unordered_map<uint64_t, const ScatteredProp*> inA, inB;
     for (const auto& p : A) inA[key(p)] = &p;
@@ -1090,8 +1161,8 @@ void test_prop_nested_stability() {
     // 2. Cuánto cambia el peso con 30 m.
     float maxDw = 0.0f;
     for (const auto& p : A) maxDw = std::max(maxDw, std::abs(w(p, camA) - w(p, camB)));
-    size_t nInd = 0, nClump = 0;
-    for (const auto& p : A) (p.lodKind == 1 ? nInd : nClump)++;
+    size_t nInd = 0, nFew = 0;
+    for (const auto& p : A) (p.lodLevel == nl.lFine ? nInd : nFew)++;
 
     // 3. Contraprueba con bandas: props de A (dentro del alcance) que B ya no trae, o al revés.
     PropScatterParams bands; bands.radius = R; bands.seed = 7u; bands.fadeInM = 300.0f;
@@ -1114,22 +1185,460 @@ void test_prop_nested_stability() {
         if (d < 5500.0 && !lb.count(((uint64_t)p.cellSeed << 32) ^ std::hash<std::string>()(p.mesh))) ++bandPop;
     }
 
-    std::printf("    anidado: %zu instancias (%zu sueltos, %zu masas; niveles masa %d..%d, sueltos %d) · bandas: %zu\n",
-                A.size(), nInd, nClump, nl.lTop, nl.lMax, nl.lFine, LA.size());
-    std::printf("    sueltos enteros hasta %.0f m, fuera a %.0f m · visibles desde B: %zu · faltan en A: %zu · "
+    std::printf("    anidado: %zu instancias (%zu del rango fino, %zu de los que llegan lejos; rangos %d..%d) · bandas: %zu\n",
+                A.size(), nInd, nFew, nl.lTop, nl.lFine, LA.size());
+    std::printf("    todos enteros hasta %.0f m, el rango fino fuera a %.0f m · visibles desde B: %zu · faltan en A: %zu · "
                 "movidos: %zu · perdidos de A: %zu · peso max cambia %.3f en 30 m · bandas: %zu props de golpe\n",
-                nl.ind0, nl.ind1, visB, missInA, moved, lostFromA, maxDw, bandPop);
-    CHECK(nInd > 1000 && nClump > 1000, "el anidado coloca sueltos y masas (si no, no mide nada)");
+                nl.wholeM(nl.lFine), nl.goneM(nl.lFine), visB, missInA, moved, lostFromA, maxDw, bandPop);
+    CHECK(nInd > 1000 && nFew > 1000, "el anidado coloca de los que se van y de los que llegan lejos (si no, no mide nada)");
     CHECK(missInA == 0, "lo que pesa desde B ya estaba en el scatter de A (el cambio de scatter no hace aparecer nada)");
     CHECK(lostFromA == 0, "lo que pesaba en A sigue en B (el cambio de scatter no hace desaparecer nada)");
     CHECK(moved == 0, "y en el mismo sitio (la identidad es la celda, no la cámara)");
-    CHECK(maxDw < 0.2f, "moverse 30 m cambia el peso de cualquier instancia menos de 0,2 (se funde, no salta)");
+    // 4. SIEMPRE EL MISMO PROP: nada de masas, y cada uno a su tamaño y en su sitio, lo mire quien lo mire.
+    size_t masses = 0, twice = 0, resized = 0; std::unordered_set<uint32_t> cellsA;
+    for (const auto& p : A) { masses += isClumpProto(p.mesh); twice += !cellsA.insert(p.cellSeed).second; }
+    for (const auto& p : B) { auto it = inA.find(key(p)); if (it != inA.end() && it->second->scale != p.scale) ++resized; }
+    CHECK(masses == 0, "de lejos no hay masas: son los mismos props");
+    CHECK(twice == 0 && resized == 0, "cada prop sale una vez y con el mismo tamaño desde los dos sitios");
+    // 5. CUÁNTOS QUEDAN: por cada octava pasada del último entero, la cuarta parte (uno por celda de `thinPx` px).
+    double near = 0.0, far = 0.0;
+    const double d0 = nl.wholeM(nl.lFine);
+    for (const auto& p : A) {
+        const double d = glm::length(pos(p) - camA), wt = w(p, camA);
+        if (d < d0) near += wt; else if (d > 1.9 * d0 && d < 2.1 * d0) far += wt;
+    }
+    near /= d0 * d0; far /= (2.1 * 2.1 - 1.9 * 1.9) * d0 * d0;
+    std::printf("    densidad a 2 veces la distancia del último entero: %.3f de la de cerca (0,25)\n", far / near);
+    CHECK(std::abs(far / near - 0.25) < 0.04, "al doble de lejos queda uno de cada cuatro");
+    const double cellM2 = 4.0 * 3.14159265358979 * R * R / 6.0 / std::exp2(2.0 * nl.lFine);
+    std::printf("    props por m² de cerca, contra los que cuenta el terreno (densidad 0,6): %.2f\n", near / 3.14159265358979 / (0.6 / cellM2));
+    // 5b. EL GASTO DECIDE: en una pradera con pocos arbustos caben muchos más, y se dibujan más lejos; con un bosque, menos.
+    for (float dens : { 0.05f, 0.6f }) {
+        PropLayerTable t2 = table; t2.layers[0].density = dens;
+        PropScatterParams ps = nested; float thin = 28.0f; size_t n = 0; int steps = 0; double load = 0.0, loadLast = 0.0; float thinLast = 0.0f;
+        const double kMsEach = 20e-6;   // lo medido en el juego (16-19 ns por prop en el barrido)
+        for (; steps < 8; ++steps) {
+            ps.pixelLod.thinPx = thin;
+            n = scatterPropsNear(field, camA, glm::dvec3(0.0), ps, t2).size();
+            load = propLoad(0.5, 6.0, n * kMsEach, 2.0);   // 2 ms de CPU
+            const float next = propThinPx(thin, load, thinLast > 0.0f ? propLoadSlope(thinLast, loadLast, thin, load) : 2.0);
+            if (next == thin) break;
+            thinLast = thin; loadLast = load; thin = next;
+        }
+        std::printf("    densidad %.2f: %zu props (%.2f ms de CPU de 2) con un representante cada %.1f px (enteros hasta %.0f m), en %d siembras\n", dens, n, n * kMsEach, thin,
+                    propNestedLod(ps.pixelLod, R, 12.0f).wholeM(nl.lFine), steps + 1);
+        CHECK(load < 1.0 && (load > 0.75 || thin == kThinPxMin || (load > 0.4 && propLoadSlope(thinLast, loadLast, thin, load) < 0.3)) && steps < 7, "el raleo se asienta donde lo dicen los ms, y no baila");
+    }
+    // 6. LO QUE FALTA LO PINTA EL TERRENO: la fracción que cree dibujada es la que hay de verdad, a cualquier distancia.
+    double worst = 0.0;
+    for (double lo = 200.0; lo < 5800.0; lo *= 1.25) {
+        const double hi = lo * 1.25; double have = 0.0, say = 0.0, ring = 0.0;
+        for (const auto& p : A) { const double d = glm::length(pos(p) - camA); if (d >= lo && d < hi) have += w(p, camA); }
+        for (int i = 0; i < 32; ++i) { const double d = lo + (hi - lo) * (i + 0.5) / 32.0; say += propNestedKept(nl, d) * d; ring += d; }
+        const double kept = have / ((hi * hi - lo * lo) * near), err = std::abs(kept - say / ring);
+        worst = std::max(worst, err);
+    }
+    std::printf("    lo que el terreno cree que queda, contra lo que queda: peor error %.3f\n", worst);
+    CHECK(worst < 0.05, "el terreno pinta justo la fracción que falta (±0,05)");
+    // Cuántos se ven A MEDIO BORRAR. Todos a la vez durante la octava (lo de antes): `own` da igual, el peso es la parte que queda.
+    size_t half = 0, halfBefore = 0, drawn = 0;
+    for (const auto& p : A) {
+        const double d = glm::length(pos(p) - camA);
+        if (d > 0.88 * nested.pixelLod.rangeM) continue;   // el borde del alcance, aparte
+        const float now = w(p, camA), before = p.lodLevel <= nl.lTop ? 1.0f : (float)std::clamp(nl.t(d) - (double)p.lodLevel + 1.0, 0.0, 1.0);
+        drawn += now > 0.02f; half += now > 0.02f && now < 0.98f; halfBefore += before > 0.02f && before < 0.98f;
+    }
+    std::printf("    a medio borrar: %zu de %zu dibujados (antes %zu)\n", half, drawn, halfBefore);
+    CHECK(halfBefore > 1000 && half * 5 < halfBefore, "casi todos se ven enteros: a medio borrar, menos de la quinta parte que antes");
+    CHECK(maxDw < 0.95f, "y aun así ninguno salta: con 30 m ni el más rápido pasa de entero a nada");
     CHECK(bandPop > 50, "contraprueba: con bandas, el mismo paso cambia props de golpe");
     CHECK(A.size() < LA.size() * 13 / 10, "el anidado no cuesta más de 1,3x las instancias de las bandas");
 }
 
 // Registro: el grupo sale de la carpeta de este archivo (ver Common/TestCommon.h).
+
+// ================================================================================================
+// LO CONSTRUIDO ENCIMA: el reparto de CPU (árboles, rocas) sigue la MISMA regla que la cubierta en GPU — la
+// `fertility` del material de la plataforma que cubre el punto. Un campo que dice "aquí hay losa" (0) en una
+// franja de 40 m al este y "grava" (0,5) en otra al oeste: en la losa nada, en la grava menos, fuera igual.
+// ================================================================================================
+namespace {
+class PavedField : public FlatField {
+public:
+    glm::dvec3 up, east;
+    double R = 6371000.0;
+    float surfaceFertilityAt(const glm::vec3& dir) const override {
+        const double e = glm::dot(glm::dvec3(dir) - up, east) * R;
+        if (e > 20.0 && e < 60.0) return 0.0f;     // la losa
+        if (e < -20.0 && e > -60.0) return 0.5f;   // la grava
+        return 1.0f;
+    }
+};
+}  // namespace
+
+void test_prop_scatter_surface() {
+    beginTest("prop_scatter_surface");
+    using namespace Haruka::World::Props;
+    const double R = 6371000.0;
+    const glm::dvec3 pc(0.0), up = glm::normalize(glm::dvec3(0.31, 0.62, 0.72));
+    const glm::dvec3 east = glm::normalize(glm::cross(glm::dvec3(0, 1, 0), up));
+    const glm::dvec3 cam = up * (R + 2.0);
+    PropScatterParams params; params.radius = R; params.seed = 7u;
+    PropLayerTable table;
+    PropLayer L; L.mesh = "tree"; L.density = 1.0f;
+    L.humMin = -1e3f; L.humMax = 1e3f; L.tempMin = -1e3f; L.tempMax = 1e3f; L.slopeMin = 0.0f; L.slopeMax = 1.0f;
+    table.layers.push_back(L);
+    FlatField bare; PavedField paved; paved.up = up; paved.east = east; paved.R = R;
+    const auto a = scatterPropsNear(bare, cam, pc, params, table);
+    const auto b = scatterPropsNear(paved, cam, pc, params, table);
+    auto zone = [&](const ScatteredProp& p) {
+        const double e = glm::dot(glm::dvec3(p.dir) - up, east) * R;
+        return (e > 20.0 && e < 60.0) ? 1 : ((e < -20.0 && e > -60.0) ? 2 : 0);
+    };
+    size_t a1 = 0, a2 = 0, a0 = 0, b1 = 0, b2 = 0, b0 = 0;
+    for (const auto& p : a) { const int z = zone(p); (z == 1 ? a1 : z == 2 ? a2 : a0)++; }
+    for (const auto& p : b) { const int z = zone(p); (z == 1 ? b1 : z == 2 ? b2 : b0)++; }
+    std::printf("    losa: %zu -> %zu · grava (0,5): %zu -> %zu · fuera: %zu -> %zu\n", a1, b1, a2, b2, a0, b0);
+    CHECK(a1 > 20 && a2 > 20, "CONTRAPRUEBA: sin nada encima sí hay árboles en las dos franjas");
+    CHECK(b1 == 0, "en la losa (fertility 0) no se siembra nada");
+    CHECK(b2 < a2 && b2 > 0, "en la grava (0,5) menos, pero alguno");
+    CHECK(b0 == a0, "fuera, los mismos");
+}
+
+// ================================================================================================
+// EL AGUA DE ENCIMA, DEL MAR O DE UN LAGO (23-12: crecían árboles dentro de los lagos; solo se miraba el mar). Un valle a 1000 m que
+// baja hacia el este bajo un lago a 1000 m: el árbol se queda en la orilla seca, el junco entra hasta su hondura y la roca, hasta el fondo.
+// ================================================================================================
+namespace {
+class LakeField : public FlatField {
+public:
+    glm::dvec3 up, east;
+    double R = 6371000.0;
+    bool lake = true;
+    double eastM(const glm::vec3& d) const { return glm::dot(glm::dvec3(d) - up, east) * R; }
+    float heightAt(const glm::vec3& d) const override { return 1000.0f - 0.05f * (float)eastM(d); }
+    float waterLevelAt(const glm::vec3&) const override { return lake ? 1000.0f : 0.0f; }
+};
+}  // namespace
+
+void test_prop_scatter_water() {
+    beginTest("prop_scatter_water");
+    using namespace Haruka::World::Props;
+    LakeField f; f.up = glm::normalize(glm::dvec3(0.31, 0.62, 0.72)); f.east = glm::normalize(glm::cross(glm::dvec3(0, 1, 0), f.up));
+    const glm::dvec3 cam = f.up * (f.R + 1002.0);
+    PropScatterParams params; params.radius = f.R; params.seed = 7u;
+    PropLayer L; L.mesh = "tree"; L.density = 1.0f;
+    L.humMin = -1e3f; L.humMax = 1e3f; L.tempMin = -1e3f; L.tempMax = 1e3f; L.slopeMin = 0.0f; L.slopeMax = 1.0f;
+    struct Got { size_t n = 0, wet = 0; float deepest = -1e9f; };
+    auto sow = [&](float waterMaxM, bool lake) {
+        f.lake = lake; L.waterMaxM = waterMaxM;
+        PropLayerTable t; t.layers.push_back(L);
+        Got g;
+        for (const auto& p : scatterPropsNear(f, cam, glm::dvec3(0.0), params, t)) {
+            const float depth = 1000.0f - f.heightAt(p.dir);
+            ++g.n; if (depth > 0.0f) ++g.wet;
+            g.deepest = std::max(g.deepest, depth);
+        }
+        return g;
+    };
+    const Got dry = sow(0.0f, false), tree = sow(0.0f, true), reed = sow(1.5f, true), rock = sow(PropLayer::kAnyWaterM, true);
+    std::printf("    sin lago %zu (%zu donde irá el agua) · árbol %zu (%zu en el agua) · junco %zu (%zu, hasta %.2f m) · roca %zu (%zu)\n",
+                dry.n, dry.wet, tree.n, tree.wet, reed.n, reed.wet, reed.deepest, rock.n, rock.wet);
+    CHECK(dry.wet > 100, "CONTRAPRUEBA: sin lago sí crecen árboles ahí");
+    CHECK(tree.wet == 0 && tree.deepest <= -PropLayer::kWetShoreM, "ningún árbol dentro del lago ni en la orilla mojada");
+    CHECK(tree.n > 100 && tree.n + dry.wet <= dry.n, "en lo seco siguen creciendo");
+    CHECK(reed.wet > 0 && reed.deepest <= 1.5f && reed.n < rock.n, "el que aguanta 1,5 m entra en el agua hasta esa hondura y no más");
+    CHECK(rock.n == dry.n && rock.wet == dry.wet, "la roca va también en el lecho, igual que sin lago");
+
+    // Las escenas de antes: `submerged` sigue valiendo, y lo que se guarda vuelve igual.
+    auto parse = [](const char* js) { return PropLayerTable::fromJSON(nlohmann::json::parse(js)); };
+    const PropLayerTable t = parse(R"({"propLayers":[{"mesh":"rock","submerged":true},{"mesh":"tree","submerged":false},{"mesh":"reed","waterMaxM":1.5}]})");
+    CHECK(t.layers.size() == 3 && t.layers[0].waterMaxM == PropLayer::kAnyWaterM && t.layers[1].waterMaxM == 0.0f && t.layers[2].waterMaxM == 1.5f,
+          "`submerged` de antes y `waterMaxM` se leen");
+    const PropLayerTable back = PropLayerTable::fromJSON(nlohmann::json::object({ {"propLayers", t.toJSON()} }));
+    CHECK(back.layers.size() == 3 && back.layers[0].waterMaxM == PropLayer::kAnyWaterM && back.layers[2].waterMaxM == 1.5f, "guardar y leer no lo cambia");
+}
+
+
+
+// ================================================================================================
+// LA HIERBA POR NIVELES DE MALLA: con los niveles de los props (detalle 1 · 0,6 · 0,45) la mata pierde briznas
+// deprisa — lo lejano cuesta mucho menos — pero TAPA LO MISMO (la superficie de las briznas no cambia), así que
+// el paso de un nivel a otro no se ve como una franja de hierba distinta.
+// ================================================================================================
+void test_prop_grass_lods() {
+    beginTest("prop_grass_lods");
+    using namespace Haruka::Tools::ProcGraph;
+    const float lv[3] = { 1.0f, 0.60f, 0.45f };   // `kLodDetail` de PropSystemBase
+    size_t tris[3]; double area[3];
+    for (int l = 0; l < 3; ++l) {
+        Graph g;
+        const int node = g.emplaceNode<TreeMeshNode>(77, 0.35f, 0.01f, 1.0f, 6, lv[l], TreeStyle::Grass);
+        TreeMeshData m;
+        bakeTreeMesh(g, node, m);
+        tris[l] = m.indices.size() / 3;
+        double a = 0.0;
+        for (size_t t = 0; t + 2 < m.indices.size(); t += 3) {
+            const glm::vec3 p0 = m.positions[m.indices[t]], p1 = m.positions[m.indices[t + 1]], p2 = m.positions[m.indices[t + 2]];
+            a += 0.5 * glm::length(glm::cross(p1 - p0, p2 - p0));
+        }
+        area[l] = a;
+    }
+    std::printf("    triángulos %zu · %zu · %zu · superficie %.4f · %.4f · %.4f m²\n", tris[0], tris[1], tris[2], area[0], area[1], area[2]);
+    CHECK(tris[1] * 2 < tris[0] && tris[2] * 4 < tris[0], "el nivel 1 cuesta menos de la mitad y el 2 menos de un cuarto");
+    CHECK(std::abs(area[1] / area[0] - 1.0) < 0.15 && std::abs(area[2] / area[0] - 1.0) < 0.15,
+          "y tapan lo mismo (±15 %: las briznas que quedan tienen otras alturas)");
+}
+
+
+// ================================================================================================
+// LA HIERBA DE LEJOS: el terreno pinta `1 − pxCover` (lo que las instancias ya no cubren, `terrain_node.frag`).
+// Para que no haya borde: (1) donde las matas cubren entero, el terreno no pinta nada; (2) pasado su alcance, todo;
+// (3) entre medias, lo que cubren las matas baja SIN saltos (lo que falta lo pone el terreno, también sin saltos).
+// Con varios detalles del controlador (el alcance se mueve con el rendimiento).
+// ================================================================================================
+void test_prop_far_cover_seam() {
+    beginTest("prop_far_cover_seam");
+    using namespace Haruka::World::Props;
+    int bad1 = 0, bad2 = 0, jumps = 0, cases = 0;
+    for (float thr : { 0.6f, 1.64f, 2.29f, 8.0f }) {
+        PxLod L; L.focalPx = 935.0f; L.widthM = 0.03f; L.thrPx = thr; L.tallM = 0.27f;
+        const float reach = pxReachM(L);
+        float prev = 1.0f;
+        for (int i = 0; i <= 4000; ++i) {
+            const float d = reach * 1.2f * (float)i / 4000.0f;
+            const float inst = pxCover(L, d), terrain = 1.0f - inst;
+            if (d < 0.99f * pxWholeM(L) && terrain > 1e-4f) ++bad1;
+            if (d >= reach && terrain < 1.0f - 1e-4f) ++bad2;
+            if (std::abs(inst - prev) > 0.02f) ++jumps;   // pasos de 0,03 % del alcance
+            prev = inst;
+        }
+        ++cases;
+        std::printf("    umbral %.2f px: alcance %.0f m · las matas cubren entero hasta %.0f m\n", thr, reach, pxWholeM(L));
+        CHECK(reach > 160.0f, "las matas llegan hasta donde se distinguen, sobren o falten ms");
+        // Lo que se dibuja es lo que se dice que tapan: la suma de opacidades × ancho, con el rango de cada grupo al azar.
+        for (float f : { 0.5f, 1.5f, 4.0f }) {
+            const float d = f * pxWholeM(L); if (d > 0.65f * reach) continue;
+            double sum = 0.0; const int groups = 4000, K = 43;
+            for (int g = 0; g < groups; ++g) for (int k = 0; k < K; ++k) sum += pxAlpha(L, K, (float)k + ((float)g + 0.5f) / groups, d);
+            const double got = sum / groups / K * pxWiden(L, d);
+            CHECK(std::abs(got - pxCover(L, d)) < 0.08 * std::max(pxWiden(L, d) < 1.3f ? 1.0f : pxCover(L, d), 0.05f), "y tapan lo que el terreno cree que tapan");
+        }
+    }
+    CHECK(bad1 == 0, "donde las matas cubren entero, el terreno no pinta hierba (no se dobla)");
+    CHECK(bad2 == 0, "pasado el alcance, el terreno la pinta entera (no hay hueco)");
+    CHECK(jumps == 0, "y entre medias el relevo es continuo: sin franja");
+}
+
+
+// ================================================================================================
+// EL PROP DE LEJOS COMO VOLUMEN PREFILTRADO (PropVolume.h): para CUALQUIER prop (árbol, conífera, roca), el
+// volumen tiene que tapar lo mismo que la malla, píxel a píxel, a la resolución de cada nivel y desde varias
+// direcciones (ejes y diagonales). Referencia: la malla trazada rayo a rayo (16 rayos por píxel). Lo que se exige:
+// Con la regla de dibujo: el píxel mide 2 vóxeles del nivel usado, y solo donde el objeto ocupa ≥ 16 píxeles.
+//   · cobertura TOTAL (la silueta entera): ±10 %;
+//   · error medio por píxel (de 0 a 1): < 0,08 en ejes y < 0,12 en diagonales;
+//   · color de lo que se ve: < 0,06 de diferencia media (0..1).
+// ================================================================================================
+namespace {
+bool rayTri(const glm::vec3& o, const glm::vec3& d, const glm::vec3& a, const glm::vec3& b, const glm::vec3& c, float& t) {
+    const glm::vec3 e1 = b - a, e2 = c - a, p = glm::cross(d, e2);
+    const float det = glm::dot(e1, p);
+    if (std::abs(det) < 1e-12f) return false;
+    const float id = 1.0f / det; const glm::vec3 s = o - a;
+    const float u = glm::dot(s, p) * id; if (u < 0.0f || u > 1.0f) return false;
+    const glm::vec3 q = glm::cross(s, e1);
+    const float v = glm::dot(d, q) * id; if (v < 0.0f || u + v > 1.0f) return false;
+    t = glm::dot(e2, q) * id; return t > 0.0f;
+}
+struct VolErr { double total = 0, px = 0, col = 0; };
+VolErr compareVolume(const Haruka::Tools::ProcGraph::TreeMeshData& m, const Haruka::World::Props::PropVolume& V, int li,
+                     const glm::vec3& w, int* pixelsOut = nullptr) {
+    using namespace Haruka::World::Props;
+    const PropVolumeLevel& L = V.levels[li];
+    const glm::vec3 c = propVolumeLevelLo(V, li) + 0.5f * glm::vec3(L.dim) * L.h;
+    const float R = 0.5f * glm::length(glm::vec3(L.dim) * L.h) + L.h;
+    const glm::vec3 e1 = glm::normalize(glm::cross(w, std::abs(w.y) < 0.9f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0)));
+    const glm::vec3 e2 = glm::cross(w, e1);
+    // EL PÍXEL = 2 VÓXELES: la regla de dibujo elige el nivel cuyo vóxel mide como mucho medio píxel (Nyquist; con
+    // vóxel = píxel lo que se ve es el aliasing de lo que pasa DENTRO del vóxel, que ningún prefiltrado guarda).
+    const float pxM = 2.0f * L.h;
+    const int np = (int)std::ceil(2.0f * R / pxM), sub = 6;
+    double covM = 0, covV = 0, errPx = 0, errCol = 0, colW = 0; int pix = 0, pixMesh = 0;
+    for (int py = 0; py < np; ++py)
+        for (int px = 0; px < np; ++px) {
+            double hm = 0, hv = 0; glm::dvec3 cm(0.0), cv(0.0);
+            for (int sy = 0; sy < sub; ++sy)
+                for (int sx = 0; sx < sub; ++sx) {
+                    const float a = -R + ((float)px + ((float)sx + 0.5f) / sub) * pxM;
+                    const float b = -R + ((float)py + ((float)sy + 0.5f) / sub) * pxM;
+                    const glm::vec3 o = c + e1 * a + e2 * b - w * R;
+                    float best = 1e30f; size_t bt = 0;
+                    for (size_t t = 0; t + 2 < m.indices.size(); t += 3) {
+                        float tt;
+                        if (rayTri(o, w, m.positions[m.indices[t]], m.positions[m.indices[t + 1]], m.positions[m.indices[t + 2]], tt) && tt < best) { best = tt; bt = t; }
+                    }
+                    if (best < 1e29f) {
+                        hm += 1.0;
+                        cm += m.colors.empty() ? glm::dvec3(0.5) : glm::dvec3(m.colors[m.indices[bt]]);
+                    }
+                    glm::vec3 col;
+                    const float T = propVolumeTransmit(V, li, o, w, 2.0f * R, &col);
+                    hv += 1.0 - T; cv += glm::dvec3(col);
+                }
+            hm /= sub * sub; hv /= sub * sub;
+            if (hm > 0.0) ++pixMesh;   // la huella: píxeles que la malla toca
+            if (hm <= 0.0 && hv <= 0.0) continue;
+            ++pix; covM += hm; covV += hv; errPx += std::abs(hm - hv);
+            if (hm > 0.25 && hv > 0.25) {
+                const glm::dvec3 a = cm / (hm * sub * sub), b = cv / (hv * sub * sub);
+                errCol += glm::length(a - b) / std::sqrt(3.0) * hm; colW += hm;
+            }
+        }
+    if (pixelsOut) *pixelsOut = pixMesh;
+    VolErr e;
+    e.total = covM > 0 ? covV / covM - 1.0 : 0.0;
+    e.px = pix ? errPx / pix : 0.0;
+    e.col = colW > 0 ? errCol / colW : 0.0;
+    return e;
+}
+} // namespace
+
+void test_prop_volume_fidelity() {
+    beginTest("prop_volume_fidelity");
+    using namespace Haruka::Tools::ProcGraph;
+    using namespace Haruka::World::Props;
+    struct Case { const char* name; TreeMeshData m; };
+    std::vector<Case> cases;
+    for (auto [nm, st, hgt] : { std::tuple{ "frondosa", TreeStyle::Broadleaf, 9.0f }, std::tuple{ "conifera", TreeStyle::Conifer, 14.0f } }) {
+        Graph g;
+        const int node = g.emplaceNode<TreeMeshNode>(11, hgt, 0.25f, 1.0f, 6, 0.6f, st);
+        g.compile();
+        Case c{ nm, {} }; bakeTreeMesh(g, node, c.m); cases.push_back(std::move(c));
+    }
+    cases.push_back({ "roca", bakeRockMesh(5, 1.0f, 0.72f) });
+    const glm::vec3 dirs[] = { {1,0,0}, {0,1,0}, {0,0,1}, glm::normalize(glm::vec3(1,1,1)), glm::normalize(glm::vec3(1,-0.4f,0.7f)) };
+    double worstTot = 0, worstAx = 0, worstDiag = 0, worstCol = 0;
+    for (const Case& cs : cases) {
+        const PropVolume V = bakePropVolume(cs.m, 32, 4);
+        CHECK(!V.empty(), "hay volumen");
+        if (V.empty()) continue;
+        std::printf("    %-9s %zu triángulos · nivel 0 %dx%dx%d (%.2f m) · %zu niveles · %.0f KB\n", cs.name, cs.m.indices.size() / 3,
+                    V.levels[0].dim.x, V.levels[0].dim.y, V.levels[0].dim.z, V.levels[0].h, V.levels.size(), V.gpuBytes() / 1024.0);
+        for (int li = 0; li < (int)V.levels.size(); ++li) {
+            int pixels = 0;
+            compareVolume(cs.m, V, li, dirs[0], &pixels);
+            if (pixels < 16) break;   // el objeto entero en menos de 4×4 píxeles: ahí ya no hay forma que comparar
+            std::printf("      nivel %d (%d px):", li, pixels);
+            for (int d = 0; d < 5; ++d) {
+                const VolErr e = compareVolume(cs.m, V, li, dirs[d]);
+                std::printf("  [tot %+.0f%% px %.3f col %.3f]", e.total * 100, e.px, e.col);
+                worstTot = std::max(worstTot, std::abs(e.total));
+                (d < 3 ? worstAx : worstDiag) = std::max(d < 3 ? worstAx : worstDiag, e.px);
+                worstCol = std::max(worstCol, e.col);
+            }
+            std::printf("\n");
+        }
+    }
+    std::printf("    peor: total %.1f %% · píxel ejes %.3f · píxel diagonales %.3f · color %.3f\n", worstTot * 100, worstAx, worstDiag, worstCol);
+    CHECK(worstTot < 0.10, "la silueta entera tapa lo mismo que la malla (±10 %)");
+    CHECK(worstAx < 0.08, "píxel a píxel en los ejes, error medio < 0,08");
+    CHECK(worstDiag < 0.12, "y en diagonal < 0,12");
+    CHECK(worstCol < 0.06, "el color de lo que se ve es el de la malla");
+}
+
+// ================================================================================================
+// EL NÚMERO DE PROPS NO BAILA (23-12: en el juego iba de 107 000 a 169 000 sin moverse del bosque). El lazo de verdad
+// (`PropThinLoop`) contra un bosque de mentira: coste = props/ns por prop, medias de 1 s, siembras que tardan, y la cámara
+// mirando 10 s al bosque y 10 s al cielo. La contraprueba es el lazo de antes.
+// ================================================================================================
+void test_prop_thin_loop_steady() {
+    beginTest("prop_thin_loop_steady");
+    using namespace Haruka::World::Props;
+    struct Out { int changes = 0; double lo = 1e18, hi = 0.0, load = 0.0; };
+    // Props con un representante cada `px`: al cuadrado, hasta que están todos (400 000).
+    auto propsAt = [](double px) { return 169000.0 * std::min(std::pow(20.0 / px, 2.0), 400000.0 / 169000.0); };
+    auto run = [&](bool old, double nsEach, double gpuNs, double walkMps, bool lookAway) {
+        PropThinLoop L; double cpu = 0, gpu = 0, seedLeft = -1; float launch = 28.0f;
+        double oldClock = -1e18, now = 0, oldGpuPeak = 0; float oldLast = 0; double oldLoad = 0;
+        L.seeded(28.0f);
+        Out o; float before = L.want;
+        const double dt = 1.0 / 60.0;
+        for (int i = 0; i < 60 * 240; ++i, now += dt) {
+            const bool sky = lookAway && std::fmod(now, 20.0) > 10.0;
+            const double seededN = propsAt(L.applied), drawnN = propsAt(std::max(L.shown, L.applied));
+            const double c = seededN * nsEach * 1e-6 * (sky ? 0.5 : 1.0), g = drawnN * gpuNs * 1e-6 * (sky ? 0.1 : 1.0);
+            cpu += (c - cpu) * 0.05; gpu += (g - gpu) * 0.05;
+            bool reseed = false;
+            if (!old) reseed = L.step(dt, walkMps * dt, cpu, 2.0, gpu, 6.0);
+            else {
+                const float want = std::max(L.want, L.applied);
+                if (L.shown <= 0.0f) L.shown = want;
+                const float st = std::exp2((float)dt / 3.0f);
+                L.shown = std::max(L.applied, std::clamp(want, L.shown / st, L.shown * st));
+                oldGpuPeak = std::max(gpu, oldGpuPeak * std::exp(-dt / 15.0));
+                if (std::abs(L.shown / want - 1.0f) >= 0.02f || seedLeft >= 0 || oldClock < -1e17) oldClock = now;
+                else if (now - oldClock > 2.0) {
+                    oldClock = now;
+                    const double load = propLoad(oldGpuPeak, 6.0, cpu, 2.0);
+                    const float next = propThinPx(L.shown, load, oldLast > 0 ? propLoadSlope(oldLast, oldLoad, L.shown, load) : 2.0);
+                    if (std::abs(next / L.shown - 1.0f) > 0.07f) {
+                        oldGpuPeak *= (L.shown / next) * (L.shown / next);
+                        oldLast = L.shown; oldLoad = load; L.want = next;
+                    }
+                    reseed = L.stale();
+                }
+            }
+            if (reseed && seedLeft < 0) { launch = std::min(L.want, L.shown); seedLeft = 0.3; }
+            if (seedLeft >= 0 && (seedLeft -= dt) < 0) { L.seeded(launch); oldClock = -1e18; }
+            if (now > 60.0) {   // ya asentado
+                o.changes += L.want != before; o.lo = std::min(o.lo, drawnN); o.hi = std::max(o.hi, drawnN);
+            }
+            before = L.want;
+        }
+        o.load = propLoad(propsAt(L.shown) * gpuNs * 1e-6, 6.0, propsAt(L.applied) * nsEach * 1e-6, 2.0);
+        return o;
+    };
+    struct Case { const char* name; double cpuNs, gpuNs; } cases[] = { { "manda la CPU", 18.0, 10.0 }, { "manda la GPU", 5.0, 45.0 } };
+    int oldChanges = 0;
+    for (const Case& c : cases)
+        for (int mode = 0; mode < 3; ++mode) {   // quieto · quieto girando la cabeza · andando y girando
+            const double walk = mode == 2 ? 1.5 : 0.0;
+            const Out a = run(true, c.cpuNs, c.gpuNs, walk, mode > 0), b = run(false, c.cpuNs, c.gpuNs, walk, mode > 0);
+            oldChanges += a.changes;
+            std::printf("    %s, %s: antes %d cambios (%.0f-%.0f props) · ahora %d (%.0f-%.0f), carga %.2f\n", c.name,
+                        mode == 0 ? "quieto" : mode == 1 ? "girando" : "andando", a.changes, a.lo, a.hi, b.changes, b.lo, b.hi, b.load);
+            CHECK(b.changes <= 1 && b.hi < 1.2 * b.lo, "asentado, como mucho un ajuste en 3 minutos: no va y viene por mirar a otro lado");
+            CHECK(b.load > 0.70 && b.load < 1.0, "y se queda dentro del presupuesto, sin tirar sitio");
+        }
+    CHECK(oldChanges > 5, "contraprueba: el lazo de antes sí bailaba");
+
+    // EL BOSQUE NO SE VACÍA (partida del 23-12: de 68 000 props a 426). 1) Un pico y luego se mira a otro lado. 2) Lo caro son los de
+    // al lado: ralear no baja los ms. En los dos, ni un paso de más.
+    auto forest = [](auto&& gpuAt) {
+        PropThinLoop L; L.seeded(28.0f); double gpu = 0.0, seedLeft = -1.0; float launch = 28.0f, most = 28.0f;
+        for (int i = 0; i < 60 * 180; ++i) {
+            const double now = i / 60.0;
+            gpu += (gpuAt(now, std::max(L.shown, L.applied)) - gpu) * 0.05;
+            if (L.step(1.0 / 60.0, 0.02, 1.0, 2.0, gpu, 6.0) && seedLeft < 0) { launch = std::min(L.want, L.shown); seedLeft = 0.3; }
+            if (seedLeft >= 0 && (seedLeft -= 1.0 / 60.0) < 0) L.seeded(launch);
+            most = std::max(most, L.want);
+        }
+        return most;
+    };
+    const float away = forest([](double now, float) { return now < 6.0 ? 9.0 : 0.5; });
+    const float near = forest([](double, float) { return 8.9; });
+    std::printf("    pico y a otro lado: raleo como mucho %.0f px · caro lo de al lado: %.0f px (antes, 4445)\n", away, near);
+    CHECK(away <= 57.0f && near <= 57.0f, "como mucho un paso: el bosque no se vacía");
+}
+
 HARUKA_REGISTER_TESTS(
+    { "prop_thin_loop_steady", test_prop_thin_loop_steady },
+    { "prop_volume_fidelity", test_prop_volume_fidelity },
+    { "prop_far_cover_seam", test_prop_far_cover_seam },
+    { "prop_grass_lods", test_prop_grass_lods },
+    { "prop_scatter_surface", test_prop_scatter_surface },
+    { "prop_scatter_water", test_prop_scatter_water },
     { "prop_lod_mesh", test_prop_lod_mesh },
     { "prop_lod_attributes", test_prop_lod_attributes },
     { "prop_scatter_radial", test_prop_scatter_radial },
@@ -1140,4 +1649,5 @@ HARUKA_REGISTER_TESTS(
     { "prop_map_biome", test_prop_map_biome },
     { "prop_scatter_cost", test_prop_scatter_cost },
     { "prop_clump_slope", test_prop_clump_slope },
+    { "prop_clump_fits", test_prop_clump_fits },
     { "prop_nested_stability", test_prop_nested_stability });

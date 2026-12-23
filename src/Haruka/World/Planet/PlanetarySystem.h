@@ -230,10 +230,15 @@ public:
     /** @brief EL CAMPO DE SUELO (`World/Materials/GroundField.h`): si está, `groundCoverAt` lee de él lo que hay encima
      *  (nieve que cae y se funde, ceniza…) en vez del escalar global de nieve. Quien lo posee (la app) lo pone aquí. */
     void setGroundField(Materials::GroundField* f) { m_groundField = f; }
+    /// La tabla de materiales (la del juego): da el id de la `surface` de cada forma del terreno de la escena.
+    void setMaterialTable(const Materials::MaterialTable* t) { m_materials = t; }
+    const Materials::MaterialTable* materialTable() const { return m_materials; }
     /// ¿Manda este proceso en el campo? (false = conectado: lo simula el nodo de la zona y aquí solo se lee)
     void setGroundAuthority(bool a) { m_groundAuthority = a; }
     /// El campo empaquetado para la GPU, al planeta activo (el del campo). Vive en quien lo empaqueta.
     void setGroundCoverData(const std::vector<uint32_t>* packed) { if (auto* t = activeTerrestrialMut()) t->setGroundCover(packed); }
+    /// Las huellas y rodadas que pinta el terreno este frame (Terrain/GroundMarks.h).
+    void setGroundMarks(const Terrain::GroundMarks& m) { if (auto* t = activeTerrestrialMut()) t->setGroundMarks(m); }
     /// El clima FIJO de un sitio para el campo de suelo (temperatura media y humedad del muestreador del terreno).
     Materials::GroundField::ClimateSample groundClimateAt(const glm::dvec3& dir) const;
 
@@ -553,7 +558,7 @@ private:
     bool m_waterAuthoritySea = false;                           ///< ver `setWaterAuthoritySeaState`
     std::vector<Planet> m_planets;
     std::vector<std::unique_ptr<TerrestrialPlanet>> m_simplePlanets;
-    std::unordered_set<uint64_t> m_shapeUids;   ///< `TerrainPad` objects already on their planet (ver addSceneShapes)
+    std::unordered_set<uint64_t> m_shapeUids;   ///< `TerrainPad` and `TerrainRelief` objects already on their planet (ver addSceneShapes)
     double m_simulationTime = 0.0;
     double m_worldClock     = -1.0;   // < 0 = no cluster clock, accumulate locally (see setWorldClock)
     /// Estado del mar del frame. Lo calcula `updateOceanState`, lo suben los shaders y lo lee la
@@ -621,6 +626,7 @@ public:
 private:
     GroundMaterial m_coverSnow = Materials::kNone, m_coverArid = Materials::kNone;   // ver setCoverMaterials
     Materials::GroundField* m_groundField = nullptr;                                  // ver setGroundField
+    const Materials::MaterialTable* m_materials = nullptr;                            // ver setMaterialTable
     bool m_groundAuthority = true;
 };
 

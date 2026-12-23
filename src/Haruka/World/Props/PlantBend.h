@@ -14,8 +14,7 @@
  * Relativa a su altura:  b = δ/H = 4·F·H² / (3π·E·r⁴).  La altura H y el radio r del tallo o tronco son los del
  * MODELO (`PropTreeParams`, ya escalados por la instancia) y E el módulo de su material. Nada distingue hierba de
  * árbol: con 800 N (una persona) un tallo de 0,3 m y 5 mm de radio sale tumbado; un arbusto de 1,6 m y tronco de
- * 0,12 m se mueve 4·10⁻⁴; un árbol de 9 m nada. Un camión de 10 t ya dobla el arbusto. Lo que no es una planta (roca,
- * casa) tiene E = 0: rígido.
+ * 0,12 m se mueve 4·10⁻⁴; un árbol de 9 m nada. Un camión de 10 t ya dobla el arbusto. Lo que no es una planta (roca) tiene E = 0: rígido.
  *
  * ── LA FORMA (`plantBendSlope`) ─────────────────────────────────────────────────────────────────────────────────
  * La pendiente de la viga a la altura s = y/H: θ(s) = θtip·(2s − s²), con θtip = 1,5·b en pequeño (pendiente de la

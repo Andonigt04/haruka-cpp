@@ -9,11 +9,13 @@
 
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <set>
 #include <tuple>
 
 #include "Haruka/World/Planet/Biomes.h"
 #include "Haruka/World/Props/GroundCover.h"
+#include "Haruka/World/Terrain/CubeSphere.h"
 
 using namespace Haruka::World;
 using namespace Haruka::World::Props;
@@ -24,7 +26,7 @@ void test_ground_cover_plan() {
     in.planetR = 6371000.0;
     in.camPos = glm::normalize(glm::dvec3(0.2, 0.95, -0.1)) * (in.planetR + 101.7);
     in.groundM = 100.0;
-    in.px.focalPx = 935.0f; in.px.widthM = 0.03f; in.px.thrPx = 2.0f; in.px.widenMax = 3.5f;
+    in.px.focalPx = 935.0f; in.px.widthM = 0.03f; in.px.thrPx = 2.0f; in.px.tallM = 0.27f;
     in.level = groundCoverLevel(in.planetR, 1.0);
     in.perGroup = 30;
     const GroundCoverPlan a = planGroundCover(in), b = planGroundCover(in);
@@ -41,7 +43,50 @@ void test_ground_cover_plan() {
     CHECK(a.work.front().threads >= a.work.back().threads, "lo cercano primero (y con más hilos que lo lejano)");
     in.px.thrPx = 6.0f;
     const GroundCoverPlan c = planGroundCover(in);
-    CHECK(c.reachM < a.reachM && c.threads < a.threads, "con menos detalle, menos alcance y menos hilos");
+    CHECK(c.reachM == a.reachM && c.threads < a.threads, "con menos detalle, menos hilos y el MISMO alcance: solo hay menos");
+
+    // LOS BLOQUES SON LAS CELDAS: desplegados, ninguna repetida y ninguna que falte (contra una a una, a mano).
+    {
+        std::map<std::pair<uint32_t, uint32_t>, uint32_t> got;
+        size_t twice = 0, blocks = 0; bool fits = true;
+        for (const GroundCoverWork& w : a.work) {
+            const uint32_t lg = w.faceK >> 28, s = 1u << lg;
+            if (((w.faceK >> 3) & 0x1FFFFFFu) != 0u) continue;   // las tandas siguientes de la misma celda
+            blocks += lg > 0; fits = fits && (lg == 0 || w.threads * s * s <= 64u);
+            for (uint32_t y = 0; y < s; ++y) for (uint32_t x = 0; x < s; ++x) twice += !got.insert({ { w.cx + x, w.cy + y }, w.threads }).second;
+        }
+        const glm::dvec3 rel = in.camPos, u = glm::normalize(rel);
+        const double Rg = in.planetR + in.groundM, cd = 2.0 / std::ldexp(1.0, in.level);
+        Haruka::Tools::PlanetFace f0; double lx, ly; Terrain::dirToCubeFaceClosed(u, f0, lx, ly);
+        const int cx0 = (int)std::floor((lx + 1.0) / cd), cy0 = (int)std::floor((ly + 1.0) / cd);
+        size_t missing = 0, few = 0, looked = 0;
+        for (int dy = -260; dy <= 260; ++dy) for (int dx = -260; dx <= 260; ++dx) {
+            const glm::dvec3 d = Terrain::cubeFaceToDir(f0, -1.0 + (cx0 + dx + 0.5) * cd, -1.0 + (cy0 + dy + 0.5) * cd) * Rg - rel;
+            const double dh = glm::length(d - u * glm::dot(d, u));
+            const uint32_t need = pxGroupThreads(in.px, in.perGroup, (float)dh);
+            if (need == 0) continue;
+            ++looked;
+            const auto it = got.find({ (uint32_t)(cx0 + dx), (uint32_t)(cy0 + dy) });
+            if (it == got.end()) ++missing; else few += it->second < need;
+        }
+        std::printf("    %zu celdas en %zu tandas (%zu bloques) · faltan %zu de %zu · con menos hilos de los suyos %zu\n", got.size(), a.work.size(), blocks, missing, looked, few);
+        CHECK(twice == 0 && missing == 0 && few == 0 && looked > 10000, "los bloques despliegan exactamente las celdas, con sus hilos");
+        CHECK(fits && a.work.size() * 4 < got.size(), "y caben en su tanda: menos de una por cada cuatro celdas");
+    }
+    // LO QUE CUESTA EL DETALLE: la pendiente que supone el lazo (`GroundCover::init`).
+    {
+        auto cost = [&](float thr) {   // ms de la partida del 23-12 con un tercio de la vuelta a la vista y media tierra con hierba
+            GroundCoverPlanInput q = in; q.px.thrPx = thr;
+            const GroundCoverPlan p = planGroundCover(q);
+            double inst = 0.0;
+            const double cellA = 1.19 * 1.19;
+            for (double d = 0.5; d < p.reachM; d += 0.5) inst += 6.2832 * d * 0.5 / cellA * std::min(pxCount(q.px, in.perGroup, (float)d), (float)in.perGroup);
+            return 0.46 + (0.88 * (double)p.threads + 1.02 * 0.5 * inst) / 3.0 / 1e5;
+        };
+        const double lo = cost(2.6f), hi = cost(1.4f), slope = std::log(hi / lo) / std::log(2.6 / 1.4);
+        std::printf("    %.2f ms a 2,6 px · %.2f ms a 1,4 px: ~ 1/umbral^%.2f\n", lo, hi, slope);
+        CHECK(slope > 0.85 && slope < 1.55, "los ms crecen como supone el lazo (1,2)");
+    }
 
     // EL RADIO ES EL DEL PLANETA, no el de la Tierra: en uno de 600 km, celdas de ~1 m igual y el mismo alcance.
     GroundCoverPlanInput moon = in;
@@ -89,7 +134,38 @@ void test_ground_cover_layer_gpu() {
           "con mancha, la misma mancha que el scatter de CPU");
 }
 
+// ================================================================================================
+// LA CUBIERTA NO VA Y VIENE POR GIRAR LA CABEZA (partida del 23-12: de 228 m a 17 y a 60). El lazo de verdad contra un prado
+// de mentira: 10 s de cara a la hierba y 10 s de espaldas. La contraprueba es el lazo sin memoria.
+// ================================================================================================
+void test_ground_cover_loop() {
+    beginTest("ground_cover_loop");
+    const double slope = 1.2 * std::log(8.0 / 0.6);
+    auto run = [&](bool memory, double trueSlope, double& worst, double& settled, int& swings) {
+        LoadController L; L.budgetMs = 2.0; L.detail = 0.5f; if (memory) L.costPerDetail = slope;
+        worst = 0.0; swings = 0; double sum = 0.0; int n = 0; float lo = 1.0f, hi = 0.0f;
+        for (int i = 0; i < 60 * 240; ++i) {
+            const double now = i / 60.0; const bool away = std::fmod(now, 20.0) > 10.0;
+            const double full = 0.45 + 1.55 * std::exp(trueSlope * (L.detail - 0.5)), ms = away ? 0.45 + 0.1 * (full - 0.45) : full;
+            L.update(ms, now, false, 0.0);
+            if (now < 40.0) continue;
+            if (!away) { worst = std::max(worst, ms); sum += ms; ++n; }
+            lo = std::min(lo, L.detail); hi = std::max(hi, L.detail);
+        }
+        settled = sum / n; swings = (int)std::lround(100.0 * (hi - lo));
+    };
+    for (double t : { 0.7, 1.0, 1.2 }) {   // que el coste de verdad crezca algo menos o algo más de lo supuesto
+        double w0, s0, w1, s1; int d0, d1;
+        run(false, slope * t, w0, s0, d0); run(true, slope * t, w1, s1, d1);
+        std::printf("    pendiente x%.1f: antes hasta %.1f ms (media %.1f), el detalle baila %d %% · ahora %.1f ms (%.1f), %d %%\n", t, w0, s0, d0, w1, s1, d1);
+        CHECK(w1 < 2.6 && d1 < 8, "al volver a mirar la hierba no hay pico ni salto");
+        CHECK(s1 > 1.5 && s1 < 2.2, "y usa su presupuesto");
+        CHECK(d0 > 3 * d1, "contraprueba: sin memoria sí bailaba");
+    }
+}
+
 HARUKA_REGISTER_TESTS(
+    { "ground_cover_loop", test_ground_cover_loop },
     { "ground_cover_plan", test_ground_cover_plan },
     { "ground_cover_layer_gpu", test_ground_cover_layer_gpu },
 );

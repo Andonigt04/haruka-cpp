@@ -1,7 +1,7 @@
 /**
  * @file prop_params.glsl
  * @brief El UBO de los pases de malla instanciada (binding 6), compartido por
- *        `prop_inst.vert/.frag`, `prop_burst.vert` y `mesh_inst.vert`. Gemelo de `PropParams` en
+ *        `prop_inst.vert/.frag`, `prop_vol.*` y `mesh_inst.vert`. Gemelo de `PropParams` en
  *        PropGpu.h (std140, 224 B): un campo de más o de menos no da error de compilación, desplaza
  *        todo lo que viene detrás.
  */
@@ -18,11 +18,10 @@ layout(std140, binding = 6) uniform PropParams {
     // CLIMA que pesa sobre la vegetación: x = nieve acumulada · y = suelo mojado · z = lluvia ·
     // w = nevada (todo 0..1, integrado por SkyPass).
     vec4  u_weather;
-    // x = 1 si el backend es Vulkan (gl_InstanceIndex YA incluye firstInstance; en GL no) ·
-    // y = ganancia del rim · z = ganancia del especular (1 = vegetación/objetos; obra: 0,35 y 0) ·
-    // w = frame del ajuste al suelo de los brotes (`prop_burst.vert`; 0 = ninguno).
+    // x = focal en px (`prop_prefilter.vert`) · y = ganancia del rim · z = ganancia del especular (1 = vegetación/objetos; obra: 0,35 y 0) ·
+    // w = ancho del pincel en píxeles (`prop_vol.frag`).
     vec4  u_flags;
-    // Fade by scatter LEVEL (`lib/instance_lod.glsl`): lodA = (k, ind0, ind1, range) · lodB = (lTop, lMax, -, -).
+    // Fade by scatter LEVEL (`lib/instance_lod.glsl`): lodA = (k, -, -, range) · lodB = (lTop, -, -, -).
     // All zero = no fade (passes without a nested scatter).
     vec4  u_lodA;
     vec4  u_lodB;

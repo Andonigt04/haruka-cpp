@@ -42,19 +42,16 @@ bool IsoSurface::init(RHI::Device* dev, uint32_t capacity) {
 
 void IsoSurface::shutdown() {
     if (!m_dev) return;
-    auto kill = [&](RHI::BufferHandle& b) { if (RHI::valid(b)) m_dev->destroy(b); b = {}; };
-    kill(m_params); for (auto& b : m_pass) kill(b);
-    kill(m_cell); kill(m_out); kill(m_idx); kill(m_cmd); kill(m_cmdRb); kill(m_zeroUbo);
+    for (auto& b : m_pass) b.reset();
+    m_params.reset(); m_cell.reset(); m_out.reset(); m_idx.reset(); m_cmd.reset(); m_cmdRb.reset(); m_zeroUbo.reset(); m_pipe.reset();
     m_polled = false;
-    if (RHI::valid(m_pipe)) m_dev->destroy(m_pipe);
-    m_pipe = {};
     m_dev = nullptr;
     m_cells = 0;
 }
 
 void IsoSurface::ensureCells(size_t cells) {
     if (cells <= m_cells && RHI::valid(m_cell)) return;
-    if (RHI::valid(m_cell)) m_dev->destroy(m_cell);
+    m_cell.reset();
     m_cells = cells;
     m_cell = m_dev->createBuffer(RHI::BufferUsage::Storage, cells * sizeof(Vertex), nullptr, RHI::BufferMemory::Static);
 }
@@ -139,16 +136,14 @@ bool IsoSurface::readBack(std::vector<Vertex>& out, uint32_t& written) {
             m_dev->endFrame();
         }
     };
-    RHI::BufferHandle rc = m_dev->createBuffer(RHI::BufferUsage::Storage, 24, nullptr, RHI::BufferMemory::Readback);
+    RHI::OwnedBuffer rc(m_dev->createBuffer(RHI::BufferUsage::Storage, 24, nullptr, RHI::BufferMemory::Readback));
     copyAndWait(m_cmd, rc, 24);
     if (const uint32_t* c = (const uint32_t*)m_dev->mappedData(rc)) written = c[0];
-    m_dev->destroy(rc);
     if (written == 0) return true;
-    RHI::BufferHandle rv = m_dev->createBuffer(RHI::BufferUsage::Storage, (size_t)written * sizeof(Vertex), nullptr, RHI::BufferMemory::Readback);
+    RHI::OwnedBuffer rv(m_dev->createBuffer(RHI::BufferUsage::Storage, (size_t)written * sizeof(Vertex), nullptr, RHI::BufferMemory::Readback));
     copyAndWait(m_out, rv, (size_t)written * sizeof(Vertex));
     const Vertex* v = (const Vertex*)m_dev->mappedData(rv);
     if (v) out.assign(v, v + written);
-    m_dev->destroy(rv);
     return v != nullptr;
 }
 

@@ -24,7 +24,9 @@
 #include "Haruka/Tools/ProcGraph/TreeTextures.h"   // TreeCombineRGBNode (bake de material per-pixel)
 #include "Haruka/Tools/ProcGraph/ProcTexture.h"    // evaluateToRGBA / evaluateToNormalMap / createRHIFromRGBA
 
+#include <limits>
 #include <algorithm>
+#include <map>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -61,17 +63,11 @@ static_assert(sizeof(PropShadowUBO) == 80, "PropShadowUBO std140 size mismatch")
 PropSystem::~PropSystem() { shutdown(); }
 
 void PropSystem::shutdown() {
-    if (RHI::Device* dev = RHI::device()) {
-        if (valid(m_shadowUBO)) dev->destroy(m_shadowUBO);
-        if (valid(m_instPSO))   dev->destroy(m_instPSO);
-        if (valid(m_shadowPSO)) dev->destroy(m_shadowPSO);
-    }
-    m_shadowUBO = {}; m_instPSO = {}; m_shadowPSO = {};
-    if (RHI::Device* dev = RHI::device())
-        for (auto& [id, g] : m_pieceGpu) { if (valid(g.vbo)) dev->destroy(g.vbo); if (valid(g.ebo)) dev->destroy(g.ebo); }
+    if (m_solidsJob.valid()) m_solidsJob.wait();
+    if (m_solidsRes) { Renderer::resources().release(m_solidsRes); m_solidsRes = 0; m_solidsVersion = 0; m_solidsAnchor = glm::dvec3(1e300); }
+    m_volumes.shutdown();
+    m_shadowUBO.reset(); m_instPSO.reset(); m_shadowPSO.reset(); m_coverPSO.reset(); m_coverFadePSO.reset();
     m_pieceGpu.clear(); m_pieceSrcMesh.clear();
-    if (RHI::Device* dev = RHI::device(); dev && valid(m_coverPSO)) dev->destroy(m_coverPSO);
-    m_coverPSO = {};
     m_cover.shutdown();
     m_coverTried = false; m_coverDirty = true; m_coverProtoNames.clear();
     m_instancing.reset();
@@ -121,7 +117,7 @@ bool PropSystem::nestedOn() const {
 }
 
 void PropSystem::configureScatter(PropScatterParams& params) {
-    params.maxProps = 300000;
+    params.maxProps = std::numeric_limits<int>::max();   // sin tope: cuántos caben lo dicen los ms (`propThinPx`)
     params.fadeInM  = kRingFadeM;
     // ⚠️ NO hay horizonte de cúmulos "por carga" NI "por autor" AQUÍ. La fusión sale del bioma/clima
     // (la capa sólo se coloca donde su ecología la acepta) + el NIVEL de celda del cubo (lo decide
@@ -147,10 +143,12 @@ void PropSystem::configureScatter(PropScatterParams& params) {
     // Ver `PropPixelLod` y docs/history/2026-12-05-props-nested-pixel-lod.md
     if (nestedOn()) {
         params.pixelLod.pixPerRad = m_pixPerRad;
-        params.pixelLod.clumpPx   = kNestedClumpPx;
-        params.pixelLod.indPx     = kNestedIndPx;
         params.pixelLod.marginM   = kNestedMarginM;
         params.pixelLod.rangeM    = m_ringM;
+        // Al ralear más, primero se van fundiendo los que sobran y luego se siembra sin ellos.
+        m_thinLaunch = m_thin.shown > 0.0f ? std::min(m_thin.want, m_thin.shown) : m_thin.want;
+        params.pixelLod.thinPx    = m_thinLaunch;
+        m_topLaunch = propNestedLod(params.pixelLod, params.radius, params.lods[0].cellM).lTop;
         m_launchPixPerRad = m_pixPerRad;
         m_rangeLaunchM    = m_ringM;
     }
@@ -221,6 +219,7 @@ PropSystem::ScatterJob PropSystem::makeJob(const ScatterContext& ctx) {
 void PropSystem::applyScatter(std::shared_ptr<ScatterOutput> outBase, const ApplyContext& ctx) {
     PropOutput& res = static_cast<PropOutput&>(*outBase);
     m_rangeAppliedM = m_rangeLaunchM;   // lo que la GPU ya puede pesar (lo emitió este scatter)
+    m_thin.seeded(m_thinLaunch); m_topApplied = m_topLaunch;
     const glm::dvec3 planetC = ctx.planetC;
     const double     planetR = ctx.planetR;
     Core::Camera*    camera  = ctx.camera;
@@ -371,20 +370,31 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
         const float target = std::min(m_ringM, m_rangeAppliedM);
         if (target < m_rangeShownM || m_rangeShownM <= 0.0f) m_rangeShownM = target;   // encoger: ya
         else m_rangeShownM = std::min(target, m_rangeShownM + kRangeEaseMps * (float)dt);
+        const glm::dvec3 cam = glm::dvec3(f.camera->position);
+        const double scale = Settings::foliageBudgetScale();
+        // La GPU la lleva a su presupuesto el DETALLE de malla (abajo, con los mismos ms). Quitar props por ella solo toca cuando ese
+        // mando ya no da más de sí; mientras le quede, «justo en el presupuesto» no es «no cabe» (los dos lazos se pisaban).
+        const double gpuBudget = kPropBudgetMs * scale;
+        const double gpuMs = m_loadDriven && m_propDetail > kThinBelowDetail ? std::min(m_propMsSmooth, 0.87 * gpuBudget) : m_propMsSmooth;
+        const bool reseed = m_thin.step(dt, glm::length(cam - m_thinCam), m_propCpuMs, kPropCpuBudgetMs * scale, gpuMs, gpuBudget);
+        m_thinCam = cam;
+        if (reseed && !scattering()) m_rescatter = true;
     }
     PropNestedLod nl;
-    float lodDHi2[32], lodDLo2[32];   // tienda de la masa de nivel L: peso > 0 si dLo < d < dHi
+    float wholeD2[32], goneD2[32];   // por rango: hasta dónde está entero y dónde ya no está (m²)
     // Sin planeta conocido no hay niveles (dependen de su radio): bandas hasta que la re-siembra lo fije.
-    const bool nested = nestedOn() && m_rangeAppliedM > 0.0f && m_planetR > 0.0;
+    const bool nested = nestedOn() && m_rangeAppliedM > 0.0f && m_planetR > 0.0 && m_thin.shown > 0.0f;
     if (nested) {
-        PropPixelLod pl; pl.pixPerRad = m_pixPerRad; pl.clumpPx = kNestedClumpPx; pl.indPx = kNestedIndPx;
+        PropPixelLod pl; pl.pixPerRad = m_pixPerRad;
         pl.rangeM = m_rangeShownM;
+        pl.thinPx = m_thin.shown;
         nl = propNestedLod(pl, m_planetR, 12.0f);
+        nl.lTop = std::max(nl.lTop, m_topApplied);   // los rangos más gruesos que este no se sembraron
+        m_farRank = glm::vec4((float)nl.k, (float)nl.lFine, (float)nl.lTop, nl.range);
         for (int L = 0; L < 32; ++L) {
-            const double hi = (L <= nl.lTop) ? 1e30 : std::exp2(nl.k - (L - 1));
-            const double lo = (L >= nl.lMax) ? 0.0  : std::exp2(nl.k - (L + 1));
-            lodDHi2[L] = (float)std::min(hi * hi, 1e30);
-            lodDLo2[L] = (float)(lo * lo);
+            const double whole = std::min(nl.wholeM(L), 0.9 * (double)nl.range), gone = std::min(nl.goneM(L), (double)nl.range);
+            wholeD2[L] = (float)(whole * whole);
+            goneD2[L]  = (float)(gone * gone);
         }
     }
 
@@ -454,7 +464,7 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
         double propMs = 0.0;
         if (RHI::Device* dev = RHI::device())
             for (const auto& s : dev->gpuScopes())
-                if (s.name == kPropScope) { propMs = s.ms; break; }
+                if (s.name == kPropScope || s.name == kPropFarScope) propMs += s.ms;
         if (propMs > 0.0) {
             m_loadDriven = true;
             // semilla: el primer muestreo ES el estado, y el detalle arranca en EQUILIBRIO
@@ -536,8 +546,12 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
     // reproducible entre jugadores — la roca aguanta hasta el borde del anillo, el cúmulo usa su
     // huella, y el árbol se queda en su ~1 px natural. Un barrido antes del bucle: protoCount ≈ decenas.
     std::vector<float> cullRadius((size_t)protoCount, 8.0f);
-    for (int pi = 0; pi < protoCount; ++pi)
+    std::vector<Cull::LodCost> lodCosts((size_t)protoCount);
+    for (int pi = 0; pi < protoCount; ++pi) {
         cullRadius[(size_t)pi] = propCullRadiusM(m_registry.prototype(pi).name);
+        const auto it = m_protoMesh.find(m_registry.prototype(pi).name);
+        lodCosts[(size_t)pi] = lodCost(it != m_protoMesh.end() ? &it->second : nullptr);
+    }
 
     // Buckets por (prototipo, nivel), reusados entre frames: UN barrido O(N) del registro (antes
     // era O(prototipos × instancias) y era el grueso de los 39 ms del pase).
@@ -583,6 +597,26 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
     m_instancing->reserve(m_registry.instances().size() * 2 + 65536);
     const glm::vec3 originRel = glm::vec3(m_origin - camD);
 
+    // DE MALLA A VOLUMEN, por píxeles: lo que mide menos de `PropVolumePass::kMaxPx` (su vóxel fino ya es medio píxel) lo
+    // dibuja `drawFar`. `farK2[p]` = (tamaño · px por radián / kMaxPx)²: pasa a volumen si d² ≥ escala² · farK2.
+    static const bool s_volOn = [] { const char* e = std::getenv("HARUKA_PROP_VOLUME"); return !(e && e[0] == '0'); }();
+    m_farKeys.clear(); m_farInst.clear();
+    std::vector<float> farK2((size_t)protoCount, 1e30f);
+    std::vector<int>   farIx((size_t)protoCount, -1);
+    if (s_volOn) {
+        for (int pi = 0; pi < protoCount; ++pi) {
+            const InstancedPrototype& proto = m_registry.prototype(pi);
+            if (proto.name.empty() || m_volumes.has(proto.name)) continue;
+            if (const PrototypeGpu* pg = prototypeGpu(proto)) m_volumes.add(proto.name, bakePrototypeMesh(proto, 1.0f), pg->mean);
+        }
+        m_volumes.update();
+        for (int pi = 0; pi < protoCount; ++pi) {
+            farIx[(size_t)pi] = m_volumes.index(m_registry.prototype(pi).name);
+            const float k = m_volumes.sizeM(farIx[(size_t)pi]) * m_pixPerRad / PropVolumePass::kMaxPx;
+            if (k > 0.0f) farK2[(size_t)pi] = k * k;
+        }
+    }
+
     // SONDA: cuanto cuesta el barrido (cullar + agrupar), medida cada 2 s.
     using PClock = std::chrono::steady_clock;
     const auto tSweep0 = PClock::now();
@@ -607,16 +641,21 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
             const glm::vec3 posF = m_gpu[ii].position + originRel;
             int lod = 0;
             // Peso CERO en la GPU (`lib/instance_lod.glsl`) = ni se envía: mismas cotas, al cuadrado.
-            if (nested && io.lodKind != 0) {
-                const float d2 = glm::dot(posF, posF);
-                const bool none = d2 >= nl.range * nl.range ||
-                    (io.lodKind == 1 ? d2 >= nl.ind1 * nl.ind1
-                                     : (d2 <= nl.ind0 * nl.ind0 || d2 >= lodDHi2[io.lodLevel & 31] ||
-                                        d2 <= lodDLo2[io.lodLevel & 31]));
-                if (none) continue;
+            const float d2 = glm::dot(posF, posF);
+            const bool ranked = nested && io.lodKind != 0;
+            if (ranked && d2 >= goneD2[io.lodLevel & 31]) continue;
+            cull = propCull(posF, io.scale * cullRadius[(size_t)pi], lod, lodCosts[(size_t)pi]);
+            if (cull == 0) {
+                ++nKept;
+                // Por píxeles, o porque se está yendo: el volumen sabe ser transparente; la malla, no.
+                const bool leaving = ranked && d2 > wholeD2[io.lodLevel & 31] && farK2[(size_t)pi] < 1e30f;
+                // Al que le falta una rama va de malla: el volumen es del prop entero.
+                if ((leaving || d2 >= io.scale * io.scale * farK2[(size_t)pi]) && io.breakMask == 0u) {
+                    uint32_t db; std::memcpy(&db, &d2, 4);
+                    m_farKeys.push_back(((uint64_t)db << 32) | ii);
+                    ++m_drawnCounts[(size_t)pi];
+                } else m_buckets[(size_t)(pi * kLods + lod)].push_back(ii);
             }
-            cull = propCull(posF, io.scale * cullRadius[(size_t)pi], lod);
-            if (cull == 0) { m_buckets[(size_t)(pi * kLods + lod)].push_back(ii); ++nKept; }
         }
         if (snapshotDbg) {
             PropPrototypeDebug& dbg = m_scatterDebug[(size_t)pi];
@@ -640,6 +679,32 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
         }
     }
 
+    // LOS DE LEJOS, ordenados de lejos a cerca (se mezclan con lo de detrás): radix de 2 pasadas por los 22 bits altos de d²
+    // (orden a ~0,05 % de la distancia). Los bits de un float positivo ordenan como el número.
+    if (!m_farKeys.empty()) {
+        HARUKA_PROFILE("prop.far.sort");
+        m_farTmp.resize(m_farKeys.size());
+        for (int shift : { 41, 52 }) {
+            uint32_t at[2049] = {};
+            for (const uint64_t k : m_farKeys) ++at[2048u - (uint32_t)((k >> shift) & 2047u)];
+            for (int i = 1; i <= 2048; ++i) at[i] += at[i - 1];
+            for (const uint64_t k : m_farKeys) m_farTmp[at[2047u - (uint32_t)((k >> shift) & 2047u)]++] = k;
+            m_farKeys.swap(m_farTmp);
+        }
+        m_farInst.resize(m_farKeys.size());
+        for (size_t i = 0; i < m_farKeys.size(); ++i) {
+            const uint32_t ii = (uint32_t)m_farKeys[i];
+            m_farInst[i] = m_gpu[ii];
+            m_farInst[i].breakMask = PropVolumePass::tag(m_gpu[ii].breakMask, farIx[(size_t)insts[ii].prototype]);
+        }
+        m_farParams = makeParams(PrototypeGpu{}, windWorld, propTime, originRel, f);
+        m_farParams.flags.x = m_pixPerRad;
+        if (nested) {
+            m_farParams.lodA = glm::vec4((float)nl.k, 0.0f, 0.0f, nl.range);
+            m_farParams.lodB = glm::vec4((float)nl.lTop, 0.0f, 0.0f, 0.0f);
+        }
+    }
+
     for (int pi = 0; pi < protoCount; ++pi) {
         const InstancedPrototype& proto = m_registry.prototype(pi);
         if (proto.name.empty()) continue;
@@ -660,8 +725,8 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
 
         PropParams pp = makeParams(pg, windWorld, propTime, originRel, f);
         if (nested) {
-            pp.lodA = glm::vec4((float)nl.k, nl.ind0, nl.ind1, nl.range);
-            pp.lodB = glm::vec4((float)nl.lTop, (float)nl.lMax, 0.0f, 0.0f);
+            pp.lodA = glm::vec4((float)nl.k, 0.0f, 0.0f, nl.range);
+            pp.lodB = glm::vec4((float)nl.lTop, 0.0f, 0.0f, 0.0f);
         }
 
         // UN DRAW POR NIVEL: el instancing sigue intacto y lo que baja es la geometria por instancia.
@@ -689,7 +754,7 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
             { HARUKA_PROFILE("prop.upload+draw"); m_instancing->render(ctx, pg.indexCount[lod], 1); }
             ++stats.renderedDrawCalls;
         }
-        m_drawnCounts[(size_t)pi] = drawnTotal;
+        m_drawnCounts[(size_t)pi] += drawnTotal;
     }
 
     // Diagnóstico no-diag (protegido por s_logProps cada ~2 s): tamaño REAL del registro y lotes
@@ -702,8 +767,8 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
             for (int li = 0; li < protoCount * kLods; ++li)
                 if (!m_buckets[(size_t)li].empty()) ++noVacios;
             HARUKA_LOGI("PropInst",
-                        "registro=%zu (arena hi-ring=%zu) · protoCount=%d · buckets no vacios=%zu · lotes subidos=%d · arena %zu/%zu",
-                        m_registry.instances().size(), m_arenaHiRing, protoCount, noVacios,
+                        "registro=%zu · raleo %.1f px · %.2f ms CPU (pico %.2f) · pico %.2f ms GPU (arena hi-ring=%zu) · protoCount=%d · buckets no vacios=%zu · lotes subidos=%d · arena %zu/%zu",
+                        m_registry.instances().size(), (double)m_thin.shown, m_propCpuMs, m_thin.cpuPeakMs, m_thin.gpuPeakMs, m_arenaHiRing, protoCount, noVacios,
                         m_instancing->ringSize(), m_instancing->arenaUsed(), m_instancing->arenaCap());
         }
     }
@@ -738,8 +803,27 @@ void PropSystem::draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
             }
         }
     }
+    {
+        const double ms = std::chrono::duration<double, std::milli>(PClock::now() - tSweep0).count();
+        m_propCpuMs = m_propCpuMs <= 0.0 ? ms : m_propCpuMs + (std::min(ms, 4.0 * m_propCpuMs) - m_propCpuMs) * 0.05;
+    }
     drawPieces(ctx, f, windWorld, propTime, camD, stats);
     if (valid(f.scenePSO)) ctx->bindPipeline(f.scenePSO);   // restaura el PSO de escena (el cierre lo asume)
+}
+
+void PropSystem::drawFar(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
+    if (m_farInst.empty() || !m_instancing || !ctx) return;
+    { HARUKA_PROFILE("scene.prop.far"); HARUKA_GPU_SCOPE("scene.prop.far");
+      m_volumes.draw(ctx, *m_instancing, f.perFrameUBO, m_farParams, m_farInst); }
+    ++stats.renderedDrawCalls;
+    stats.renderedTriangles += (int)m_farInst.size() * 12;
+    static double s_last = -1e9;
+    if (f.diagClock - s_last > 2.0) {
+        s_last = f.diagClock;
+        HARUKA_LOGDIAG("PropVolume", "%zu instancias de lejos como volumen (%.1f MB)", m_farInst.size(), (double)m_volumes.gpuBytes() / 1048576.0);
+    }
+    m_farInst.clear();   // lo de este frame: si el siguiente no pasa por `draw`, no se repite
+    if (valid(f.scenePSO)) ctx->bindPipeline(f.scenePSO);
 }
 
 // ── los trozos de lo que se rompe ─────────────────────────────────────────────────────────────
@@ -763,7 +847,7 @@ const PropSystem::PieceGpu* PropSystem::pieceGpu(const Piece& p) {
         g.ebo = dev->createBuffer(RHI::BufferUsage::Index, tm.indices.size() * sizeof(unsigned int), tm.indices.data());
         g.indexCount = (uint32_t)tm.indices.size();
     }
-    return &m_pieceGpu.emplace(p.id, g).first->second;
+    return &m_pieceGpu.emplace(p.id, std::move(g)).first->second;
 }
 
 const Haruka::Tools::ProcGraph::TreeMeshData& PropSystem::pieceSrcMesh(int proto) {
@@ -781,7 +865,6 @@ uint32_t PropSystem::pieceFromInstance(size_t idx, const glm::dvec3& planetC, do
     const InstancedPrototype& proto = m_registry.prototype(io.prototype);
     if (isClumpProto(proto.name)) return 0;
     const PropShapeKind kind = propShapeKind(proto.name);
-    if (kind == PropShapeKind::House) return 0;
 
     // Su marco: el MISMO que el dibujo y los colliders (`propInstance` / `propInstanceBasis`), en doble.
     const glm::dvec3 origin = planetC + glm::dvec3(io.dir) * (planetR + (double)io.heightM);
@@ -799,8 +882,7 @@ uint32_t PropSystem::pieceFromInstance(size_t idx, const glm::dvec3& planetC, do
         id = m_pieces.addRock(Materials::convexFromPoints(pts), rockMat, origin, rot, glm::dvec3(0.0), glm::dvec3(0.0), look, /*anchored*/true);
     } else {
         // El esqueleto con el que se horneó la malla: cada parte es la del vértice (`partId`), las ya arrancadas no.
-        const PropTreeParams tp = propTreeParams(proto.name);
-        const auto sk = Haruka::Tools::ProcGraph::treeSkeleton((int)proto.meshSeed, tp.height, tp.trunkR, tp.style);
+        const auto sk = propSkeleton(proto.name, proto.meshSeed);
         std::vector<glm::dvec3> a, b; std::vector<double> ra, rb; std::vector<int> ids;
         for (size_t i = 0; i < sk.parts.size(); ++i) {
             const auto& p = sk.parts[i];
@@ -962,10 +1044,8 @@ PropSystem::Strike PropSystem::strikeAt(const glm::dvec3& center, double radius,
 }
 
 void PropSystem::sweepPieceGpu() {
-    RHI::Device* dev = RHI::device();
     for (auto it = m_pieceGpu.begin(); it != m_pieceGpu.end();) {
         if (m_pieces.find(it->first)) { ++it; continue; }
-        if (dev) { if (valid(it->second.vbo)) dev->destroy(it->second.vbo); if (valid(it->second.ebo)) dev->destroy(it->second.ebo); }
         it = m_pieceGpu.erase(it);
     }
 }
@@ -1082,7 +1162,8 @@ void PropSystem::drawShadows(RHI::Context* ctx, const glm::mat4& lightSpace, Cor
         if (itMesh == m_protoMesh.end()) continue;      // malla aun sin hornear
         const PrototypeGpu& pg = itMesh->second;
         // LAS SOMBRAS USAN UN NIVEL FIJO, el intermedio: solo aporta la silueta y todo esta cerca.
-        const int kShadowLod = 1;
+        // El de un modelo de archivo pesa miles de triangulos: ahi, el ultimo.
+        const int kShadowLod = pg.indexCount[1] / 3 > 2000 ? 2 : 1;
         const int sl = (pg.indexCount[kShadowLod] > 0 && valid(pg.vbo[kShadowLod])) ? kShadowLod : 0;
         if (pg.indexCount[sl] == 0 || !valid(pg.vbo[sl]) || !valid(pg.ebo[sl])) continue;
         const auto& bucket = m_shadowBuckets[(size_t)pi];
@@ -1280,8 +1361,9 @@ const std::vector<int>& PropSystem::meshShapesFor(int protoIdx, Physics::Physics
 #ifdef HARUKA_MOD_PHYSICS
     if (!phys || protoIdx < 0 || protoIdx >= m_registry.prototypeCount()) return ids;
     const auto& proto = m_registry.prototype(protoIdx);
-    // A DETALLE MAXIMO: la colision no depende del LOD.
-    const Haruka::Tools::ProcGraph::TreeMeshData tm = bakePrototypeMesh(proto, 1.0f);
+    // A DETALLE MAXIMO: la colision no depende del LOD. Un modelo de archivo, con su nivel 1: el mismo tronco y las mismas
+    // ramas sin las ramitas, que son miles de triangulos con los que nadie choca.
+    const Haruka::Tools::ProcGraph::TreeMeshData tm = bakePrototypeMesh(proto, PropModel::find(proto.name) ? 0.6f : 1.0f);
     if (tm.positions.empty() || tm.indices.empty()) return ids;
 
     int maxPart = 0;
@@ -1425,10 +1507,43 @@ void PropSystem::onLayerTable(const PropLayerTable& table, uint32_t seed) {
         PropLayerTable one; one.layers.push_back(L);
         sig += one.toJSON().dump();
     }
+    for (const PropLayer& L : table.layers) if (!isMassLayer(L)) { PropLayerTable one; one.layers.push_back(L); sig += one.toJSON().dump(); }
     if (sig == m_coverSig) return;
     m_coverSig = sig; m_coverSeed = seed;
     m_coverWant = std::move(want);
+    m_farLayers = table.layers;
     m_coverDirty = true;
+}
+
+// LO SÓLIDO CERCANO, para la siembra en GPU. Se rehace cuando cambia el mundo o la cámara se aleja del ancla; mientras, vale el
+// anterior: lleva su propia ancla.
+void PropSystem::syncSolids(const glm::dvec3& cam, const glm::dvec3& up, double reachM, GroundCover::Frame& cf) {
+    if (!m_solids) return;
+    const std::shared_ptr<const SolidFootprints::Snapshot> s = m_solids->snapshot();
+    constexpr double kStepM = 32.0;
+    const double half = std::clamp(std::exp2(std::ceil(std::log2(std::max(reachM + kStepM + 8.0, 1.0)))), 128.0, 1024.0);
+    const bool busy = m_solidsJob.valid() && m_solidsJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+    if (!busy && s->version != 0 && (s->version != m_solidsVersion || half > m_solidsHalfM || glm::length(cam - m_solidsAnchor) > kStepM)) {
+        if (!m_solidsRes) m_solidsRes = Renderer::resources().create("solids", false);
+        m_solidsVersion = s->version; m_solidsHalfM = half; m_solidsAnchor = cam;
+        m_solidsJob = Core::Jobs::jobs().submit(Core::Jobs::Priority::Streaming, [s, cam, up, half, id = m_solidsRes] {
+            auto pack = std::make_shared<SolidsPack>();
+            pack->anchor = cam;
+            SolidFootprints::packGpu(*s, cam, up, half, pack->words);
+            Renderer::resources().publish<SolidsPack>(id, pack, [](const void* cpu) {
+                const SolidsPack& p = *static_cast<const SolidsPack*>(cpu);
+                Renderer::GpuSet set;
+                if (RHI::Device* dev = RHI::device())
+                    set.buffers = { dev->createBuffer(RHI::BufferUsage::Storage, p.words.size() * 4u, p.words.data(), RHI::BufferMemory::Static) };
+                set.meta = std::make_shared<const glm::dvec3>(p.anchor);
+                return set;
+            });
+        });
+    }
+    if (const Renderer::GpuSet* g = m_solidsRes ? Renderer::resources().gpu(m_solidsRes) : nullptr; g && !g->buffers.empty() && g->meta) {
+        cf.solids = g->buffers[0];
+        cf.solidsAnchor = *g->metaAs<glm::dvec3>();
+    }
 }
 
 void PropSystem::prepareCover(RHI::Context* ctx, const CoverFrame& f) {
@@ -1449,28 +1564,152 @@ void PropSystem::prepareCover(RHI::Context* ctx, const CoverFrame& f) {
         m_coverProtoNames.clear();
         for (const GroundCover::Kind& k : m_coverWant) m_coverProtoNames.push_back(k.layer.prototypeNames()[k.variant]);
         m_cover.setKinds(m_coverWant, m_coverSeed);
+        measureFarLook();
     }
-    if (m_cover.kindCount() == 0) return;
     HARUKA_PROFILE("props.cubierta");
     m_coverClock += std::max(f.dt, 0.0f);
+    m_coverMovedM += glm::length(glm::dvec3(f.camera->position) - m_coverCam); m_coverCam = f.camera->position;
 
     const glm::dvec3 cam(f.camera->position);
     const glm::dvec3 up = glm::normalize(cam - planet->config().position);
     PxLod px; px.focalPx = (float)f.view.focalPx();
-    px.widthM = m_cover.config().widthM; px.thrPx = m_cover.thrPx(); px.widenMax = m_cover.config().widenMax;
+    px.widthM = m_cover.config().widthM; px.thrPx = m_cover.thrPx(); px.tallM = m_cover.config().tallM;
     Planet::GroundView gv;
-    if (!planet->groundView(cam, (double)pxReachM(px) + 8.0, gv)) return;   // bajo el agua o en el aire: nada que sembrar
+    const bool ground = planet->groundView(cam, (double)pxReachM(px) + 8.0, gv);
+    // LA CUBIERTA DE LEJOS: la misma regla y la misma ley de píxeles que esta siembra, para que el terreno pinte justo lo
+    // que las instancias dejan de cubrir. Se da aunque no se siembre (desde el aire se ve el prado de lejos igual).
+    {
+        Terrain::FarCoverUBO& fc = m_farCover;
+        fc = Terrain::FarCoverUBO{};
+        fc.px = glm::vec4(px.focalPx, px.widthM, px.thrPx, px.tallM);
+        int n = 0;
+        std::string map;
+        for (const FarLook& fl : m_farLook) {
+            if (n >= Terrain::FarCoverUBO::kMaxKinds) break;
+            const PropLayer& L = m_farLayers[(size_t)fl.layer];
+            const CoverLayerGpu g = makeCoverLayer(L, m_coverSeed, fl.layer);
+            Terrain::FarCoverKind& e = fc.kinds[n];
+            if (!L.densityMap.empty()) {
+                if (map.empty()) map = L.densityMap;
+                if (map != L.densityMap) continue;   // un solo mapa a la vez: avisado al medir
+                e.law.y = 1.0f; e.law.z = L.mapForcesBiome ? 1.0f : 0.0f;
+            }
+            e.bandA = g.bandA; e.bandB = g.bandB; e.bandC = g.bandC; e.ids = g.ids; e.ids.x &= fl.biomes; e.look = fl.look; e.mat = fl.mat;
+            // Lo del LECHO (aguanta cualquier hondura) no se pinta de lejos: lo tapa el agua.
+            if (fl.ranked && L.waterMaxM >= PropLayer::kAnyWaterM) e.ids.w = glm::floatBitsToUint(-PropLayer::kWetShoreM);
+            e.law.x = fl.ranked ? 1.0f : 0.0f;
+            e.law.w = fl.ranked ? 0.0f : m_cover.config().elemPerM2;
+            e.dens = glm::vec4(L.density * fl.share, L.buryM, 1.0f / fl.share, fl.ranked && L.claimRadius > 0.0f ? 1.0f : 0.0f);
+            ++n;
+        }
+        fc.rank = m_farRank;
+        {
+            using Planet::Biome;
+            for (int b = 0; b < (int)Biome::COUNT; ++b) if (Planet::biomeAcceptsForestMap((Biome)b)) fc.forest.x |= 1u << b;
+            fc.forest.y = 1u << (int)Planet::forestBiomeForTemp(0.0f);
+            fc.forest.z = 1u << (int)Planet::forestBiomeForTemp(15.0f);
+            fc.forest.w = 1u << (int)Planet::forestBiomeForTemp(30.0f);
+        }
+        fc.misc = glm::vec4((float)planet->radius(), ground ? gv.seaLevelM : 0.0f, (float)n, n > 0 ? 1.0f : 0.0f);
+        if (Planet::TerrestrialPlanet* tpm = f.planets->activeTerrestrialMut()) tpm->setFarCover(n > 0 ? &m_farCover : nullptr, map);
+    }
+    if (!ground || m_cover.kindCount() == 0) return;   // bajo el agua o en el aire: nada que sembrar
 
     GroundCover::Frame cf;
     cf.view = f.view;
     cf.groundM = planet->sampleHeight(up);
     cf.ground = &gv;
     cf.now = m_coverClock;
-    m_cover.dispatch(ctx, cf, [&](size_t i) -> uint32_t {
+    syncSolids(cam, up, (double)pxReachM(px), cf);
+    m_cover.dispatch(ctx, cf, [&](size_t i, int lod) -> uint32_t {
         const int pi = i < m_coverProtoNames.size() ? findPrototype(m_coverProtoNames[i]) : -1;
         const PrototypeGpu* pg = pi >= 0 ? prototypeGpu(m_registry.prototype(pi)) : nullptr;
-        return pg ? pg->indexCount[kCoverLod] : 0u;
+        return pg ? pg->indexCount[lod] : 0u;
     });
+}
+
+// EL ASPECTO DE LEJOS de cada capa de la cubierta, MEDIDO de su malla (no a ojo): el color medio de sus vértices
+// pesado por superficie, y cuánta hoja hay por m² de suelo a densidad 1 = candidatos/m² × superficie de UNA cara de
+// la mata (las briznas llevan las dos) × escala² (la de la cubierta por la media de la capa). Las variantes de una
+// capa se reparten los candidatos: se promedian.
+void PropSystem::measureFarLook() {
+    m_farLook.clear();
+    struct Acc { glm::dvec4 look{0.0}, mat{0.0}; int n = 0; };
+    std::map<int, Acc> acc;
+    for (size_t i = 0; i < m_cover.kindCount() && i < m_coverProtoNames.size(); ++i) {
+        const GroundCover::Kind& k = m_cover.kind(i);
+        const int pi = findPrototype(m_coverProtoNames[i]);
+        if (pi < 0) continue;
+        const PropLook lk = measurePropLook(bakePrototypeMesh(m_registry.prototype(pi), 1.0f));
+        if (lk.area <= 0.0f) continue;
+        const PrototypeGpu* pg = prototypeGpu(m_registry.prototype(pi));   // el material con que se dibuja la mata
+        const PropMeanMaterial mm = pg ? pg->mean : PropMeanMaterial{};
+        const double s = (double)m_cover.config().baseScale * 0.5 * ((double)k.layer.scaleMin + (double)k.layer.scaleMax);
+        const double leaf = (double)m_cover.config().elemPerM2 * (0.5 * lk.area) * s * s;
+        auto& e = acc[k.layerIndex];
+        e.look += glm::dvec4(glm::dvec3(lk.color * mm.albedo), leaf); e.n += 1;
+        e.mat += glm::dvec4(lk.ny, mm.metallic, mm.roughness, mm.ao);
+    }
+    // ÁRBOLES, ARBUSTOS, ROCAS…: por capa y variante (cada una con sus biomas). Lo que tapa uno es su SILUETA, y la ley del
+    // manto pide hoja por m² e inclinación: se dan las que proyectan justo esa silueta desde arriba y de lado.
+    const double cellM2 = [&] {
+        const PropNestedLod nl = propNestedLod(PropPixelLod{ 1.0f }, std::max(m_planetR, 1.0), 12.0f);
+        return 4.0 * 3.14159265358979 * m_planetR * m_planetR / 6.0 / std::exp2(2.0 * nl.lFine);
+    }();
+    std::string map0;
+    for (size_t li = 0; li < m_farLayers.size() && m_planetR > 0.0; ++li) {
+        const PropLayer& L = m_farLayers[li];
+        if (isMassLayer(L) || L.mesh.empty() || !L.zones.empty()) continue;
+        if (!L.densityMap.empty()) {
+            if (map0.empty()) map0 = L.densityMap;
+            if (map0 != L.densityMap) HARUKA_LOGW("PropSystem", "capa '%s': el terreno solo pinta de lejos con UN mapa de densidad (%s)", L.name.c_str(), map0.c_str());
+        }
+        std::vector<PropVariant> vars = L.variants;
+        if (vars.empty()) { PropVariant v; v.mesh = L.mesh; v.seeds = L.seeds; vars.push_back(v); }
+        for (const PropVariant& v : vars) {
+            if (v.mesh.empty() || v.weight <= 0.0f) continue;
+            FarLook fl; fl.layer = (int)li; fl.ranked = true; fl.biomes = 0u;
+            double share = 0.0; int nb = 0;
+            for (int b = 0; b < (int)Planet::Biome::COUNT; ++b) {
+                const std::string key = Planet::biomeKey((Planet::Biome)b);
+                if (!v.allowed({}, {}, key)) continue;
+                double sum = 0.0;
+                for (const PropVariant& o : vars) if (!o.mesh.empty() && o.weight > 0.0f && o.allowed({}, {}, key)) sum += o.weight;
+                fl.biomes |= 1u << b; share += v.weight / sum; ++nb;
+            }
+            if (nb == 0) continue;
+            fl.share = (float)(share / nb);
+            const int seeds = std::max(1, v.seeds), nm = std::min(seeds, 2);   // dos mallas bastan: son la misma especie
+            const double s2 = ((double)L.scaleMin * L.scaleMin + (double)L.scaleMin * L.scaleMax + (double)L.scaleMax * L.scaleMax) / 3.0;
+            double top = 0.0, side = 0.0; glm::dvec3 col(0.0), mt(0.0); int got = 0;
+            for (int k = 0; k < nm; ++k) {
+                const int pi = findPrototype(propProtoName(v.mesh, k, seeds));
+                if (pi < 0) continue;
+                const Tools::ProcGraph::TreeMeshData mesh = bakePrototypeMesh(m_registry.prototype(pi), 1.0f);
+                const PropLook lk = measurePropLook(mesh);
+                if (lk.area <= 0.0f) continue;
+                const PropSilhouette si = measurePropSilhouette(mesh);
+                const PrototypeGpu* pg = prototypeGpu(m_registry.prototype(pi));
+                const PropMeanMaterial mm = pg ? pg->mean : PropMeanMaterial{};
+                top += si.top; side += si.side; col += glm::dvec3(lk.color * mm.albedo); mt += glm::dvec3(mm.metallic, mm.roughness, mm.ao); ++got;
+            }
+            if (got == 0) continue;
+            const double per = s2 * std::max(1, L.perCell) / cellM2 / got;
+            const double a = side * per / 0.6366198, c = top * per, leaf = std::sqrt(a * a + c * c);
+            fl.look = glm::vec4(glm::vec3(col / (double)got), (float)leaf);
+            fl.mat  = glm::vec4((float)(c / std::max(leaf, 1e-9)), glm::vec3(mt / (double)got));
+            m_farLook.push_back(fl);
+            HARUKA_LOGI("PropSystem", "de lejos: capa '%s' · %s · silueta %.1f m² arriba, %.1f de lado · parte %.2f · color (%.2f, %.2f, %.2f)",
+                        L.name.c_str(), v.mesh.c_str(), top / got, side / got, fl.share, fl.look.r, fl.look.g, fl.look.b);
+        }
+    }
+    // Lo más alto primero (el terreno las apila en este orden): árboles, y la hierba al final.
+    for (const auto& [li, e] : acc) { FarLook fl; fl.layer = li; fl.look = glm::vec4(e.look / (double)e.n); fl.mat = glm::vec4(e.mat / (double)e.n); m_farLook.push_back(fl); }
+    if (m_farLook.size() > (size_t)Terrain::FarCoverUBO::kMaxKinds)
+        HARUKA_LOGW("PropSystem", "%zu tipos de lejos y el terreno pinta %d: los últimos no se pintan", m_farLook.size(), Terrain::FarCoverUBO::kMaxKinds);
+    for (const FarLook& fl : m_farLook)
+        if (!fl.ranked) HARUKA_LOGI("PropSystem", "cubierta de lejos: capa %d · color (%.2f, %.2f, %.2f) · %.2f m² de hoja por m² a densidad 1",
+                    fl.layer, fl.look.r, fl.look.g, fl.look.b, fl.look.w);
 }
 
 void PropSystem::drawCover(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) {
@@ -1482,7 +1721,8 @@ void PropSystem::drawCover(RHI::Context* ctx, const DrawFrame& f, DrawStats& sta
         double ms = 0.0;
         for (const auto& s : dev->gpuScopes())
             if (s.name == "ground.cover" || s.name == "scene.ground.cover") ms += s.ms;
-        m_cover.feedGpuMs(ms, m_coverClock);
+        m_cover.feedGpuMs(ms, m_coverClock, m_coverMovedM);
+        m_coverMovedM = 0.0;
     }
     bool any = false;
     for (size_t i = 0; i < m_cover.kindCount(); ++i) any = any || m_cover.hasWork(i);
@@ -1501,30 +1741,42 @@ void PropSystem::drawCover(RHI::Context* ctx, const DrawFrame& f, DrawStats& sta
         pd.blend.enable = false;
         pd.cull         = RHI::CullMode::Back;
         m_coverPSO = dev->createPipeline(pd);
-        if (!valid(m_coverPSO)) { HARUKA_LOGE("PropSystem", "no se pudo crear el pipeline de la cubierta"); return; }
+        pd.blend.enable = true; pd.blend.mode = RHI::BlendMode::Alpha;
+        m_coverFadePSO = dev->createPipeline(pd);
+        if (!valid(m_coverPSO) || !valid(m_coverFadePSO)) { HARUKA_LOGE("PropSystem", "no se pudo crear el pipeline de la cubierta"); return; }
     }
-    ctx->bindPipeline(m_coverPSO);
-    ctx->bindUniformBuffer(0, f.perFrameUBO);
     uint64_t drawn = 0;
+    // Dos vueltas: lo opaco (niveles 0 y 1) de todos los tipos y, encima, el último nivel con mezcla.
+    for (int turn = 0; turn < 2; ++turn) {
+    ctx->bindPipeline(turn == 0 ? m_coverPSO : m_coverFadePSO);
+    ctx->bindUniformBuffer(0, f.perFrameUBO);
     for (size_t i = 0; i < m_cover.kindCount(); ++i) {
         if (!m_cover.hasWork(i) || i >= m_coverProtoNames.size()) continue;
         const int pi = findPrototype(m_coverProtoNames[i]);
         const PrototypeGpu* pg = pi >= 0 ? prototypeGpu(m_registry.prototype(pi)) : nullptr;
-        if (!pg || !valid(pg->vbo[kCoverLod]) || pg->indexCount[kCoverLod] == 0) continue;
+        if (!pg) continue;
         // Las instancias van relativas a la cámara de ESTE frame (el compute corrió en `prepareCover`).
-        const PropParams pp = makeParams(*pg, frameWind(f), frameTime(), glm::vec3(0.0f), f);
         const RHI::BufferHandle ubo = paramsUBO(dev, pi);
-        if (valid(ubo)) { dev->updateBuffer(ubo, 0, sizeof(pp), &pp); ctx->bindUniformBuffer(6, ubo); }
+        if (turn == 0 && valid(ubo)) {
+            const PropParams pp = makeParams(*pg, frameWind(f), frameTime(), glm::vec3(0.0f), f);
+            dev->updateBuffer(ubo, 0, sizeof(pp), &pp);
+        }
+        if (valid(ubo)) ctx->bindUniformBuffer(6, ubo);
         bindPrototypeMaterial(ctx, *pg);
-        ctx->bindVertexBuffer(pg->vbo[kCoverLod], 0);
-        ctx->bindVertexBuffer(m_cover.instances(i), 1);
-        ctx->bindIndexBuffer(pg->ebo[kCoverLod]);
-        ctx->drawIndexedIndirect(m_cover.command(i), 1, 20u, 0);
-        ++stats.renderedDrawCalls;
-        const uint64_t n = m_cover.lastCount(i);   // lectura atrasada: solo para las cifras
-        drawn += n;
-        stats.renderedVertices  += (int)std::min<uint64_t>((uint64_t)pg->vertexCount[kCoverLod] * n, 0x7fffffff);
-        stats.renderedTriangles += (int)std::min<uint64_t>((uint64_t)pg->indexCount[kCoverLod] / 3u * n, 0x7fffffff);
+        // Un dibujo por NIVEL DE MALLA (como el resto de los props): su malla, su trozo de instancias y su comando.
+        for (int lod = turn == 0 ? 0 : GroundCover::kLods - 1; lod < (turn == 0 ? GroundCover::kLods - 1 : GroundCover::kLods); ++lod) {
+            if (!valid(pg->vbo[lod]) || pg->indexCount[lod] == 0) continue;
+            ctx->bindVertexBuffer(pg->vbo[lod], 0);
+            ctx->bindVertexBuffer(m_cover.instances(i), 1, m_cover.instanceOffset(lod));
+            ctx->bindIndexBuffer(pg->ebo[lod]);
+            ctx->drawIndexedIndirect(m_cover.command(i), 1, 20u, GroundCover::commandOffset(lod));
+            ++stats.renderedDrawCalls;
+            const uint64_t n = m_cover.lastCount(i, lod);   // lectura atrasada: solo para las cifras
+            drawn += n;
+            stats.renderedVertices  += (int)std::min<uint64_t>((uint64_t)pg->vertexCount[lod] * n, 0x7fffffff);
+            stats.renderedTriangles += (int)std::min<uint64_t>((uint64_t)pg->indexCount[lod] / 3u * n, 0x7fffffff);
+        }
+    }
     }
     if (valid(f.scenePSO)) ctx->bindPipeline(f.scenePSO);
 

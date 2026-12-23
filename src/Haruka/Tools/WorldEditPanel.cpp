@@ -300,11 +300,6 @@ void WorldEditPanel::renderPlaceTab() {
 // ── Mapas ───────────────────────────────────────────────────────────────────────────────────────
 
 void WorldEditPanel::releaseMaps() {
-    RHI::Device* dev = RHI::device();
-    for (MapView& v : m_maps) {
-        if (dev && RHI::valid(v.tex)) dev->destroy(v.tex);
-        if (dev && RHI::valid(v.texOld)) dev->destroy(v.texOld);
-    }
     m_maps.clear();
     m_mapsCave = -1; m_mapsIsland = -1; m_mapsEdited = false; m_corridorHasA = false; m_mapsLossy = 0;
 }
@@ -367,8 +362,7 @@ bool WorldEditPanel::addCaveLayer() {
 void WorldEditPanel::uploadMap(MapView& v) {
     RHI::Device* dev = RHI::device();
     if (!dev || v.map.empty()) return;
-    if (RHI::valid(v.texOld)) { dev->destroy(v.texOld); v.texOld = {}; }
-    if (RHI::valid(v.tex)) v.texOld = v.tex;
+    v.texOld = std::move(v.tex);
     std::vector<unsigned char> px((size_t)v.map.w * v.map.h * 4);
     for (size_t i = 0; i < v.map.v.size(); ++i) {
         const unsigned char g = (unsigned char)std::lround(std::clamp(v.map.v[i], 0.0f, 1.0f) * 255.0f);

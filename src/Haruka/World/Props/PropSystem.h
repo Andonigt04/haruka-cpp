@@ -1,9 +1,11 @@
 #pragma once
+#include "Haruka/World/Terrain/FarCover.h"
 #include "Haruka/World/Props/PropCollider.h"
+#include "Haruka/World/Props/PropVolumePass.h"
 /**
  * @file World/Props/PropSystem.h
  * @brief LOS PROPS DEL MUNDO como sistema (hereda de `PropSystemBase`):
- *        las capas que COLISIONAN o reclaman sitio —arboles/rocas/casas por celda del mundo—,
+ *        las capas que COLISIONAN o reclaman sitio —arboles/rocas por celda del mundo—,
  *        registro de instancias, mallas y materiales de prototipo, pase instanciado de color y de
  *        sombra, colliders por parte, rotura (talar / arrancar una rama) y el estado persistente
  *        de lo roto.
@@ -23,6 +25,7 @@
 #include <vector>
 #include <glm/glm.hpp>
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 #include "Haruka/RHI/RHIResources.h"
 #include "Haruka/World/Props/InstancedObject.h"
@@ -52,7 +55,7 @@ struct PropInstanceDebug {
  *  como arbol de debug: instancias que no se renderizan → gris, y el nombre en ROJO + alerta si el
  *  prototipo NO tiene material per-pixel (solo color por vertice). */
 struct PropPrototypeDebug {
-    std::string name;                          ///< mesh/tipo ("tree", "rock", "house", …)
+    std::string name;                          ///< mesh/tipo ("tree", "rock", …)
     bool        hasPerPixel = false;           ///< material con texturas (mask != 0) vs color por vertice
     int         totalInstances   = 0;          ///< instancias en el registro
     int         renderedInstances = 0;         ///< las que entraron en el draw este frame
@@ -97,6 +100,9 @@ public:
     void beginFrame() override { if (m_instancing) m_instancing->beginFrame(); }
     /** @brief Pase instanciado de color. Dentro del render pass de escena. */
     void draw(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats) override;
+    /** @brief LOS PROPS DE LEJOS como volumen (`PropVolumePass`): los que `draw` apartó este frame por medir pocos píxeles.
+     *  DESPUÉS del terreno y el agua, con el pase de escena abierto: sus bordes se mezclan con lo de detrás. */
+    void drawFar(RHI::Context* ctx, const DrawFrame& f, DrawStats& stats);
     /** @brief LA CUBIERTA DEL SUELO (`GroundCover`): siembra en la GPU las capas finas de la tabla (las de
      *  `isMassLayer`) sobre el suelo dibujado. FUERA de cualquier render pass y DESPUÉS de `prepare` del planeta (siembra
      *  sobre los nodos de este frame). Se dibuja en `draw`, con su propio tiempo de GPU (`scene.ground.cover`). */
@@ -119,7 +125,7 @@ public:
      *  sembrado cuya superficie esté más cerca de `center` (a menos de `radius`). Un prop sembrado se vuelve TROZO al
      *  primer golpe (árbol: madera plantada con su esqueleto; roca: su envolvente de 26 caras, quieta mientras esté
      *  entera) y deja de estar en el registro; desde ahí es la física la que lo lleva. Qué material es cada forma lo
-     *  dice el JUEGO (`woodMat`/`rockMat`, de su tabla): el motor no sabe de nombres de materiales. La casa y los
+     *  dice el JUEGO (`woodMat`/`rockMat`, de su tabla): el motor no sabe de nombres de materiales. Los
      *  cúmulos de lejos no se rompen así. */
     struct Strike {
         bool     hit = false;        ///< dio en algo que esa herramienta puede romper
@@ -239,9 +245,13 @@ private:
     /// MÁXIMO HISTÓRICO del anillo: solo crece cuando el mundo toca un nuevo máximo (los reallocs
     /// caen en frames de gen, ya de por sí gigantescos); en juego estable jamás se reasigna.
     size_t m_arenaHiRing = 0;
-    RHI::PipelineHandle m_instPSO{}, m_shadowPSO{};
+    RHI::OwnedPipeline m_instPSO{}, m_shadowPSO{};
+    PropVolumePass m_volumes;
+    std::vector<uint64_t> m_farKeys, m_farTmp;          ///< este frame: distancia² (bits altos) | instancia, sin ordenar
+    std::vector<Renderer::InstanceDataFloat> m_farInst; ///< las mismas, de lejos a cerca
+    PropParams m_farParams{};
     // Los trozos: su malla recortada, una vez por trozo (un trozo no cambia de forma; romperlo da trozos nuevos).
-    struct PieceGpu { RHI::BufferHandle vbo{}, ebo{}; uint32_t indexCount = 0; };
+    struct PieceGpu { RHI::OwnedBuffer vbo{}, ebo{}; uint32_t indexCount = 0; };
     PieceSet m_pieces;
     std::unordered_map<uint32_t, PieceGpu> m_pieceGpu;
     std::unordered_map<int, Haruka::Tools::ProcGraph::TreeMeshData> m_pieceSrcMesh;   ///< malla de nivel 0 por prototipo
@@ -253,7 +263,7 @@ private:
     /// Los que ya no existen sueltan su malla.
     void sweepPieceGpu();
     void drawPieces(RHI::Context* ctx, const DrawFrame& f, const glm::vec3& wind, float time, const glm::dvec3& camD, DrawStats& stats);
-    RHI::BufferHandle   m_shadowUBO{};
+    RHI::OwnedBuffer   m_shadowUBO{};
     /// UNO POR PROTOTIPO: en Vulkan los draws se graban y se ejecutan despues; un buffer
     /// compartido hacia que todos leyeran el ultimo material escrito (props blancos).
     std::unordered_map<uint32_t, StateDelta> m_state;      ///< lo roto, por semilla
@@ -275,6 +285,7 @@ private:
     static constexpr double       kLoadStepS    = 0.5;   ///< cada cuanto ajusta el controlador (s)
     static constexpr double       kLoadKi       = 0.25;  ///< paso de detalle por unidad de error
     static constexpr const char*  kPropScope    = "scene.prop.instanced";
+    static constexpr const char*  kPropFarScope = "scene.prop.far";
     static constexpr float        kDetailMin    = -1.0f; ///< suelo del detalle (por debajo del historico)
     // ── RADIO DEL SCATTER POR CARGA ──
     // El borde exterior del scatter (donde los props acaban) se estira hasta su techo a su propio
@@ -301,7 +312,16 @@ private:
     float m_rangeShownM   = 0.0f;   ///< alcance que pesa la GPU (sigue a `m_rangeAppliedM`)
     double m_rangeClock   = -1.0;
     static constexpr float kRangeEaseMps = 3000.0f;   ///< m/s a los que el borde sigue al alcance
-    static constexpr float kNestedClumpPx = 40.0f, kNestedIndPx = 15.0f, kNestedMarginM = 120.0f;
+    static constexpr float kNestedMarginM = 120.0f;
+    /// EL RALEO SEGÚN EL GASTO (`PropThinLoop`): el que se quiere, el sembrado y el que se dibuja, con el pico de CPU y GPU.
+    PropThinLoop m_thin;
+    static constexpr float kThinBelowDetail = 0.3f;   ///< con el detalle de malla por debajo de esto, la GPU sí pide menos props
+    float m_thinLaunch = 28.0f;                ///< el de la siembra en vuelo
+    int   m_topLaunch = 0, m_topApplied = 0;   ///< rango más grueso de esas siembras
+    double m_propCpuMs = 0.0;                  ///< ms de CPU de `draw` (media de ~1 s)
+    glm::dvec3 m_thinCam{0.0};                 ///< la cámara del frame anterior: lo que se ha movido
+    static constexpr double kPropCpuBudgetMs = 2.0;   ///< ms de CPU por frame para recorrer y preparar los props
+
     bool nestedOn() const;
     // buckets del pase (reusados entre frames)
     std::vector<std::vector<uint32_t>> m_buckets, m_shadowBuckets;
@@ -309,15 +329,33 @@ private:
     bool m_debugEnabled = false;
     // ── la cubierta del suelo ──
     GroundCover m_cover;
+    /// Lo sólido cercano, empaquetado para la siembra en GPU: lo hace un worker y lo sube el `ResourceStore`.
+    struct SolidsPack { std::vector<uint32_t> words; glm::dvec3 anchor{0.0}; };
+    uint64_t    m_solidsRes = 0;
+    std::future<void> m_solidsJob;
+    glm::dvec3  m_solidsAnchor{1e300, 1e300, 1e300};
+    double      m_solidsHalfM = 0.0;
+    uint64_t    m_solidsVersion = 0;
+    void syncSolids(const glm::dvec3& cam, const glm::dvec3& up, double reachM, GroundCover::Frame& cf);
     bool        m_coverTried = false;          ///< init intentado (no reintentar cada frame)
     std::vector<GroundCover::Kind> m_coverWant; ///< los tipos de la tabla actual (los aplica `prepareCover`)
     std::vector<std::string> m_coverProtoNames; ///< prototipo de cada tipo de `m_cover` (el índice cambia al re-registrar)
     std::string m_coverSig;                    ///< firma de las capas de cubierta (re-crear los tipos solo si cambian)
     uint32_t    m_coverSeed = 1;
+    /// LA CUBIERTA DE LEJOS que pinta el terreno (`Terrain/FarCover.h`): una entrada por CAPA (sus variantes juntas), con
+    /// la regla de la siembra y el aspecto medido de su malla. `m_farLook` se mide al cambiar los tipos.
+    Terrain::FarCoverUBO m_farCover{};
+    struct FarLook { int layer = -1; glm::vec4 look{0.0f}, mat{0.0f}; bool ranked = false; float share = 1.0f; uint32_t biomes = ~0u; };   ///< `FarCoverKind::look` y `mat`
+    std::vector<FarLook> m_farLook;
+    std::vector<PropLayer> m_farLayers;    ///< la tabla entera: el terreno pinta de lejos lo que falte de cualquier capa
+    glm::vec4 m_farRank{0.0f};             ///< `FarCoverUBO::rank` del último frame dibujado
+    void measureFarLook();
     bool        m_coverDirty = true;
     double      m_coverClock = 0.0;
-    RHI::PipelineHandle m_coverPSO{};
-    static constexpr int kCoverLod = 1;        ///< nivel de malla del prototipo para la cubierta
+    glm::dvec3 m_coverCam{0.0};                 ///< la cámara del frame anterior
+    double     m_coverMovedM = 0.0;             ///< lo que se ha movido desde la última medida: el pico de ms se olvida al irse
+    RHI::OwnedPipeline m_coverPSO{}, m_coverFadePSO{};   ///< opaca · con mezcla (el último nivel, que se va transparentando)
+
 };
 
 } // namespace Haruka::World::Props

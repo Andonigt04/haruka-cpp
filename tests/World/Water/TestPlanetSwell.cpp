@@ -82,7 +82,7 @@ void test_planet_swell() {
     const PlanetSwell::OceanFn ocean = PlanetSwell::oceanFromBed([&](const glm::dvec3& d) { return (double)bed(d); });   // la regla del juego
 
     PlanetSwell sw;
-    PlanetSwell::Config c;
+    PlanetSwell::Config c; c.radius = 6371000.0;   // un planeta como la Tierra
     sw.init(c, ocean);
     sw.setParallel([](size_t n, const std::function<void(size_t)>& fn) { pool().parallelFor(0, n, fn); });
     int oceanCells = 0;

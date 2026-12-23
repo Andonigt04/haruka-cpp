@@ -14,6 +14,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 #include "Haruka/Physics/XPBD/Softbody.h"
 #include "Haruka/Tools/MathTypes.h"
@@ -63,24 +64,24 @@ private:
         Physics::XPBD::SoftBodyHandle handle;
         Physics::XPBD::XPBDSolver*    solver = nullptr;
         glm::vec3            color{0.8f};
-        Haruka::RHI::BufferHandle hVbo, hEbo;
+        Haruka::RHI::OwnedBuffer hVbo, hEbo;
         /// ⚠️ ONE COLOUR UBO PER ENTRY: in Vulkan the buffer is read when the frame EXECUTES, so a single
         /// rewritten UBO gives every entry the last colour. See docs/history/2026-10-19-vulkan-one-ubo-rewritten-per-draw.md
-        Haruka::RHI::BufferHandle hParams;
+        Haruka::RHI::OwnedBuffer hParams;
         int id = 0;
         std::vector<float> cpuVerts;
         bool initialized = false;
         // ── modo MALLA (addMesh) ──
         bool                     mesh = false;
         MeshDraw                 md;
-        Haruka::RHI::TextureHandle tex, texNormal, texRough;   ///< las de `md` (las que falten: un blanco de 1x1)
+        Haruka::RHI::OwnedTexture tex, texNormal, texRough;   ///< las de `md` (las que falten: un blanco de 1x1)
         const std::vector<glm::dvec3>* points = nullptr;      ///< posiciones de fuera (addMesh con puntos)
     };
     std::vector<Entry> m_entries;
-    Haruka::RHI::PipelineHandle m_pso;
-    Haruka::RHI::PipelineHandle m_psoMesh;   ///< softbody_mesh.vert/frag: posición, normal, uv, color
-    Haruka::RHI::TextureHandle  m_white;     ///< 1x1 blanco: la malla sin textura (nunca un descriptor sin atar)
-    Haruka::RHI::BufferHandle   m_paramsUBO; // (ya no se usa para dibujar: ver Entry::hParams)
+    Haruka::RHI::OwnedPipeline m_pso;
+    Haruka::RHI::OwnedPipeline m_psoMesh;   ///< softbody_mesh.vert/frag: posición, normal, uv, color
+    Haruka::RHI::OwnedTexture  m_white;     ///< 1x1 blanco: la malla sin textura (nunca un descriptor sin atar)
+    Haruka::RHI::OwnedBuffer   m_paramsUBO; // (ya no se usa para dibujar: ver Entry::hParams)
     int m_nextId = 1;
 
     void ensurePSO();

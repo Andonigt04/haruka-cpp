@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <glm/glm.hpp>
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHIDevice.h"
 #include "Haruka/World/ViewCull.h"
 
@@ -53,7 +54,7 @@ public:
 
 private:
     struct Slot {
-        RHI::BufferHandle buf{};
+        RHI::OwnedBuffer buf{};
         RHI::FenceHandle fence{};
         bool pending = false;
         World::OcclusionMap view;   ///< la vista con la que se hizo (los datos llegan al saltar la fence)
@@ -61,11 +62,11 @@ private:
     bool resize(int w, int h);
 
     RHI::Device* m_dev = nullptr;
-    RHI::PipelineHandle m_pipe{};
-    RHI::RenderPassHandle m_depthRT{};
+    RHI::OwnedPipeline m_pipe{};
+    RHI::OwnedRenderPass m_depthRT{};
     RHI::Format m_depthFmt = RHI::Format::D32F;
-    RHI::BufferHandle m_pyr{};
-    std::array<RHI::BufferHandle, kMaxLevels> m_ubo{};
+    RHI::OwnedBuffer m_pyr{};
+    std::array<RHI::OwnedBuffer, kMaxLevels> m_ubo{};
     std::array<Slot, kRing> m_slots{};
     int m_next = 0;
     int m_srcW = 0, m_srcH = 0, m_levels = 0, m_cpuLevel = 0;

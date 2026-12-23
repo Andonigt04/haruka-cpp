@@ -18,6 +18,7 @@
  *     (o el juego, a su partida). Sin anfitrión, queda sólo en memoria.
  */
 #include "Haruka/World/Vox/VoxWorld.h"
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHIResources.h"
 
 #include <functional>
@@ -120,7 +121,7 @@ private:
     // la cueva/isla (la clave del derivado lleva el hash de los texels: se rehace solo).
     struct MapView {
         World::Vox::CaveMap  map;
-        RHI::TextureHandle tex{}, texOld{};   // la vieja se aparca un frame (command buffer en vuelo)
+        RHI::OwnedTexture tex{}, texOld{};   // la vieja se aparca un frame (command buffer en vuelo)
         uint64_t imTex = 0;                   // ImTextureID de `tex`
         bool     dirty = true;                // hay que subirla
         bool     mask = false;          // isla: la planta se edita como MÁSCARA (dentro/fuera), no como distancia

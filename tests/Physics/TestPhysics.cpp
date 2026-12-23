@@ -263,6 +263,24 @@ void test_physics_static_wall() {
     CHECK(x < 2.6,  "el cuerpo NO ATRAVIESA el muro estático (se queda del lado de acá)");
 }
 
+// MÁS ESTÁTICOS DE LOS QUE CABEN (23-12: 34 000 cajas al cargar, con 4 096 cuerpos en Jolt): los que no caben se quedan sin
+// colisión y se avisa, pero rehacer el mundo estático después NO puede reventar, y los que sí cabían siguen parando.
+void test_physics_static_overflow() {
+    beginTest("physics_static_overflow");
+    Haruka::Physics::PhysicsEngine eng; FlatMeshWorld w(glm::dvec3(0.0)); eng.setWorldProvider(&w);
+    auto b = std::make_shared<Haruka::Physics::RigidBody>();
+    b->position = glm::dvec3(0.0, 0.5, 0.0); b->radius = 0.5; b->mass = 20.0; b->name = "walker";
+    eng.addBody(b);
+    eng.addPlacedOBB(glm::dvec3(3.0, 5.0, 0.0), glm::dvec3(0.5, 5.0, 5.0), glm::dmat3(1.0));
+    for (int i = 0; i < 6000; ++i) eng.addPlacedOBB(glm::dvec3(50.0 + i * 2.0, 5.0, 0.0), glm::dvec3(0.5), glm::dmat3(1.0));
+    for (int k = 0; k < 3; ++k) {   // cada caja nueva rehace todos los estáticos: borra los de antes
+        eng.advance(1.0 / 60.0);
+        eng.addPlacedOBB(glm::dvec3(0.0, 5.0, 50.0 + k * 2.0), glm::dvec3(0.5), glm::dmat3(1.0));
+    }
+    for (int i = 0; i < 300; ++i) { b->velocity.x = 5.0; b->velocityDirty = true; eng.advance(1.0 / 60.0); }
+    CHECK(b->position.x > 1.0 && b->position.x < 2.6, "con el sistema lleno, rehacer los estáticos no revienta y el muro sigue parando");
+}
+
 // MURO TEMPORAL (un muro de hielo conjurado): `addTransientOBB` para al personaje igual que un muro
 // colocado, y `removeTransientOBB` lo QUITA de Jolt — si no, quedaría un colisionador fantasma en el
 // sitio donde se fundió. La contraprueba va en el mismo test: tras quitarlo, el personaje sigue y pasa.
@@ -1315,6 +1333,7 @@ HARUKA_REGISTER_TESTS(
     { "physics_coriolis", test_physics_coriolis },
     { "physics_mesh_ground", test_physics_mesh_ground },
     { "physics_static_wall", test_physics_static_wall },
+    { "physics_static_overflow", test_physics_static_overflow },
     { "physics_transient_wall", test_physics_transient_wall },
     { "physics_far_origin_walk", test_physics_far_origin_walk },
     { "physics_character", test_physics_character },

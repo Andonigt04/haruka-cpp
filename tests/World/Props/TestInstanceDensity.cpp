@@ -100,7 +100,7 @@ void test_instance_density_buried() {
                    "transitions": [ { "var": "tempC", "above": 0, "becomes": "water", "ratePerHour": 0.01 } ] },
         "water": { "phase": "liquid", "densityKgM3": 1000 } } })"), e);
     GroundField f;
-    GroundField::Config c; c.cellLevel = 12; c.stepS = 60; c.timeScale = 36; c.snowMaterial = T.find("snow"); c.snowfallMPerHour = 0.05;
+    GroundField::Config c; c.planetRadiusM = 6371000.0; c.cellLevel = 12; c.stepS = 60; c.timeScale = 36; c.snowMaterial = T.find("snow"); c.snowfallMPerHour = 0.05;
     c.startColdC = -100.0;   // sin manto de partida: que la nieve sea la que cae
     f.configure(c, &T,
         [](const glm::dvec3&, double t, const GroundField::ClimateSample&) { GroundField::SkySample s; s.tempC = -8.0f; s.snow = t < 4 * 3600.0 ? 1.0f : 0.0f; return s; },

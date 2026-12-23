@@ -54,6 +54,7 @@
  * @param pos  posición del fragmento (mundo o cámara-relativa: solo importa la orientación).
  * @param V    vector hacia el ojo, normalizado, en el mismo espacio.
  */
+#ifndef HARUKA_NO_DERIVATIVES   // un compute no tiene dFdx/dFdy
 vec3 harukaFaceNormal(vec3 pos, vec3 V) {
     vec3 n = cross(dFdx(pos), dFdy(pos));
     float l2 = dot(n, n);
@@ -61,6 +62,7 @@ vec3 harukaFaceNormal(vec3 pos, vec3 V) {
     n *= inversesqrt(l2);
     return dot(n, V) < 0.0 ? -n : n;
 }
+#endif
 
 /**
  * @brief Normal de luz directa según `facet` (1 = cara, 0 = suave).
@@ -75,6 +77,7 @@ vec3 harukaFaceNormal(vec3 pos, vec3 V) {
  * La cara se orienta por la normal SUAVE, no solo por la vista: así una malla a dos caras se ilumina
  * igual que antes por detrás, y un `V` degenerado (cámara en el plano de la cara) no la voltea.
  */
+#ifndef HARUKA_NO_DERIVATIVES   // un compute no tiene dFdx/dFdy
 vec3 harukaLightingNormal(vec3 smoothN, vec3 pos, vec3 V, float facet) {
     if (facet <= 0.0) return smoothN;
     vec3 f = harukaFaceNormal(pos, V);
@@ -83,6 +86,7 @@ vec3 harukaLightingNormal(vec3 smoothN, vec3 pos, vec3 V, float facet) {
     float w = clamp(facet, 0.0, 1.0) * smoothstep(0.30, 0.60, agree);
     return w >= 1.0 ? f : normalize(mix(smoothN, f, w));
 }
+#endif
 
 /// Lleva a la normal de luz el DETALLE que un normal map haya añadido a la suave
 /// (`mappedN - smoothN`), para que facetar no borre el relieve de la textura.
@@ -97,6 +101,13 @@ vec3 harukaCarryDetail(vec3 lightN, vec3 smoothN, vec3 mappedN) {
 float harukaFacetBand(float baseResponse, float ndl, float facet) {
     return mix(baseResponse, smoothstep(HARUKA_FACET_BAND_LO, HARUKA_FACET_BAND_HI, ndl),
                clamp(facet, 0.0, 1.0));
+}
+
+/// EL RELIEVE FINO bajo la banda: cuánta luz de más o de menos recibe la normal con detalle (`ndlFine`) que la de la forma
+/// (`ndlForm`). ⚠️ La banda se satura con ndl > 0,65: si el detalle pasa por ella, con el sol alto toda grieta recibe lo mismo
+/// y la textura se ve plana. La forma va por la banda y el detalle multiplica aparte. El 0,12 evita dividir por casi nada.
+float harukaDetailLight(float ndlFine, float ndlForm) {
+    return clamp((max(ndlFine, 0.0) + 0.12) / (max(ndlForm, 0.0) + 0.12), 0.25, 1.7);
 }
 
 /**

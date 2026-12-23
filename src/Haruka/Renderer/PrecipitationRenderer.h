@@ -16,6 +16,7 @@
 #pragma once
 
 #include <glm/glm.hpp>
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 
 namespace Haruka::Renderer {
@@ -52,8 +53,8 @@ public:
     void render(const Params& p);
 
 private:
-    RHI::PipelineHandle m_pso;
-    RHI::BufferHandle   m_ubo;
+    RHI::OwnedPipeline m_pso;
+    RHI::OwnedBuffer   m_ubo;
     bool                m_failed = false;   // el shader no linkó: no reintentar cada frame
 };
 

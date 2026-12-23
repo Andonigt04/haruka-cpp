@@ -22,6 +22,7 @@
 
 #include <glm/glm.hpp>
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHIResources.h"
 
 namespace Haruka { namespace RHI { class Context; class Device; } }
@@ -143,15 +144,15 @@ private:
     void freeBuffers();
 
     RHI::Device*        m_dev = nullptr;
-    RHI::PipelineHandle m_hosPipe{}, m_fftPipe{};
-    RHI::BufferHandle   m_params{}, m_tw{}, m_gP{}, m_gS{}, m_rEta{}, m_rState{}, m_brk{}, m_rBrk{}, m_rates{};
+    RHI::OwnedPipeline m_hosPipe{}, m_fftPipe{};
+    RHI::OwnedBuffer   m_params{}, m_tw{}, m_gP{}, m_gS{}, m_rEta{}, m_rState{}, m_brk{}, m_rBrk{}, m_rates{};
     double m_fLo = 0.0, m_fHi = 0.0;
     bool   m_ratesOn = false;
     std::vector<float> m_rateHost;   ///< las tasas que se resuben cada frame (`refreshRates`)
     uint64_t m_frame = 0, m_ratesFrame = ~0ull;
-    std::map<Key, RHI::BufferHandle> m_uboCache;
+    std::map<Key, RHI::OwnedBuffer> m_uboCache;
     std::vector<Pass>   m_sub[kMaxSubsteps], m_tail, m_disp;   ///< cada subpaso · la cota tras ellos · la vista del juego
-    RHI::BufferHandle   m_dispParams{};
+    RHI::OwnedBuffer   m_dispParams{};
     std::vector<uint64_t> m_subParams;   ///< los parámetros del subpaso a goteo (se reescriben cada frame)
     bool   m_inSub = false;
     size_t m_cursor = 0, m_atomicFrom = 0;

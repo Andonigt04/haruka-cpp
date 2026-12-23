@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHITypes.h"
 
 namespace Haruka { namespace Renderer {
@@ -21,7 +22,7 @@ public:
 private:
     static float s_maxAnisotropy;
     static float s_lodBias;
-    Haruka::RHI::TextureHandle m_handle;
+    Haruka::RHI::OwnedTexture m_handle;
 };
 
 }} // namespace Haruka::Renderer

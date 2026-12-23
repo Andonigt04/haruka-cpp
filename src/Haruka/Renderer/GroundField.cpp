@@ -59,21 +59,16 @@ bool GroundField::init(RHI::Device* dev, const Config& cfg) {
 }
 
 void GroundField::shutdown() {
-    if (m_dev) {
-        if (RHI::valid(m_pipe)) m_dev->destroy(m_pipe);
-        if (RHI::valid(m_ubo))  m_dev->destroy(m_ubo);
-        for (auto& rt : m_rt) if (RHI::valid(rt)) m_dev->destroy(rt);
-    }
-    m_pipe = {}; m_ubo = {};
-    for (int i = 0; i < 2; ++i) { m_rt[i] = {}; m_tex[i] = {}; }
+    m_pipe.reset(); m_ubo.reset();
+    for (int i = 0; i < 2; ++i) { m_rt[i].reset(); m_tex[i] = {}; }
     m_ready = false; m_anchored = false; m_dev = nullptr;
     m_stamps.clear();
 }
 
 void GroundField::stamp(const glm::dvec3& worldPos, float radiusM, const glm::vec3& velocity,
-                        float forceKN, float mark) {
+                        float forceKN, float mark, float aspect) {
     if (m_stamps.size() >= (size_t)kMaxStamps || radiusM <= 0.0f) return;
-    m_stamps.push_back({ worldPos, radiusM, velocity, std::clamp(forceKN, 0.0f, 60000.0f), std::clamp(mark, 0.0f, 1.0f) });   // RGBA16F llega a 65504
+    m_stamps.push_back({ worldPos, radiusM, velocity, std::clamp(forceKN, 0.0f, 60000.0f), std::clamp(mark, 0.0f, 1.0f), std::max(aspect, 1.0f) });   // RGBA16F llega a 65504
 }
 
 GroundField::View GroundField::view() const {
@@ -116,15 +111,16 @@ void GroundField::update(RHI::Context* ctx, const glm::dvec3& camPos, const glm:
     for (const Stamp& s : m_stamps) {
         const glm::dvec3 d = s.pos - m_anchor;
         const glm::vec2 xy((float)glm::dot(d, m_east), (float)glm::dot(d, m_north));
-        if (std::abs(xy.x) > sideM * 0.5 + s.radius || std::abs(xy.y) > sideM * 0.5 + s.radius) continue;
+        if (std::abs(xy.x) > sideM * 0.5 + s.radius * s.aspect || std::abs(xy.y) > sideM * 0.5 + s.radius * s.aspect) continue;
         glm::vec2 dir((float)glm::dot(glm::dvec3(s.vel), m_east), (float)glm::dot(glm::dvec3(s.vel), m_north));
         const float dl = glm::length(dir);
         dir = (dl > 1e-3f) ? dir / dl : glm::vec2(0.0f);
         u.stamp[n]    = glm::vec4(xy, s.radius, s.strength);
-        u.stampDir[n] = glm::vec4(dir, s.mark, 1.0f);
+        u.stampDir[n] = glm::vec4(dir, s.mark, s.aspect);
         if (++n >= kMaxStamps) break;
     }
     m_stamps.clear();
+    u.decay.w = (float)n;
     m_dev->updateBuffer(m_ubo, 0, sizeof(u), &u);
 
     const int prev = m_cur, cur = 1 - m_cur;

@@ -28,6 +28,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHIResources.h"
 #include "Haruka/World/Props/LoadController.h"
 #include "Haruka/World/ViewCull.h"
@@ -45,7 +46,7 @@ static_assert(sizeof(ShellScatterBlock) == 16, "ShellScatterBlock = uvec4 de she
 /// Lo que el planificador necesita. GL-free: se prueba en CPU.
 struct ShellScatterPlanInput {
     glm::dvec3 camPos{0.0}, planetC{0.0};
-    double     planetR  = 6371000.0;
+    double     planetR  = 0.0;   ///< 0 = sin dar: lo pone quien conoce el planeta (no hay Tierra por defecto)
     glm::dquat rot{1.0, 0.0, 0.0, 0.0};   ///< marco de la retícula → planeta
     uint32_t   cells    = 4096;           ///< celdas por lado de cara
     double     shellLoM = 600.0, shellHiM = 3000.0;   ///< cotas mínima y máxima de la cáscara (m sobre R)
@@ -110,7 +111,7 @@ public:
     struct Frame {
         World::ViewCull view;                      ///< LA vista del frame (ver `World/ViewCull.h`): ojo, planos, focal
         glm::dvec3 planetC{0.0};
-        double     planetR = 6371000.0;
+        double     planetR = 0.0;   ///< 0 = sin dar: lo pone quien conoce el planeta (no hay Tierra por defecto)
         glm::dquat rot{1.0, 0.0, 0.0, 0.0};
         RHI::TextureHandle field{}, fieldPrev{};   ///< (cobertura, base, techo, oscurecer) por dirección
         float      blend   = 1.0f;                 ///< peso de `field` frente a `fieldPrev`
@@ -163,11 +164,11 @@ private:
     RHI::Device*        m_dev = nullptr;
     Config              m_cfg;
     bool                m_ready = false;
-    RHI::PipelineHandle m_pipe{}, m_drawPSO{};
-    RHI::BufferHandle   m_ubo{}, m_params{}, m_work{}, m_inst{}, m_vol{}, m_cmd{}, m_readback{};
-    RHI::BufferHandle   m_vbo[kRegions] = {}, m_ebo[kRegions] = {};
+    RHI::OwnedPipeline m_pipe{}, m_drawPSO{};
+    RHI::OwnedBuffer   m_ubo{}, m_params{}, m_work{}, m_inst{}, m_vol{}, m_cmd{}, m_readback{};
+    RHI::OwnedBuffer   m_vbo[kRegions] = {}, m_ebo[kRegions] = {};
     uint32_t            m_meshIdx[kRegions] = {};
-    RHI::TextureHandle  m_dummy{};
+    RHI::OwnedTexture  m_dummy{};
     size_t              m_workCap = 0;
     LoadController      m_ctl;
     bool                m_over = false;

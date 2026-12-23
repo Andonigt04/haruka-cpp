@@ -283,7 +283,6 @@ bool LiquidLevels::init(RHI::Device* dev, const Config& cfg) {
 
 void LiquidLevels::shutdown() {
     for (Level& L : m_levels) {
-        for (auto& b : L.rb) if (RHI::valid(b) && m_dev) m_dev->destroy(b);
         L.sim.reset();
     }
     m_levels.clear();
@@ -397,7 +396,7 @@ bool LiquidLevels::makeLevel(Level& L, int parent, const Rect& r, int depth) {
     L.parent = parent; L.depth = depth; L.ratio = ratio; L.rect = { r.x0, r.z0, r.x0 + nx * dx, r.z0 + nz * dx };
     L.originSea = glm::dvec2(r.x0, r.z0); L.y0Init = yb; L.dx = dx; L.surfStale = 0;
     L.seaT0 = std::numeric_limits<double>::quiet_NaN();
-    L.loop = {}; L.surf.clear(); L.vel.clear(); L.flags.clear(); L.drawSurf.clear(); L.children.clear(); L.rbNext = 0; L.stepsDone = 0;
+    L.loop = {}; L.surf.clear(); L.vel.clear(); L.flags.clear(); L.drawSurf.clear(); L.drawMask.clear(); L.children.clear(); L.rbNext = 0; L.stepsDone = 0;
     // (Tall cells use the default compression gain; see docs/history/2026-11-27-liquid-levels-changes.md)
     L.needsSeed = parent >= 0;
     if (parent < 0) L.sim->setInflowColumns((float)(m_cfg.rootBandM > 0.0 ? m_cfg.rootBandM : m_cfg.bandCells * dx));   // la raíz: el estado del mar
@@ -638,7 +637,7 @@ void LiquidLevels::applyLayout(RHI::Context* ctx, const std::vector<std::vector<
                 // bucle de abajo destruía los `rb` del viejo = los del reutilizado → handles reciclados por otro buffer más pequeño →
                 // copyBuffer de la superficie escribía fuera → page fault del CP (amdgpu) y la sesión de Plasma al suelo.
                 Level& o = old[(size_t)reuse];
-                o.rb[0] = o.rb[1] = {}; o.fence[0] = o.fence[1] = {}; o.rbBytes = 0;
+                o.fence[0] = o.fence[1] = {}; o.rbBytes = 0;
             }
             else if (!makeLevel(lv, parent, r, (int)L)) continue;   // nuevo (o movido): sembrado del de debajo en su primer paso
             m_levels.push_back(std::move(lv));
@@ -650,7 +649,6 @@ void LiquidLevels::applyLayout(RHI::Context* ctx, const std::vector<std::vector<
         if (cur.empty()) break;
     }
     for (Level& o : old) {
-        for (auto& b : o.rb) if (RHI::valid(b)) m_dev->destroy(b);
         if (ctx) for (auto& f : o.fence) if (RHI::valid(f)) ctx->deleteFence(f);
     }
     for (size_t i = 1; i < m_levels.size(); ++i) wireInflow((int)i);
@@ -682,7 +680,7 @@ void LiquidLevels::pollSurfaces(RHI::Context* ctx) {
     for (Level& L : m_levels) {
         if (!L.sim) continue;
         const size_t n = (size_t)L.sim->config().nx * L.sim->config().nz, cells = n * (size_t)L.sim->config().ny;
-        const size_t bytes = 5 * n * sizeof(float), bytesP = (5 * n + 2 * cells) * sizeof(float);
+        const size_t bytes = 6 * n * sizeof(float), bytesP = (6 * n + 2 * cells) * sizeof(float);
         for (int s = 0; s < 2; ++s) {
             if (!RHI::valid(L.fence[s]) || !ctx->waitFence(L.fence[s], 0)) continue;
             ctx->deleteFence(L.fence[s]); L.fence[s] = {};
@@ -690,8 +688,8 @@ void LiquidLevels::pollSurfaces(RHI::Context* ctx) {
             if (L.rbBytes == bytesP) if (const float* e = (const float*)m_dev->mappedData(L.rb[s])) {
                 const float k = L.sim->pressureScale();
                 L.pres.resize(cells); L.types.resize(cells);
-                for (size_t c = 0; c < cells; ++c) L.pres[c] = e[5 * n + c] * k;
-                std::memcpy(L.types.data(), e + 5 * n + cells, cells * sizeof(uint32_t));
+                for (size_t c = 0; c < cells; ++c) L.pres[c] = e[6 * n + c] * k;
+                std::memcpy(L.types.data(), e + 6 * n + cells, cells * sizeof(uint32_t));
             }
             if (L.rbBytes == bytes) { L.pres.clear(); L.types.clear(); }
             if (L.rbBytes == bytes || L.rbBytes == bytesP) if (const float* e = (const float*)m_dev->mappedData(L.rb[s])) {
@@ -701,6 +699,7 @@ void LiquidLevels::pollSurfaces(RHI::Context* ctx) {
                 for (size_t q = 0; q < n; ++q) { L.vel[2 * q] = e[n + q]; L.vel[2 * q + 1] = e[2 * n + q]; }
                 L.flags.assign(e + 3 * n, e + 4 * n);
                 L.drawSurf.assign(e + 4 * n, e + 5 * n);
+                L.drawMask.assign(e + 5 * n, e + 6 * n);
                 static const bool s_trace = std::getenv("HARUKA_LIQUID_TRACE") != nullptr;
                 if (s_trace && !L.birthLogged && L.parent >= 0) {
                     // EL AGUA CON LA QUE NACE (27-11): la suya en tierra frente a la del padre en el mismo rectángulo (su última lectura).
@@ -916,7 +915,7 @@ void LiquidLevels::step(RHI::Context* ctx, double frameDt) {
             if (s_diag) std::printf("      [rejilla L%d] se desplaza %+d filas (superficie media local %.2f, paso %d)\n", L.depth, shifted, s / n, L.stepsDone);
             // La y local cambió: lo leído y lo que está en vuelo es de antes. ⚠️ TAMBIÉN LA COTA DEL DIBUJO (05-12): `LiquidSea::publishOwner` nada
             // con ella (y la consola `ola` la lee) y con `y0` ya movido daba la cota a filas enteras de la de verdad (+24 m al nacer un 3D).
-            L.surf.clear(); L.drawSurf.clear(); L.pres.clear(); L.types.clear();
+            L.surf.clear(); L.drawSurf.clear(); L.drawMask.clear(); L.pres.clear(); L.types.clear();
             L.surfStale = 2;
         }
     }
@@ -1031,11 +1030,11 @@ void LiquidLevels::step(RHI::Context* ctx, double frameDt) {
         // + LA PRESIÓN y el tipo de celda si lleva cascos (05-12): el cuerpo flota con ella (`LiquidSea`, `waterPressureAt`).
         const size_t cells = n * (size_t)L.sim->config().ny;
         const bool withP = !L.hullIds.empty();
-        const size_t bytes = (5 * n + (withP ? 2 * cells : 0)) * sizeof(float);
+        const size_t bytes = (6 * n + (withP ? 2 * cells : 0)) * sizeof(float);
         const int s = L.rbNext;
         if (RHI::valid(L.fence[s])) continue;   // aún en vuelo
         if (L.rbBytes != bytes) {
-            for (auto& b : L.rb) { if (RHI::valid(b)) m_dev->destroy(b); b = {}; }
+            for (auto& b : L.rb) b.reset();
             L.rbBytes = bytes;
         }
         if (!RHI::valid(L.rb[s])) L.rb[s] = m_dev->createBuffer(RHI::BufferUsage::Storage, bytes, nullptr, RHI::BufferMemory::Readback);
@@ -1045,9 +1044,10 @@ void LiquidLevels::step(RHI::Context* ctx, double frameDt) {
         ctx->copyBuffer(L.sim->surface(), L.rb[s], (size_t)ApicFluid::kPartUx * n * sizeof(float), n * sizeof(float), 2 * n * sizeof(float));
         ctx->copyBuffer(L.sim->surface(), L.rb[s], (size_t)ApicFluid::kPartFlags * n * sizeof(float), 3 * n * sizeof(float), n * sizeof(float));
         ctx->copyBuffer(L.sim->surface(), L.rb[s], (size_t)ApicFluid::kPartDrawEta * n * sizeof(float), 4 * n * sizeof(float), n * sizeof(float));
+        ctx->copyBuffer(L.sim->surface(), L.rb[s], (size_t)ApicFluid::kPartDrawMask * n * sizeof(float), 5 * n * sizeof(float), n * sizeof(float));
         if (withP) {
-            ctx->copyBuffer(L.sim->pressureCells(), L.rb[s], 0, 5 * n * sizeof(float), cells * sizeof(float));
-            ctx->copyBuffer(L.sim->cellTypes(), L.rb[s], cells * sizeof(float), (5 * n + cells) * sizeof(float), cells * sizeof(float));
+            ctx->copyBuffer(L.sim->pressureCells(), L.rb[s], 0, 6 * n * sizeof(float), cells * sizeof(float));
+            ctx->copyBuffer(L.sim->cellTypes(), L.rb[s], cells * sizeof(float), (6 * n + cells) * sizeof(float), cells * sizeof(float));
         }
         ctx->memoryBarrier();
         L.fence[s] = ctx->signalFence();
@@ -1060,7 +1060,7 @@ LiquidLevels::View LiquidLevels::view(int i) const {
     if (i < 0 || i >= (int)m_levels.size()) return v;
     const Level& L = m_levels[(size_t)i];
     v.sim = L.sim.get(); v.originSea = L.originSea; v.y0 = y0(L); v.dx = L.dx; v.depth = L.depth; v.parent = L.parent; v.rect = L.rect;
-    v.surface = &L.surf; v.velocity = &L.vel; v.flags = &L.flags; v.drawSurface = &L.drawSurf;
+    v.surface = &L.surf; v.velocity = &L.vel; v.flags = &L.flags; v.drawSurface = &L.drawSurf; v.drawMask = &L.drawMask;
     v.pressure = &L.pres; v.cellTypes = &L.types; v.hulls = &L.hullIds;
     v.integrated = L.sim && L.sim->config().integratedOnly;
     v.ready = L.sim && L.stepsDone > 0 && !L.surf.empty();

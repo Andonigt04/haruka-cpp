@@ -11,6 +11,7 @@
  */
 #include "lib/ocean_params.glsl"
 #include "lib/aerial.glsl"           // el aire de en medio, por fisica
+#include "lib/inland_water.glsl"     // harukaLakeLevelLL: la casilla de este píxel
 #include "lib/ocean_shade.glsl"      // harukaOceanShade: absorcion, Fresnel, espuma
 #include "lib/open_sea.glsl"         // harukaOpenSeaAt: el mar abierto, su pendiente POR PÍXEL
 
@@ -31,28 +32,28 @@ layout(location = 3) in float vFoam;   // aireación (0: la espuma la pinta el l
 layout(location = 10) flat in float vFromState;   // 1 = lleva el mar abierto (su pendiente por píxel)
 
 // Lo que solo lee el pase de AGUA (el UBO 0 lo comparte con el terreno): x libre, y = ¿el ojo bajo el agua?
-// `uOwner*`: la zona que ya tiene otro dueño (relativa al ojo): dentro, este pase no dibuja. Un solo agua en cada sitio.
-// origen (w > 0,5: hay zona) · eje x (w = largo, m) · eje z (w = ancho, m).
+// `uOwner*`: el marco de la zona que tiene otro dueño (relativo al ojo): donde ÉL dibuja agua (`harukaWaterDrawnAt`), este pase no.
+// Un solo agua en cada sitio, y ninguno sin ella. origen (w > 0,5: hay zona) · eje x · eje z.
 layout(std140, binding = 30) uniform WaterDraw { vec4 uWaterDraw; vec4 uOwnerOrigin; vec4 uOwnerX; vec4 uOwnerZ; };
+#include "lib/drawn_water.glsl"
 
 layout(location = 0) out vec4 fragColor;
 
 void main() {
     // Aqui no hay agua: el fondo asoma. Mismo criterio que `ocean.frag` — la orilla la decide la
     // PROFUNDIDAD, no un recorte de geometria, asi que sube y baja con la marea sola.
-    // A lake's sheet is not discarded on its shore: the terrain's depth cuts it per pixel (see the
-    // vert). Where the interpolated depth says "dry" but the sheet is visible, the ground there is
-    // below the lake: shallow water.
-    // Only a triangle that is ALL sheet skips the depth rule. One with a dry vertex (the band's end) keeps
-    // it: that vertex lies on its own ground, maybe metres below the lake (otherwise half the triangle would
-    // be a sloping wall from the lake down to it).
-    if (vDepth <= 0.0 && vSheet < 0.999) discard;
+    // LA DE UN LAGO la decide SU CASILLA en este píxel: donde el mapa dice lago, la lámina se dibuja y el terreno la corta con su
+    // profundidad; donde no (la lámina llega un vano más allá, ver el vértice), no hay agua. El suelo de todo el borde de una casilla
+    // está al nivel del lago o más alto (`WaterFill.h`), así que ese recorte recto queda bajo tierra.
+    if (vSheet > 0.0) {
+        if (harukaLakeLevelLL(harukaLonLat(vFragPos - uCenter.xyz - uCenterLo.xyz)) <= HARUKA_NO_INLAND && (vSheet >= 0.999 || vDepth <= 0.0)) discard;
+        if (vSheet < 0.999 && vDepth <= 0.0) discard;   // con un vértice de mar o seco en el triángulo, la profundidad
+    } else if (vDepth <= 0.0) discard;
     // Only the SEA: lakes (baked still water) belong to this pass even inside the liquid's zone (the liquid
     // carries the sea and rain water, not lakes).
     if (uOwnerOrigin.w > 0.5 && vLake < 0.5) {
         const vec3 fromOwner = vFragPos - uOwnerOrigin.xyz;
-        const float ox = dot(fromOwner, uOwnerX.xyz), oz = dot(fromOwner, uOwnerZ.xyz);
-        if (ox >= 0.0 && ox <= uOwnerX.w && oz >= 0.0 && oz <= uOwnerZ.w) discard;
+        if (harukaWaterDrawnAt(vec2(dot(fromOwner, uOwnerX.xyz), dot(fromOwner, uOwnerZ.xyz)))) discard;
     }
     const float depthShade = (vSheet > 0.5) ? max(vDepth, 0.3) : vDepth;
     // Vistas de depuracion (`HARUKA_TERRAIN_V5_DEBUG`, uMisc.z), las mismas que el terreno: 4 = color

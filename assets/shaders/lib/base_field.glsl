@@ -40,4 +40,10 @@ vec3 harukaSampleBaseField(sampler2DArray fld, vec3 dir) {
     return a + (b - a) * t.y;
 }
 
+/// La cota (m) que manda en el CLIMA de un punto cuyo suelo está a `h`, con `baseM` en el bake: la real en lo alto (las montañas
+/// dibujadas no están en el bake) y la base en la costa, que la define el mapa.
+float harukaClimateElev(float baseM, float h) { return mix(baseM, h, smoothstep(100.0, 400.0, min(baseM, h))); }
+/// La temperatura (°C) a esa cota, desde la del campo (que es la de `baseM`): 6,5 °C por km, como `ClimateOutput::temperature`.
+float harukaClimateTemp(float fieldTempC, float baseM, float h) { return fieldTempC - 0.0065 * (harukaClimateElev(baseM, h) - baseM); }
+
 #endif // HARUKA_BASE_FIELD_GLSL

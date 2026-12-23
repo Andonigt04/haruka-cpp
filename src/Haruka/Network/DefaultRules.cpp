@@ -1178,11 +1178,15 @@ extern "C" HARUKA_RULES_API int haruka_rules_load_scene_shapes(const char* scene
     auto cur = currentField();
     if (!cur || !cur->valid()) { HARUKA_LOGW("Rules", "formas del terreno de '%s': no hay campo de altura sobre el que ponerlas", scenePath); return 0; }
     std::vector<Haruka::World::Terrain::TerrainPad> list;
+    std::vector<Haruka::World::Terrain::ReliefStroke> relief;   // las crestas, valles y cortados, debajo
     std::string err;
-    const size_t n = Haruka::World::Terrain::padsFromSceneFile(scenePath, glm::dvec3(planetCenter[0], planetCenter[1], planetCenter[2]), list, &err);
+    const size_t n = Haruka::World::Terrain::padsFromSceneFile(scenePath, glm::dvec3(planetCenter[0], planetCenter[1], planetCenter[2]), list, &err,
+                                                                      &relief, (double)cur->baseRadiusM);
     if (!err.empty()) HARUKA_LOGW("Rules", "formas del terreno: %s", err.c_str());
     Haruka::World::Terrain::TerrainPads pads;
     pads.setRadius((double)cur->baseRadiusM);
+    const size_t nr = relief.size();
+    if (!relief.empty()) pads.addRelief(std::move(relief));
     if (!list.empty()) pads.addGroup(std::move(list));
     auto f = std::make_shared<Haruka::Network::HeightField>(*cur);   // a new field: live zones keep theirs
     f->pads = pads.packed();
@@ -1190,8 +1194,8 @@ extern "C" HARUKA_RULES_API int haruka_rules_load_scene_shapes(const char* scene
         std::lock_guard<std::mutex> lk(g_fieldMx);
         g_field = std::move(f);
     }
-    HARUKA_LOGI("Rules", "formas del terreno de '%s': %zu sobre el campo de altura", scenePath, n);
-    return (int)n;
+    HARUKA_LOGI("Rules", "formas del terreno de '%s': %zu y %zu tramos de relieve sobre el campo de altura", scenePath, n, nr);
+    return (int)(n + nr);
 }
 
 extern "C" HARUKA_RULES_API int haruka_rules_load_height_field(const char* path)

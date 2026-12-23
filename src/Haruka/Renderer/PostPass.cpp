@@ -71,22 +71,11 @@ RHI::RenderPassHandle PostPass::scenePass() const {
 PostPass::~PostPass() { shutdown(); }
 
 void PostPass::shutdown() {
-    // Sus recursos los posee el RHI (render targets del device), no glDelete* crudos.
-    if (RHI::Device* dev = RHI::device()) {
-        if (RHI::valid(m_bloomExtractPSO)) dev->destroy(m_bloomExtractPSO);
-        if (RHI::valid(m_bloomBlurPSO))    dev->destroy(m_bloomBlurPSO);
-        for (auto& b : m_bloomUBOs) if (RHI::valid(b)) dev->destroy(b);
-        for (int i = 0; i < 2; ++i) if (RHI::valid(m_bloomPass[i])) dev->destroy(m_bloomPass[i]);
-        if (RHI::valid(m_presentPSO)) dev->destroy(m_presentPSO);
-        if (RHI::valid(m_depthCopy)) dev->destroy(m_depthCopy);
-        m_depthCopy = {}; m_depthCopyW = m_depthCopyH = 0;
-        if (RHI::valid(m_presentUBO)) dev->destroy(m_presentUBO);
-    }
-    m_bloomExtractPSO = m_bloomBlurPSO = m_presentPSO = {};
+    m_bloomExtractPSO.reset(); m_bloomBlurPSO.reset(); m_presentPSO.reset(); m_presentUBO.reset(); m_depthCopy.reset();
+    m_depthCopyW = m_depthCopyH = 0;
     m_bloomUBOs.clear();
-    m_bloomPass[0] = m_bloomPass[1] = {}; m_bloomTexH[0] = m_bloomTexH[1] = {};
+    for (int i = 0; i < 2; ++i) { m_bloomPass[i].reset(); m_bloomTexH[i] = {}; }
     m_bloomW = m_bloomH = 0;
-    m_presentUBO = {};
     m_scene.reset();
     m_active = false; m_w = m_h = 0;
 }
@@ -102,7 +91,6 @@ RHI::TextureHandle PostPass::renderBloom(RHI::TextureHandle srcColorTex) {
 
     // (Re)create the two ping-pong color targets when the size changes.
     if (!RHI::valid(m_bloomPass[0]) || m_bloomW != bw || m_bloomH != bh) {
-        if (RHI::valid(m_bloomPass[0])) { dev->destroy(m_bloomPass[0]); dev->destroy(m_bloomPass[1]); }
         for (int i = 0; i < 2; ++i) {
             RHI::RenderTargetDesc d;
             d.width = bw; d.height = bh; d.colorFormats = { RHI::Format::RGBA16F };
@@ -161,7 +149,7 @@ RHI::TextureHandle PostPass::renderBloom(RHI::TextureHandle srcColorTex) {
     size_t uboSlot = 0;
     auto setParams = [&](float threshold, float horizontal) -> RHI::BufferHandle {
         if (uboSlot >= m_bloomUBOs.size())
-            m_bloomUBOs.push_back(dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(BloomParams),
+            m_bloomUBOs.emplace_back(dev->createBuffer(RHI::BufferUsage::Uniform, sizeof(BloomParams),
                                                     nullptr, RHI::BufferMemory::Dynamic));
         const RHI::BufferHandle b = m_bloomUBOs[uboSlot++];
         const BloomParams p{ threshold, horizontal, 0.0f, 0.0f };
@@ -250,7 +238,7 @@ if (m_active && m_scene) {
         bool medium = false;
         if (m_medium && ctx) {
             if (!RHI::valid(m_depthCopy) || m_depthCopyW != m_w || m_depthCopyH != m_h) {
-                if (RHI::valid(m_depthCopy)) dev->destroy(m_depthCopy);
+                m_depthCopy.reset();
                 RHI::RenderTargetDesc dd;
                 dd.width = m_w; dd.height = m_h;
                 dd.colorFormats = { RHI::Format::R32F };   // no se usa; el target necesita un color

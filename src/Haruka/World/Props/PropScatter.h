@@ -54,12 +54,24 @@ public:
     virtual Planet::FieldSample sampleAt(const glm::vec3& dir) const = 0;
     /// Cota del suelo (m) sobre el radio en la dirección, como ver para asentar el prop.
     virtual float heightAt(const glm::vec3& dir) const = 0;
+    /// Cota del AGUA (m) en la dirección: el mar (0) o el lago que haya encima, lo más alto.
+    virtual float waterLevelAt(const glm::vec3& dir) const { return 0.0f; }
     /// Distribución por mapa [0,1] en la dirección (1 = sin mapa de distribución).
     virtual float mapDensityAt(const glm::vec3& dir, const std::string& mapPath) const { return 1.0f; }
     /// Zona del zoneMap en la dirección: nombre del material asignado (vacío = sin zona/mapa).
     virtual std::string zoneAt(const glm::vec3& dir) const { return {}; }
     /// MATERIAL del terreno en la dirección (p.ej. "sand", "forest"). Distinto de la zona nombrada.
     virtual std::string layerAt(const glm::vec3& dir) const { return {}; }
+    /// CUÁNTO DEJA CRECER lo que hay ENCIMA del terreno (0..1): la `fertility` del material de la plataforma que cubre
+    /// el punto (la losa de una vía, el cimiento de un edificio; `TerrainPads::surfaceAt` + la tabla de materiales).
+    /// 1 = el propio terreno. La MISMA regla que la cubierta en GPU (`ground_seed.comp`, `harukaMaterialFertility`).
+    virtual float surfaceFertilityAt(const glm::vec3& dir) const { return 1.0f; }
+    /// METROS LIBRES alrededor del punto hasta lo construido donde no crece nada (0 = encima; `maxM` = nada tan cerca).
+    /// Lo que ocupa más que un punto (la masa de lejanía) tiene que caber ahí ENTERO.
+    virtual float freeRadiusAt(const glm::vec3& dir, float maxM) const { return maxM; }
+    /// ¿Cabe ESTE prop de pie aquí, sin atravesar nada sólido apoyado en el suelo (un muro, un muelle, una columna, lo que
+    /// construye el jugador)? `groundM` = cota del suelo. La misma regla que la cubierta en GPU (`World/SolidFootprints.h`).
+    virtual bool fitsAt(const glm::vec3& dir, float groundM, const std::string& proto, float scale) const { return true; }
 };
 
 /** @brief Pendiente local por diferencias finitas sobre el campo esférico. EPS en metros; se
@@ -122,59 +134,149 @@ struct PropScatterLod {
 
 /** @brief Scatter ANIDADO por píxeles en vez de bandas de distancia (`pixPerRad` > 0 lo enciende).
  *
- *  Por qué: las bandas iban con la cámara y se re-sembraban cada ~30 m; en su borde las celdas
- *  cambiaban de golpe de sueltos a masa (arcos alrededor del jugador: "semicírculos", props que
- *  aparecen). Aquí el NIVEL de cada celda sale de cuántos píxeles ocupa:
- *   · INDIVIDUOS en las celdas finas (`lods[0].cellM`) mientras una celda fina mida ≥ `indPx` px;
- *   · más allá, UNA MASA por nodo del quadtree de la cara del cubo, al nivel cuya celda mide
- *     ~`clumpPx` px. Padre e hijos se reparten el peso (tienda 1 − |t − L|).
- *  La CPU emite un SUPERCONJUNTO (con `marginM` por lo que se mueve la cámara hasta la próxima
- *  re-siembra) y la GPU pesa cada instancia con la distancia del frame (`lib/instance_lod.glsl`).
- *  Ver docs/history/2026-12-05-props-nested-pixel-lod.md */
+ *  LOS MISMOS PROPS A CUALQUIER DISTANCIA, EN SU SITIO Y A SU TAMAÑO; de lejos hay MENOS, siempre los mismos. Cada celda fina
+ *  tiene un RANGO: el nivel más grueso del quadtree de la cara del cubo en el que es la representante de su nodo (cada nodo
+ *  elige por hash a uno de sus cuatro hijos). A la distancia `d` quedan las de rango ≤ t(d), o sea una por nodo que mida
+ *  `thinPx` píxeles, y la que sobra se va por TRANSPARENCIA a lo largo de una octava de distancia.
+ *  ⚠️ Antes (hasta el 22-12) el suelto se ENCOGÍA hasta cero mientras crecía una masa de 40-120 m en su lugar: se veía a los
+ *  props cambiar de tamaño al andar, y la masa, que miraba el suelo en un punto, tapaba calles y casas.
+ *  La CPU emite un SUPERCONJUNTO (con `marginM` por lo que se mueve la cámara hasta la próxima re-siembra) y el peso de cada
+ *  instancia sale de la distancia del frame (`lib/instance_lod.glsl`). */
 struct PropPixelLod {
     float pixPerRad = 0.0f;    ///< píxeles por radián de la vista (alto / (2·tan(fovY/2))); 0 = bandas
-    float clumpPx   = 40.0f;   ///< lado en px de la celda de una masa
-    float indPx     = 15.0f;   ///< lado en px de la celda fina por debajo del cual los sueltos se funden
+    float thinPx    = 28.0f;   ///< lado en px de la celda que se queda con UN representante (lo que falta lo pinta el terreno)
     float marginM   = 120.0f;  ///< lo que puede moverse la cámara antes de la siguiente re-siembra
-    float rangeM    = 6000.0f; ///< alcance (la GPU funde el último 10 %)
+    float rangeM    = 6000.0f; ///< alcance (el último 10 % se funde)
 };
 
 /** @brief Lo que comparten CPU (qué emitir) y GPU (cuánto pesa): t(d) = k − log2(d) es el nivel
  *  continuo que pide la distancia d. Una sola receta, o lo emitido y lo pesado no casarían. */
 struct PropNestedLod {
     double k = 0.0;            ///< t(d) = k − log2(d)
-    float  ind0 = 0.0f, ind1 = 0.0f;   ///< sueltos enteros antes de ind0, fuera tras ind1 (m)
     float  range = 0.0f;
-    int    lFine = 0, lTop = 0, lMax = 0;   ///< nivel de los sueltos · masa más gruesa · masa más fina
+    int    lFine = 0, lTop = 0;   ///< nivel de la celda fina (el rango de la mayoría) · el rango más grueso
     double t(double d) const { return k - std::log2(std::max(d, 1.0)); }
+    /// Hasta dónde está ENTERO un prop de rango `r`, y dónde ya no está (m).
+    double wholeM(int r) const { return r <= lTop ? 1e30 : std::exp2(k - (double)r); }
+    double goneM(int r)  const { return r <= lTop ? 1e30 : std::exp2(k - (double)r + 1.0); }
 };
 inline PropNestedLod propNestedLod(const PropPixelLod& p, double radius, float fineCellM) {
     PropNestedLod n;
     const double faceArc = radius * 1.5707963267948966;
     n.lFine = std::max(1, std::min(28, (int)std::lround(std::log2(faceArc / (double)fineCellM))));
-    const double fineM = faceArc / (double)(1u << n.lFine);
-    n.k = std::log2(faceArc * (double)p.pixPerRad / (double)p.clumpPx);
-    const double dInd = fineM * (double)p.pixPerRad / (double)p.indPx;
-    n.ind0  = (float)(0.75 * dInd);
-    n.ind1  = (float)(1.25 * dInd);
+    n.k = std::log2(faceArc * (double)p.pixPerRad / (double)p.thinPx);
     n.range = p.rangeM;
-    n.lMax = std::max(0, std::min(n.lFine - 1, (int)std::ceil(n.t(n.ind0))));
-    n.lTop = std::max(0, std::min(n.lMax, (int)std::floor(n.t(p.rangeM))));
+    n.lTop = std::max(0, std::min(n.lFine, (int)std::floor(n.t(p.rangeM))));
     return n;
 }
 
-/** @brief Peso 0..1 de una instancia del scatter anidado a la distancia `d`: GEMELO de
- *  `harukaInstanceLodFade` (lib/instance_lod.glsl). Lo usan los tests; si uno cambia, el otro. */
-inline float propNestedWeight(const PropNestedLod& n, int kind, int level, double d) {
-    if (kind == 0 || n.k <= 0.0) return 1.0f;
-    const double e = std::clamp((d - n.ind0) / std::max(1e-6, (double)(n.ind1 - n.ind0)), 0.0, 1.0);
-    const double ind = e * e * (3.0 - 2.0 * e);   // smoothstep
-    double a;
-    if (kind == 1) a = 1.0 - ind;
-    else {
-        const double t = std::clamp(n.t(d), (double)n.lTop, (double)n.lMax);
-        a = std::clamp(1.0 - std::abs(t - (double)level), 0.0, 1.0) * ind;
+/** @brief CUÁNTO SE RALEA LO DECIDEN LOS MS, y nada más: ni una distancia ni un número de props. El `thinPx` siguiente, dado el de
+ *  ahora y su carga = coste medido / presupuesto (el mayor entre CPU y GPU: `propLoad`). El coste va con los props y estos con
+ *  1/thinPx² como mucho (`propLoadSlope`). Lo único fijo es que más de un prop por píxel no se ve.
+ *  Banda muerta: cambiar un poco no merece otra siembra. */
+constexpr float kThinPxMin = 1.0f;
+inline double propLoad(double gpuMs, double gpuBudgetMs, double cpuMs, double cpuBudgetMs) {
+    return std::max(gpuBudgetMs > 0.0 ? gpuMs / gpuBudgetMs : 0.0, cpuBudgetMs > 0.0 ? cpuMs / cpuBudgetMs : 0.0);
+}
+/// Cómo sube el coste al ralear menos, MEDIDO entre dos siembras: coste ~ 1/thinPx^s. En un bosque s = 2; donde ya se dibujan casi
+/// todos, mucho menos (bajar thinPx apenas añade), y suponer 2 allí eran nueve siembras para llegar.
+inline double propLoadSlope(float thinA, double loadA, float thinB, double loadB) {
+    const double dt = std::log((double)thinA / (double)thinB);
+    if (!(loadA > 0.0) || !(loadB > 0.0) || std::abs(dt) < 0.05) return 2.0;
+    return std::clamp(std::log(loadB / loadA) / dt, 0.05, 2.0);
+}
+inline float propThinPx(float now, double load, double slope = 2.0) {
+    if (load <= 0.0 || (load > 0.75 && load < 1.0)) return now;
+    if (load > 0.4 && load < 1.0 && slope < 0.3) return now;   // ralear menos ya no añade props: están todos
+    // Apunta al centro de la banda; de una vez no más de una octava, porque lo medido es de la zona y la vista de ahora.
+    return std::max(now * (float)std::clamp(std::pow(load / 0.87, 1.0 / std::max(slope, 0.3)), 0.5, 2.0), kThinPxMin);
+}
+
+/** @brief EL LAZO DEL RALEO: junta lo medido con lo sembrado y dice qué `thinPx` se quiere. Sin GPU ni planeta, para poder probarlo.
+ *
+ *  Cuatro reglas, y las cuatro son para que el número de props NO BAILE estando en el mismo sitio:
+ *  1. LO MEDIDO VALE PARA LO QUE SE ESTÁ DIBUJANDO. Mientras se funde o falta una siembra, los ms son de la densidad ANTERIOR
+ *     (la CPU recorre todo lo sembrado, se vea o no): ni se apuntan ni se decide con ellos. Si no, se raleaba dos veces por lo mismo.
+ *  2. EL PICO ES DE CPU Y DE GPU. Mirar al cielo abarata las dos, y no por eso caben más al volver a mirar el bosque.
+ *  3. EL PICO SE OLVIDA AL IRSE DE ALLÍ (`kForgetM`), no por girar la cabeza. Quieto también, pero despacio (`kForgetS`): un
+ *     tirón ajeno no puede dejar el bosque ralo para siempre.
+ *  4. EL PICO SOLO IMPIDE SEMBRAR MÁS. Para quitar props hace falta que lo de AHORA no quepa, y que quitarlos sirva: si el gasto es
+ *     de los de al lado, ralear no lo baja (partida del 23-12: con el pico recordado y 0,5 ms de 6 en la GPU, el raleo se dobló
+ *     siete veces, de 40 a 4445 px, y el bosque pasó de 68 000 props a 426). */
+struct PropThinLoop {
+    float want = 28.0f, applied = 0.0f, shown = 0.0f;   ///< el que se quiere · con el que se sembró lo aplicado · el que se dibuja
+    double cpuPeakMs = 0.0, gpuPeakMs = 0.0;            ///< lo más que ha costado lo que se dibuja, por aquí
+    static constexpr double kSettleS = 1.0;    ///< lo que tardan las medias de ms en olvidar lo de antes
+    static constexpr double kDecideS = 2.0;    ///< cada cuánto se decide
+    static constexpr double kForgetS = 300.0, kForgetM = 600.0;
+
+    /// Ha llegado una siembra. Una por andar, con el mismo raleo, no cambia el coste: no vuelve a empezar a medir.
+    void seeded(float thinPx) {
+        if (std::abs(thinPx / std::max(applied, 1e-6f) - 1.0f) > 0.02f) m_steadyS = 0.0;
+        applied = thinPx;
     }
+    /// ¿Lo sembrado ya no es lo que se quiere? Menos props (faltan) o de más (la CPU los recorre todos).
+    bool stale() const { return applied > 0.0f && (want < 0.93f * applied || shown > 1.07f * applied); }
+
+    /** @brief Un frame. `cpuMs`/`gpuMs` = medias suaves; `movedM` = lo que se ha movido la cámara. true = hay que volver a sembrar. */
+    bool step(double dt, double movedM, double cpuMs, double cpuBudgetMs, double gpuMs, double gpuBudgetMs) {
+        if (applied <= 0.0f) return false;
+        // El raleo que se ve va hacia el que se quiere, una octava cada 3 s: los props entran y salen fundiéndose.
+        const float target = std::max(want, applied);
+        if (shown <= 0.0f) shown = target;
+        const float oct = std::exp2((float)dt / 3.0f);
+        shown = std::max(applied, std::clamp(target, shown / oct, shown * oct));
+        if (std::abs(shown / target - 1.0f) >= 0.02f) { m_steadyS = 0.0; return false; }
+        if (stale()) { m_steadyS = 0.0; return true; }
+
+        m_steadyS += dt;
+        if (m_steadyS < kSettleS) return false;
+        const double keep = std::exp(-dt / kForgetS - movedM / kForgetM);
+        cpuPeakMs = std::max(cpuMs, cpuPeakMs * keep);
+        gpuPeakMs = std::max(gpuMs, gpuPeakMs * keep);
+        if (m_steadyS < kSettleS + kDecideS) return false;
+        m_steadyS = kSettleS;
+
+        const double peak = propLoad(gpuPeakMs, gpuBudgetMs, cpuPeakMs, cpuBudgetMs), now = propLoad(gpuMs, gpuBudgetMs, cpuMs, cpuBudgetMs);
+        if (peak >= 1.0 && now < 1.0) return false;   // no cabía, pero ahora sí: ni quitar ni poner
+        const double load  = peak >= 1.0 ? now : peak;
+        // La pendiente, solo entre dos cargas MEDIDAS (no entre recuerdos corregidos: se confirmaban solos).
+        const bool   measured = now > 0.9 * peak;
+        const double slope = m_lastThin > 0.0f && measured ? propLoadSlope(m_lastThin, m_lastLoad, shown, load) : 2.0;
+        if (load >= 1.0 && slope < 0.3) return false;   // quitar no lo ha bajado: no es cosa de cuántos hay
+        const float  next  = propThinPx(shown, load, slope);
+        if (std::abs(next / shown - 1.0f) <= 0.07f) return false;
+        // Lo que costará con el nuevo; al ralear más se vuelve a medir desde ahí.
+        const double will = std::pow((double)shown / (double)next, slope);
+        cpuPeakMs *= will; gpuPeakMs *= will;
+        if (measured) { m_lastThin = shown; m_lastLoad = load; } else m_lastThin = 0.0f;
+        want = next; m_steadyS = 0.0;
+        return stale();
+    }
+private:
+    double m_steadyS = 0.0;                          ///< s seguidos dibujando lo que se quiere
+    float  m_lastThin = 0.0f; double m_lastLoad = 0.0;   ///< la decisión anterior: de ahí sale cuánto cuesta ralear menos
+};
+
+/** @brief Peso 0..1 (OPACIDAD, nunca tamaño) de una instancia de rango `rank` a la distancia `d`: GEMELO de
+ *  `harukaInstanceLodFade` (lib/instance_lod.glsl). Si uno cambia, el otro. */
+/// `own` = su sitio en la cola (0..1): cada prop se va a SU distancia y deprisa, no todos a la vez durante una duplicación de la
+/// distancia (23-12: casi todos los árboles se veían a medio borrar). La parte que se sigue dibujando es la misma.
+constexpr double kOwnFade = 0.15;
+inline double propOwnFade(double keep, double own) { return std::clamp((keep * (1.0 + kOwnFade) - own) / kOwnFade, 0.0, 1.0); }
+inline float propNestedWeight(const PropNestedLod& n, int kind, int rank, double d, double own) {
+    if (kind == 0 || n.k <= 0.0) return 1.0f;
+    double a = rank <= n.lTop ? 1.0 : propOwnFade(std::clamp(n.t(d) - (double)rank + 1.0, 0.0, 1.0), own);
+    if (n.range > 0.0f) a *= std::clamp(((double)n.range - d) / (0.1 * n.range), 0.0, 1.0);
+    return (float)a;
+}
+
+/** @brief Qué parte de los props se sigue dibujando a la distancia `d` (0..1): la media de `propNestedWeight` sobre los rangos.
+ *  Lo que falta (1 − esto) lo pinta el terreno. GEMELO de `harukaRankKept` (lib/rank_lod.glsl). */
+inline float propNestedKept(const PropNestedLod& n, double d) {
+    if (n.k <= 0.0) return 1.0f;
+    const double t = std::clamp(n.t(d), (double)n.lTop, (double)n.lFine), m = std::floor(t);
+    double a = std::min(1.0, std::exp2(2.0 * (m - (double)n.lFine)) * (1.0 + 3.0 * (t - m)));   // de cada nodo, 1 de sus 4 hijos ya estaba
     if (n.range > 0.0f) a *= std::clamp(((double)n.range - d) / (0.1 * n.range), 0.0, 1.0);
     return (float)a;
 }
@@ -187,7 +289,7 @@ struct PropScatterParams {
         { 6000.0f, 120.0f, 0.30f },
     };
     uint32_t seed    = 1u;       ///< semilla del planeta
-    double   radius  = 6371000.0;///< radio del planeta (m) — convierte m locales en arco
+    double   radius  = 0.0;      ///< radio del planeta (m) — convierte m locales en arco; 0 = sin dar (no hay Tierra por defecto)
     int      maxProps = 200000;  ///< cota de seguridad de instancias por scatter
 /// Fundido de densidad (m) en los bordes de banda. 0 = corte seco historico (el circulo donde
     /// los props acaban). >0 suaviza el borde exterior (la densidad agota) y el paso entre bandas
@@ -254,7 +356,7 @@ struct ScatteredProp {
  */
 struct PropScatterStats {
     std::vector<int> offered;     ///< celdas en las que la capa LLEGÓ a evaluarse (tuvo turno)
-    std::vector<int> noSubmerged; ///< descartes por estar bajo el agua sin declarar `submerged`
+    std::vector<int> noSubmerged; ///< descartes por haber más agua encima de la que aguanta (`waterMaxM`)
     std::vector<int> noCoverage;  ///< descartes por `coverage()` == 0 (total)
     std::vector<int> noDensity;   ///< descartes por el dado de `density`
     std::vector<int> noVariant;   ///< descartes porque ninguna variante de la capa vive en ese punto
@@ -356,13 +458,13 @@ inline std::vector<ScatteredProp> scatterPropsNear(
     // De rebote sale mas barato: un circulo es el 78,5% del cuadrado que lo contiene, asi que se
     // enumeran ~21% menos celdas — y la parte cara del scatter es justo muestrear la celda.
     // ── EL CUERPO DE UNA CELDA (ecología, sorteo entre capas, emisión) ──────────────────────────
-    // Lo usan los dos recorridos: el de BANDAS (`Legacy`, el de siempre) y el ANIDADO por píxeles
-    // (`Individual` = celdas finas cerca, `Clump` = una masa por nodo del quadtree de la cara).
+    // Lo usan los dos recorridos: el de BANDAS (`Legacy`, el de siempre) y el ANIDADO por píxeles (`Nested`: siempre
+    // celdas finas, con su `rank`).
     // Devuelve true = tope `maxProps` alcanzado (parar).
-    enum class CellMode { Legacy, Individual, Clump };
+    enum class CellMode { Legacy, Nested };
     auto visitCell = [&](Tools::PlanetFace face, int lvl, double cells, int gi, int gj, float cell,
-                         float d, float siteFade, float rad, CellMode mode) -> bool {
-                const uint8_t tagKind = mode == CellMode::Individual ? 1 : mode == CellMode::Clump ? 2 : 0;
+                         float d, float siteFade, float rad, CellMode mode, int rank = 0) -> bool {
+                const uint8_t tagKind = mode == CellMode::Nested ? 1 : 0;
                 const uint32_t hc = PG::hash32(PG::hash32(PG::hash32(PG::hash32(
                     params.seed ^ (uint32_t)face) ^ (uint32_t)lvl) ^ (uint32_t)gi) ^ (uint32_t)gj);
 
@@ -382,12 +484,12 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                 // La cota del suelo se muestrea UNA vez y se reusa para la pendiente y para asentar el prop.
                 const Planet::FieldSample fs = field.sampleAt(dir);
                 const float hM    = field.heightAt(dir);         // cota del suelo (m), precisión exacta
-                // BAJO EL NIVEL DEL MAR se salta por CAPA, no global: la mayoría de los props
-                // (árbol/casa/camino) no deben instalarse sumergidos — se dibujan igual pero el
-                // océano los tapa (coste de draw para algo que no se ve). Las capas que declaran
-                // `submerged` (la roca del lecho) sí se asientan sobre el fondo. `hM` ya es altura
-                // sobre el nivel del mar.
+                // CUÁNTA AGUA HAY ENCIMA (m; negativa = altura sobre el agua), del mar o de un lago. Cada capa dice cuánta aguanta
+                // (`waterMaxM`): un árbol se ahoga, un junco no, la roca va en el lecho. Hasta el 23-12 solo se miraba el mar.
+                const float depthM = field.waterLevelAt(dir) - hM;
                 const float slope = sphereSlopeWithHeightAt(field, dir, R, hM);
+                // Lo construido encima (vía, plaza, cimiento): multiplica a TODAS las capas, como en la cubierta GPU.
+                const float fertility = field.surfaceFertilityAt(dir);
                 // Zona del zoneMap en esta celda (NO depende de la capa): se muestrea UNA vez y las
                 // capas con `zones` declaradas la filtran. Vacío = planeta sin mapa de zonas.
                 const std::string zone  = needZone ? field.zoneAt(dir) : std::string{};
@@ -415,7 +517,7 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                 // roca y árbol no podían convivir en el mismo territorio, sólo vetarse por orden.
                 //
                 // Dos clases de capa, por `claimRadius`:
-                //   · EXCLUSIVAS (claimRadius > 0: árbol, roca, casa): ocupan sitio. Cada una da un
+                //   · EXCLUSIVAS (claimRadius > 0: árbol, roca): ocupan sitio. Cada una da un
                 //     PESO = densidad × coverage × mancha; la celda se ocupa con probabilidad
                 //     max(peso) y, si se ocupa, la capa sale sorteada proporcional a su peso.
                 //   · LIBRES (claimRadius == 0: hierba, arbusto, líquen): sotobosque. Tiran su propio
@@ -435,7 +537,7 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                         ((size_t)li >= params.layerOwned.size() || !params.layerOwned[(size_t)li])) continue;   // de otro sistema
                     if (L.maxDistM > 0.0f && rad > L.maxDistM) continue;   // fuera de su alcance
                     if (stats) ++stats->offered[(size_t)li];
-                    if (hM < 0.0f && !L.submerged) {              // sumergido: solo capas `submerged`
+                    if (!L.livesUnder(depthM)) {                  // se ahoga
                         if (stats) ++stats->noSubmerged[(size_t)li];
                         continue;
                     }
@@ -463,7 +565,7 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                         PG::WhiteNode::hashFloat((int)hc, 600 + li, 0, params.seed),
                         PG::WhiteNode::hashFloat((int)hc, 700 + li, 0, params.seed));
                     if (protoOf[li].empty()) { if (stats) ++stats->noVariant[(size_t)li]; continue; }
-                    w[li] = L.density * cov * L.clumpFactor(dir, R, params.seed, li) * siteFade;
+                    w[li] = L.density * cov * L.clumpFactor(dir, R, params.seed, li) * siteFade * fertility;
                     if (w[li] <= 0.0f) { w[li] = 0.0f; if (stats) ++stats->noDensity[(size_t)li]; continue; }
                     if (L.claimRadius <= 0.0f) continue;          // libre: su dado va aparte
                     total += w[li];
@@ -476,6 +578,18 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                 // nota y así no se paga otro muestreo).
                 auto emit = [&](int li) {
                     const PropLayer& L = table.layers[li];
+                    // LA MASA DE LEJANÍA TIENE QUE CABER: mide 40-120 m y el suelo se miró en su centro, así que tapaba la calle
+                    // y las casas de al lado (22-12). Se encoge hasta lo construido más cercano; si ahí no cabe, no va.
+                    const bool asClump = mode == CellMode::Legacy && lvl <= clumpLvlMax && shouldClumpFar(protoOf[li]);
+                    float clumpScale = 0.0f;
+                    if (asClump) {
+                        clumpScale = (cell * (0.55f + 0.30f * PG::WhiteNode::hashFloat((int)hc, 301 + li, 0, params.seed)))
+                                     / PG::kClumpFootprintM;
+                        const float reach = clumpScale * PG::kClumpFootprintM * PG::kClumpReach;
+                        const float room  = field.freeRadiusAt(dir, reach) / reach;
+                        if (room < 0.15f) { if (stats) ++stats->noDensity[(size_t)li]; return; }
+                        clumpScale *= std::min(room, 1.0f);
+                    }
                     if (stats) {
                         ++stats->placed[(size_t)li];
                         if (biome != Planet::Biome::COUNT)
@@ -485,13 +599,13 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                     // CÚMULO de lejanía: la capa YA pasó la ecología (coverage + variante + sorteo);
                     // si la celda es gruesa (nivel del cubo ≤ clumpLvlMax) se instala UNA MASA por
                     // celda en vez de los individuos — cualquier forma de la capa: el bake hornea
-                    // el cúmulo según su tipo (bosque, pedregal, aldea; la de hierba es decorativa,
+                    // el cúmulo según su tipo (bosque, pedregal; la de hierba es decorativa,
                     // sin collider). La escala hace que el footprint nominal del bake
                     // (kClumpFootprintM=30) cubra ~0,7×celda → masa aplanada por construcción. El
                     // kind (forma), la escala y el tinte salen del hash de la celda: mismo sitio,
                     // mismo mundo → REPRODUCIBLE entre jugadores, y con estado destruible (un golpe
                     // tumba la masa, seed = hc).
-                    if ((mode == CellMode::Clump || (mode == CellMode::Legacy && lvl <= clumpLvlMax)) && shouldClumpFar(protoOf[li])) {
+                    if (asClump) {
                         const uint32_t hk = PG::hash32(hc ^ (uint32_t)(li * 0x9E3779B1u) ^ params.seed);
                         ScatteredProp pr;
                         pr.mesh       = clumpProtoName(protoOf[li], (int)(hk % (uint32_t)kClumpKinds));
@@ -499,8 +613,7 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                         pr.dir        = dir;
                         pr.heightM    = hM;
                         pr.cellSeed   = hc;
-                        pr.scale      = (cell * (0.55f + 0.30f * PG::WhiteNode::hashFloat((int)hc, 301 + li, 0, params.seed)))
-                                        / PG::kClumpFootprintM;
+                        pr.scale      = clumpScale;
                         const float tv = PG::WhiteNode::hashFloat((int)hc, 400 + li, 0, params.seed);
                         pr.tint = glm::vec3(0.85f + 0.30f * tv);
                         pr.state = 0;
@@ -512,7 +625,7 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                         // docs/history/2026-12-05-far-clumps-on-slopes.md
                         pr.up = sphereGroundNormalAt(field, dir, R, hM,
                                                      0.5f * pr.scale * PG::kClumpFootprintM);
-                        pr.lodKind = tagKind; pr.lodLevel = (uint8_t)lvl;
+                        pr.lodKind = tagKind; pr.lodLevel = (uint8_t)rank;
                         out.push_back(pr);
                         return;
                     }
@@ -533,11 +646,12 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                         pr.cellSeed   = hk;
                         pr.scale      = L.scaleMin + (L.scaleMax - L.scaleMin) *
                                         PG::WhiteNode::hashFloat((int)hk, 300 + li, 0, params.seed);
+                        if (!field.fitsAt(dk, hM, pr.mesh, pr.scale)) continue;
                         // Tinte determinista por celda (variedad de color sin geometría nueva).
                         const float tv = PG::WhiteNode::hashFloat((int)hk, 400 + li, 0, params.seed);
                         pr.tint = glm::vec3(0.85f + 0.30f * tv);
                         pr.state = 0;
-                        pr.lodKind = tagKind; pr.lodLevel = (uint8_t)lvl;
+                        pr.lodKind = tagKind; pr.lodLevel = (uint8_t)rank;
                         out.push_back(pr);
                     }
                 };
@@ -584,41 +698,17 @@ inline std::vector<ScatteredProp> scatterPropsNear(
         const PropNestedLod nl = propNestedLod(params.pixelLod, R, params.lods[0].cellM);
         const double margin = (double)params.pixelLod.marginM;
         const glm::dvec3 groundCam = planetC + glm::dvec3(dirCam) * R;
-        // La GPU pesa con la distancia 3D; aquí se decide con la horizontal. Cota de la diferencia:
-        // la altura de la cámara sobre el mar + relieve (la cota del nodo no se conoce sin muestrearlo).
-        const double hSpan = std::abs(cdist - R) + 1500.0;
-
-        // 1) INDIVIDUOS: celdas finas hasta donde la GPU aún les da peso (ind1) + margen.
-        {
-            const int    lvl   = nl.lFine;
-            const double cells = (double)(1u << lvl);
-            const float  cellM = (float)(kFaceArc / cells);
-            const float  radI  = nl.ind1 + (float)margin;
-            const float  step  = cellM * 0.5f;     // ≥ 1 punto por celda (ver el recorrido por bandas)
-            const int    n     = (int)std::ceil(radI / step);
-            for (int j = -n; j <= n; ++j) {
-                for (int i = -n; i <= n; ++i) {
-                    const float cx = (float)i * step, cy = (float)j * step;
-                    const float d = std::sqrt(cx * cx + cy * cy);
-                    if (d >= radI) continue;
-                    const glm::dvec3 wp = groundCam + glm::dvec3(Td) * (double)cx + glm::dvec3(Bd) * (double)cy;
-                    Tools::PlanetFace face; double lx = 0.0, ly = 0.0;
-                    Terrain::dirToCubeFaceClosed(glm::normalize(wp - planetC), face, lx, ly);
-                    const int gi = (int)std::floor((lx * 0.5 + 0.5) * cells);
-                    const int gj = (int)std::floor((ly * 0.5 + 0.5) * cells);
-                    if (gi < 0 || gj < 0 || gi >= (int)cells || gj >= (int)cells) continue;
-                    const uint64_t key = ((uint64_t)face << 60) ^ ((uint64_t)lvl << 54)
-                                       ^ ((uint64_t)(uint32_t)gi << 27) ^ (uint64_t)(uint32_t)gj;
-                    if (!seenCells.insert(key).second) continue;
-                    if (visitCell(face, lvl, cells, gi, gj, cellM, d, 1.0f, d, CellMode::Individual)) return out;
-                }
-            }
-        }
-
-        // 2) MASAS: quadtree de la cara desde `lTop`. Un nodo se emite si su tienda de peso cabe en
-        // el intervalo de niveles que piden sus distancias (cerca/lejos, con margen); se baja a los
-        // hijos mientras alguna parte del nodo pida un nivel más fino.
-        struct Node { Tools::PlanetFace face; int lvl, gi, gj; };
+        // El peso sale de la distancia 3D, nunca menor que la horizontal con que se decide aquí: se emite de más, no de menos.
+        const double cellsF = (double)(1u << nl.lFine);
+        const float  cellF  = (float)(kFaceArc / cellsF);
+        // Qué hijo (0..3) representa a un nodo: del mundo (semilla, cara, nodo), no de la cámara.
+        auto repChild = [&](Tools::PlanetFace face, int lvl, int gi, int gj) -> int {
+            return (int)(PG::hash32(PG::hash32(PG::hash32(PG::hash32(params.seed ^ 0x5CA1AB1Eu ^ (uint32_t)face) ^ (uint32_t)lvl)
+                                               ^ (uint32_t)gi) ^ (uint32_t)gj) >> 13) & 3;
+        };
+        // Quadtree de la cara desde `lTop`. Cada nodo que NO es el representante de su padre estrena rango: su celda fina
+        // sale con el nivel del nodo. El que sí lo es ya salió con uno más grueso, y solo se abre.
+        struct Node { Tools::PlanetFace face; int lvl, gi, gj; bool done; };
         std::vector<Node> stack;
         {
             const int    lvl   = nl.lTop;
@@ -639,7 +729,7 @@ inline std::vector<ScatteredProp> scatterPropsNear(
                     const int gj = (int)std::floor((ly * 0.5 + 0.5) * cells);
                     if (gi < 0 || gj < 0 || gi >= (int)cells || gj >= (int)cells) continue;
                     const uint64_t key = ((uint64_t)face << 60) ^ ((uint64_t)(uint32_t)gi << 27) ^ (uint64_t)(uint32_t)gj;
-                    if (seenTop.insert(key).second) stack.push_back({ face, lvl, gi, gj });
+                    if (seenTop.insert(key).second) stack.push_back({ face, lvl, gi, gj, false });
                 }
             }
         }
@@ -651,20 +741,22 @@ inline std::vector<ScatteredProp> scatterPropsNear(
             const double cellM = kFaceArc / cells;
             const glm::dvec3 cdir = Terrain::cubeFaceToDir(nd.face, -1.0 + ((double)nd.gi + 0.5) * cw,
                                                                      -1.0 + ((double)nd.gj + 0.5) * cw);
-            const double dc   = glm::length(planetC + cdir * R - groundCam);
-            const double half = cellM * 0.75;   // medio lado × holgura de la deformación de la cara
-            const double dN   = std::max(1.0, dc - half - margin);
-            const double dF   = std::sqrt((dc + half + margin) * (dc + half + margin) + hSpan * hSpan);
-            if (dN > (double)nl.range + margin) continue;    // fuera del alcance
-            if (dF < (double)nl.ind0) continue;              // todo él es de sueltos: masa sin peso
-            const double tHi = nl.t(dN), tLo = nl.t(dF);
-            const bool wantHere = (nd.lvl == nl.lTop || tHi > nd.lvl - 1) &&
-                                  (nd.lvl == nl.lMax || tLo < nd.lvl + 1);
-            if (wantHere && visitCell(nd.face, nd.lvl, cells, nd.gi, nd.gj, (float)cellM, (float)dc, 1.0f,
-                                      (float)dc, CellMode::Clump)) return out;
-            if (nd.lvl < nl.lMax && tHi > nd.lvl)
+            const double dc = glm::length(planetC + cdir * R - groundCam);
+            const double dN = std::max(1.0, dc - cellM * 0.75 - margin);   // medio lado × holgura de la deformación de la cara
+            if (dN > (double)nl.range) continue;    // fuera del alcance
+            if (!nd.done && dN < nl.goneM(nd.lvl)) {
+                int gi = nd.gi, gj = nd.gj;
+                for (int l = nd.lvl; l < nl.lFine; ++l) {
+                    const int c = repChild(nd.face, l, gi, gj);
+                    gi = gi * 2 + (c & 1); gj = gj * 2 + (c >> 1);
+                }
+                if (visitCell(nd.face, nl.lFine, cellsF, gi, gj, cellF, (float)dc, 1.0f, (float)dc, CellMode::Nested, nd.lvl)) return out;
+            }
+            if (nd.lvl < nl.lFine && dN < nl.goneM(nd.lvl + 1)) {
+                const int rep = repChild(nd.face, nd.lvl, nd.gi, nd.gj);
                 for (int c = 0; c < 4; ++c)
-                    stack.push_back({ nd.face, nd.lvl + 1, nd.gi * 2 + (c & 1), nd.gj * 2 + (c >> 1) });
+                    stack.push_back({ nd.face, nd.lvl + 1, nd.gi * 2 + (c & 1), nd.gj * 2 + (c >> 1), c == rep });
+            }
         }
         return out;
     }

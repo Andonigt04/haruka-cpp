@@ -18,6 +18,7 @@ layout(location = 1) in vec3 vFragPos;
 layout(location = 2) in float vHeight;
 layout(location = 3) flat in int vLevel;
 layout(location = 4) in vec3 vClimate;
+layout(location = 12) in float vBaseM;
 layout(location = 5) in vec3 vUp;
 layout(location = 6) flat in int vStride;
 layout(location = 8) flat in int vKUp;   // vista 9: profundidad de caida a ancestro
@@ -38,6 +39,25 @@ layout(location = 11) in float vCrater;  // 0..1 cuenco de cráter (terrain_node
 #include "lib/lowpoly.glsl"            // harukaTerrainFacet + normal de cara: el estilo low-poly
 #include "lib/cube_face.glsl"          // harukaDirToCubeFace, para encontrar la celda del campo de suelo
 #include "lib/ground_cover.glsl"       // harukaGroundCover: lo que hay ENCIMA (nieve, ceniza…), SSBO 9
+#include "lib/biome_soft.glsl"
+#include "lib/world_noise.glsl"
+#include "lib/instance_density.glsl"
+#include "lib/cover_rule.glsl"         // harukaCoverRule: la MISMA regla que la siembra de la cubierta
+#include "lib/canopy_shade.glsl"       // el manto de hojas: cuánto tapa y con qué luz (la misma de las matas)
+#include "lib/px_lod.glsl"             // pxCover: cuánto cubren aún las instancias a esta distancia
+#include "lib/inland_water.glsl"       // harukaLakeLevelLL: los lagos que se dibujan (18, 19, UBO 26)
+#include "lib/rank_lod.glsl"           // harukaRankKept: lo mismo, para los props con rango (árboles, arbustos, rocas)
+// LA CUBIERTA DE LEJOS (World/Terrain/FarCover.h, std140): lo que el terreno pinta donde no llegan las instancias.
+const int HARUKA_FAR_KINDS = 32;   // = FarCoverUBO::kMaxKinds
+struct HarukaFarCoverKind { vec4 bandA; vec4 bandB; vec4 bandC; vec4 dens; uvec4 ids; vec4 look; vec4 mat; vec4 law; };
+layout(std140, binding = 5) uniform FarCover {
+    vec4 uFcPx;     // focalPx, widthM, thrPx, tallM
+    vec4 uFcMisc;   // radio · nivel del mar · nº de tipos · 1 = activa
+    vec4 uFcRank;   // k, rango fino, rango grueso, alcance (lib/rank_lod.glsl)
+    uvec4 uFcForest;   // biomas donde el mapa puede poner bosque · bit del bosque frío · templado · cálido
+    HarukaFarCoverKind uFc[HARUKA_FAR_KINDS];
+};
+layout(binding = 21) uniform sampler2D uFcMap;   // el mapa de densidad de las capas que lo usan (blanco si ninguna)
 
 layout(binding = 10) uniform sampler2D      uMacroVar;
 layout(binding = 11) uniform sampler2D      uBiomeMap;
@@ -72,7 +92,8 @@ layout(location = 0) out vec4 fragColor;
 // `uVoxCutSpace` lleva una posición RELATIVA AL OJO (como `vFragPos`) a [0,1]² de la ventana;
 // `uVoxCutInfo.x` = 1 si la ventana vale (0 = no hay campo cargado: no se recorta nada).
 layout(std430, binding = 3) readonly buffer TerrainPadsBuf { float uPads[]; };   // solo las vistas 11/14
-#include "lib/terrain_pads.glsl"
+#include "lib/ground_marks.glsl"     // huellas y rodadas
+#include "lib/terrain_relief.glsl"   // harukaTerrainGround: relieve dibujado + plataformas (gemelo de TerrainPads.h)
 layout(binding = 17) uniform sampler2D uVoxCut;
 layout(std140, binding = 3) uniform VoxCut {
     mat4 uVoxCutSpace;
@@ -176,7 +197,7 @@ void main() {
     // La 11 (colores) y la 14 (16 bits) comparten referencia. ⚠️ La 11 comparaba SIN bake
     // (`detail(dir, R)`): en el juego, con continentes, pintaba magenta por el propio bake.
     if (dbg == 14 || dbg == 11) {
-        const float  baseH  = vClimate.x * 1000.0;
+        const float  baseH  = vBaseM;
         const dvec3  rel    = dvec3(vFragPos) - dvec3(uCenter.xyz) - dvec3(uCenterLo.xyz);
         const double r      = length(rel);
         const dvec3  dir    = rel / r;
@@ -191,7 +212,7 @@ void main() {
             href += double(baseH);
         }
         // + las plataformas, como el nodo y la física (`TerrainPads`), sobre la cota en float.
-        href = double(harukaTerrainPads(dir, double(uMisc.x), float(href)));
+        href = double(harukaTerrainGround(dir, double(uMisc.x), float(href), cut));
         const double err  = r - (double(uMisc.x) + href);      // + = se DIBUJA por encima de lo que se pisa
         if (dbg == 14) {
             const double fs = 64.0LF;
@@ -282,9 +303,11 @@ void main() {
     // Cualquier material de la tabla, no solo nieve: su color tapa el suelo según su espesor, y no se queda en una
     // pendiente más empinada que su ángulo de reposo (la nieve resbala de un cortado). Lo mojado oscurece. Lo de
     // encima es liso: aplana el relieve fino de la normal.
+    float coverThickM = 0.0;   // el espesor de lo de encima: lo usa también la cubierta de lejos (la nieve la entierra)
     {
         const vec3 planetDir = vFragPos - uCenter.xyz - uCenterLo.xyz;   // del centro del planeta al píxel
         const HarukaCover gc = harukaGroundCover(planetDir, vClimate.y, clamp(vClimate.z, 0.0, 1.0));
+        coverThickM = gc.thicknessM;
         col *= 1.0 - 0.35 * gc.wet;
         if (gc.material != 0u && gc.amount > 0.0) {
             const float slopeDeg = degrees(acos(clamp(dot(nSmooth, normalize(vUp)), -1.0, 1.0)));
@@ -295,6 +318,88 @@ void main() {
         }
     }
 
+    // ── LAS HUELLAS: después de lo que hay encima, que es donde se pisa.
+    col *= harukaGroundMarks(vFragPos, n);
+
+    // ── LA CUBIERTA DE LEJOS (hierba y cualquier capa de cubierta) ────────────────────────────────────────────────────
+    // Donde las instancias dejan de cubrir (la ley de píxeles: `pxCover` es la cobertura que aún dan; 1 cerca,
+    // 0 pasado su alcance) entra EXACTAMENTE lo que falta, con la misma regla de la siembra: el verde no se acaba en un
+    // borde. Aquí solo se decide CUÁNTO tapa (`harukaCanopyCover`); el color y la luz, abajo, son los de las hojas.
+    vec3  farLeaf = vec3(0.0), farMat = vec3(0.0);   // de la mezcla de capas: color de hoja y (metallic, roughness, ao)
+    float farNy   = 0.0;
+    float farHide = 0.0, farW = 0.0;   // vista 17: cuánta hierba de lejos pinta (rojo) y dónde le toca (verde)
+    if (uFcMisc.w > 0.5) {
+        const float d = length(vFragPos);
+        farW = 1.0 - pxCover(uFcPx, d);
+        const float gone = 1.0 - harukaRankKept(uFcRank, d);   // la parte de árboles, arbustos y rocas que ya no se dibuja
+        if (max(farW, gone) > 0.001) {
+            const vec3  pd    = vFragPos - uCenter.xyz - uCenterLo.xyz;
+            const vec3  dirF  = normalize(pd);
+            const float slope = acos(clamp(dot(nSmooth, normalize(vUp)), -1.0, 1.0));
+            const float elev  = vHeight - uFcMisc.y;
+            const float hum   = clamp(vClimate.z, 0.0, 1.0);
+            const float fert  = harukaMaterialFertility(harukaTerrainSurface(dvec3(dirF), double(uFcMisc.x)));
+            const float cosV = abs(dot(normalize(vFragPos), nSmooth));   // contra el SUELO: una ladera de frente enseña más
+            const vec2  ll    = harukaLonLat(dirF);
+            const float depth = max(uFcMisc.y, harukaLakeLevelLL(ll)) - vHeight;   // el agua que hay encima: del mar o de un lago
+            const float mapD  = textureLod(uFcMap, vec2(0.5 + ll.x * 0.15915494, 0.5 - ll.y * 0.31830989), 0.0).r;
+            const uint forest = vClimate.y <= 11.0 ? uFcForest.y : vClimate.y <= 18.0 ? uFcForest.z : uFcForest.w;
+            const int   nk    = min(int(uFcMisc.z), HARUKA_FAR_KINDS);
+            float dens[HARUKA_FAR_KINDS];
+            // Las capas que RECLAMAN sitio se sortean la celda (PropScatter.h): se ocupa con la mayor y se reparte por peso.
+            float claimSum = 0.0, claimMax = 0.0;
+            float biomes[HARUKA_BIOMES];
+            const uint present = fert > 0.0 ? harukaSoftBiomes(elev, slope, vClimate.y, hum, biomes) : 0u;   // sobre lo construido, nada
+            bool haveClump = false; uint clumpOf = 0u; float clump = 1.0;
+            for (int k = 0; k < nk; ++k) {
+                dens[k] = 0.0;
+                const bool ranked = uFc[k].law.x > 0.5;
+                if ((ranked ? gone : farW) <= 0.001) continue;
+                if (depth > uintBitsToFloat(uFc[k].ids.w)) continue;   // como la siembra: más agua de la que aguanta
+                const float map = uFc[k].law.y > 0.5 ? mapD : 1.0;
+                if (map <= 0.0) continue;
+                float rule = harukaBiomeShare(biomes, present, uFc[k].ids.x);
+                if (uFc[k].law.z > 0.5 && mapD >= 0.5)   // donde el mapa pinta bosque, el bioma ES el bosque de esa temperatura
+                    rule = harukaBiomeShare(biomes, present, uFc[k].ids.x & ~uFcForest.x)
+                         + ((uFc[k].ids.x & forest) != 0u ? harukaBiomeShare(biomes, present, uFcForest.x) : 0.0);
+                if (rule <= 0.0) continue;
+                rule *= harukaCoverBands(uFc[k].bandA, uFc[k].bandB, uFc[k].bandC, elev, slope, vClimate.y, hum);
+                if (rule <= 0.0) continue;
+                // La mancha es de la CAPA: sus variantes (conífera, frondosa…) van seguidas y la comparten.
+                if (!haveClump || uFc[k].ids.z != clumpOf) {
+                    clump = harukaClumpFactor(dirF, double(uFcMisc.x), uFc[k].bandC.z, uFc[k].bandC.w, int(uFc[k].ids.z));
+                    clumpOf = uFc[k].ids.z; haveClump = true;
+                }
+                rule *= clump * fert;
+                if (rule <= 0.0) continue;
+                dens[k] = harukaInstanceDensity(rule * map, uFc[k].dens.x, uFc[k].dens.y, coverThickM);
+                if (uFc[k].dens.w > 0.5) { claimSum += dens[k]; claimMax = max(claimMax, dens[k] * uFc[k].dens.z); }
+            }
+            // EL GRANO: las matas son sueltas y el manto pintado, liso; por eso se distinguían. En un trozo de suelo del tamaño del
+            // píxel caen n matas de media y ±√n al azar: el manto varía lo mismo, anclado al mundo. De lejos caben tantas en
+            // cada píxel que se alisa solo, así que no tiene distancia de final.
+            const float gOct  = log2(max(2.0 * d / uFcPx.x, 0.0625)), gCell = exp2(floor(gOct));
+            const dvec3 gPos  = (dvec3(vFragPos) - dvec3(uCenter.xyz) - dvec3(uCenterLo.xyz)) / double(gCell);
+            const ivec3 g0 = ivec3(floor(gPos)), g1 = ivec3(floor(gPos * 0.5LF));
+            const float grain = 2.0 * mix(harukaHashFloat(g0.x, g0.y, g0.z, 71), harukaHashFloat(g1.x, g1.y, g1.z, 72), fract(gOct)) - 1.0;
+            float open = 1.0;   // lo que queda sin tapar (primero lo más alto: así vienen ordenadas)
+            for (int k = 0; k < nk; ++k) {
+                if (dens[k] <= 0.0) continue;
+                const bool  ranked = uFc[k].law.x > 0.5;
+                const float dk = uFc[k].dens.w > 0.5 ? dens[k] * min(claimMax / claimSum, 1.0) : dens[k];
+                const float gAmp = uFc[k].law.w > 0.0 ? min(1.7 / (gCell * exp2(fract(gOct)) * sqrt(max(uFc[k].law.w * dk, 1e-3))), 0.9) : 0.0;
+                const float w = open * harukaCanopyCover(uFc[k].look.w * dk * (1.0 + gAmp * grain), uFc[k].mat.x, cosV) * (ranked ? gone : farW);
+                farLeaf += w * uFc[k].look.rgb * (1.0 + 0.15 * gAmp * grain); farMat += w * uFc[k].mat.yzw;
+                farNy += w * uFc[k].mat.x;
+                open -= w;
+            }
+            const float cov = 1.0 - open;
+            if (cov > 1e-4) { farLeaf /= cov; farMat /= cov; farNy /= cov; }
+            farHide = cov * (1.0 - vCrater);   // en un cráter la tierra está desnuda
+        }
+    }
+    if (dbg == 17) { fragColor = vec4(farHide, farW * 0.5, uFcMisc.w > 0.5 ? 0.25 : 0.0, 1.0); return; }
+
     if (vCrater > 0.0) {
         const float lum = dot(col, vec3(0.299, 0.587, 0.114));
         col = mix(col, vec3(0.20, 0.15, 0.11) * (0.6 + 0.8 * lum / max(dot(col, vec3(0.333)), 0.05)), vCrater * 0.85);
@@ -303,10 +408,11 @@ void main() {
     // Low-poly: la luz directa con la normal de CARA y banda ancha, conservando el detalle que el
     // normal map haya puesto en `n`. De lejos se funde a la suave (triángulos subpíxel = ruido).
     const float facet = harukaTerrainFacet(dist);
-    const vec3  nLit  = harukaCarryDetail(
-        harukaLightingNormal(nSmooth, vFragPos, -vFragPos / max(dist, 1e-3), facet), nSmooth, n);
-    const float ndl   = dot(nLit, normalize(uLightDir.xyz));
-    const float d     = harukaFacetBand(max(ndl, 0.0), ndl, facet);
+    const vec3  nForm = harukaLightingNormal(nSmooth, vFragPos, -vFragPos / max(dist, 1e-3), facet);
+    const vec3  nLit  = harukaCarryDetail(nForm, nSmooth, n);
+    const vec3  sunL  = normalize(uLightDir.xyz);
+    const float ndl   = dot(nForm, sunL);
+    const float d     = harukaFacetBand(max(ndl, 0.0), ndl, facet) * harukaDetailLight(dot(nLit, sunL), ndl);
     // ── LA LUZ, POR FISICA (lib/sky_light.glsl) ─────────────────────────────────────────────────
     // ⚠️ AQUI PONIA `col * (0.25 + 0.75 * d)`: ni color ni intensidad del Sol, ni Luna, ni cielo — el
     // suelo brillaba igual a mediodia que a medianoche. Ahora: el Sol que llega tras el aire por la
@@ -319,6 +425,10 @@ void main() {
                  + harukaSkyAmbientAtF(nLit, upN, fS, hM)
                  + harukaLamp(nLit, vFragPos);
     vec3 lit = harukaLit(col, E);
+    // LA CUBIERTA DE LEJOS, sobre el suelo ya iluminado: hojas con la luz de las hojas, no un tinte del suelo.
+    if (farHide > 0.002) {
+        lit = mix(lit, harukaCanopyShade(farLeaf, farNy, farMat, normalize(-vFragPos), upN, fS, hM, vFragPos), farHide);
+    }
     // ── 15 = COTA SOBRE EL NIVEL DEL MAR (vista de edición del IDE): ver lib/sea_tint.glsl. La cota
     // es `r − R` en DOUBLE, como las vistas 11/14.
     if (dbg == 15) {

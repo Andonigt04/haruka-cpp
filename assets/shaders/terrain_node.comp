@@ -85,7 +85,7 @@ layout(binding = 16) uniform sampler2D uHeightTex;
 // un descriptor sin escribir es indefinido. ⚠️ El radio es `double(uMisc.x)` —el float—, igual que
 // `TerrestrialPlanet::sampleHeight` (`m_baseRadius`, float) y `nodeFillHeights`: el mismo número.
 layout(std430, binding = 3) readonly buffer TerrainPadsBuf { float uPads[]; };
-#include "lib/terrain_pads.glsl"
+#include "lib/terrain_relief.glsl"   // harukaTerrainGround: el relieve dibujado y, encima, las plataformas
 
 
 #include "lib/base_field.glsl"   // harukaSampleBaseField — la MISMA que leen clipmap y vertice
@@ -178,7 +178,7 @@ void main() {
         } else {
             outv = harukaTerrainDetail(dir, double(uMisc.x), uMisc.y);
         }
-        outv = harukaTerrainPads(dir, double(uMisc.x), outv);
+        outv = harukaTerrainGround(dir, double(uMisc.x), outv, uMisc.y);
     }
 
     // ── DOS ALTURAS POR TEXEL: LA PROPIA Y LA DEL PADRE ─────────────────────────────────────────

@@ -24,14 +24,14 @@ vec2 harukaEquirectUVDir(vec3 dir) {
                 0.5 - asin(clamp(d.y, -1.0, 1.0)) * 0.3183099);
 }
 
-#include "lib/triplanar.glsl"   // harukaTriplanarArr / harukaTriplanarArrNrm (también vox.frag)
+#include "lib/untile.glsl"   // triplanar sin repetición visible (también vox.frag)
 
 /**
  * @brief Color del terreno en un punto. `n` se MODIFICA con el normal map (el llamador debe
  *        reiluminar con la normal que salga).
  *
  * @param fragP      posición relativa a la cámara (metros).
- * @param texAnchor  ancla del patrón, ya reducida módulo el tile en doubles por la CPU.
+ * @param texAnchor  ancla del patrón, ya reducida módulo HARUKA_UNTILE_PERIOD baldosas en doubles por la CPU.
  * @param elevKm     elevación BASE (sin detalle) en km — decide la costa y la roca por altura.
  * @param tiling     METROS POR TILE.
  * @param lod        desvanecido del color/arena por distancia; 0 = textura neutra.
@@ -70,8 +70,8 @@ vec3 harukaTerrainAlbedo(sampler2DArray albedoTex, sampler2DArray normalTex,
     // (`fragP - uCenter`): esa resta es entre dos floats de ~6,37e6 y queda cuantizada a un ulp de
     // 0,76 m POR PÍXEL, con lo que las derivadas de la GPU eligen un mip arbitrario y el suelo sale
     // sal y pimienta. `fragP` es relativo a la cámara y el ancla ya viene reducida en doubles.
-    vec3 wp = fragP + texAnchor;
-    float tileScale = 1.0 / max(tiling, 0.01);
+    const float tileScale = 1.0 / max(tiling, 0.01);
+    const HarukaUntileAt at = harukaUntileAt(fragP, texAnchor, n, tileScale);
 
     // ⚠️ MEAN LUMINANCE AUTHORED AT 0.5: `tools/gen_terrain_textures.py` normalises each PNG to that exact
     // mean with these SAME weights, so `tex / kTexMean` has mean 1.0 and multiplying by it is neutral on
@@ -79,21 +79,24 @@ vec3 harukaTerrainAlbedo(sampler2DArray albedoTex, sampler2DArray normalTex,
     const float kTexMean = 0.5;
     const vec3  kLumaW   = vec3(0.2126, 0.7152, 0.0722);
     vec3 tex;
+    float bump = 0.0, bump2 = 0.0;   // el relieve del dibujo (m)
     if (lod < 0.01) {
         tex = vec3(kTexMean);
     } else if (coverW > 0.99 || tileBed == tile) {
         tex = (tile < 0) ? vec3(kTexMean)
-                         : harukaTriplanarArr(albedoTex, float(tile), wp, n, tileScale);
+                         : harukaUntiledColor(albedoTex, float(tile), at, kTexMean, bump);
     } else if (coverW < 0.01) {
         tex = (tileBed < 0) ? vec3(kTexMean)
-                            : harukaTriplanarArr(albedoTex, float(tileBed), wp, n, tileScale);
+                            : harukaUntiledColor(albedoTex, float(tileBed), at, kTexMean, bump2);
     } else {
         vec3 texC = (tile    < 0) ? vec3(kTexMean)
-                                  : harukaTriplanarArr(albedoTex, float(tile),    wp, n, tileScale);
+                                  : harukaUntiledColor(albedoTex, float(tile),    at, kTexMean, bump);
         vec3 texB = (tileBed < 0) ? vec3(kTexMean)
-                                  : harukaTriplanarArr(albedoTex, float(tileBed), wp, n, tileScale);
+                                  : harukaUntiledColor(albedoTex, float(tileBed), at, kTexMean, bump2);
         tex = mix(texB, texC, coverW);
+        bump = mix(bump2, bump, coverW); bump2 = 0.0;
     }
+    bump += bump2;   // de las dos ramas de una sola capa, la que haya leído
 
     float grain = mix(1.0, dot(tex, kLumaW) / kTexMean, grainAmt);
     float texW = clamp(grainAmt * 0.55, 0.0, 0.75) * lod;
@@ -106,15 +109,16 @@ vec3 harukaTerrainAlbedo(sampler2DArray albedoTex, sampler2DArray normalTex,
     float shoreF = smoothstep(-0.030, -0.002, elevKm) * (1.0 - smoothstep(0.0, 0.012, elevKm));
     float sandW = shoreF * (1.0 - smoothstep(0.45, 0.7, slope));
     if (lod > 0.01 && sandW > 0.001 && shoreLayer >= 0)
-        col = mix(col, harukaTriplanarArr(albedoTex, float(shoreLayer), wp, n, tileScale * 2.0), sandW);
+        col = mix(col, harukaUntiledColor(albedoTex, float(shoreLayer), at, kTexMean, bump2), sandW);
 
     vec3 nrmDelta = (tile < 0 || lodNrm < 0.01)
                   ? vec3(0.0)
-                  : harukaTriplanarArrNrm(normalTex, float(tile), wp, n, tileScale);
+                  : harukaUntiledNormal(normalTex, float(tile), at, n);
     if (dot(nrmDelta, nrmDelta) > 1e-8) {
         vec3 dTan = nrmDelta - dot(nrmDelta, n) * n;
-        n = normalize(n + 0.35 * detailAmt * (0.5 + 0.5 * lodNrm) * dTan);
+        n = normalize(n + 0.9 * detailAmt * lodNrm * dTan);
     }
+    n = harukaBumpNormal(n, at.dx, at.dy, bump * detailAmt * lodNrm);
     return col;
 }
 

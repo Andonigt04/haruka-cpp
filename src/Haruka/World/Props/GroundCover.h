@@ -20,8 +20,8 @@
  *
  * ── EL DETALLE: PÍXELES Y MS, SIN RADIOS ─────────────────────────────────────────────────────────────────────
  * La ley es `PxLod` (los que quedan a distancia d son un PREFIJO y se ensanchan). Su mando, `thrPx`, lo mueve UN
- * `LoadController` contra los ms de GPU de toda la cubierta (compute + dibujo) y contra la capacidad. El alcance sale
- * de él. Un solo plan por frame; un dispatch por tipo (capa × prototipo).
+ * `LoadController` contra los ms de GPU de toda la cubierta (compute + dibujo) y contra la capacidad: decide CUÁNTAS hay.
+ * Hasta dónde llegan lo dice su altura en pantalla. Un solo plan por frame; un dispatch por tipo (capa × prototipo).
  */
 #include <cstdint>
 #include <functional>
@@ -29,6 +29,7 @@
 #include <vector>
 #include <glm/glm.hpp>
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHIResources.h"
 #include "Haruka/World/Planet/GroundView.h"
 #include "Haruka/World/Props/LoadController.h"
@@ -40,11 +41,12 @@ namespace Haruka { namespace RHI { class Context; class Device; } }
 
 namespace Haruka::World::Props {
 
-/// Una tanda de 64 hilos del compute: el grupo (cara, cx, cy) y desde qué elemento.
+/// Una tanda de 64 hilos del compute: una celda (cara, cx, cy) y desde qué elemento, o un BLOQUE de 2^b × 2^b celdas desde
+/// (cx, cy) cuando de cada una quedan tan pocos que caben todos en una tanda (lejos: si no, 60 de los 64 hilos iban vacíos).
 struct GroundCoverWork {
     uint32_t cx = 0, cy = 0;
-    uint32_t faceK = 0;     ///< cara | (primer elemento << 3)
-    uint32_t threads = 0;   ///< hilos que merece el GRUPO (los k ≥ esto salen)
+    uint32_t faceK = 0;     ///< cara | (primer elemento << 3) | (b << 28)
+    uint32_t threads = 0;   ///< hilos que merece cada CELDA (los k ≥ esto salen)
 };
 static_assert(sizeof(GroundCoverWork) == 16, "GroundCoverWork = uvec4 de ground_seed.comp");
 
@@ -62,9 +64,9 @@ struct GroundCoverPlanInput {
 };
 struct GroundCoverPlan {
     std::vector<GroundCoverWork> work;
-    uint32_t groups  = 0;       ///< grupos visibles
+    uint32_t groups  = 0;       ///< celdas visibles
     uint64_t threads = 0;       ///< hilos útiles pedidos (Σ por grupo)
-    double   reachM  = 0.0;     ///< alcance que sale de `thrPx`
+    double   reachM  = 0.0;     ///< alcance (`pxReachM`)
     bool     clipped = false;   ///< se llegó a `maxWork`: el que llama debe bajar el detalle
 };
 
@@ -117,7 +119,7 @@ public:
         float    widthM     = 0.03f;     ///< anchura del elemento que mide la ley de píxeles (m)
         float    thrMinPx   = 0.6f;      ///< umbral a detalle 1 (fino y lejos)
         float    thrMaxPx   = 8.0f;      ///< umbral a detalle 0 (basto y cerca)
-        float    widenMax   = 3.5f;
+        float    tallM      = 0.27f;     ///< altura de una mata (m): de ella sale el alcance (`pxReachM`)
         double   budgetMs   = 2.0;       ///< ms de GPU de toda la cubierta (compute + dibujo)
         uint32_t capacity   = 262144;    ///< instancias en total (×40 B), repartidas entre los tipos
         float    sinkM      = 0.04f;     ///< la raíz bajo el suelo (el error del morph del nodo)
@@ -134,6 +136,8 @@ public:
         double     groundM = 0.0;                 ///< cota del suelo bajo la cámara
         const Planet::GroundView* ground = nullptr;
         double     now = 0.0;                     ///< reloj del controlador (s)
+        RHI::BufferHandle solids{};               ///< lo sólido apoyado en el suelo (`SolidFootprints::packGpu`); sin él, nada estorba
+        glm::dvec3 solidsAnchor{0.0};             ///< el ancla con que se empaquetó
     };
 
     GroundCover() = default;
@@ -151,16 +155,25 @@ public:
     size_t kindCount() const { return m_kinds.size(); }
     const Kind& kind(size_t i) const { return m_kinds[i].k; }
 
-    /** @brief Planifica y lanza los computes (FUERA de cualquier render pass). `indexCount(i)` = índices de la malla
-     *  con que se dibujará el tipo i (0 = no se siembra este frame). false = nada que sembrar. */
-    bool dispatch(RHI::Context* ctx, const Frame& f, const std::function<uint32_t(size_t)>& indexCount);
+    /// NIVELES DE MALLA, como el resto de los props (`PrototypeGpu::kLods`): el compute elige el de cada instancia por la
+    /// ley de píxeles — 0 hasta `kLod0OfFull`·`pxFullM`, 1 hasta `pxFullM`, 2 en el tramo ensanchado — y cada nivel tiene
+    /// su comando y su trozo del buffer. ⚠️ GEMELO de `HARUKA_COVER_LOD0` (ground_seed.comp).
+    static constexpr int   kLods       = 3;
+    static constexpr float kLod0OfFull = 0.35f;
 
-    /// Lo que lee el dibujo del tipo i: instancias (binding 1 del layout de props) y el comando indirecto.
+    /** @brief Planifica y lanza los computes (FUERA de cualquier render pass). `indexCount(i, lod)` = índices de la malla
+     *  de nivel `lod` con que se dibujará el tipo i (0 en los tres = no se siembra este frame). false = nada que sembrar. */
+    bool dispatch(RHI::Context* ctx, const Frame& f, const std::function<uint32_t(size_t, int)>& indexCount);
+
+    /// Lo que lee el dibujo del tipo i y nivel `lod`: instancias (binding 1 del layout de props, desde `instanceOffset`)
+    /// y su comando indirecto (en `commandOffset` del buffer de comandos).
     RHI::BufferHandle instances(size_t i) const { return m_kinds[i].inst; }
     RHI::BufferHandle command(size_t i)   const { return m_kinds[i].cmd; }
+    size_t instanceOffset(int lod) const;
+    static size_t commandOffset(int lod);
     bool hasWork(size_t i) const { return m_kinds[i].dispatched; }
 
-    void feedGpuMs(double ms, double now);   ///< ms de GPU medidos de la cubierta (≤0 = sin medida)
+    void feedGpuMs(double ms, double now, double movedM);   ///< ms de GPU medidos de la cubierta (≤0 = sin medida) · m andados desde la anterior
 
     float    detail()      const { return m_ctl.detail; }
     double   gpuMs()       const { return m_ctl.msSmooth; }
@@ -168,30 +181,37 @@ public:
     double   reachM()      const { return m_lastReach; }
     uint32_t lastGroups()  const { return m_lastGroups; }
     uint64_t lastThreads() const { return m_lastThreads; }
-    uint32_t lastCount(size_t i)  const { return m_kinds[i].lastCount; }    ///< instancias escritas (lectura atrasada)
+    uint32_t lastCount(size_t i)  const { return m_kinds[i].lastCount; }    ///< instancias escritas, los 3 niveles (lectura atrasada)
+    uint32_t lastCount(size_t i, int lod) const { return m_kinds[i].lodCount[lod]; }
     uint32_t lastWanted(size_t i) const { return m_kinds[i].lastWanted; }
     uint32_t perKindCapacity() const;
     size_t   gpuBytes() const;
 
-    /// Para los tests: copia el comando y las instancias del tipo i a CPU (espera a la GPU).
-    uint32_t readBack(size_t i, std::vector<uint32_t>& cmdOut, std::vector<uint32_t>& instOut, uint32_t maxInst);
+    /// Para los tests: copia los comandos y las instancias del tipo i a CPU (espera a la GPU). `cmdOut` = el comando
+    /// sumado (índices del nivel 0, instancias y pedidas de los tres); `instOut` = las de los niveles en orden 0, 1, 2;
+    /// `lodCounts` (si se da) = cuántas de cada nivel.
+    uint32_t readBack(size_t i, std::vector<uint32_t>& cmdOut, std::vector<uint32_t>& instOut, uint32_t maxInst,
+                      std::vector<uint32_t>* lodCounts = nullptr);
 
 private:
     struct KindGpu {
         Kind k;
         CoverLayerGpu gpu;
-        RHI::BufferHandle ubo{}, inst{}, cmd{}, readback{};
+        RHI::OwnedBuffer ubo{}, inst{}, cmd{}, readback{};
         bool dispatched = false;
         uint32_t lastCount = 0, lastWanted = 0;
+        uint32_t lodCount[3] = { 0, 0, 0 };
     };
     void freeKind(KindGpu& kg);
 
     RHI::Device*        m_dev = nullptr;
     Config              m_cfg;
     bool                m_ready = false;
-    RHI::PipelineHandle m_pipe{};
-    RHI::BufferHandle   m_ubo{}, m_nodes{}, m_work{}, m_idxOff{}, m_idxList{}, m_cover{};
-    RHI::TextureHandle  m_dummy2D{};
+    RHI::OwnedPipeline m_pipe{};
+    RHI::OwnedBuffer   m_ubo{}, m_nodes{}, m_work{}, m_idxOff{}, m_idxList{}, m_cover{};
+    RHI::OwnedTexture  m_dummy2D{};
+    RHI::OwnedBuffer   m_noPads{};    ///< binding 10 sin plataformas: 4 ceros
+    RHI::OwnedBuffer   m_noLakeWin{}; ///< UBO 26 sin ventana de lagos: 4 ceros
     size_t              m_nodesCap = 0, m_workCap = 0, m_idxListCap = 0, m_coverCap = 0;
     std::vector<KindGpu> m_kinds;
     LoadController      m_ctl;

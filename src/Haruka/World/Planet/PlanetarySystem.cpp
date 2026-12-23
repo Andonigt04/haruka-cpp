@@ -643,9 +643,10 @@ bool sameIslandDef(const Vox::IslandDef& a, const Vox::IslandDef& b) {
 // (`SceneManager::pumpIncludes`), detrás de las de antes. El render y la física allanan desde el mismo buffer.
 size_t PlanetarySystem::addSceneShapes(Core::Scene::SceneManager& scene) {
     std::vector<std::pair<TerrestrialPlanet*, std::vector<Terrain::TerrainPad>>> padsOf;
+    std::vector<std::pair<TerrestrialPlanet*, std::vector<Terrain::ReliefStroke>>> reliefOf;   // crestas, valles y cortados
     size_t added = 0;
     for (const auto& objPtr : scene.getObjectsMutable()) {
-        if (!objPtr || objPtr->type != "TerrainPad" || !objPtr->properties.is_object()) continue;
+        if (!objPtr || (objPtr->type != "TerrainPad" && objPtr->type != "TerrainRelief") || !objPtr->properties.is_object()) continue;
         if (!m_shapeUids.insert(objPtr->uid).second) continue;   // ya puesta
         const auto& obj = *objPtr;
         TerrestrialPlanet* tp = nullptr;
@@ -657,13 +658,30 @@ size_t PlanetarySystem::addSceneShapes(Core::Scene::SceneManager& scene) {
         }
         if (!tp) continue;
         const glm::dquat q = obj.useOrientation ? obj.orientation : glm::dquat(1.0, 0.0, 0.0, 0.0);
+        if (obj.type == "TerrainRelief") {
+            auto it = std::find_if(reliefOf.begin(), reliefOf.end(), [&](const auto& e) { return e.first == tp; });
+            if (it == reliefOf.end()) { reliefOf.push_back({ tp, {} }); it = reliefOf.end() - 1; }
+            if (Terrain::reliefFromProperties(obj.position, q, tp->position(), (double)(float)tp->radius(), obj.properties, it->second)) ++added;
+            else HARUKA_LOGW("PlanetarySystem", "TerrainRelief '%s': 'kind' ridge|valley|cliff y dos o más puntos [x, z, h] en 'points'", obj.name.c_str());
+            continue;
+        }
         // The same decoding a server without the engine uses (`Terrain::padsFromSceneFile`).
-        const Terrain::TerrainPad pad = Terrain::padFromProperties(obj.position, q, tp->position(), obj.properties);
+        // `surface` (what lies on it: a road's paving, a house's floor) by name in the materials table, if there is one.
+        const Terrain::TerrainPad pad = Terrain::padFromProperties(obj.position, q, tp->position(), obj.properties,
+            [&](const std::string& name) -> uint16_t {
+                const Materials::MaterialId id = m_materials ? m_materials->find(name) : (Materials::MaterialId)0;
+                if (!id) HARUKA_LOGW("PlanetarySystem", "TerrainPad '%s': superficie '%s' no está en la tabla de materiales", obj.name.c_str(), name.c_str());
+                return (uint16_t)id;
+            });
         if (pad.count < 3) { HARUKA_LOGW("PlanetarySystem", "TerrainPad '%s': 3..%d esquinas en 'polygon'", obj.name.c_str(), Terrain::TerrainPad::kMaxVerts); continue; }
         auto it = std::find_if(padsOf.begin(), padsOf.end(), [&](const auto& e) { return e.first == tp; });
         if (it == padsOf.end()) { padsOf.push_back({ tp, {} }); it = padsOf.end() - 1; }
         it->second.push_back(pad);
         ++added;
+    }
+    for (auto& [tp, strokes] : reliefOf) {   // debajo de las plataformas, sea cual sea el orden en que lleguen
+        HARUKA_LOGI("PlanetarySystem", "'%s': %zu tramos de relieve de la escena", tp->name().c_str(), strokes.size());
+        if (!strokes.empty()) tp->terrainPads().addRelief(std::move(strokes));
     }
     for (auto& [tp, pads] : padsOf) {
         HARUKA_LOGI("PlanetarySystem", "'%s': %zu formas del terreno de la escena", tp->name().c_str(), pads.size());
@@ -730,6 +748,14 @@ void PlanetarySystem::buildFromScene(Core::Scene::SceneManager& scene) {
         }
     }
 
+    // LO QUE TRAEN LOS FICHEROS INCLUIDOS, AQUÍ: el pool los ha leído mientras se construía el planeta, así que casi nunca se
+    // espera. ⚠️ Si las formas del terreno llegan un frame después, lo que se coloca al cargar usa el suelo de antes: el jugador
+    // salía 2 400 m por debajo de una montaña dibujada y el campo de suelo se quedaba con su clima, sin nieve (23-12).
+    scene.pumpIncludes(true);
+    // FORMAS DEL TERRENO de la escena (ver `addSceneShapes`), antes que cuevas e islas: se colocan sobre el suelo ya formado.
+    m_shapeUids.clear();
+    addSceneShapes(scene);
+
     // CUEVAS E ISLAS DE LA ESCENA: entradas `Cave` / `Island` con su posición en el mundo y sus
     // mapas como assets. Van al planeta más cercano a su posición (sin semilla: ver `CaveDef`).
     // Y la carpeta de trazos del diseñador: `surface.voxEdits` del planeta.
@@ -751,9 +777,6 @@ void PlanetarySystem::buildFromScene(Core::Scene::SceneManager& scene) {
             if (obj.type == "Cave") tp->addSceneCave(caveDefFromSceneObject(obj, tp->position()));
             else                    tp->addSceneIsland(islandDefFromSceneObject(obj, tp->position()));
         }
-        // FORMAS DEL TERRENO de la escena (ver `addSceneShapes`): las que ya están; las de los ficheros incluidos llegan después.
-        m_shapeUids.clear();
-        addSceneShapes(scene);
         for (auto& objPtr : scene.getObjectsMutable()) {
             if (!objPtr || !objPtr->surfaceConfig.is_object()) continue;
             std::string edits = objPtr->surfaceConfig.value("voxEdits", std::string());
@@ -1185,7 +1208,12 @@ PlanetarySystem::GroundCover PlanetarySystem::groundCoverAt(const glm::dvec3& wo
         m_weatherFieldPos   = worldPos;
     }
     const float arid = 1.0f - glm::smoothstep(0.08f, 0.26f, m_weatherFieldHumid);
-    if (arid > 0.15f) { c.material = m_coverArid; c.amount = arid; }
+    // LA PLAYA: la misma franja de cota que pinta el terreno (`shoreF`, lib/terrain_shade.glsl). Sin ella la arena de la orilla
+    // se veía y no se pisaba: ni hundía ni dejaba huella.
+    const float h = (float)sampleTerrainHeight(worldPos);
+    const float shore = glm::smoothstep(-30.0f, -2.0f, h) * (1.0f - glm::smoothstep(0.0f, 12.0f, h));
+    const float sand = std::max(arid, shore);
+    if (sand > 0.15f) { c.material = m_coverArid; c.amount = sand; }
     return c;
 }
 

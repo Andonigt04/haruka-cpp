@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "Haruka/Renderer/GPUInstancing.h"
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHIResources.h"
 #include "Haruka/World/ViewCull.h"
 
@@ -68,15 +69,16 @@ private:
     };
     RHI::Device* m_dev = nullptr;
     bool m_ready = false, m_ran = false;
-    RHI::PipelineHandle m_pipe{}, m_compact{};
-    std::vector<RHI::BufferHandle> m_ubos;   ///< one per job: in Vulkan a UBO rewritten between dispatches reads the last
-    RHI::BufferHandle m_inst{}, m_cmd{}, m_vis{}, m_counts{}, m_stats{}, m_readback{}, m_dummy{};
+    RHI::OwnedPipeline m_pipe{}, m_compact{};
+    std::vector<RHI::OwnedBuffer> m_ubos;   ///< one per job: in Vulkan a UBO rewritten between dispatches reads the last
+    RHI::OwnedBuffer m_inst{}, m_cmd{}, m_vis{}, m_stats{}, m_readback{}, m_dummy{};
+    RHI::BufferHandle m_counts{};   ///< this frame's turn of `m_countsRing`
     size_t m_instCap = 0, m_cmdCap = 0, m_visCap = 0, m_countsCap = 0;
     // The per-job counters, in TURNS (13-12): the CPU zeroes them each frame, and an indirect buffer is not versioned by
     // the device — writing the one the GPU still reads waited for that frame (80-124 ms hitches while playing). Three:
     // the one written was last used three frames ago. `m_counts` = this frame's.
     static constexpr int kCountTurns = 3;
-    RHI::BufferHandle m_countsRing[kCountTurns]{};
+    RHI::OwnedBuffer m_countsRing[kCountTurns]{};
     size_t m_countsRingCap[kCountTurns]{};
     std::vector<InstanceDataFloat> m_instCpu;
     std::vector<Job> m_jobs;

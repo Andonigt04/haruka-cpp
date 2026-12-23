@@ -62,10 +62,6 @@ void SSAO::setupFramebuffer() {
     }
 }
 
-SSAO::~SSAO() {
-    if (RHI::valid(m_pass)) {
-        if (RHI::Device* dev = RHI::device()) { dev->destroy(m_pass); dev->destroy(m_noise); }
-    }
-}
+SSAO::~SSAO() = default;   // `m_pass` frees itself, and its textures with it
 
 }} // namespace Haruka::Renderer

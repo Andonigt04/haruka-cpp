@@ -15,7 +15,9 @@
 #include "Haruka/World/Terrain/TerrainLOD.h"
 #include "Haruka/World/Terrain/TerrainSample.h"
 
+#include <atomic>
 #include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -44,38 +46,30 @@ void test_water_real_bake_probe() {
     if (const char* ll = std::getenv("HARUKA_PROBE_LATLON")) std::sscanf(ll, "%lf,%lf", &latD, &lonD);
     const double lat = glm::radians(latD), lon = glm::radians(lonD);
 
-    const W::WaterFillResult coarse = W::waterFillEquirect(height.data(), hw, hh, 0.0f, R);
     auto dirOf = [](double lo, double la) { return glm::dvec3(std::cos(la) * std::cos(lo), std::sin(la), std::cos(la) * std::sin(lo)); };
+    const float triM = T::terrainTriM(0.0);
+    auto ground = [&](double lo, double la) { return T::groundBeforePads(dirOf(lo, la), hw, hh, height.data(), baseR, triM); };
+    // The planet's own map (`TerrestrialPlanet::bakeWaterMap`: 25.6 km cells, the ground every 400 m along their edges).
+    const int cw = 2 * (int)std::ceil(3.14159265358979 * R / 25600.0), ch = cw / 2;
+    const auto tC0 = std::chrono::steady_clock::now();
+    const W::WaterFillResult coarse = W::waterFillPlanet(cw, ch, 64, ground, [](size_t n, auto&& row) {
+        std::vector<std::thread> th; std::atomic<size_t> next{ 0 };
+        for (int t = 0; t < 8; ++t) th.emplace_back([&] { for (size_t y; (y = next++) < n;) row(y); });
+        for (auto& t : th) t.join();
+    });
+    std::printf("    planet map %dx%d: %.0f ms with 8 threads, %.1f %% of it with a lake\n", cw, ch,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tC0).count(), 100.0 * coarse.lakeCells / coarse.levelM.size());
     auto coarseAt = [&](double lo, double la) -> float {
         const glm::vec2 uv = T::equirectUV(glm::vec3(dirOf(lo, la)));
-        int x = (int)std::floor((double)uv.x * hw), y = (int)std::floor((double)uv.y * hh);
-        x = ((x % hw) + hw) % hw; y = std::clamp(y, 0, hh - 1);
-        return coarse.levelM[(size_t)y * hw + x];
-    };
-    const float triM = T::terrainTriM(0.0);
-    auto ground = [&](double lo, double la) -> float {   // `TerrestrialPlanet::updateLakeWindow`'s `terreno`
-        const glm::dvec3 d = dirOf(lo, la);
-        const float baseH = T::sampleHeightField(d, hw, hh, height.data());
-        float det = T::terrainDetail(glm::vec3(d), baseR + baseH, triM) * T::seaLevelAttenuation(baseH);
-        if (baseH > 0.0f) det = glm::max(det, -baseH);
-        return baseH + det;
+        int x = (int)std::floor((double)uv.x * cw), y = (int)std::floor((double)uv.y * ch);
+        x = ((x % cw) + cw) % cw; y = std::clamp(y, 0, ch - 1);
+        return coarse.levelM[(size_t)y * cw + x];
     };
     const double halfM = 8000.0, halfLat = halfM / R, halfLon = halfLat / std::max(std::cos(lat), 1e-6);
     const int N = 256;
-    // HARUKA_PROBE_SUB=k: fill with the MINIMUM of k x k fine samples in each texel (the planet: 4).
-    const int sub = std::getenv("HARUKA_PROBE_SUB") ? std::atoi(std::getenv("HARUKA_PROBE_SUB")) : 4;
-    const double dLonT = 2.0 * halfLon / N, dLatT = 2.0 * halfLat / N;
-    auto groundFill = [&](double lo, double la) -> float {
-        if (sub <= 1) return ground(lo, la);
-        float m = 1e30f;
-        for (int a = 0; a < sub; ++a)
-            for (int b = 0; b < sub; ++b)
-                m = std::min(m, ground(lo + ((a + 0.5) / sub - 0.5) * dLonT, la + ((b + 0.5) / sub - 0.5) * dLatT));
-        return m;
-    };
     const auto tF0 = std::chrono::steady_clock::now();
-    const W::WaterWindowResult win = W::waterFillWindow(N, N, lon, lat, halfLon, halfLat, R, groundFill, coarseAt, 0.0f);
-    std::printf("    window fill with %dx%d samples a texel: %.0f ms\n", sub, sub,
+    const W::WaterWindowResult win = W::waterFillWindow(N, N, lon, lat, halfLon, halfLat, R, ground, coarseAt, 0.0f);
+    std::printf("    window fill: %.0f ms\n",
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tF0).count());
     std::vector<float> rg;
     W::lakeWindowGpu(win.levelM, N, N, W::LAKE_WINDOW_SHORE_TEXELS, rg, &win.heightM);

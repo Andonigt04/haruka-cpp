@@ -37,9 +37,9 @@
 // layout compartido: RADV se caía al crear el pipeline en vez de dar un error.
 layout(std140, binding = 0) uniform GroundField {
     vec4 uShift;         // xy = salto del ancla en texeles (nuevo − viejo) · z = texel (m) · w = lado (texeles)
-    vec4 uDecay;         // x = constante de tiempo del EMPUJE (s, exponencial) · y = dt (s) · z = s en borrar MARCA y REBORDE · w = (libre)
+    vec4 uDecay;         // x = constante de tiempo del EMPUJE (s, exponencial) · y = dt (s) · z = s en borrar MARCA y REBORDE · w = cuantos sellos hay
     vec4 uStamp[64];     // xy = centro (m, marco E/N del ancla NUEVA) · z = radio (m) · w = FUERZA (kN)
-    vec4 uStampDir[64];  // xy = avance (unitario, 0 = quieto) · z = peso en la MARCA 0..1 · w = 1 si activo
+    vec4 uStampDir[64];  // xy = avance (unitario, 0 = quieto) · z = peso en la MARCA 0..1 · w = largo / ancho (1 = disco)
     vec4 uShape;         // x = borde blando (fraccion del radio) · y = cuanto abre hacia fuera el empuje ·
                          // z = ganancia del REBORDE · w = 1 acumular marca/reborde, 0 maximo
 };
@@ -70,9 +70,11 @@ void main() {
     const vec2  pos  = (vUv - 0.5) * side * uShift.z;     // m respecto al centro del campo nuevo
     const float soft = clamp(uShape.x, 0.0, 1.0);
     const bool  add  = uShape.w > 0.5;
-    for (int i = 0; i < 64; ++i) {
-        if (uStampDir[i].w < 0.5) continue;
-        const vec2  d = pos - uStamp[i].xy;
+    const int count = int(uDecay.w);
+    for (int i = 0; i < count; ++i) {
+        vec2 d = pos - uStamp[i].xy;
+        // Alargado en su avance (un pie, una rueda): se encoge esa distancia y lo demas sigue siendo un disco.
+        d -= uStampDir[i].xy * dot(d, uStampDir[i].xy) * (1.0 - 1.0 / max(uStampDir[i].w, 1.0));
         const float r = max(uStamp[i].z, 1e-4);
         const float t = length(d) / r;                     // 0 en el centro · 1 en el borde
         if (t >= 1.0) continue;

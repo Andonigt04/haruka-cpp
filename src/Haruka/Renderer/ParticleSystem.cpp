@@ -11,13 +11,7 @@ namespace Haruka::Renderer {
 
 ParticleSystem& ParticleSystem::get() { static ParticleSystem s; return s; }
 
-ParticleSystem::~ParticleSystem() {
-    // PSO path: the device owns the pipeline and the VBO.
-    if (RHI::Device* dev = RHI::device()) {
-        if (RHI::valid(m_vboH)) dev->destroy(m_vboH);
-        if (RHI::valid(m_pso))  dev->destroy(m_pso);
-    }
-}
+ParticleSystem::~ParticleSystem() = default;
 
 void ParticleSystem::clear() { m_parts.clear(); }
 

@@ -9,6 +9,7 @@
 #include <vector>
 #include <string>
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Mesh.h"
 #include "Haruka/Game/Construction/PieceBake.h"
 
@@ -76,7 +77,7 @@ public:
     const std::vector<Mesh>& getMeshes() const { return meshes; }
 private:
     std::vector<Mesh> meshes;
-    std::vector<MeshTexture> textures_loaded;   ///< every texture this model created (destroyed with it)
+    std::vector<RHI::OwnedTexture> textures_loaded;   ///< every texture this model created (destroyed with it)
 
     glm::vec3 m_min{0.0f}, m_max{0.0f};
     bool      m_hasBounds = false;

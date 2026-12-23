@@ -12,12 +12,7 @@ namespace Haruka { namespace Renderer {
 
 CascadedShadowMap::CascadedShadowMap() {}
 
-CascadedShadowMap::~CascadedShadowMap() {
-    if (RHI::Device* dev = RHI::device()) {
-        for (auto& p : m_passes)
-            if (RHI::valid(p)) dev->destroy(p);
-    }
-}
+CascadedShadowMap::~CascadedShadowMap() = default;
 
 void CascadedShadowMap::init(float zNear, float zFar, float lambda) {
     this->zNear = zNear;

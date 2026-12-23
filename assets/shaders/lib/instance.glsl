@@ -20,11 +20,7 @@ layout(location = 5)  in vec3  iScale;      // escala por eje (X negativa = espe
 layout(location = 7)  in vec4  iColorPk;    // RGBA8: rgb × (a·4) = tinte
 layout(location = 10) in float iBreakMask;  // partes ROTAS (bit p = parte p), valor entero en float
 
-/// Gira `v` por el cuaternión unitario `q` (forma de Rodrigues, 2 productos cruz).
-vec3 harukaQuatRotate(vec4 q, vec3 v) {
-    vec3 t = 2.0 * cross(q.xyz, v);
-    return v + q.w * t + cross(q.xyz, t);
-}
+#include "lib/instance_rotate.glsl"   // harukaQuatRotate
 
 vec4 harukaInstanceQuat() { return normalize(iRot); }
 

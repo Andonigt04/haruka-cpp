@@ -46,6 +46,7 @@
 #include <vector>
 #include <glm/glm.hpp>
 
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/RHI/RHIResources.h"
 
 namespace Haruka::RHI { class Context; class Device; }
@@ -255,9 +256,9 @@ private:
     int        m_replayN = kReplayN, m_replaySub = kReplaySubsteps;
     uint64_t   m_frameNo = 0;
     // La GPU.
-    RHI::BufferHandle m_paramsUBO{}, m_surface{}, m_windBuf{};   ///< `m_windBuf`: hoy solo las cotas de la escalera
+    RHI::OwnedBuffer m_paramsUBO{}, m_surface{}, m_windBuf{};   ///< `m_windBuf`: hoy solo las cotas de la escalera
     static constexpr int kRing = 3;
-    RHI::BufferHandle m_rb[kRing]{};
+    RHI::OwnedBuffer m_rb[kRing]{};
     RHI::FenceHandle  m_rbFence[kRing]{};
     int    m_rbHead = 0;
     RHI::Context* m_ctx = nullptr;

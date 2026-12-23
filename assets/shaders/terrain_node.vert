@@ -106,7 +106,8 @@ layout(location = 0) out vec3 vNormal;
 layout(location = 1) out vec3 vFragPos;
 layout(location = 2) out float vHeight;
 layout(location = 3) flat out int vLevel;   // el nivel ya no está en el UBO: viaja por aquí
-layout(location = 4) out vec3 vClimate;     // x = elevacion BASE en km · y = temp C · z = humedad
+layout(location = 4) out vec3 vClimate;     // x = elevacion en km (la BASE en la costa, la real en lo alto) · y = temp C a esa cota · z = humedad
+layout(location = 12) out float vBaseM;     // la elevacion BASE (bake) en m: la comparan las vistas 11 y 14
 layout(location = 5) out vec3 vUp;          // radial: la normal "del planeta", para clima y costa
 layout(location = 6) flat out int vStride;  // indice de stride del nodo (vista de depuracion 4)
 // ⚠️ Cuantos niveles POR ENCIMA de su huella lee este nodo sus datos (0 = los suyos). Va a la
@@ -684,6 +685,10 @@ void main() {
                       ? harukaSampleHeightField(uHeightTex, textureSize(uHeightTex, 0),
                                                 harukaEquirectUV(dirF))
                       : fld.x;
-    vClimate    = vec3(baseH * 0.001, fld.y, fld.z);
+    // ⚠️ EL CLIMA ES EL DE LA COTA REAL, como `TerrestrialPlanet::fieldSampleAt` (la siembra, el campo de suelo): el bake no sabe
+    // de las montañas DIBUJADAS (`TerrainRelief`) y con su cota una cumbre de 5 000 m era la pradera de 1 800 que había debajo,
+    // sin nieve. En la costa manda la base (la define el mapa, no el detalle: ver la arena de `terrain_shade.glsl`).
+    vBaseM      = baseH;
+    vClimate    = vec3(harukaClimateElev(baseH, h) * 0.001, harukaClimateTemp(fld.y, baseH, h), fld.z);
     gl_Position = uMVP * vec4(vFragPos, 1.0);
 }

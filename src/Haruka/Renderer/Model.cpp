@@ -18,14 +18,7 @@
 
 namespace Haruka { namespace Renderer {
 
-Model::~Model() {
-    RHI::Device* dev = RHI::device();
-    if (!dev) return;
-    for (auto& t : textures_loaded) {
-        if (RHI::valid(t.rhiHandle))
-            dev->destroy(t.rhiHandle);
-    }
-}
+Model::~Model() = default;
 
 static glm::mat4 aiToGlm(const aiMatrix4x4& m) {
     return glm::mat4(
@@ -389,7 +382,7 @@ bool Model::uploadStep(double budgetMs) {
         t.id = dev->nativeTexture(t.rhiHandle);
         t.path = key;
         m_made.emplace(key, t);
-        textures_loaded.push_back(t);
+        textures_loaded.emplace_back(t.rhiHandle);
         img.px = {};   // on the GPU now
     }
     while (m_nextPart < cpu.parts.size()) {

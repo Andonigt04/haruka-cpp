@@ -1,7 +1,7 @@
 /**
  * @file prop_inst.frag
  * @brief Fragment toon de TODA malla instanciada: props del mundo (`prop_inst.vert`), la capa
- *        masiva (`prop_burst.vert`) y mallas de escena repetidas como la obra (`mesh_inst.vert`).
+ *        masiva (la cubierta del suelo) y mallas de escena repetidas como la obra (`mesh_inst.vert`).
  *        El material (albedo/normal/metallic/roughness/ao) se muestrea por UV y se TIÑE por
  *        instancia. Misma iluminación que la escena para que se vea igual que terreno y objetos.
  *
@@ -30,6 +30,7 @@ layout(location = 2) in vec3 Color;
 layout(location = 3) in vec2 TexCoord;
 layout(location = 4) in vec3 AerialT;   // el aire, interpolado del vértice (lib/aerial.glsl)
 layout(location = 5) in vec3 AerialS;
+layout(location = 6) in float Fade;      // 1 salvo en lo que se dibuja con mezcla (la cubierta que se va)
 
 #include "lib/prop_params.glsl"   // PropParams (binding 6): material, origen, aire
 
@@ -56,5 +57,5 @@ void main() {
 
     // El mismo aire que el terreno y las nubes, por física, integrado POR VÉRTICE (ver `harukaAerialTS`).
     color = harukaAerialApply(color, AerialT, AerialS);
-    FragColor = vec4(color, 1.0);
+    FragColor = vec4(color, Fade);
 }

@@ -1043,3 +1043,35 @@ void testComputeArraySampler()
     g_dev->destroy(rb); g_dev->destroy(out); g_dev->destroy(cp);
     g_dev->destroy(tex); g_dev->destroy(tex2d);
 }
+
+// `RHI::Owned`: one resource, one owner, freed once.
+void testOwnedFrees()
+{
+    BEGIN("RHI::Owned frees once: scope, reassignment, move, release");
+    static_assert(!std::is_copy_constructible_v<OwnedBuffer> && !std::is_copy_assignable_v<OwnedBuffer>);
+    static_assert(std::is_nothrow_move_constructible_v<OwnedBuffer>);   // so that a vector of them moves instead of failing
+    const float x[4] = {};
+    auto make = [&] { return g_dev->createBuffer(BufferUsage::Uniform, sizeof(x), x, BufferMemory::Dynamic); };
+    const size_t n0 = g_dev->liveResources();
+    auto alive = [&] { return g_dev->liveResources() - n0; };
+    {
+        OwnedBuffer a; a = make();
+        CHECK(valid(a) && alive() == 1, "it takes ownership");
+        a = make();
+        CHECK(alive() == 1, "assigning over it frees the old one");
+        a = a.get();
+        CHECK(valid(a) && alive() == 1, "assigning itself is nothing");
+        OwnedBuffer b = std::move(a);
+        CHECK(!valid(a) && valid(b) && alive() == 1, "moving hands it over");
+        std::vector<OwnedBuffer> many;
+        for (int i = 0; i < 9; ++i) many.emplace_back(make());
+        CHECK(alive() == 10, "a growing vector loses none and frees none");
+        many.resize(3);
+        CHECK(alive() == 4, "shrinking frees the rest");
+        const BufferHandle loose = b.release();
+        b.reset();
+        CHECK(alive() == 4, "a released one is no longer its business");
+        g_dev->destroy(loose);
+    }
+    CHECK(alive() == 0, "nothing left at the end of the scope");
+}

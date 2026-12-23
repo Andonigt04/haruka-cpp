@@ -25,6 +25,7 @@
 
 #include "Haruka/Tools/MathTypes.h"
 #include "Haruka/RHI/RHITypes.h"
+#include "Haruka/RHI/RHIOwned.h"
 #include "Haruka/World/Planet/Geology.h"
 #include "Haruka/World/Planet/Climate.h"
 #include "Haruka/World/Planet/Biomes.h"
@@ -37,6 +38,7 @@
 #include "Haruka/World/Terrain/TerrainNodeRenderer.h" // v5: pase de terreno por nodos (HARUKA_TERRAIN_V5=1)
 #include "Haruka/World/Planet/GroundView.h"          // el suelo dibujado, para lo que se apoye en él en la GPU
 #include "Haruka/World/Vox/VoxWorld.h"             // el campo volumétrico: cuevas y lo que se pica
+#include "Haruka/Renderer/ResourceStore.h"
 #include "Haruka/Renderer/VoxRenderer.h"
 #include "Haruka/World/WeatherSystem.h"
 #include "Haruka/World/Water/WaterFill.h"          // WaterWindowResult: el relleno FINO de una ventana
@@ -210,6 +212,11 @@ public:
     void render(const glm::dvec3& cameraPos, const glm::mat4& proj, const glm::mat4& view);
     /// El campo de suelo empaquetado para el shader del terreno (`GroundField::packGpu`); nullptr = nada encima.
     void setGroundCover(const std::vector<uint32_t>* packed) { m_groundCover = packed; }
+    /// Las huellas y rodadas de este frame (Terrain/GroundMarks.h).
+    void setGroundMarks(const Terrain::GroundMarks& m) { m_groundMarks = m; }
+    /// La hierba que el terreno pinta de lejos (`Terrain/FarCover.h`); la posee quien siembra. nullptr = ninguna.
+    /// `map` = el mapa de densidad que usan sus capas con `law.y` (vacío = ninguna).
+    void setFarCover(const Terrain::FarCoverUBO* fc, const std::string& map = {}) { m_farCover = fc; m_farCoverMap = map; }
 
     /**
      * @brief El dt del frame, EL MISMO que usan física, órbitas y clima.
@@ -294,6 +301,10 @@ public:
     float lakeLevelAt(const glm::dvec3& dir) const;
     /// `lakeLevelAt` with the window's DRAWN level (the shore band included): what the water pass draws.
     float lakeDrawnLevelAt(const glm::dvec3& dir) const;
+    /// Cambia (solo crece) cuando cambian los lagos: el bake o una ventana fina nueva. Hilo principal.
+    uint64_t lakeEpoch() const { return m_lakeEpoch; }
+    /// El nivel de lago más alto que se dibuja en (lon0, lat0, lon1, lat1): qué nodos del terreno llevan agua.
+    float lakeMaxIn(const glm::dvec4& lonLat) const;
 
     double sampleHeight(const glm::dvec3& dir) const;
 
@@ -425,6 +436,9 @@ public:
 
 private:
     const std::vector<uint32_t>* m_groundCover = nullptr;   // ver setGroundCover
+    Terrain::GroundMarks m_groundMarks{};                   // ver setGroundMarks
+    const Terrain::FarCoverUBO*  m_farCover = nullptr;      // ver setFarCover
+    std::string                  m_farCoverMap;
     TerrestrialPlanetConfig m_config;
     GeologyOutput m_geology;
     ClimateOutput m_climate;
@@ -455,7 +469,7 @@ private:
     // se decide por píxel.
     std::vector<unsigned char> m_zoneCPU;   // RGBA8 equirectangular
     int m_zoneW = 0, m_zoneH = 0;
-    Haruka::RHI::TextureHandle m_zoneTex;
+    Haruka::RHI::OwnedTexture m_zoneTex;
     Haruka::Tools::ProcGraph::BiomeConfig m_biomeConfig;
     // Zonas NOMBRADAS del autor (escena `zones`): independientes de los materiales; las capas de
     // props las referencian por nombre. Vacío = solo cuentan los `zoneColor` de los materiales.
@@ -468,16 +482,16 @@ private:
     // el shader: añadir un material es un objeto más en el JSON, no un `if` más en GLSL.
     Terrain::TerrainMaterialTable m_materialTable =
         Terrain::TerrainMaterialTable::defaults();
-    Haruka::RHI::BufferHandle m_materialUBO;
+    Haruka::RHI::OwnedBuffer m_materialUBO;
 
     // Tabla de CAPAS DE PROPS (regla clima/forma → qué instala). Se sube a un UBO (binding 14) para
     // la VISTA DE SPAWN del editor; el densityMap de la capa seleccionada se sube aparte (textura).
     Props::PropLayerTable m_propLayers;
-    Haruka::RHI::BufferHandle m_propUBO;
+    Haruka::RHI::OwnedBuffer m_propUBO;
     // Textura del densityMap de la capa activa (cargada/cacheadas por ruta). Se bindea en el 17 del
     // shader para que la vista de spawn multiplique por el mapa — igual que hace el placer en CPU.
-    std::unordered_map<std::string, Haruka::RHI::TextureHandle> m_propDensityTex;
-    Haruka::RHI::TextureHandle m_propWhiteTex;   // 1×1 blanco: capa sin densityMap = sin recorte
+    std::unordered_map<std::string, Haruka::RHI::OwnedTexture> m_propDensityTex;
+    Haruka::RHI::OwnedTexture m_propWhiteTex;   // 1×1 blanco: capa sin densityMap = sin recorte
     /** @brief El 1×1 blanco, creándolo si hace falta.
      *
      *  ⚠️ Se creaba en un camino de inicialización que NO siempre pasa antes del primer uso, así que
@@ -493,7 +507,7 @@ private:
     std::vector<float> m_baseHeights;   // metros, [face][j][i] con lado (faceRes+1)
     int   m_baseRes = 0;
     float m_baseRadius = 0.0f;
-    Haruka::RHI::TextureHandle m_baseFieldTex;  // misma retícula como array de 6 capas (elev,temp,hum)
+    Haruka::RHI::OwnedTexture m_baseFieldTex;  // misma retícula como array de 6 capas (elev,temp,hum)
 
     /** @brief Función de altura BASE (m) con la que se construyó la malla; `rebuildWithEdits` la reusa. */
     std::function<float(const glm::dvec3&)> m_baseHeightFn;
@@ -513,13 +527,13 @@ private:
     float                     m_groundSnow = 0.0f;
     Haruka::RHI::TextureHandle m_skyMaskTex;
     glm::mat4                 m_skySpace{1.0f};
-    Haruka::RHI::BufferHandle m_wetUBO;
+    Haruka::RHI::OwnedBuffer m_wetUBO;
     glm::vec3 m_sunColor = glm::vec3(1.0f, 0.95f, 0.9f);
     /// Ambiente en COLOR, integrado del cielo (irradiancia/π). Ver `setSunLight`.
     glm::vec3 m_ambientColor{0.15f, 0.18f, 0.24f};
     glm::vec4 m_skySH[9]{};        ///< cielo en SH (ya convolucionado); ver setSkyAmbientSH
     bool      m_skySHValid = false;
-    Haruka::RHI::BufferHandle m_skySHUBO;
+    Haruka::RHI::OwnedBuffer m_skySHUBO;
     float m_ambientStrength = 0.18f;   ///< legado: lo leen consumidores que aún esperan escalar
 
     // MAPA DE ELEVACIÓN del autor. Vive como miembro porque la función de altura base lo referencia
@@ -551,7 +565,7 @@ private:
     // hoy se re-evalúa por vértice en la retícula de 39 km y por texel en los shaders. La fase 2b/2c
     // re-cablea tess/clipmap/CPU para que TODOS la lean (paridad por construcción); de momento solo
     // se hornea, cachea y sube.
-    Haruka::RHI::TextureHandle m_heightTex;
+    Haruka::RHI::OwnedTexture m_heightTex;
     // Copia CPU del campo R32F subido a la GPU (misma resolución, mismos valores): `sampleHeight`
     // la muestrea con la MISMA bilineal que los shaders, así que el suelo que se pisa y el que se
     // ve nacen del mismo dato (paridad por construcción, fase 2b).
@@ -559,11 +573,16 @@ private:
     int m_heightW = 0, m_heightH = 0;
 
     // ── STILL WATER BAKED WITH THE PLANET ─────────────────────────────────────────────────────
-    // Lake surface height per equirect texel, same lattice as `m_heightCPU`, or `WATER_FILL_DRY`. The
+    // Lake surface height per equirect texel (its OWN lattice, `m_waterW`x`m_waterH`), or `WATER_FILL_DRY`. The
     // ocean is NOT here: it is decided by height (`elevKm < seaKm`), the shader's rule — two places would
     // give two answers to "is there water?". A planet-wide fill: a function of position, so clients agree
     // (see `WaterFill.h`). See docs/history/2026-08-24-physics-water-stub.md
     std::vector<float> m_waterCPU;
+    int m_waterW = 0, m_waterH = 0;
+    Water::LakeMaxMap m_waterMax;   ///< el nivel más alto por zonas (`lakeMaxIn`)
+    /// La casilla del mapa de lagos y cada cuánto se mira el suelo de sus bordes (m). La orilla no depende de la casilla (la corta el
+    /// terreno, por píxel); lo que la corta mal es un canal que cabe entre dos puntos. Medido en la Tierra del juego: 0,11 % del largo.
+    static constexpr double kLakeCellM = 25600.0, kLakeEdgeM = 400.0;
     // ¿Tiene este cuerpo agua EN ABSOLUTO? **Derivado del campo, no configurado.** Sin téxeles bajo
     // el nivel del mar no hay semilla para el relleno, así que una luna da `false` y todo el sistema
     // de agua puede salir por la puerta rápida en vez de pagarse a sí mismo sin nada que hacer.
@@ -571,8 +590,8 @@ private:
     float m_deepestLakeM = 0.0f;
     /// El mismo campo, subido como R32F equirect para que lo lea `inland_water.glsl` (binding 18).
     /// El 1x1 de relleno NO es opcional: en Vulkan un sampler sin atar es INDEFINIDO, no ceros.
-    Haruka::RHI::TextureHandle m_lakeTex;
-    Haruka::RHI::TextureHandle m_lakeDummy;
+    Haruka::RHI::OwnedTexture m_lakeTex;
+    Haruka::RHI::OwnedTexture m_lakeDummy;
     Haruka::RHI::TextureHandle lakeTexOrDummy() const {
         return Haruka::RHI::valid(m_lakeTex) ? m_lakeTex : m_lakeDummy;
     }
@@ -593,8 +612,13 @@ private:
     // ⚠️ Y LA VE TAMBIEN LA GPU (binding 19 + UBO 26). No es opcional: si la fisica viera un lago que
     // el render no dibuja, seria la CUARTA respuesta a "¿aqui hay agua?" en este motor. Van las dos
     // por el mismo dato y con el mismo muestreo NEAREST.
-    static constexpr double kLakeWinHalfM = 8000.0;   ///< medio lado de la ventana (m)
-    static constexpr int    kLakeWinRes   = 256;      ///< → 62 m/texel, contra los 78 km del global
+    //
+    // VENTANAS ANIDADAS (23-12, Andoni: «los lagos se ven las esquinas»). Con una sola, fuera de sus 16 km no había más lagos que los del
+    // mapa global y los que tocaban su borde se cortaban en línea recta: desde lo alto se veía el cuadrado. Cada una usa la siguiente
+    // más grande como condición de contorno, así que un lago que cruza el borde sigue fuera al mismo nivel.
+    static constexpr int    kLakeWinCount = 3;
+    static constexpr double kLakeWinHalfM[kLakeWinCount] = { 8000.0, 32000.0, 128000.0 };   ///< medio lado (m), de la fina a la gruesa
+    static constexpr int    kLakeWinRes   = 256;      ///< → 62, 250 y 1000 m/texel, contra los 25 km del global
 
     /// ⚠️ INSTANTANEA INMUTABLE, PUBLICADA POR PUNTERO. `m_heightCPU` y `m_waterCPU` son seguros de
     /// leer sin candado porque no cambian tras el bake; **esta ventana SI cambia en ejecucion**, y la
@@ -609,8 +633,15 @@ private:
         /// filter (a node on the shore band must be drawn, or the lake ends on its edges) and the
         /// physics (`sampleSurface`: where you see a lake you can swim) read this one.
         Water::WaterWindowResult drawn;
+        Water::LakeMaxMap        drawnMax;
     };
-    std::atomic<std::shared_ptr<const LakeWindow>> m_lakeWin;   ///< la ventana vigente, o nula si no hay
+    struct LakeSlot {
+        std::atomic<std::shared_ptr<const LakeWindow>> win;   ///< la ventana vigente, o nula si no hay
+        uint64_t serial = 0, base = 0;   ///< cuántas lleva publicadas · con qué contorno se hizo (`lakeContourSerial`)
+    };
+    LakeSlot m_lakeWin[kLakeWinCount];
+    uint64_t m_waterMapSerial = 0;       ///< sube con cada relleno del planeta: el contorno de la ventana más grande
+    uint64_t lakeContourSerial(int k) const { return k + 1 < kLakeWinCount ? m_lakeWin[k + 1].serial + m_waterMapSerial : m_waterMapSerial; }
     /// ⚠️ ÉPOCA DE LA VENTANA + CAMPO DE LAGOS, para la CACHÉ del 9x9 del filtro de agua del terreno
     /// (`TerrainNodeRenderer::Water::lakeEpoch`). Sube cuando se publica una ventana nueva, cuando se
     /// vacía (órbita) o cuando el bake reconstruye `m_waterCPU`. Si la caché se llenara con otro valor,
@@ -633,17 +664,22 @@ private:
     /// Snapshot para los lectores. `std::atomic<std::shared_ptr>` (C++20) sustituye a las funciones
     /// libres `std::atomic_load/atomic_store` sobre `shared_ptr`, obsoletas en C++20 y QUITADAS en
     /// C++26. Ninguna de las dos es sin candado en libstdc++ (las libres usaban un pool de mutex).
-    std::shared_ptr<const LakeWindow> lakeWindow() const { return m_lakeWin.load(); }
+    std::shared_ptr<const LakeWindow> lakeWindow(int k) const { return m_lakeWin[k].win.load(); }
+    void uploadLakeWindows();   ///< las vigentes, apiladas en una textura (`lib/inland_water.glsl`)
     /// ⚠️ Recomputar bloqueando el frame no vale: son 65 536 muestras del terreno REAL. Se calcula en
     /// un hilo y se recoge cuando esta. `m_heightCPU` es inmutable tras el bake, asi que leerlo desde
     /// ahi es seguro sin candado (lo dice tambien `groundHeightKmAtDir`).
     std::future<Water::WaterWindowResult> m_lakeWinJob;
+    std::future<Water::WaterFillResult>   m_waterJob;             ///< el relleno del planeta, en marcha (`refreshWaterMap`)
+    uint64_t m_waterReliefRev = 0;                                ///< `TerrainPads::reliefRevision` del último relleno pedido
+    std::shared_ptr<const std::vector<float>> m_reliefSnap; uint64_t m_reliefSnapRev = 0;
     /// El centro que se le pidio al trabajo en vuelo (el recuadro se arma al recogerlo).
-    bool   m_lakeWinJobLive = false;
+    bool   m_lakeWinJobLive = false;   ///< una a la vez, de la gruesa a la fina
+    int    m_lakeWinJobSlot = 0; uint64_t m_lakeWinJobBase = 0;
     double m_lakeWinJobLonC = 0.0, m_lakeWinJobLatC = 0.0;
-    Haruka::RHI::TextureHandle m_lakeWinTex;
-    Haruka::RHI::TextureHandle m_lakeWinDummy;
-    Haruka::RHI::BufferHandle  m_lakeWinUBO;
+    Haruka::RHI::OwnedTexture m_lakeWinTex;
+    Haruka::RHI::OwnedTexture m_lakeWinDummy;
+    Haruka::RHI::OwnedBuffer  m_lakeWinUBO;
     Haruka::RHI::TextureHandle lakeWinTexOrDummy() const {
         return Haruka::RHI::valid(m_lakeWinTex) ? m_lakeWinTex : m_lakeWinDummy;
     }
@@ -659,7 +695,7 @@ private:
     // clipmap. ⚠️ In the shaders the block is still `ClipParams` (binding 13) with
     // `uClipOrigin`/`uClipCover`; renaming touches ocean.{tesc,tese,frag}, terrain.{tesc,tese},
     // biome.frag and nearground.vert together. This is their CPU side.
-    Haruka::RHI::BufferHandle m_ringGridVB, m_ringGridIB;
+    Haruka::RHI::OwnedBuffer m_ringGridVB, m_ringGridIB;
 
     // EL SUELO CERCANO QUE VIENE DE LA FÍSICA (ver `setNearGroundRing`). Ya no se dibuja: solo
     // queda cuántos índices trae y su ancla.
@@ -698,7 +734,7 @@ private:
     /// donde el clipmap se apaga (sqrt(2·R·h) = 178 km). Es lo que permite que la MALLA BASE —la
     /// rejilla gruesa de cientos de metros por polígono— no llegue a verse nunca desde el suelo.
     static constexpr int kMaxClipRings = 8;
-    std::vector<Haruka::RHI::BufferHandle> m_ringParamUBOs;
+    std::vector<Haruka::RHI::OwnedBuffer> m_ringParamUBOs;
     int   m_ringCount = 1;      ///< anillos dibujados este frame (1 = comportamiento de siempre)
     /// Semi-lado REAL del anillo exterior. No es `m_ringCoverM · 2^(n-1)`: el exterior lleva
     /// `clipScale`, y los dos sólo coinciden en el camino normal. Lo necesita el hueco de la esfera
@@ -711,8 +747,8 @@ private:
     bool  m_ringGridActive = false;
 
     // Single terrain mesh (all faces combined)
-    Haruka::RHI::BufferHandle m_vertexBuffer;
-    Haruka::RHI::BufferHandle m_indexBuffer;
+    Haruka::RHI::OwnedBuffer m_vertexBuffer;
+    Haruka::RHI::OwnedBuffer m_indexBuffer;
     uint32_t m_indexCount = 0;
     uint32_t m_vertexCount = 0;
 
@@ -763,8 +799,10 @@ public:
     const Water::OpenSea& openSea() const { return m_openSea; }
     /// EL AGUA AL DÍA: el mar abierto ya tiene su mar de fondo (lo que se siembre de él antes recibiría un escalón).
     bool waterAtPace() const;
-    /// La zona del agua que manda otro fluido (`PlanetarySystem::setWaterOwner`): el pase de agua no dibuja dentro.
-    struct WaterOwnerRect { glm::dvec3 origin{ 0.0 }, axisX{ 0.0 }, axisZ{ 0.0 }; double lengthX = 0.0, lengthZ = 0.0; };
+    /// La zona del agua que manda otro fluido (`PlanetarySystem::setWaterOwner`): el pase de agua no dibuja donde lo hace él.
+    struct WaterOwnerRect { glm::dvec3 origin{ 0.0 }, axisX{ 0.0 }, axisZ{ 0.0 }; double lengthX = 0.0, lengthZ = 0.0;
+                            Renderer::ResourceId drawn = 0;   ///< dónde dibuja: un `World::Water::DrawnWaterMap` del almacén (`Renderer::resources()`)
+    };
     void setWaterOwnerRect(const WaterOwnerRect& r) { m_waterOwner = r; }
     WaterOwnerRect m_waterOwner;
     const Renderer::VoxRenderer& voxRenderer() const { return m_voxRenderer; }
@@ -789,7 +827,7 @@ private:
 
     // ESTADO DEL MAR del frame (la cota de la lámina). Ver `setOceanState`.
     Water::OceanState m_oceanStateCPU = Water::oceanDefaultState();
-    Haruka::RHI::BufferHandle  m_oceanParamsUBO;
+    Haruka::RHI::OwnedBuffer  m_oceanParamsUBO;
     bool                       m_oceanParamsValid = false;
 
 
@@ -803,14 +841,14 @@ private:
     RenderStats m_lastRenderStats;
 
     // Texturas (legacy singles + biome 4-layer + macro/biome map)
-    Haruka::RHI::TextureHandle m_albedoTex;
-    Haruka::RHI::TextureHandle m_normalTex;
+    Haruka::RHI::OwnedTexture m_albedoTex;
+    Haruka::RHI::OwnedTexture m_normalTex;
     /// Arrays de terreno (una capa por material de la escena). FUERA de `BiomeTextures` a propósito:
     /// ver la nota de esa estructura — compartirla borraba estos handles al reasignarla.
-    Haruka::RHI::TextureHandle m_terrainAlbedoArray, m_terrainNormalArray;
+    Haruka::RHI::OwnedTexture m_terrainAlbedoArray, m_terrainNormalArray;
     int m_terrainArrayLayers = 0;
-    Haruka::RHI::TextureHandle m_macroTex;
-    Haruka::RHI::TextureHandle m_biomeMapTex;
+    Haruka::RHI::OwnedTexture m_macroTex;
+    Haruka::RHI::OwnedTexture m_biomeMapTex;
     float m_tiling = 100.0f;
 
     int m_faceSubdiv = 16;
@@ -841,6 +879,10 @@ private:
     /// Rellena las cuencas del planeta hasta su punto de derrame. Va DESPUÉS de `bakeHeightMap`:
     /// necesita el campo ya horneado. Ver `core/planet/water_fill.h`.
     void bakeWaterMap();
+    std::function<Water::WaterFillResult()> waterFillJob();   ///< el relleno, con copias de todo lo que lee (vale en otro hilo)
+    void installWaterMap(Water::WaterFillResult& r, double ms);
+    void refreshWaterMap();                                    ///< lo rehace si cambió el relieve dibujado (cada frame: solo mira)
+    std::shared_ptr<const std::vector<float>> reliefSnapshot();   ///< `TerrainPads::packed()` para un hilo; nulo sin relieve
 
     // Shaders y UBO COMPARTIDOS entre planetas (estáticos).
     /// The basic FALLBACK terrain (`planet/simple.vert/.frag`, vertex colour): only draws with
